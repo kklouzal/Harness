@@ -78,7 +78,7 @@ import {
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { MessageBody } from './messageBody.ts'
 import { CronJobsView } from './CronJobsView.tsx'
-import { ChannelsView } from './ChannelsView.tsx'
+import { ChannelSettings } from './ChannelsView.tsx'
 import {
   MEMORY_WIKI_QUERY_MAX_LENGTH,
   normalizeMemoryWikiQuery,
@@ -256,6 +256,26 @@ import {
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 type SteerRunResponse = { disposition: 'steered' | 'restart' }
+type SettingsSection = 'connections' | 'channels' | 'runtime' | 'storage'
+
+const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; description: string }> = {
+  connections: {
+    title: 'Connections',
+    description: 'Accounts, browser trust, and attention preferences.',
+  },
+  channels: {
+    title: 'Channels',
+    description: 'External accounts, authentication, and default-deny routing.',
+  },
+  runtime: {
+    title: 'Runtime',
+    description: 'Context allocation and native command limits.',
+  },
+  storage: {
+    title: 'Storage',
+    description: 'Durable data usage and housekeeping policy.',
+  },
+}
 
 export function App() {
   const initialNotificationRouteRef = useRef<{ agentId: string; conversationId: string } | null>((() => {
@@ -346,14 +366,15 @@ export function App() {
   const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft(undefined, []))
   const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
   const providerFormReturnFocusRef = useRef<HTMLElement | null>(null)
-  const [selectedStatusProviderId, setSelectedStatusProviderId] = useState<string | null>(null)
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>('connections')
+  const [selectedSettingsProviderId, setSelectedSettingsProviderId] = useState<string | null>(null)
   const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
   const [registryStatusLoading, setRegistryStatusLoading] = useState(false)
   const [registryStatusRefreshRevision, setRegistryStatusRefreshRevision] = useState(0)
   const registryStatusRequestGenerationRef = useRef(0)
   const registryStatusRequestRef = useRef<ProviderStatusRequestIdentity | null>(null)
   const registryStatusAbortRef = useRef<AbortController | null>(null)
-  const selectedStatusProviderIdRef = useRef(selectedStatusProviderId)
+  const selectedSettingsProviderIdRef = useRef(selectedSettingsProviderId)
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
   const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)
@@ -506,7 +527,8 @@ export function App() {
   const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
   const enabledProviders = providers.filter((provider) => provider.enabled)
-  const selectedRegistryProvider = providers.find((provider) => provider.id === selectedStatusProviderId) ?? null
+  const selectedRegistryProvider = providers.find((provider) => provider.id === selectedSettingsProviderId) ?? null
+  const settingsSectionPresentation = SETTINGS_SECTION_PRESENTATION[settingsSection]
   const selectedRegistryPlugin = providerPlugins.find(
     (plugin) => plugin.type === selectedRegistryProvider?.type,
   )
@@ -742,7 +764,7 @@ export function App() {
 
   useLayoutEffect(() => {
     activeViewRef.current = activeView
-    selectedStatusProviderIdRef.current = selectedStatusProviderId
+    selectedSettingsProviderIdRef.current = selectedSettingsProviderId
     selectedConversationIdRef.current = selectedConversationId
     selectedAgentIdRef.current = selectedAgentId
     agentsRef.current = agents
@@ -1070,9 +1092,9 @@ export function App() {
       const loaded = decodeProviders(await api<unknown>(
         '/api/providers', signal ? { signal } : undefined), plugins)
       setProviders(loaded)
-      setSelectedStatusProviderId((current) => loaded.some((provider) => provider.id === current)
+      setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
         ? current
-        : loaded.find((provider) => provider.isDefaultChat)?.id ?? loaded[0]?.id ?? null)
+        : null)
     } catch (error) {
       if (!signal?.aborted) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
     } finally {
@@ -1228,7 +1250,7 @@ export function App() {
   }, [])
 
   useEffect(() => {
-    if (activeView !== 'settings' || !selectedStatusProviderId
+    if (activeView !== 'settings' || !selectedSettingsProviderId
         || !providerSupports(selectedRegistryPlugin, 'health')) {
       registryStatusAbortRef.current?.abort()
       registryStatusAbortRef.current = null
@@ -1239,7 +1261,7 @@ export function App() {
     }
     const request = {
       generation: ++registryStatusRequestGenerationRef.current,
-      providerId: selectedStatusProviderId,
+      providerId: selectedSettingsProviderId,
     }
     const controller = new AbortController()
     registryStatusRequestRef.current = request
@@ -1247,12 +1269,12 @@ export function App() {
     setRegistryStatusLoading(true)
     setRegistryProviderStatus(null)
     setProviderError(null)
-    api<RegistryProviderStatus>(`/api/providers/${encodeURIComponent(selectedStatusProviderId)}/status`, { signal: controller.signal })
+    api<RegistryProviderStatus>(`/api/providers/${encodeURIComponent(selectedSettingsProviderId)}/status`, { signal: controller.signal })
       .then((status) => {
         if (!providerStatusRequestIsCurrent(
           request,
           registryStatusRequestRef.current,
-          selectedStatusProviderIdRef.current,
+          selectedSettingsProviderIdRef.current,
         )) return
         if (status.providerId !== request.providerId) {
           setProviderError('Provider status returned for an unexpected provider.')
@@ -1264,7 +1286,7 @@ export function App() {
         if (controller.signal.aborted || !providerStatusRequestIsCurrent(
           request,
           registryStatusRequestRef.current,
-          selectedStatusProviderIdRef.current,
+          selectedSettingsProviderIdRef.current,
         )) return
         setProviderError(error instanceof Error ? error.message : 'Provider status could not be loaded.')
       })
@@ -1272,7 +1294,7 @@ export function App() {
         if (!providerStatusRequestIsCurrent(
           request,
           registryStatusRequestRef.current,
-          selectedStatusProviderIdRef.current,
+          selectedSettingsProviderIdRef.current,
         )) return
         setRegistryStatusLoading(false)
       })
@@ -1283,7 +1305,7 @@ export function App() {
       }
       if (registryStatusAbortRef.current === controller) registryStatusAbortRef.current = null
     }
-  }, [activeView, selectedStatusProviderId, selectedRegistryPlugin?.capabilities, registryStatusRefreshRevision])
+  }, [activeView, selectedSettingsProviderId, selectedRegistryPlugin?.capabilities, registryStatusRefreshRevision])
 
   useEffect(() => {
     const generation = ++providerAccountGenerationRef.current
@@ -2815,6 +2837,18 @@ export function App() {
     providerFormReturnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
+    if (provider) {
+      refreshRegistryProviderStatus(provider.id)
+      if (providerSupports(
+        providerPlugins.find((plugin) => plugin.type === provider.type),
+        'interactiveAuthentication',
+      )) setAuthenticationPluginType(provider.type)
+    } else {
+      selectedSettingsProviderIdRef.current = null
+      setSelectedSettingsProviderId(null)
+      setRegistryProviderStatus(null)
+      setRegistryStatusLoading(false)
+    }
     setEditingProviderId(provider?.id ?? null)
     setProviderForm(providerDraft(provider, providerPlugins))
     setProviderFormErrors({})
@@ -2827,6 +2861,10 @@ export function App() {
   function closeProviderForm() {
     const returnFocus = providerFormReturnFocusRef.current
     providerFormReturnFocusRef.current = null
+    selectedSettingsProviderIdRef.current = null
+    setSelectedSettingsProviderId(null)
+    setRegistryProviderStatus(null)
+    setRegistryStatusLoading(false)
     setProviderFormMode('closed')
     setEditingProviderId(null)
     setProviderFormErrors({})
@@ -2895,26 +2933,10 @@ export function App() {
         }
       }
       setProviderNotice(success)
+      return true
     } catch (error) {
       setProviderError(error instanceof Error ? error.message : 'Provider change failed.')
-    } finally {
-      setProviderMutation(null)
-    }
-  }
-
-  async function toggleProvider(provider: ProviderRecord) {
-    setProviderMutation(`toggle:${provider.id}`)
-    setProviderError(null)
-    setProviderNotice(null)
-    try {
-      await api<void>(`/api/providers/${encodeURIComponent(provider.id)}`, jsonRequest(
-        { ...providerRequest(providerDraft(provider, providerPlugins), provider.displayOrder, providerPlugins), enabled: !provider.enabled },
-        'PUT',
-      ))
-      await loadProviders()
-      setProviderNotice(`${provider.name} ${provider.enabled ? 'disabled' : 'enabled'}.`)
-    } catch (error) {
-      setProviderError(error instanceof Error ? error.message : 'Provider state could not be changed.')
+      return false
     } finally {
       setProviderMutation(null)
     }
@@ -2922,7 +2944,9 @@ export function App() {
 
   async function deleteProvider(provider: ProviderRecord) {
     if (!window.confirm(`Permanently delete provider “${provider.name}”? Referenced providers and defaults cannot be deleted. This cannot be undone.`)) return
-    await mutateProvider(`/api/providers/${encodeURIComponent(provider.id)}`, 'DELETE', `delete:${provider.id}`, 'Provider deleted.')
+    if (await mutateProvider(`/api/providers/${encodeURIComponent(provider.id)}`, 'DELETE', `delete:${provider.id}`, 'Provider deleted.')) {
+      closeProviderForm()
+    }
   }
 
   async function reorderProvider(providerId: string, direction: -1 | 1) {
@@ -3082,12 +3106,29 @@ export function App() {
     registryStatusAbortRef.current?.abort()
     registryStatusAbortRef.current = null
     registryStatusRequestRef.current = null
-    selectedStatusProviderIdRef.current = providerId
-    setSelectedStatusProviderId(providerId)
+    selectedSettingsProviderIdRef.current = providerId
+    setSelectedSettingsProviderId(providerId)
     setRegistryStatusLoading(true)
     setRegistryProviderStatus(null)
     setProviderError(null)
     setRegistryStatusRefreshRevision((current) => current + 1)
+  }
+
+  function openSettingsSection(section: SettingsSection) {
+    providerFormReturnFocusRef.current = null
+    registryStatusAbortRef.current?.abort()
+    registryStatusAbortRef.current = null
+    registryStatusRequestRef.current = null
+    selectedSettingsProviderIdRef.current = null
+    setSelectedSettingsProviderId(null)
+    setRegistryProviderStatus(null)
+    setRegistryStatusLoading(false)
+    setProviderFormMode('closed')
+    setEditingProviderId(null)
+    setProviderFormErrors({})
+    setProviderError(null)
+    setProviderNotice(null)
+    setSettingsSection(section)
   }
 
   function selectView(view: WorkspaceViewId) {
@@ -3320,13 +3361,6 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
-        channels: () => <ChannelsView
-          agents={agents}
-          onOpenConversation={openChannelConversation}
-          providerPlugins={providerPlugins}
-          providers={providers}
-          request={api}
-        />,
         cron: () => (
           <CronJobsView
             agent={selectedAgent}
@@ -3404,24 +3438,43 @@ export function App() {
           labelledBy="settings-title"
           view="settings"
           rail={(
-            <WorkspaceRail label="Provider registry">
+            <WorkspaceRail label="Settings navigation">
               <WorkspaceHeader
                 actions={<span className="count-badge" aria-label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`}>{providers.length}</span>}
-                eyebrow="Workspace"
+                eyebrow="Configure"
                 title="Settings"
                 titleId="settings-title"
               />
+              <nav aria-label="Settings sections" className="settings-navigation">
+                <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'connections' ? 'true' : undefined} onClick={() => openSettingsSection('connections')} type="button">
+                  <span><strong>Connections</strong><small>Accounts, HTTPS, and notifications</small></span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+                <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'channels' ? 'true' : undefined} onClick={() => openSettingsSection('channels')} type="button">
+                  <span><strong>Channels</strong><small>Accounts and routing bindings</small></span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+                <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'runtime' ? 'true' : undefined} onClick={() => openSettingsSection('runtime')} type="button">
+                  <span><strong>Runtime</strong><small>Context and command limits</small></span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+                <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'storage' ? 'true' : undefined} onClick={() => openSettingsSection('storage')} type="button">
+                  <span><strong>Storage</strong><small>Durability and housekeeping</small></span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+              </nav>
+              <div className="settings-rail-heading"><strong>Providers</strong><span>Choose one to edit</span></div>
               <button className="rail-action" onClick={() => openProviderForm()} type="button">
                 <span className="rail-action-icon" aria-hidden="true">+</span>
-                <span><strong>Add provider</strong><small>Register a provider or an advanced plugin override</small></span>
+                <span><strong>Add provider</strong><small>Register a new connection</small></span>
                 <span className="row-arrow" aria-hidden="true">›</span>
               </button>
               <div className="provider-rail-list" aria-busy={providersLoading}>
                 {providersLoading && <p className="muted" role="status">Loading providers…</p>}
                 {!providersLoading && providers.length === 0 && <p className="muted">No providers registered.</p>}
                 {providers.map((provider, index) => (
-                  <article className={`provider-rail-card ${selectedStatusProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
-                    <button aria-current={selectedStatusProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">
+                  <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
+                    <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
                       <span><strong>{provider.name}</strong><small>{provider.model}</small></span>
                       <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
                     </button>
@@ -3435,7 +3488,6 @@ export function App() {
                     <div className="provider-row-actions">
                       <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
                       <button aria-label={`Move ${provider.name} down`} disabled={index === providers.length - 1 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, 1)} type="button">↓</button>
-                      <button aria-label={`Edit ${provider.name}`} disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
                     </div>
                   </article>
                 ))}
@@ -3445,26 +3497,27 @@ export function App() {
         >
           <WorkspaceContent labelledBy="settings-content-title">
             <WorkspaceHeader
-              eyebrow="Configuration"
-              meta="Providers, browser integrations, runtime limits, and durable storage."
-              title="Workspace settings"
+              eyebrow={providerFormMode !== 'closed' ? 'Provider configuration' : selectedSettingsProviderId ? 'Provider configuration' : 'Workspace settings'}
+              meta={providerFormMode === 'add'
+                ? 'Register one installed provider plugin.'
+                : selectedRegistryProvider
+                  ? 'Edit this provider, inspect its health, and assign its roles.'
+                  : settingsSectionPresentation.description}
+              title={providerFormMode === 'add'
+                ? 'Add provider'
+                : selectedRegistryProvider?.name
+                  ?? settingsSectionPresentation.title}
               titleId="settings-content-title"
             />
             <WorkspaceBody className="settings-body">
-              <section aria-labelledby="settings-providers-title" className="settings-group">
-                <WorkspaceSurfaceHeader
-                  description="Manage ordered provider plugins, instances, authentication, and defaults."
-                  title="Providers"
-                  titleId="settings-providers-title"
-                />
-              {authenticationPlugin && <section className={`${workspaceClasses.surface} provider-auth-card`} aria-labelledby="provider-auth-title">
+              {(providerFormMode !== 'closed' || selectedRegistryProvider || settingsSection === 'connections') && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : 'Connections'} className="settings-group">
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && authenticationPlugin && <section className={`${workspaceClasses.surface} provider-auth-card`} aria-labelledby="provider-auth-title">
                 <WorkspaceSurfaceHeader
                   actions={<div className="provider-auth-actions">
                     {authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
                     <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Refresh</button>
                   </div>}
                   description="Connect this Harness workspace to the provider."
-                  headingLevel="h4"
                   title={`${authenticationPlugin.displayName} account`}
                   titleId="provider-auth-title"
                 />
@@ -3504,7 +3557,6 @@ export function App() {
                   <WorkspaceSurfaceHeader
                     actions={<button aria-label="Close provider form" className="icon-button" onClick={closeProviderForm} type="button">×</button>}
                     description="Configure an installed provider plugin."
-                    headingLevel="h4"
                     title={providerFormMode === 'edit' ? 'Edit provider' : 'Add provider'}
                     titleId="provider-form-title"
                   />
@@ -3532,7 +3584,7 @@ export function App() {
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
                 </form>
               )}
-              {providers.map((provider) => {
+              {selectedRegistryProvider && [selectedRegistryProvider].map((provider) => {
                 const plugin = providerPlugins.find((item) => item.type === provider.type)
                 const hasHealth = providerSupports(plugin, 'health')
                 const supportsChat = providerSupportsPurpose(plugin, 'chat')
@@ -3545,16 +3597,9 @@ export function App() {
                 <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
                   <WorkspaceSurfaceHeader
                     actions={<span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>}
-                    description={provider.baseUrl ?? 'Provider-managed transport'}
-                    headingLevel="h4"
-                    title={provider.name}
+                    description="Check current reachability and assign this provider to supported workloads."
+                    title="Health and roles"
                   />
-                  <dl className="provider-detail-grid">
-                    <div><dt>Type</dt><dd>{provider.type}</dd></div><div><dt>Model</dt><dd>{provider.model}</dd></div>
-                    <div><dt>Timeout</dt><dd>{provider.requestTimeoutSeconds} seconds</dd></div><div><dt>Order</dt><dd>{provider.displayOrder + 1}</dd></div>
-                    <div><dt>Embedding dimensions</dt><dd>{supportsEmbeddings ? provider.embeddingDimensions ?? 'Provider-defined' : 'Not supported'}</dd></div>
-                    <div className="provider-detail-wide"><dt>Transport</dt><dd>{provider.baseUrl ?? 'Provider-managed'}</dd></div>
-                  </dl>
                   <div className="provider-badges provider-detail-badges">
                     {provider.isDefaultChat && <span>Default chat</span>}
                     {provider.isDefaultCompaction && <span>Default compaction</span>}
@@ -3563,54 +3608,38 @@ export function App() {
                     {provider.isDefaultSpeechToText && <span>Default speech to text</span>}
                     {provider.isDefaultTextToSpeech && <span>Default text to speech</span>}
                   </div>
-                  {selectedStatusProviderId === provider.id && (
-                    <div className="provider-live-status" aria-live="polite">
-                      <strong>Live status</strong>
-                      {!hasHealth && <span>This plugin does not expose health information.</span>}
-                      {hasHealth && registryStatusLoading && <span>Checking…</span>}
-                      {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status}{registryProviderStatus.metadata && <> · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</>}</span>}
-                    </div>
-                  )}
+                  <div className="provider-live-status" aria-live="polite">
+                    <strong>Live status</strong>
+                    {!hasHealth && <span>This plugin does not expose health information.</span>}
+                    {hasHealth && registryStatusLoading && <span>Checking…</span>}
+                    {hasHealth && !registryStatusLoading && registryProviderStatus && <span>{registryProviderStatus.status}{registryProviderStatus.metadata && <> · context {registryProviderStatus.metadata.capability.contextMaximum?.toLocaleString() ?? registryProviderStatus.metadata.capability.status} · compatibility {registryProviderStatus.metadata.compatibility.status}</>}</span>}
+                  </div>
                   <div className="provider-detail-actions">
                     {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
-                    <button aria-label={`Edit ${provider.name}`} disabled={providerMutation !== null} onClick={() => openProviderForm(provider)} type="button">Edit</button>
-                    <button aria-label={`${provider.enabled ? 'Disable' : 'Enable'} ${provider.name}`} disabled={providerMutation !== null} onClick={() => void toggleProvider(provider)} type="button">{provider.enabled ? 'Disable' : 'Enable'}</button>
                     {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${encodeURIComponent(provider.id)}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
-                    {supportsCompaction && <button disabled={!provider.enabled || provider.isDefaultCompaction || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>}
-                    {supportsMemoryCurator && <button disabled={!provider.enabled || provider.isDefaultMemoryCurator || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>}
+                    {supportsCompaction && (provider.isDefaultCompaction
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Compaction now follows the chat default.')} type="button">Use chat fallback</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>)}
+                    {supportsMemoryCurator && (provider.isDefaultMemoryCurator
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Memory curation now follows its fallback chain.')} type="button">Use curator fallback</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>)}
                     {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${encodeURIComponent(provider.id)}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
-                    {supportsSpeechToText && <button disabled={!provider.enabled || provider.isDefaultSpeechToText || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>}
-                    {supportsTextToSpeech && <button disabled={!provider.enabled || provider.isDefaultTextToSpeech || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>}
-                    <button aria-label={`Remove ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove</button>
+                    {supportsSpeechToText && (provider.isDefaultSpeechToText
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>)}
+                    {supportsTextToSpeech && (provider.isDefaultTextToSpeech
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>)}
                   </div>
+                  <details className="provider-danger-zone">
+                    <summary><span><strong>Remove provider</strong><small>Only unreferenced providers can be removed.</small></span><span aria-hidden="true">›</span></summary>
+                    <div><p>Permanently remove <strong>{provider.name}</strong> from this workspace.</p><button aria-label={`Remove ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">Remove provider</button></div>
+                  </details>
                 </article>
                 )
               })}
-              <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <WorkspaceSurfaceHeader
-                  actions={<button disabled={!providers.some((provider) => provider.isDefaultCompaction) || providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Explicit compaction default cleared.')} type="button">Clear explicit default</button>}
-                  description="When no explicit provider is selected, compaction falls back to the chat default. Eligible plugins provide prompt metrics and text completion."
-                  headingLevel="h4"
-                  title="Compaction provider"
-                />
-              </section>
-              <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <WorkspaceSurfaceHeader
-                  actions={<button disabled={!providers.some((provider) => provider.isDefaultMemoryCurator) || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Explicit memory curator default cleared.')} type="button">Clear explicit default</button>}
-                  description="Memory curation falls back to compaction, then chat. Only plugins with text-completion capability are eligible."
-                  headingLevel="h4"
-                  title="Memory curator provider"
-                />
-              </section>
-              <section className={`${workspaceClasses.surface} compaction-defaults`}>
-                <WorkspaceSurfaceHeader
-                  actions={<><button disabled={!providers.some((provider) => provider.isDefaultSpeechToText) || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button><button disabled={!providers.some((provider) => provider.isDefaultTextToSpeech) || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button></>}
-                  description="Speech-to-text and text-to-speech defaults are independent and provider-neutral. Voice channels can consume them without coupling channel adapters to a specific inference server."
-                  headingLevel="h4"
-                  title="Voice providers"
-                />
-              </section>
-              </section>
+              </section>}
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && <>
               <form aria-labelledby="managed-https-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} https-settings`} onSubmit={configureHttps}>
                   <WorkspaceSurfaceHeader description="Private CA · automatic leaf renewal" meta="Browser trust" title="Managed HTTPS" titleId="managed-https-title" />
                   {httpsLoading && <p className="muted" role="status">Loading HTTPS status…</p>}
@@ -3661,7 +3690,15 @@ export function App() {
                     ? <button disabled={pushBusy} onClick={() => void disableDesktopNotifications()} type="button">{pushBusy ? 'Saving…' : 'Disable desktop notifications'}</button>
                     : <button className="primary-button" disabled={pushBusy || pushState === 'checking' || pushState === 'unavailable' || pushState === 'denied'} onClick={() => void enableDesktopNotifications()} type="button">{pushBusy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
               </section>
-              <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
+              </>}
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && <ChannelSettings
+                agents={agents}
+                onOpenConversation={openChannelConversation}
+                providerPlugins={providerPlugins}
+                providers={providers}
+                request={api}
+              />}
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
                 <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
               {settingsError && <p className="error" role="alert">{settingsError}</p>}
@@ -3702,8 +3739,8 @@ export function App() {
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
                 <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}
-              </form>
-              <section aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
+              </form>}
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'storage' && <section aria-labelledby="storage-governance-title" className={`${workspaceClasses.surface} storage-governance`}>
                   <WorkspaceSurfaceHeader description="Bounded cleanup without age-only memory loss." meta="Durability" title="Storage governance" titleId="storage-governance-title" />
                   {storageLoading && <p className="muted" role="status">Inspecting durable storage…</p>}
                   {storageError && <p className="error" role="alert">{storageError}</p>}
@@ -3721,7 +3758,7 @@ export function App() {
                     </dl>
                     <p className="storage-policy-note"><strong>Currently eligible:</strong> {storageStatus.eligibleSemanticIndexCount.toLocaleString()} fully dreamed and consolidated semantic indexes; {storageStatus.eligibleStagedFileCount.toLocaleString()} abandoned staged files ({compactByteCount(storageStatus.eligibleStagedFileBytes)}); {storageStatus.eligibleChannelPayloadCount.toLocaleString()} duplicate channel payloads. Eligibility requires both age and lifecycle proof.</p>
                   </>}
-              </section>
+              </section>}
             </WorkspaceBody>
           </WorkspaceContent>
         </WorkspaceFrame>

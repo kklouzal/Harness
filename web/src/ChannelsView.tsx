@@ -34,11 +34,7 @@ import {
 } from './providerRegistry.ts'
 import {
   WorkspaceBody,
-  WorkspaceContent,
   WorkspaceEmptyState,
-  WorkspaceFrame,
-  WorkspaceHeader,
-  WorkspaceRail,
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
@@ -180,7 +176,7 @@ function ConfigurationFields({
   </label>)
 }
 
-export function ChannelsView({
+export function ChannelSettings({
   agents,
   providers,
   providerPlugins,
@@ -704,22 +700,17 @@ export function ChannelsView({
     }, 'Fresh Harness conversation started. The previous transcript remains available in Chat.')
   }
 
-  return <WorkspaceFrame
-    className="channels-workspace"
-    labelledBy="channels-title"
-    view="channels"
-    rail={(
-    <WorkspaceRail label="Channel accounts">
-      <WorkspaceHeader
+  return <div className="channel-settings-workspace">
+    <aside aria-labelledby="channel-accounts-title" className="channel-settings-accounts">
+      <WorkspaceSurfaceHeader
         actions={<button aria-controls="channel-account-panel" aria-expanded={showAccountForm} disabled={plugins.length === 0 || mutation} id="channel-account-toggle" onClick={() => {
           const opening = !showAccountForm
           setShowAccountForm(opening)
           window.requestAnimationFrame(() => document.getElementById(opening ? 'channel-account-name' : 'channel-account-toggle')?.focus())
         }} type="button">Add account</button>}
-        eyebrow="External adapters"
-        meta="Default-deny routing"
-        title="Channels"
-        titleId="channels-title"
+        description="External adapter identities."
+        title="Channel accounts"
+        titleId="channel-accounts-title"
       />
       <div hidden={!showAccountForm} id="channel-account-panel">
         {draftPlugin && <form className={workspaceClasses.form} onSubmit={saveAccount}>
@@ -735,28 +726,27 @@ export function ChannelsView({
       </div>
       {!loading && plugins.length === 0 && <WorkspaceEmptyState description="Install the first adapter to create an authenticated channel account." headingLevel="h3" title="No channel adapters installed" />}
       {!loading && plugins.length > 0 && accounts.length === 0 && <WorkspaceEmptyState description="Add an adapter account, authenticate it, then enable explicit conversations and users." headingLevel="h3" title="No channel accounts" />}
-    </WorkspaceRail>
-    )}
-  >
+    </aside>
 
-    <WorkspaceContent label="Channel account details">
+    <section aria-label="Channel account details" className="channel-settings-detail">
       {error && <p className="error workspace-feedback" role="alert">{error}</p>}
       {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
-      {loading && !selectedAccount && <WorkspaceEmptyState announce description="Fetching configured adapters and their routing state." title="Loading channel accounts…" />}
-      {!selectedAccount && !loading && <WorkspaceEmptyState description="Channel traffic remains denied until an account and exact routing binding are configured." title="No channel account selected" />}
-      {selectedAccount && <>
-        <WorkspaceHeader
+      {loading && !selectedAccount && <WorkspaceEmptyState announce description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
+      {!selectedAccount && !loading && <WorkspaceEmptyState description="Channel traffic remains denied until an account and exact routing binding are configured." headingLevel="h3" title="No channel account selected" />}
+      {selectedAccount && <section aria-labelledby="selected-channel-account-title" className="channel-settings-selected-account">
+        <WorkspaceSurfaceHeader
           actions={<>
             <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
             <button aria-label={`Delete ${selectedAccount.name}`} className="danger" disabled={mutation} onClick={deleteAccount} type="button">Delete</button>
           </>}
-          eyebrow={selectedPlugin?.displayName ?? selectedAccount.type}
-          meta={selectedAccount.authenticationDisplayName ?? selectedAccount.authenticationState}
+          description={selectedAccount.authenticationDisplayName ?? selectedAccount.authenticationState}
+          meta={selectedPlugin?.displayName ?? selectedAccount.type}
           title={selectedAccount.name}
+          titleId="selected-channel-account-title"
         />
         <WorkspaceBody className="channels-body">
           {selectedPlugin?.capabilityNames.includes('authentication') && <section aria-labelledby="channel-auth-title" className={`${workspaceClasses.surface} channel-auth-card`}>
-            <WorkspaceSurfaceHeader description="Credentials are write-only and are handed directly to the adapter; Harness configuration responses never return them." title="Authentication" titleId="channel-auth-title" />
+            <WorkspaceSurfaceHeader description="Credentials are write-only and are handed directly to the adapter; Harness configuration responses never return them." headingLevel="h4" title="Authentication" titleId="channel-auth-title" />
             {credentialFields.length > 0 && <form className={workspaceClasses.form} onSubmit={configureAuthentication}>
               <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => setCredentialValues({ ...credentialValues, [key]: value })} />
               {selectedAccount.enabled && <small>Disable the account before replacing credentials so only one adapter process can use its durable identity.</small>}
@@ -768,7 +758,7 @@ export function ChannelsView({
           </section>}
 
           {selectedAccount.type === 'cloak' && <section aria-labelledby="channel-voice-follow-title" className={`${workspaceClasses.surface} channel-voice-follow-card`}>
-            <WorkspaceSurfaceHeader description="When this Cloak user enters an enabled configured voice channel, the bot follows them there. The target does not need to be an allowed speaker." title="Voice follow target" titleId="channel-voice-follow-title" />
+            <WorkspaceSurfaceHeader description="When this Cloak user enters an enabled configured voice channel, the bot follows them there. The target does not need to be an allowed speaker." headingLevel="h4" title="Voice follow target" titleId="channel-voice-follow-title" />
             <form className={workspaceClasses.form} onSubmit={saveVoiceFollowTarget}>
               <label><span>Cloak user ID</span><input maxLength={500} placeholder="cloak-user-id" value={voiceFollowTargetUserId} onChange={(event) => setVoiceFollowTargetUserId(event.target.value)} /><small>Enter one exact Cloak user ID. Voice channel bindings limit where the bot may follow; each binding’s allowed speakers independently control whose audio can reach STT and Harness.</small></label>
               <div className={workspaceClasses.toolbar}>
@@ -780,7 +770,7 @@ export function ChannelsView({
           <section aria-labelledby="channel-runtime-title" className={`${workspaceClasses.surface} channel-runtime-card`}>
             <WorkspaceSurfaceHeader description={runtime
               ? `${runtime.status}${runtime.botDisplayName ? ` · ${runtime.botDisplayName}` : ''}`
-              : 'Loading runtime status…'} title="Adapter runtime" titleId="channel-runtime-title" />
+              : 'Loading runtime status…'} headingLevel="h4" title="Adapter runtime" titleId="channel-runtime-title" />
             {runtime && <dl>
               <div><dt>Inbound waiting / failed</dt><dd>{runtime.pendingInbound} / {runtime.failedInbound}</dd></div>
               <div><dt>Outbound waiting / failed</dt><dd>{runtime.queuedOutbound} / {runtime.failedOutbound}</dd></div>
@@ -795,6 +785,7 @@ export function ChannelsView({
             <WorkspaceSurfaceHeader
               actions={<button aria-controls="channel-binding-panel" aria-expanded={showBindingForm} disabled={!canBind || agents.length === 0 || mutation} onClick={openNewBinding} type="button">Add binding</button>}
               description={bindingPresentation?.helpText ?? 'Only an exact native address and an enabled native user ID are admitted. Names are labels only.'}
+              headingLevel="h4"
               title="Channel bindings"
               titleId="channel-bindings-title"
             />
@@ -855,11 +846,11 @@ export function ChannelsView({
           </section>
 
           <section aria-labelledby="channel-history-policy-title" className={`${workspaceClasses.surface} channel-history-policy`}>
-            <WorkspaceSurfaceHeader title="Transcript and history policy" titleId="channel-history-policy-title" />
+            <WorkspaceSurfaceHeader headingLevel="h4" title="Transcript and history policy" titleId="channel-history-policy-title" />
             <p>Only newly observed messages from enabled allowed users may become canonical Harness user messages. Adapters do not implicitly import or search the provider’s full channel history. A future history capability must be separately enabled, bounded, and audited.</p>
           </section>
         </WorkspaceBody>
-      </>}
-    </WorkspaceContent>
-  </WorkspaceFrame>
+      </section>}
+    </section>
+  </div>
 }
