@@ -257,6 +257,7 @@ const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 type SteerRunResponse = { disposition: 'steered' | 'restart' }
 type SettingsSection = 'connections' | 'channels' | 'runtime' | 'storage'
+type SettingsRegistry = 'providers' | 'channels'
 
 const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; description: string }> = {
   connections: {
@@ -367,6 +368,7 @@ export function App() {
   const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
   const providerFormReturnFocusRef = useRef<HTMLElement | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('connections')
+  const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>('providers')
   const [selectedSettingsProviderId, setSelectedSettingsProviderId] = useState<string | null>(null)
   const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
   const [registryStatusLoading, setRegistryStatusLoading] = useState(false)
@@ -2834,6 +2836,7 @@ export function App() {
   }
 
   function openProviderForm(provider?: ProviderRecord) {
+    setSettingsRegistry('providers')
     providerFormReturnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
@@ -3129,6 +3132,15 @@ export function App() {
     setProviderError(null)
     setProviderNotice(null)
     setSettingsSection(section)
+  }
+
+  function openSettingsRegistry(registry: SettingsRegistry) {
+    setSettingsRegistry(registry)
+    if (registry === 'channels') {
+      openSettingsSection('channels')
+    } else if (settingsSection === 'channels') {
+      openSettingsSection('connections')
+    }
   }
 
   function selectView(view: WorkspaceViewId) {
@@ -3434,13 +3446,24 @@ export function App() {
           </WorkspaceFrame>
         ),
         settings: () => (
-          <WorkspaceFrame
-          labelledBy="settings-title"
-          view="settings"
-          rail={(
-            <WorkspaceRail label="Settings navigation">
+          <ChannelSettings
+            active={settingsRegistry === 'channels'}
+            agents={agents}
+            onOpenConversation={openChannelConversation}
+            onSelectAccount={() => openSettingsSection('channels')}
+            providerPlugins={providerPlugins}
+            providers={providers}
+            request={api}
+          >
+            {(channelSettings) => <WorkspaceFrame
+              labelledBy="settings-title"
+              view="settings"
+              rail={(
+                <WorkspaceRail label="Settings navigation">
               <WorkspaceHeader
-                actions={<span className="count-badge" aria-label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`}>{providers.length}</span>}
+                actions={<span className="count-badge" aria-label={settingsRegistry === 'providers'
+                  ? `${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`
+                  : `${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`}>{settingsRegistry === 'providers' ? providers.length : channelSettings.accountCount}</span>}
                 eyebrow="Configure"
                 title="Settings"
                 titleId="settings-title"
@@ -3448,10 +3471,6 @@ export function App() {
               <nav aria-label="Settings sections" className="settings-navigation">
                 <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'connections' ? 'true' : undefined} onClick={() => openSettingsSection('connections')} type="button">
                   <span><strong>Connections</strong><small>Accounts, HTTPS, and notifications</small></span>
-                  <span className="row-arrow" aria-hidden="true">›</span>
-                </button>
-                <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'channels' ? 'true' : undefined} onClick={() => openSettingsSection('channels')} type="button">
-                  <span><strong>Channels</strong><small>Accounts and routing bindings</small></span>
                   <span className="row-arrow" aria-hidden="true">›</span>
                 </button>
                 <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'runtime' ? 'true' : undefined} onClick={() => openSettingsSection('runtime')} type="button">
@@ -3463,13 +3482,17 @@ export function App() {
                   <span className="row-arrow" aria-hidden="true">›</span>
                 </button>
               </nav>
-              <div className="settings-rail-heading"><strong>Providers</strong><span>Choose one to edit</span></div>
-              <button className="rail-action" onClick={() => openProviderForm()} type="button">
-                <span className="rail-action-icon" aria-hidden="true">+</span>
-                <span><strong>Add provider</strong><small>Register a new connection</small></span>
-                <span className="row-arrow" aria-hidden="true">›</span>
-              </button>
-              <div className="provider-rail-list" aria-busy={providersLoading}>
+              <nav aria-label="Settings registries" className="settings-registry-tabs">
+                <button aria-current={settingsRegistry === 'providers' ? 'true' : undefined} onClick={() => openSettingsRegistry('providers')} type="button">Providers</button>
+                <button aria-current={settingsRegistry === 'channels' ? 'true' : undefined} onClick={() => openSettingsRegistry('channels')} type="button">Channels</button>
+              </nav>
+              {settingsRegistry === 'providers' ? <>
+                <button className="rail-action" onClick={() => openProviderForm()} type="button">
+                  <span className="rail-action-icon" aria-hidden="true">+</span>
+                  <span><strong>Add provider</strong><small>Register a new connection</small></span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+                <div className="provider-rail-list settings-registry-list" aria-busy={providersLoading}>
                 {providersLoading && <p className="muted" role="status">Loading providers…</p>}
                 {!providersLoading && providers.length === 0 && <p className="muted">No providers registered.</p>}
                 {providers.map((provider, index) => (
@@ -3491,22 +3514,32 @@ export function App() {
                     </div>
                   </article>
                 ))}
-              </div>
-            </WorkspaceRail>
-          )}
-        >
+                </div>
+              </> : channelSettings.rail}
+                </WorkspaceRail>
+              )}
+            >
           <WorkspaceContent labelledBy="settings-content-title">
             <WorkspaceHeader
-              eyebrow={providerFormMode !== 'closed' ? 'Provider configuration' : selectedSettingsProviderId ? 'Provider configuration' : 'Workspace settings'}
+              actions={providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels'
+                ? channelSettings.actions
+                : undefined}
+              eyebrow={providerFormMode !== 'closed' || selectedSettingsProviderId
+                ? 'Provider configuration'
+                : settingsSection === 'channels' ? 'Channel configuration' : 'Workspace settings'}
               meta={providerFormMode === 'add'
                 ? 'Register one installed provider plugin.'
                 : selectedRegistryProvider
                   ? 'Edit this provider, inspect its health, and assign its roles.'
-                  : settingsSectionPresentation.description}
+                  : settingsSection === 'channels'
+                    ? channelSettings.description
+                    : settingsSectionPresentation.description}
               title={providerFormMode === 'add'
                 ? 'Add provider'
                 : selectedRegistryProvider?.name
-                  ?? settingsSectionPresentation.title}
+                  ?? (settingsSection === 'channels'
+                    ? channelSettings.title
+                    : settingsSectionPresentation.title)}
               titleId="settings-content-title"
             />
             <WorkspaceBody className="settings-body">
@@ -3691,13 +3724,7 @@ export function App() {
                     : <button className="primary-button" disabled={pushBusy || pushState === 'checking' || pushState === 'unavailable' || pushState === 'denied'} onClick={() => void enableDesktopNotifications()} type="button">{pushBusy ? 'Enabling…' : 'Enable desktop notifications'}</button>}
               </section>
               </>}
-              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && <ChannelSettings
-                agents={agents}
-                onOpenConversation={openChannelConversation}
-                providerPlugins={providerPlugins}
-                providers={providers}
-                request={api}
-              />}
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
               {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
                 <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
@@ -3761,7 +3788,8 @@ export function App() {
               </section>}
             </WorkspaceBody>
           </WorkspaceContent>
-        </WorkspaceFrame>
+            </WorkspaceFrame>}
+          </ChannelSettings>
         ),
         agents: () => (
           <WorkspaceFrame

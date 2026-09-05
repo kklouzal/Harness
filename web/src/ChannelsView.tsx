@@ -1,4 +1,4 @@
-import { FormEvent, useEffect, useMemo, useRef, useState } from 'react'
+import { FormEvent, ReactNode, useEffect, useMemo, useRef, useState } from 'react'
 import {
   accountAuthenticationReady,
   createChannelRequestId,
@@ -33,7 +33,6 @@ import {
   type ProviderRecord,
 } from './providerRegistry.ts'
 import {
-  WorkspaceBody,
   WorkspaceEmptyState,
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
@@ -177,13 +176,26 @@ function ConfigurationFields({
 }
 
 export function ChannelSettings({
+  active,
   agents,
+  children,
+  onSelectAccount,
   providers,
   providerPlugins,
   request,
   onOpenConversation,
 }: {
+  active: boolean
   agents: AgentOption[]
+  children: (view: {
+    accountCount: number
+    actions: ReactNode
+    detail: ReactNode
+    description: string
+    rail: ReactNode
+    title: string
+  }) => ReactNode
+  onSelectAccount: () => void
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
   request: Request
@@ -193,17 +205,19 @@ export function ChannelSettings({
   const [accounts, setAccounts] = useState<ChannelAccount[]>([])
   const [bindings, setBindings] = useState<ChannelBinding[]>([])
   const [selectedAccountId, setSelectedAccountId] = useState<string | null>(null)
-  const [loading, setLoading] = useState(true)
+  const [loading, setLoading] = useState(false)
   const [mutation, setMutation] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   const [runtime, setRuntime] = useState<ChannelRuntime | null>(null)
   const [voiceSession, setVoiceSession] = useState<ChannelVoiceSession | null>(null)
   const [showAccountForm, setShowAccountForm] = useState(false)
+  const [expandedAccountIds, setExpandedAccountIds] = useState<string[]>([])
   const [accountDraft, setAccountDraft] = useState<AccountDraft>({ name: '', type: '', values: {} })
   const [credentialValues, setCredentialValues] = useState<Record<string, string | boolean>>({})
   const [voiceFollowTargetUserId, setVoiceFollowTargetUserId] = useState('')
   const [editingBindingId, setEditingBindingId] = useState<string | null>(null)
+  const [pendingBindingId, setPendingBindingId] = useState<string | null>(null)
   const [showBindingForm, setShowBindingForm] = useState(false)
   const bindingReturnFocusRef = useRef<HTMLElement | null>(null)
   const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() =>
@@ -248,14 +262,33 @@ export function ChannelSettings({
   }
 
   useEffect(() => {
+    if (!active) return
     const controller = new AbortController()
     void load(controller.signal)
     return () => controller.abort()
-  }, [])
+  }, [active])
+
+  useEffect(() => {
+    setExpandedAccountIds((current) => {
+      const next = current.filter((id) => accounts.some((account) => account.id === id))
+      return next.length === current.length ? current : next
+    })
+  }, [accounts])
 
   const selectedAccount = accounts.find((account) => account.id === selectedAccountId) ?? null
   const selectedPlugin = plugins.find((plugin) => plugin.type === selectedAccount?.type)
-  const selectedBindings = bindings.filter((binding) => binding.accountId === selectedAccountId)
+  const bindingsByAccount = useMemo(() => {
+    const grouped = new Map<string, ChannelBinding[]>()
+    for (const binding of bindings) {
+      const accountBindings = grouped.get(binding.accountId)
+      if (accountBindings) accountBindings.push(binding)
+      else grouped.set(binding.accountId, [binding])
+    }
+    return grouped
+  }, [bindings])
+  const selectedBindings = selectedAccountId
+    ? bindingsByAccount.get(selectedAccountId) ?? []
+    : []
   const voiceBindingId = selectedBindings.find((binding) => binding.channelMode === 'voice')?.id ?? null
   const draftPlugin = plugins.find((plugin) => plugin.type === accountDraft.type)
   const credentialFields = selectedPlugin?.configurationFields.filter((field) => field.kind === 'secret') ?? []
@@ -305,6 +338,15 @@ export function ChannelSettings({
   }, [selectedAccountId, selectedPlugin?.type])
 
   useEffect(() => {
+    if (!pendingBindingId) return
+    const binding = bindings.find((candidate) => candidate.id === pendingBindingId)
+    if (!binding) { setPendingBindingId(null); return }
+    if (binding.accountId !== selectedAccountId) return
+    setPendingBindingId(null)
+    openEditBinding(binding)
+  }, [bindings, pendingBindingId, selectedAccountId])
+
+  useEffect(() => {
     setVoiceFollowTargetUserId(selectedAccount?.voiceFollowTargetUserId ?? '')
   }, [selectedAccountId, selectedAccount?.voiceFollowTargetUserId])
 
@@ -352,7 +394,7 @@ export function ChannelSettings({
   }, [showBindingForm, bindingDraft.providerId, request])
 
   useEffect(() => {
-    if (!selectedAccountId) return
+    if (!active || !selectedAccountId) return
     const controller = new AbortController()
     let timer: number | null = null
     const refresh = async () => {
@@ -375,10 +417,10 @@ export function ChannelSettings({
       controller.abort()
       if (timer !== null) window.clearTimeout(timer)
     }
-  }, [request, selectedAccountId, selectedAccount?.revision])
+  }, [active, request, selectedAccountId, selectedAccount?.revision])
 
   useEffect(() => {
-    if (!voiceBindingId) { setVoiceSession(null); return }
+    if (!active || !voiceBindingId) { setVoiceSession(null); return }
     const controller = new AbortController()
     let timer: number | null = null
     const refresh = async () => {
@@ -400,10 +442,10 @@ export function ChannelSettings({
       controller.abort()
       if (timer !== null) window.clearTimeout(timer)
     }
-  }, [request, voiceBindingId])
+  }, [active, request, voiceBindingId])
 
   useEffect(() => {
-    if (!selectedAccountId || !selectedPlugin?.capabilityNames.includes('authentication')) return
+    if (!active || !selectedAccountId || !selectedPlugin?.capabilityNames.includes('authentication')) return
     const controller = new AbortController()
     void request<unknown>(
       `/api/channel-accounts/${encodeURIComponent(selectedAccountId)}/authentication`,
@@ -428,7 +470,7 @@ export function ChannelSettings({
           : 'Channel authentication status could not be refreshed.')
       })
     return () => controller.abort()
-  }, [request, selectedAccountId, selectedPlugin?.capabilityNames, selectedPlugin?.type])
+  }, [active, request, selectedAccountId, selectedPlugin?.capabilityNames, selectedPlugin?.type])
 
   async function mutate(action: () => Promise<void>, success: string) {
     if (mutation) return
@@ -466,6 +508,7 @@ export function ChannelSettings({
       }, 'POST'))])[0]
       if (!created) throw new Error('Channel account creation returned no account.')
       setSelectedAccountId(created.id)
+      onSelectAccount()
       setShowAccountForm(false)
       window.requestAnimationFrame(() => document.getElementById('channel-account-toggle')?.focus())
       setAccountDraft({ name: '', type: draftPlugin.type, values: accountValues(draftPlugin) })
@@ -700,53 +743,87 @@ export function ChannelSettings({
     }, 'Fresh Harness conversation started. The previous transcript remains available in Chat.')
   }
 
-  return <div className="channel-settings-workspace">
-    <aside aria-labelledby="channel-accounts-title" className="channel-settings-accounts">
-      <WorkspaceSurfaceHeader
-        actions={<button aria-controls="channel-account-panel" aria-expanded={showAccountForm} disabled={plugins.length === 0 || mutation} id="channel-account-toggle" onClick={() => {
-          const opening = !showAccountForm
-          setShowAccountForm(opening)
-          window.requestAnimationFrame(() => document.getElementById(opening ? 'channel-account-name' : 'channel-account-toggle')?.focus())
-        }} type="button">Add account</button>}
-        description="External adapter identities."
-        title="Channel accounts"
-        titleId="channel-accounts-title"
-      />
-      <div hidden={!showAccountForm} id="channel-account-panel">
-        {draftPlugin && <form className={workspaceClasses.form} onSubmit={saveAccount}>
-          <label><span>Name</span><input id="channel-account-name" maxLength={100} onChange={(event) => setAccountDraft({ ...accountDraft, name: event.target.value })} required value={accountDraft.name} /></label>
-          <label><span>Adapter</span><select onChange={(event) => selectDraftPlugin(event.target.value)} value={accountDraft.type}>{plugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
-          <ConfigurationFields fields={draftPlugin.configurationFields.filter((field) => field.kind !== 'secret')} values={accountDraft.values} onChange={(key, value) => setAccountDraft({ ...accountDraft, values: { ...accountDraft.values, [key]: value } })} />
-          <button disabled={mutation} type="submit">Create account</button>
-        </form>}
-      </div>
-      <div className={workspaceClasses.list} aria-busy={loading}>
-        {loading && accounts.length === 0 && <p className="muted" role="status">Loading channel accounts…</p>}
-        {accounts.map((account) => <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className={workspaceClasses.row} disabled={mutation} key={account.id} onClick={() => setSelectedAccountId(account.id)} type="button"><span><strong>{account.name}</strong><small>{account.type} · {account.authenticationState} · {account.enabled ? 'enabled' : 'disabled'} · {account.bindingCount} bound</small></span></button>)}
-      </div>
-      {!loading && plugins.length === 0 && <WorkspaceEmptyState description="Install the first adapter to create an authenticated channel account." headingLevel="h3" title="No channel adapters installed" />}
-      {!loading && plugins.length > 0 && accounts.length === 0 && <WorkspaceEmptyState description="Add an adapter account, authenticate it, then enable explicit conversations and users." headingLevel="h3" title="No channel accounts" />}
-    </aside>
+  const toggleAccountForm = () => {
+    const opening = !showAccountForm
+    setShowAccountForm(opening)
+    window.requestAnimationFrame(() => document.getElementById(opening
+      ? 'channel-account-name'
+      : 'channel-account-toggle')?.focus())
+  }
 
-    <section aria-label="Channel account details" className="channel-settings-detail">
-      {error && <p className="error workspace-feedback" role="alert">{error}</p>}
-      {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
-      {loading && !selectedAccount && <WorkspaceEmptyState announce description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
-      {!selectedAccount && !loading && <WorkspaceEmptyState description="Channel traffic remains denied until an account and exact routing binding are configured." headingLevel="h3" title="No channel account selected" />}
-      {selectedAccount && <section aria-labelledby="selected-channel-account-title" className="channel-settings-selected-account">
-        <WorkspaceSurfaceHeader
-          actions={<>
-            <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
-            <button aria-label={`Delete ${selectedAccount.name}`} className="danger" disabled={mutation} onClick={deleteAccount} type="button">Delete</button>
-          </>}
-          description={selectedAccount.authenticationDisplayName ?? selectedAccount.authenticationState}
-          meta={selectedPlugin?.displayName ?? selectedAccount.type}
-          title={selectedAccount.name}
-          titleId="selected-channel-account-title"
-        />
-        <WorkspaceBody className="channels-body">
+  const rail = <>
+    <button aria-controls="channel-account-panel" aria-expanded={showAccountForm} className="rail-action" disabled={plugins.length === 0 || mutation} id="channel-account-toggle" onClick={toggleAccountForm} type="button">
+      <span className="rail-action-icon" aria-hidden="true">+</span>
+      <span><strong>Add account</strong><small>Connect an adapter identity</small></span>
+      <span className="row-arrow" aria-hidden="true">{showAccountForm ? '−' : '›'}</span>
+    </button>
+    <div className="rail-form" hidden={!showAccountForm} id="channel-account-panel">
+      {draftPlugin && <form className={workspaceClasses.form} onSubmit={saveAccount}>
+        <label><span>Name</span><input id="channel-account-name" maxLength={100} onChange={(event) => setAccountDraft({ ...accountDraft, name: event.target.value })} required value={accountDraft.name} /></label>
+        <label><span>Adapter</span><select onChange={(event) => selectDraftPlugin(event.target.value)} value={accountDraft.type}>{plugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>
+        <ConfigurationFields fields={draftPlugin.configurationFields.filter((field) => field.kind !== 'secret')} values={accountDraft.values} onChange={(key, value) => setAccountDraft({ ...accountDraft, values: { ...accountDraft.values, [key]: value } })} />
+        <button disabled={mutation} type="submit">Create account</button>
+      </form>}
+    </div>
+    <div className="provider-rail-list settings-registry-list" aria-busy={loading}>
+      {loading && accounts.length === 0 && <p className="muted" role="status">Loading channel accounts…</p>}
+      {accounts.map((account) => {
+        const accountBindings = bindingsByAccount.get(account.id) ?? []
+        const expanded = expandedAccountIds.includes(account.id)
+        const bindingsId = `channel-account-bindings-${account.id}`
+        return <article className={`provider-rail-card channel-account-card ${account.id === selectedAccountId ? 'selected' : ''}`} key={account.id}>
+          <div className="channel-account-card-heading">
+            <button aria-current={account.id === selectedAccountId ? 'true' : undefined} className="provider-card-select" disabled={mutation} onClick={() => {
+              setSelectedAccountId(account.id)
+              onSelectAccount()
+            }} type="button">
+              <span><strong>{account.name}</strong><small>{account.type} · {account.authenticationState}</small></span>
+              <span className={`status-chip ${account.enabled ? 'reachable' : 'unavailable'}`}>{account.enabled ? 'enabled' : 'disabled'}</span>
+            </button>
+            <button aria-controls={bindingsId} aria-expanded={expanded} aria-label={`${expanded ? 'Collapse' : 'Expand'} bindings for ${account.name}`} className="channel-account-disclosure" onClick={() => setExpandedAccountIds((current) => current.includes(account.id)
+              ? current.filter((id) => id !== account.id)
+              : [...current, account.id])} type="button">
+              <span className="row-arrow" aria-hidden="true">›</span>
+            </button>
+          </div>
+          <div className="provider-badges">
+            <span>{account.bindingCount} {account.bindingCount === 1 ? 'binding' : 'bindings'}</span>
+            {account.authenticationState === 'authenticated' && <span>Authenticated</span>}
+          </div>
+          <div className="channel-account-bindings" hidden={!expanded} id={bindingsId}>
+            {accountBindings.map((binding) => <button aria-label={`Edit binding ${binding.displayName}`} disabled={mutation} key={binding.id} onClick={() => {
+              if (account.id === selectedAccountId) openEditBinding(binding)
+              else {
+                setPendingBindingId(binding.id)
+                setSelectedAccountId(account.id)
+              }
+              onSelectAccount()
+            }} type="button">
+              <span><strong>{binding.displayName}</strong><small>{binding.channelMode === 'voice' ? 'Voice' : binding.routingMode === 'subconversation' ? 'Sub-conversations' : binding.conversationKind === 'group' ? 'Group' : 'Direct'} · {binding.agentName}</small></span>
+              <span className={`status-chip ${binding.enabled && binding.nativeAvailable ? 'reachable' : 'unavailable'}`}>{binding.enabled ? binding.nativeAvailable ? 'ready' : 'unavailable' : 'disabled'}</span>
+            </button>)}
+            {accountBindings.length === 0 && <p className="muted">No bindings yet.</p>}
+          </div>
+        </article>
+      })}
+      {!loading && plugins.length === 0 && <p className="muted">No channel adapters installed.</p>}
+      {!loading && plugins.length > 0 && accounts.length === 0 && <p className="muted">No channel accounts registered.</p>}
+    </div>
+  </>
+
+  const actions = selectedAccount ? <>
+    <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
+    <button aria-label={`Delete ${selectedAccount.name}`} className="danger" disabled={mutation} onClick={deleteAccount} type="button">Delete</button>
+  </> : null
+
+  const detail = <>
+    {error && <p className="error workspace-feedback" role="alert">{error}</p>}
+    {notice && <p className="workspace-success workspace-feedback" role="status">{notice}</p>}
+    {loading && !selectedAccount && <WorkspaceEmptyState announce description="Fetching configured adapters and their routing state." headingLevel="h3" title="Loading channel accounts…" />}
+    {!selectedAccount && !loading && <WorkspaceEmptyState description="Channel traffic remains denied until an account and exact routing binding are configured." headingLevel="h3" title="No channel account selected" />}
+    {selectedAccount && <section aria-label={`${selectedAccount.name} channel account settings`} className="channel-settings-selected-account channels-body">
           {selectedPlugin?.capabilityNames.includes('authentication') && <section aria-labelledby="channel-auth-title" className={`${workspaceClasses.surface} channel-auth-card`}>
-            <WorkspaceSurfaceHeader description="Credentials are write-only and are handed directly to the adapter; Harness configuration responses never return them." headingLevel="h4" title="Authentication" titleId="channel-auth-title" />
+            <WorkspaceSurfaceHeader description="Credentials are write-only and are handed directly to the adapter; Harness configuration responses never return them." headingLevel="h3" title="Authentication" titleId="channel-auth-title" />
             {credentialFields.length > 0 && <form className={workspaceClasses.form} onSubmit={configureAuthentication}>
               <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => setCredentialValues({ ...credentialValues, [key]: value })} />
               {selectedAccount.enabled && <small>Disable the account before replacing credentials so only one adapter process can use its durable identity.</small>}
@@ -758,7 +835,7 @@ export function ChannelSettings({
           </section>}
 
           {selectedAccount.type === 'cloak' && <section aria-labelledby="channel-voice-follow-title" className={`${workspaceClasses.surface} channel-voice-follow-card`}>
-            <WorkspaceSurfaceHeader description="When this Cloak user enters an enabled configured voice channel, the bot follows them there. The target does not need to be an allowed speaker." headingLevel="h4" title="Voice follow target" titleId="channel-voice-follow-title" />
+            <WorkspaceSurfaceHeader description="When this Cloak user enters an enabled configured voice channel, the bot follows them there. The target does not need to be an allowed speaker." headingLevel="h3" title="Voice follow target" titleId="channel-voice-follow-title" />
             <form className={workspaceClasses.form} onSubmit={saveVoiceFollowTarget}>
               <label><span>Cloak user ID</span><input maxLength={500} placeholder="cloak-user-id" value={voiceFollowTargetUserId} onChange={(event) => setVoiceFollowTargetUserId(event.target.value)} /><small>Enter one exact Cloak user ID. Voice channel bindings limit where the bot may follow; each binding’s allowed speakers independently control whose audio can reach STT and Harness.</small></label>
               <div className={workspaceClasses.toolbar}>
@@ -770,7 +847,7 @@ export function ChannelSettings({
           <section aria-labelledby="channel-runtime-title" className={`${workspaceClasses.surface} channel-runtime-card`}>
             <WorkspaceSurfaceHeader description={runtime
               ? `${runtime.status}${runtime.botDisplayName ? ` · ${runtime.botDisplayName}` : ''}`
-              : 'Loading runtime status…'} headingLevel="h4" title="Adapter runtime" titleId="channel-runtime-title" />
+              : 'Loading runtime status…'} headingLevel="h3" title="Adapter runtime" titleId="channel-runtime-title" />
             {runtime && <dl>
               <div><dt>Inbound waiting / failed</dt><dd>{runtime.pendingInbound} / {runtime.failedInbound}</dd></div>
               <div><dt>Outbound waiting / failed</dt><dd>{runtime.queuedOutbound} / {runtime.failedOutbound}</dd></div>
@@ -785,7 +862,7 @@ export function ChannelSettings({
             <WorkspaceSurfaceHeader
               actions={<button aria-controls="channel-binding-panel" aria-expanded={showBindingForm} disabled={!canBind || agents.length === 0 || mutation} onClick={openNewBinding} type="button">Add binding</button>}
               description={bindingPresentation?.helpText ?? 'Only an exact native address and an enabled native user ID are admitted. Names are labels only.'}
-              headingLevel="h4"
+              headingLevel="h3"
               title="Channel bindings"
               titleId="channel-bindings-title"
             />
@@ -846,11 +923,20 @@ export function ChannelSettings({
           </section>
 
           <section aria-labelledby="channel-history-policy-title" className={`${workspaceClasses.surface} channel-history-policy`}>
-            <WorkspaceSurfaceHeader headingLevel="h4" title="Transcript and history policy" titleId="channel-history-policy-title" />
+            <WorkspaceSurfaceHeader headingLevel="h3" title="Transcript and history policy" titleId="channel-history-policy-title" />
             <p>Only newly observed messages from enabled allowed users may become canonical Harness user messages. Adapters do not implicitly import or search the provider’s full channel history. A future history capability must be separately enabled, bounded, and audited.</p>
           </section>
-        </WorkspaceBody>
       </section>}
-    </section>
-  </div>
+  </>
+
+  return children({
+    accountCount: accounts.length,
+    actions,
+    detail,
+    description: selectedAccount
+      ? selectedAccount.authenticationDisplayName ?? selectedAccount.authenticationState
+      : loading ? 'Fetching configured adapter identities.' : 'External accounts and default-deny routing.',
+    rail,
+    title: selectedAccount?.name ?? 'Channel accounts',
+  })
 }

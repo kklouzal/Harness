@@ -363,17 +363,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .workspace-empty > button, .workspace-empty > .workspace-toolbar { margin-top: var(--space-4); }
 
 /* Channel accounts and exact, default-deny external routing. */
-.channel-settings-workspace { display: grid; min-width: 0; grid-template-columns: clamp(13rem, 24vw, 16rem) minmax(0, 1fr); align-self: start; border: 1px solid var(--color-border); border-radius: var(--radius-surface); background: var(--color-frame); }
-.channel-settings-accounts { min-width: 0; border-right: 1px solid var(--color-border); background: var(--color-surface); }
-.channel-settings-accounts > .surface-header, .channel-settings-detail > .channel-settings-selected-account > .surface-header { margin: 0; padding: var(--space-4); }
-.channel-settings-accounts > .surface-header { display: grid; grid-template-columns: minmax(0, 1fr); }
-.channel-settings-accounts > .surface-header > .workspace-toolbar, .channel-settings-accounts > .surface-header button { width: 100%; }
-.channel-settings-accounts #channel-account-panel { border-bottom: 1px solid var(--color-border); }
-.channel-settings-accounts .workspace-row { grid-template-columns: minmax(0, 1fr); }
-.channel-settings-detail { min-width: 0; background: var(--color-frame); }
-.channel-settings-detail > .workspace-empty { display: grid; min-height: 20rem; place-content: center; }
 .channel-settings-selected-account { min-width: 0; }
-.channel-settings-selected-account > .workspace-body { overflow: visible; }
 .channels-body { display: grid; align-content: start; gap: var(--space-3); }
 .channel-auth-card, .channel-voice-follow-card, .channel-runtime-card, .channel-history-policy { display: grid; gap: var(--space-3); }
 .channel-auth-card p, .channel-voice-follow-card p, .channel-runtime-card p, .channel-history-policy p { margin: 0.25rem 0 0; color: var(--color-muted); font-size: 0.72rem; line-height: 1.5; }
@@ -396,6 +386,21 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .channel-binding dt { color: var(--color-muted); font-size: 0.64rem; text-transform: uppercase; }
 .channel-binding dd { min-width: 0; margin: 0; overflow-wrap: anywhere; font-size: 0.7rem; }
 .channel-binding .workspace-toolbar { gap: var(--space-2); }
+.channel-account-card-heading { display: grid; grid-template-columns: minmax(0, 1fr) 2.35rem; }
+.channel-account-card-heading .provider-card-select { min-width: 0; }
+.channel-account-disclosure { display: grid; min-width: 0; padding: 0; place-items: center; border: 0; border-left: 1px solid var(--color-border); border-radius: 0; color: var(--color-muted-strong); background: transparent; }
+.channel-account-disclosure:hover { color: var(--color-text); background: var(--color-surface-hover); }
+.channel-account-disclosure[aria-expanded="true"] .row-arrow { transform: rotate(90deg); }
+.channel-account-bindings { border-top: 1px solid var(--color-border); background: var(--color-surface); }
+.channel-account-bindings[hidden] { display: none; }
+.channel-account-bindings > button { display: flex; align-items: center; justify-content: space-between; width: 100%; min-width: 0; gap: var(--space-2); padding: 0.5rem 0.6rem 0.5rem 0.8rem; border: 0; border-bottom: 1px solid var(--color-border); border-radius: 0; color: var(--color-text-soft); text-align: left; background: transparent; }
+.channel-account-bindings > button:last-of-type { border-bottom: 0; }
+.channel-account-bindings > button:hover { background: var(--color-surface-hover); }
+.channel-account-bindings > button > span:first-child { min-width: 0; }
+.channel-account-bindings strong, .channel-account-bindings small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.channel-account-bindings strong { font-size: 0.68rem; }
+.channel-account-bindings small { margin-top: 0.12rem; color: var(--color-muted); font-size: 0.6rem; }
+.channel-account-bindings > .muted { margin: 0; padding: 0.55rem 0.8rem; font-size: 0.64rem; }
 .workspace-success { margin-block: 0; padding: 0.55rem 0.7rem; border: 1px solid #176b58; border-radius: var(--radius-control); color: var(--color-success); background: #102923; }
 .workspace-feedback, .workspace-success.workspace-feedback { margin: var(--space-3) var(--space-3) 0; }
 
@@ -445,7 +450,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .agent-danger-zone > div strong { color: #f2c7d0; font-size: 0.76rem; }
 .agent-danger-zone p { max-width: 46rem; margin: 0.15rem 0 0; color: #a88d94; font-size: 0.68rem; line-height: 1.4; }
 
-/* Settings-only provider data and reserve conversion content. */
+/* Settings registries, provider data, and reserve conversion content. */
 .settings-navigation { display: grid; gap: 0.3rem; padding: 0.55rem; border-bottom: 1px solid var(--color-border); }
 .settings-navigation button { display: flex; align-items: center; justify-content: space-between; min-height: 3.15rem; gap: var(--space-3); padding: 0.5rem 0.6rem; border: 1px solid transparent; border-radius: var(--radius-control); color: var(--color-text-soft); text-align: left; background: transparent; }
 .settings-navigation button:hover { color: var(--color-text); background: var(--color-surface-hover); }
@@ -454,9 +459,10 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .settings-navigation strong, .settings-navigation small { display: block; }
 .settings-navigation strong { font-size: 0.76rem; }
 .settings-navigation small { margin-top: 0.12rem; overflow: hidden; color: var(--color-muted); font-size: 0.64rem; text-overflow: ellipsis; white-space: nowrap; }
-.settings-rail-heading { display: flex; align-items: baseline; justify-content: space-between; gap: var(--space-2); padding: 0.75rem 0.7rem 0.35rem; color: var(--color-text-soft); }
-.settings-rail-heading strong { font-size: 0.68rem; letter-spacing: 0.08em; text-transform: uppercase; }
-.settings-rail-heading span { color: var(--color-muted); font-size: 0.62rem; }
+.settings-registry-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.3rem; padding: 0.65rem 0.55rem 0.15rem; }
+.settings-registry-tabs button { min-height: 2.15rem; padding: 0.4rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); color: var(--color-muted-strong); background: var(--color-frame); font-size: 0.65rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
+.settings-registry-tabs button:hover { color: var(--color-text); border-color: var(--color-border-strong); background: var(--color-surface-hover); }
+.settings-registry-tabs button[aria-current="true"] { color: var(--color-accent-soft); border-color: var(--color-accent-border); background: var(--color-accent-wash); box-shadow: inset 0 -2px var(--color-accent); }
 .provider-rail-list { min-height: 0; padding: 0 0.5rem 0.5rem; overflow-y: auto; flex: 1 1 0; }
 .provider-rail-card { margin-bottom: 0.45rem; overflow: hidden; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-frame); }
 .provider-rail-card.selected { border-color: var(--color-accent-border); box-shadow: inset 3px 0 var(--color-accent); }
@@ -736,11 +742,6 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
   .workspace-header > .workspace-toolbar > .count-badge { display: none; }
   .cron-provider-controls { grid-template-columns: minmax(0, 1fr); }
   .cron-provider-controls .surface-header { grid-column: auto; }
-  .channel-settings-workspace { grid-template-columns: minmax(0, 1fr); }
-  .channel-settings-accounts { border-right: 0; border-bottom: 1px solid var(--color-border); }
-  .channel-settings-accounts .workspace-list { max-height: 12rem; overflow-y: auto; }
-  .channel-settings-selected-account > .surface-header { align-items: flex-start; flex-wrap: wrap; }
-  .channel-settings-selected-account > .surface-header > .workspace-toolbar { width: 100%; justify-content: flex-start; }
   .channel-runtime-card dl { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .channel-binding { grid-template-columns: minmax(0, 1fr); }
   .provider-form-grid, .provider-detail-grid { grid-template-columns: minmax(0, 1fr); }
@@ -769,13 +770,16 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
   .conversation-controls[open] { grid-column: 1 / -1; }
   .conversation-controls[open] + .conversation-controls { border-left: 0; }
   [data-view="cron"] .workspace-rail, [data-view="agents"] .workspace-rail, [data-view="memory-wiki"] .workspace-rail { max-height: 15rem; overflow-y: auto; }
-  [data-view="settings"] .workspace-rail { max-height: min(22rem, 46dvh); overflow-y: auto; }
+  [data-view="settings"] .workspace-rail { height: min(26rem, 55dvh); max-height: min(26rem, 55dvh); overflow-y: auto; }
+  [data-view="settings"] .settings-navigation { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  [data-view="settings"] .settings-navigation button { min-height: 2.55rem; justify-content: center; padding-inline: 0.35rem; text-align: center; }
+  [data-view="settings"] .settings-navigation small, [data-view="settings"] .settings-navigation .row-arrow { display: none; }
   [data-view="cron"] .workspace-list, [data-view="agents"] .workspace-list { max-height: 8rem; flex: none; }
   [data-view="agents"] .workspace-content { min-height: 32rem; }
-  [data-view="settings"] .workspace-content { min-height: 28rem; }
+  [data-view="settings"] .workspace-content { min-height: 21rem; }
   .channel-binding-form, .channel-binding { grid-template-columns: minmax(0, 1fr); }
   .channel-binding-form .channel-users-field, .channel-binding-form .channel-provider-selection-error, .channel-binding-form .checkbox-label, .channel-binding-form .workspace-toolbar { grid-column: 1; }
-  [data-view="settings"] .provider-rail-list { overflow: visible; }
+  [data-view="settings"] .settings-registry-list { overflow: visible; }
   .settings-body { overflow: visible; }
   .conversation-selection-field { grid-template-columns: minmax(5.5rem, 8rem); }
   .conversation-selection-field span { display: none; }
