@@ -36,6 +36,7 @@ const FORUM_POLL_OVERLAP_MS = 60_000
 const MAX_FORUM_TARGETS = 100
 const MAX_BINDING_TARGETS = 100
 const MAX_BINDING_THREAD_DISCOVERY_PAGES = 100
+const BINDING_VISIBILITY_RETRY_DELAYS_MS = Object.freeze([1_000, 5_000, 30_000])
 const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
 const MAX_DISCONNECT_RECOVERY_CALLS = 10
@@ -75,10 +76,10 @@ let voiceChain = Promise.resolve()
 let credentialToRedact = null
 let mediaRoot = null
 let voiceMedia = null
-let forumPollTimer = null
 let configureForumTargets = null
 let bindingRuntime = null
 let voiceRuntime = null
+let forumRuntime = null
 let activityReactionIds = null
 const forumParentKeys = new Set()
 const recentSends = []
@@ -448,6 +449,104 @@ export function reconcileForumTargets(
   return desired
 }
 
+export function createForumPollingRuntime(poll, hasTargets, {
+  intervalMs = FORUM_POLL_INTERVAL_MS,
+  setTimer = (operation, delay) => globalThis.setTimeout(operation, delay),
+  clearTimer = (timer) => globalThis.clearTimeout(timer),
+  onError = (reason) => emit({ type: 'error', error: safeError(reason) }),
+} = {}) {
+  if (typeof poll !== 'function' || typeof hasTargets !== 'function'
+      || !Number.isSafeInteger(intervalMs) || intervalMs < 1
+      || typeof setTimer !== 'function' || typeof clearTimer !== 'function'
+      || typeof onError !== 'function') {
+    throw new Error('Invalid Cloak forum polling runtime.')
+  }
+  let stopped = false
+  let hasInitialReady = false
+  let connected = false
+  let generation = 0
+  let timer = null
+  let running = null
+  let pollRequested = false
+
+  const cancelTimer = () => {
+    if (timer !== null) clearTimer(timer)
+    timer = null
+  }
+  const schedule = (delay = intervalMs) => {
+    if (stopped || !connected || timer !== null || !hasTargets()) return false
+    if (running !== null) {
+      pollRequested = true
+      return false
+    }
+    timer = setTimer(() => {
+      timer = null
+      if (stopped || !connected || !hasTargets()) return
+      const observedGeneration = generation
+      const isCurrent = () => !stopped && connected
+        && generation === observedGeneration
+      let task
+      task = Promise.resolve().then(() => poll(isCurrent))
+        .catch((reason) => { if (isCurrent()) onError(reason) })
+        .finally(() => {
+          const wasCurrent = isCurrent()
+          if (running === task) running = null
+          if (stopped || !connected) return
+          if (pollRequested) {
+            pollRequested = false
+            schedule(0)
+          } else if (wasCurrent) schedule()
+        })
+      running = task
+    }, delay)
+    timer?.unref?.()
+    return true
+  }
+  const reset = () => {
+    generation++
+    pollRequested = false
+    cancelTimer()
+  }
+
+  return {
+    configurationChanged() {
+      if (stopped) return false
+      reset()
+      schedule(0)
+      return true
+    },
+    initialReady() {
+      if (stopped || hasInitialReady) return false
+      hasInitialReady = true
+      connected = true
+      reset()
+      schedule(0)
+      return true
+    },
+    disconnected() {
+      if (stopped || !hasInitialReady || !connected) return false
+      connected = false
+      reset()
+      return true
+    },
+    reconnected() {
+      if (stopped || !hasInitialReady) return false
+      connected = true
+      reset()
+      schedule(0)
+      return true
+    },
+    stop() {
+      stopped = true
+      connected = false
+      reset()
+    },
+    async settled() {
+      if (running !== null) await running
+    },
+  }
+}
+
 export function validateBindingTargetsCommand(command) {
   if (!command || typeof command !== 'object' || command.type !== 'binding_targets'
       || !Array.isArray(command.targets)
@@ -584,6 +683,7 @@ export async function inspectBindingScope(
 ) {
   if (!activeClient || typeof activeClient.fetchChannels !== 'function'
       || typeof activeClient.visibleChannelIds !== 'function'
+      || typeof permissionVerdictObserved !== 'function'
       || !validString(scopeId) || !Array.isArray(targets)
       || !threadPageBudget || !Number.isSafeInteger(threadPageBudget.remaining)
       || threadPageBudget.remaining < 0
@@ -596,7 +696,7 @@ export async function inspectBindingScope(
     throw new Error('Invalid Cloak binding visibility probe.')
   }
   const channels = await activeClient.fetchChannels(scopeId)
-  if (!permissionVerdictObserved) {
+  if (!permissionVerdictObserved()) {
     return targets.map((target) =>
       bindingObservation(target, false, 'visibility_unknown'))
   }
@@ -751,10 +851,13 @@ export function createBindingRuntime(activeClient, {
   emitError = (reason) => emit({ type: 'error', error: safeError(reason) }),
   ingest = () => false,
   now = () => Date.now(),
+  setTimer = (operation, delay) => globalThis.setTimeout(operation, delay),
+  clearTimer = (timer) => globalThis.clearTimeout(timer),
 } = {}) {
   if (!activeClient || typeof emitEvent !== 'function'
       || typeof emitError !== 'function' || typeof ingest !== 'function'
-      || typeof now !== 'function') {
+      || typeof now !== 'function' || typeof setTimer !== 'function'
+      || typeof clearTimer !== 'function') {
     throw new Error('Invalid Cloak binding runtime.')
   }
   let targets = []
@@ -769,13 +872,80 @@ export function createBindingRuntime(activeClient, {
   let recoveryTask = null
   const permissionVerdicts = new Map()
   const dirtyScopes = new Set()
+  const unresolvedScopes = new Set()
+  const probingScopes = new Set()
+  const permissionReadScopes = new Set()
+  const scopeGenerations = new Map()
+  let retryAttempt = 0
+  let retryTimer = null
+  let visibilityGeneration = 0
   let reconcileChain = Promise.resolve()
   let reconcileQueued = false
 
   const groupTargets = (scopeId) => targets.filter((target) =>
     target.conversationKind === 'group'
       && normalizedCloakId(target.scopeId) === normalizedCloakId(scopeId))
-  const queueReconcile = (scopeIds) => {
+  const allScopes = () => [...targets.reduce((scopes, target) => {
+    if (target.conversationKind === 'group')
+      scopes.set(normalizedCloakId(target.scopeId), target.scopeId)
+    return scopes
+  }, new Map()).values()]
+  const configuredScope = (normalizedScopeId) => allScopes().find(
+    (scopeId) => normalizedCloakId(scopeId) === normalizedScopeId) ?? null
+  const scopeIsDirty = (normalizedScopeId) => [...dirtyScopes].some(
+    (scopeId) => normalizedCloakId(scopeId) === normalizedScopeId)
+  const clearRetryTimer = () => {
+    if (retryTimer !== null) clearTimer(retryTimer)
+    retryTimer = null
+  }
+  let queueReconcile
+  const runRetryWave = () => {
+    if (stopped || !connected
+        || retryAttempt >= BINDING_VISIBILITY_RETRY_DELAYS_MS.length) return false
+    const ready = allScopes().filter((scopeId) =>
+      unresolvedScopes.has(normalizedCloakId(scopeId)))
+    if (ready.length === 0) return false
+    retryAttempt++
+    queueReconcile(ready)
+    return true
+  }
+  const scheduleRetry = () => {
+    if (stopped || !connected || unresolvedScopes.size === 0
+        || retryAttempt >= BINDING_VISIBILITY_RETRY_DELAYS_MS.length
+        || retryTimer !== null || reconcileQueued || dirtyScopes.size > 0
+        || probingScopes.size > 0) return false
+    const delay = BINDING_VISIBILITY_RETRY_DELAYS_MS[retryAttempt]
+    retryTimer = setTimer(() => {
+      retryTimer = null
+      runRetryWave()
+    }, delay)
+    retryTimer?.unref?.()
+    return true
+  }
+  const establishRetryEpoch = () => {
+    retryAttempt = 0
+    clearRetryTimer()
+  }
+  const finishReconcile = (scopeId, observations) => {
+    const normalizedScopeId = normalizedCloakId(scopeId)
+    if (observations.some(
+      (observation) => observation.reason === 'visibility_unknown')) {
+      unresolvedScopes.add(normalizedScopeId)
+      return
+    }
+    unresolvedScopes.delete(normalizedScopeId)
+    if (unresolvedScopes.size === 0) clearRetryTimer()
+  }
+  const retryNow = (scopeId) => {
+    const normalizedScopeId = normalizedCloakId(scopeId)
+    if (stopped || !connected || !unresolvedScopes.has(normalizedScopeId)
+        || retryAttempt >= BINDING_VISIBILITY_RETRY_DELAYS_MS.length
+        || probingScopes.size > 0
+        || [...unresolvedScopes].some(scopeIsDirty)) return false
+    clearRetryTimer()
+    return runRetryWave()
+  }
+  queueReconcile = (scopeIds) => {
     if (stopped || !connected) return reconcileChain
     for (const scopeId of scopeIds)
       if (groupTargets(scopeId).length > 0) dirtyScopes.add(scopeId)
@@ -783,7 +953,7 @@ export function createBindingRuntime(activeClient, {
     reconcileQueued = true
     reconcileChain = reconcileChain.then(async () => {
       let threadPagesRemaining = MAX_BINDING_THREAD_DISCOVERY_PAGES
-      while (!stopped && dirtyScopes.size > 0) {
+      while (!stopped && connected && dirtyScopes.size > 0) {
         const scopes = [...dirtyScopes]
         dirtyScopes.clear()
         const fixedParentCounts = scopes.map((scopeId) => new Set(
@@ -792,6 +962,10 @@ export function createBindingRuntime(activeClient, {
             .map((target) => normalizedCloakId(target.conversationId))).size)
         for (let scopeIndex = 0; scopeIndex < scopes.length; scopeIndex++) {
           const scopeId = scopes[scopeIndex]
+          const normalizedScopeId = normalizedCloakId(scopeId)
+          const generation = visibilityGeneration
+          const scopeGeneration = scopeGenerations.get(normalizedScopeId) ?? 0
+          const scopeTargets = groupTargets(scopeId).map((target) => ({ ...target }))
           const remainingParents = fixedParentCounts.slice(scopeIndex)
             .reduce((total, count) => total + count, 0)
           const sharedExtra = Math.max(
@@ -801,43 +975,58 @@ export function createBindingRuntime(activeClient, {
             allowance: fixedParentCounts[scopeIndex] + Math.ceil(
               sharedExtra / (scopes.length - scopeIndex)),
           }
+          probingScopes.add(normalizedScopeId)
+          permissionReadScopes.delete(normalizedScopeId)
           try {
             const observations = await inspectBindingScope(
-              activeClient, scopeId, groupTargets(scopeId),
-              permissionVerdicts.has(normalizedCloakId(scopeId)), threadPageBudget)
-            if (!stopped && observations.length > 0) emitEvent({
-              type: 'binding_visibility', observations,
-              observedAt: new Date(nextNativeObservedAt(now())).toISOString(),
-            })
-          } catch (reason) {
-            if (stopped) continue
-            const currentTargets = groupTargets(scopeId)
-            try {
-              if (currentTargets.length === 0)
-                throw new Error('No configured targets remain for this scope.')
+              activeClient, scopeId, scopeTargets,
+              () => {
+                permissionReadScopes.add(normalizedScopeId)
+                return permissionVerdicts.has(normalizedScopeId)
+              }, threadPageBudget)
+            if (!stopped && connected && generation === visibilityGeneration
+                && scopeGeneration === (scopeGenerations.get(normalizedScopeId) ?? 0)
+                && observations.length > 0) {
               emitEvent({
-                type: 'binding_visibility',
-                observations: currentTargets.map((target) =>
-                  bindingObservation(target, false, 'visibility_unknown')),
+                type: 'binding_visibility', observations,
                 observedAt: new Date(nextNativeObservedAt(now())).toISOString(),
               })
+              finishReconcile(scopeId, observations)
+            }
+          } catch (reason) {
+            if (stopped || !connected || generation !== visibilityGeneration
+                || scopeGeneration !== (scopeGenerations.get(normalizedScopeId) ?? 0))
+              continue
+            try {
+              if (scopeTargets.length === 0)
+                throw new Error('No configured targets remain for this scope.')
+              const observations = scopeTargets.map((target) =>
+                bindingObservation(target, false, 'visibility_unknown'))
+              emitEvent({
+                type: 'binding_visibility',
+                observations,
+                observedAt: new Date(nextNativeObservedAt(now())).toISOString(),
+              })
+              finishReconcile(scopeId, observations)
             } catch (structuredReason) {
               emitError(
                 `Cloak binding visibility probe failed for ${scopeId}: ${safeError(reason)}; `
                 + `the structured visibility warning also failed: ${safeError(structuredReason)}`)
             }
+          } finally {
+            probingScopes.delete(normalizedScopeId)
+            permissionReadScopes.delete(normalizedScopeId)
           }
           threadPagesRemaining = threadPageBudget.remaining
         }
       }
-    }).finally(() => { reconcileQueued = false })
+    }).finally(() => {
+      reconcileQueued = false
+      if (!stopped && connected && dirtyScopes.size > 0) queueReconcile([])
+      scheduleRetry()
+    })
     return reconcileChain
   }
-  const allScopes = () => [...targets.reduce((scopes, target) => {
-    if (target.conversationKind === 'group')
-      scopes.set(normalizedCloakId(target.scopeId), target.scopeId)
-    return scopes
-  }, new Map()).values()]
   const mergeWindows = (...windows) => {
     const present = windows.filter(Boolean)
     return present.length === 0 ? null : {
@@ -884,9 +1073,19 @@ export function createBindingRuntime(activeClient, {
       if (nextSignature === signature) return false
       signature = nextSignature
       targets = command.targets.map((target) => ({ ...target }))
+      visibilityGeneration++
+      dirtyScopes.clear()
+      const configured = new Set(allScopes().map(normalizedCloakId))
+      for (const normalizedScopeId of unresolvedScopes)
+        if (!configured.has(normalizedScopeId)) unresolvedScopes.delete(normalizedScopeId)
+      for (const normalizedScopeId of permissionVerdicts.keys())
+        if (!configured.has(normalizedScopeId)) permissionVerdicts.delete(normalizedScopeId)
+      for (const normalizedScopeId of scopeGenerations.keys())
+        if (!configured.has(normalizedScopeId)) scopeGenerations.delete(normalizedScopeId)
       recoveryGeneration++
       if (connected && activeWindow !== null)
         pendingWindow = mergeWindows(pendingWindow, activeWindow)
+      if (connected) establishRetryEpoch()
       queueReconcile(allScopes())
       pumpRecovery()
       return true
@@ -895,6 +1094,8 @@ export function createBindingRuntime(activeClient, {
       if (stopped || hasInitialReady) return false
       hasInitialReady = true
       connected = true
+      visibilityGeneration++
+      establishRetryEpoch()
       queueReconcile(allScopes())
       return true
     },
@@ -903,11 +1104,21 @@ export function createBindingRuntime(activeClient, {
       const normalized = normalizedCloakId(scopeId)
       if (verdictSignature !== null && !validString(verdictSignature, 10_000))
         return false
-      if (verdictSignature !== null
-          && permissionVerdicts.get(normalized) === verdictSignature) return false
+      const sameVerdict = verdictSignature !== null
+        && permissionVerdicts.get(normalized) === verdictSignature
+      if (sameVerdict) {
+        const scopeId = configuredScope(normalized)
+        return scopeId === null ? false : retryNow(scopeId)
+      }
+      const matchingScopes = allScopes().filter(
+        (candidate) => normalizedCloakId(candidate) === normalized)
+      if (matchingScopes.length === 0) return false
       permissionVerdicts.set(normalized, verdictSignature)
-      queueReconcile(allScopes().filter(
-        (candidate) => normalizedCloakId(candidate) === normalized))
+      establishRetryEpoch()
+      if (!probingScopes.has(normalized) || permissionReadScopes.has(normalized)) {
+        scopeGenerations.set(normalized, (scopeGenerations.get(normalized) ?? 0) + 1)
+        queueReconcile(matchingScopes)
+      }
       return true
     },
     refreshScope(scopeId, conversationId = null, threadId = null) {
@@ -924,22 +1135,34 @@ export function createBindingRuntime(activeClient, {
         && (threadId === null
           || normalizedCloakId(target.threadId) === normalizedCloakId(threadId)))
       if (matching.length === 0) return false
-      queueReconcile([...new Set(matching.map((target) => target.scopeId))])
+      const matchingScopes = [...new Set(matching.map((target) => target.scopeId))]
+      for (const matchingScope of matchingScopes) {
+        const normalized = normalizedCloakId(matchingScope)
+        scopeGenerations.set(normalized, (scopeGenerations.get(normalized) ?? 0) + 1)
+      }
+      establishRetryEpoch()
+      queueReconcile(matchingScopes)
       return true
     },
     disconnected(at = now()) {
       if (stopped || !hasInitialReady || !Number.isFinite(at)) return false
       recoveryGeneration++
+      visibilityGeneration++
       connected = false
       openWindow = mergeWindows(
         openWindow, pendingWindow, activeWindow, { from: at, through: at })
       pendingWindow = null
       permissionVerdicts.clear()
+      dirtyScopes.clear()
+      retryAttempt = 0
+      clearRetryTimer()
       return true
     },
     reconnected(at = now()) {
       if (stopped || !hasInitialReady || !Number.isFinite(at)) return false
+      visibilityGeneration++
       connected = true
+      establishRetryEpoch()
       queueReconcile(allScopes())
       if (openWindow !== null) {
         pendingWindow = mergeWindows(pendingWindow, {
@@ -954,10 +1177,14 @@ export function createBindingRuntime(activeClient, {
       stopped = true
       connected = false
       recoveryGeneration++
+      visibilityGeneration++
       openWindow = null
       pendingWindow = null
       activeWindow = null
       dirtyScopes.clear()
+      unresolvedScopes.clear()
+      retryAttempt = 0
+      clearRetryTimer()
     },
     async settled() {
       while (true) {
@@ -2772,8 +2999,12 @@ export function createVoiceRuntime(activeClient, {
   let signature = null
   let timer = null
   let workQueued = false
+  let pollRequested = false
   let queuedWork = Promise.resolve()
   let stopped = false
+  let hasInitialReady = false
+  let connected = false
+  let transportGeneration = 0
   let ownsSession = false
   let sessionTarget = null
   let suppressedTargetKey = null
@@ -2791,7 +3022,8 @@ export function createVoiceRuntime(activeClient, {
       === voiceFollowTargetKey(target)
 
   const schedule = (delay = pollDelay()) => {
-    if (stopped || timer !== null || userId === null || scopes.length === 0) return
+    if (stopped || !connected || timer !== null
+        || !ownsSession && (userId === null || scopes.length === 0)) return
     timer = setTimer(() => {
       timer = null
       queuePoll()
@@ -2799,7 +3031,8 @@ export function createVoiceRuntime(activeClient, {
     timer?.unref?.()
   }
 
-  const reconcile = async () => {
+  const reconcile = async (isCurrent = () => true) => {
+    if (!isCurrent()) return
     let current = activeClient.voiceConnection()
     if (ownsSession) {
       if (!current) {
@@ -2813,10 +3046,14 @@ export function createVoiceRuntime(activeClient, {
         if (!keep) {
           interrupt()
           await leave()
+          if (!isCurrent()) return
           ownsSession = false
           sessionTarget = null
           current = null
-        } else await repair(target)
+        } else {
+          await repair(target)
+          if (!isCurrent()) return
+        }
       }
     }
     current = activeClient.voiceConnection()
@@ -2825,6 +3062,15 @@ export function createVoiceRuntime(activeClient, {
     if (!target || voiceFollowTargetKey(target) === suppressedTargetKey) return
     try {
       await join(target)
+      if (!isCurrent()) {
+        const joined = activeClient.voiceConnection()
+        if (joined?.serverId === target.scopeId
+            && joined.channelId === target.conversationId) {
+          ownsSession = true
+          sessionTarget = target
+        }
+        return
+      }
       ownsSession = true
       sessionTarget = target
       const joined = activeClient.voiceConnection()
@@ -2832,6 +3078,7 @@ export function createVoiceRuntime(activeClient, {
           || voiceFollowTargetKey(target) === suppressedTargetKey) {
         interrupt()
         await leave()
+        if (!isCurrent()) return
         ownsSession = false
         sessionTarget = null
       }
@@ -2858,30 +3105,46 @@ export function createVoiceRuntime(activeClient, {
     }
   }
 
-  const poll = async () => {
+  const poll = async (isCurrent = () => true) => {
+    if (!isCurrent()) return
     if (userId === null || scopes.length === 0) {
-      await reconcile()
+      await reconcile(isCurrent)
       return
     }
     const scopeId = scopes[scopeIndex % scopes.length]
     scopeIndex = (scopeIndex + 1) % scopes.length
     await activeClient.refreshVoiceRoster(scopeId)
+    if (!isCurrent()) return
     updateScopePresence(scopeId)
-    await reconcile()
+    await reconcile(isCurrent)
   }
 
   const queueWork = (operation) => {
-    if (stopped || workQueued) return queuedWork
+    if (stopped || !connected || workQueued) return queuedWork
     workQueued = true
-    queuedWork = Promise.resolve().then(() => enqueue(operation))
-      .catch(onError)
+    const generation = transportGeneration
+    const isCurrent = () => !stopped && connected
+      && generation === transportGeneration
+    queuedWork = Promise.resolve().then(() => isCurrent()
+      ? enqueue(() => operation(isCurrent)) : undefined)
+      .catch((reason) => { if (isCurrent()) onError(reason) })
       .finally(() => {
         workQueued = false
-        schedule()
+        if (pollRequested && connected) {
+          pollRequested = false
+          schedule(0)
+        } else schedule()
       })
     return queuedWork
   }
-  const queuePoll = () => queueWork(poll)
+  const queuePoll = () => {
+    if (stopped || !connected) return queuedWork
+    if (workQueued) {
+      pollRequested = true
+      return queuedWork
+    }
+    return queueWork(poll)
+  }
   const queueReconcile = () => queueWork(reconcile)
 
   return {
@@ -2900,6 +3163,7 @@ export function createVoiceRuntime(activeClient, {
         ]),
       ])
       if (signature === nextSignature) return false
+      transportGeneration++
       const sameUser = normalizedUserId === nextNormalizedUserId
       const priorPresence = presenceByScope
       const priorSuppressedTargetKey = suppressedTargetKey
@@ -2949,7 +3213,7 @@ export function createVoiceRuntime(activeClient, {
       }))?.has(normalizedCloakId(participantUserId)) === true
     },
     voiceJoin(participant) {
-      if (userId === null || !validString(participant?.userId)
+      if (!connected || userId === null || !validString(participant?.userId)
           || normalizedCloakId(participant.userId) !== normalizedUserId
           || !validString(participant.channelId)) return false
       const matching = targets.filter(
@@ -2965,7 +3229,7 @@ export function createVoiceRuntime(activeClient, {
       return matching.length > 0
     },
     voiceLeave(event) {
-      if (userId === null || !validString(event?.userId)
+      if (!connected || userId === null || !validString(event?.userId)
           || normalizedCloakId(event.userId) !== normalizedUserId
           || !validString(event.channelId)) return false
       const matching = targets.filter(
@@ -3005,7 +3269,28 @@ export function createVoiceRuntime(activeClient, {
       ownsSession = false
       sessionTarget = null
     },
+    initialReady() {
+      if (stopped || hasInitialReady) return false
+      hasInitialReady = true
+      connected = true
+      transportGeneration++
+      queuePoll()
+      return true
+    },
+    disconnected() {
+      if (stopped || !hasInitialReady || !connected) return false
+      connected = false
+      transportGeneration++
+      interrupt()
+      pollRequested = false
+      if (timer !== null) clearTimer(timer)
+      timer = null
+      return true
+    },
     reconnected() {
+      if (stopped || !hasInitialReady) return false
+      connected = true
+      transportGeneration++
       presenceByScope = new Map()
       const currentTarget = ownsSession
         ? sessionTarget ?? targetForConnection(activeClient.voiceConnection())
@@ -3019,10 +3304,17 @@ export function createVoiceRuntime(activeClient, {
       if (timer !== null) clearTimer(timer)
       timer = null
       queuePoll()
+      return true
     },
     pollNow: queuePoll,
+    async settled() {
+      await queuedWork
+    },
     stop() {
       stopped = true
+      connected = false
+      transportGeneration++
+      pollRequested = false
       if (timer !== null) clearTimer(timer)
       timer = null
     },
@@ -3073,8 +3365,8 @@ async function shutdown(exitCode = 0) {
   bindingRuntime = null
   voiceRuntime?.stop()
   voiceRuntime = null
-  if (forumPollTimer) clearTimeout(forumPollTimer)
-  forumPollTimer = null
+  forumRuntime?.stop()
+  forumRuntime = null
   configureForumTargets = null
   forumParentKeys.clear()
   const activeClient = client
@@ -3103,8 +3395,8 @@ async function quiesce() {
   bindingRuntime = null
   voiceRuntime?.stop()
   voiceRuntime = null
-  if (forumPollTimer) clearTimeout(forumPollTimer)
-  forumPollTimer = null
+  forumRuntime?.stop()
+  forumRuntime = null
   configureForumTargets = null
   forumParentKeys.clear()
   const activeClient = client
@@ -3191,6 +3483,8 @@ async function start(raw) {
   activeClient.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
   activeClient.on('reconnecting', ({ attempt, delayMs }) => {
     bindingRuntime?.disconnected()
+    voiceRuntime?.disconnected()
+    forumRuntime?.disconnected()
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs })
   })
   activeClient.on('reconnected', () => {
@@ -3204,6 +3498,7 @@ async function start(raw) {
     })
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
     voiceRuntime?.reconnected()
+    forumRuntime?.reconnected()
     if (!stopping) resumeBindingAfterReconnect(bindingRuntime)
   })
   activeClient.on('disconnect', (reason) => {
@@ -3215,6 +3510,8 @@ async function start(raw) {
       void quiesce()
     } else {
       bindingRuntime?.disconnected()
+      voiceRuntime?.disconnected()
+      forumRuntime?.disconnected()
       emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) })
     }
   })
@@ -3561,26 +3858,19 @@ async function start(raw) {
     }).catch((reason) => emit({ type: 'error', error: safeError(reason) })), 250)
   })
   const forumTargets = new Map()
-  let forumPollRunning = false
-  const scheduleForumPoll = (delay = FORUM_POLL_INTERVAL_MS) => {
-    if (stopping || forumPollTimer || forumTargets.size === 0) return
-    forumPollTimer = setTimeout(() => {
-      forumPollTimer = null
-      void pollForums()
-    }, delay)
-    forumPollTimer.unref?.()
-  }
-  const pollForums = async () => {
-    if (forumPollRunning || stopping || !activeClient.user) return
-    forumPollRunning = true
-    try {
+  let forumSignature = null
+  const pollForums = async (isCurrent) => {
+    if (stopping || !isCurrent()) return
       for (const target of forumTargets.values()) {
+        if (!isCurrent()) return
         let recovered = 0
         try {
           const pollStartedAt = Date.now()
           const posts = await fetchForumRecoveryPosts(
             activeClient, target.scopeId, target.conversationId, target.scanFloor)
+          if (!isCurrent()) return
           for (const post of posts) {
+            if (!isCurrent()) return
             const activeAt = forumPostActivityAt(post)
             if (activeAt === null) continue
             const previous = target.postCursors.get(post.postId)
@@ -3610,6 +3900,7 @@ async function start(raw) {
                 target.scopeId, target.conversationId, {
                   after: new Date(historyCursor), limit: 100, postId: post.postId,
                 })
+              if (!isCurrent()) return
               // Advance only through rows actually observed. Post metadata can
               // commit before its history row, and `after` returns the oldest
               // bounded page first; never jump directly to lastActiveAt.
@@ -3637,6 +3928,7 @@ async function start(raw) {
             target.postCursors.set(post.postId,
               Math.max(historyCursor, starterObservedAt))
           }
+          if (!isCurrent()) return
           compactForumRecoveryState(
             target, posts, pollStartedAt - FORUM_POLL_OVERLAP_MS)
           if (!target.reported || target.lastError !== null || recovered > 0) emit({
@@ -3647,6 +3939,7 @@ async function start(raw) {
           target.reported = true
           target.lastError = null
         } catch (reason) {
+          if (!isCurrent()) return
           const error = safeError(reason)
           if (target.lastError !== error) emit({
             type: 'forum_poll', scopeId: target.scopeId,
@@ -3655,18 +3948,19 @@ async function start(raw) {
           target.lastError = error
         }
       }
-    } finally {
-      forumPollRunning = false
-      scheduleForumPoll()
-    }
   }
+  forumRuntime = createForumPollingRuntime(
+    pollForums, () => forumTargets.size > 0)
   configureForumTargets = (command) => {
+    validateForumTargetsCommand(command)
+    const nextSignature = JSON.stringify(command.targets)
+    if (nextSignature === forumSignature) return false
+    forumSignature = nextSignature
     const desired = reconcileForumTargets(forumTargets, command)
     forumParentKeys.clear()
     for (const key of desired) forumParentKeys.add(key)
-    if (forumPollTimer) clearTimeout(forumPollTimer)
-    forumPollTimer = null
-    scheduleForumPoll(0)
+    forumRuntime?.configurationChanged()
+    return true
   }
   await activeClient.login()
   // Publish once for the initial runtime login. The SDK persists the base
@@ -3674,9 +3968,10 @@ async function start(raw) {
   await publishRuntimePresence(activeClient, config.mode)
   activityReactionIds = resolveActivityReactionIds(await activeClient.fetchEmojis())
   bindingRuntime?.initialReady()
+  voiceRuntime?.initialReady()
+  forumRuntime?.initialReady()
   emit(readyEnvelope(activeClient.user))
   if (config.mode === 'runtime') void attachmentCapabilityEnvelope(activeClient).then(emit)
-  scheduleForumPoll(0)
   if (config.mode === 'verify') await shutdown(0)
 }
 

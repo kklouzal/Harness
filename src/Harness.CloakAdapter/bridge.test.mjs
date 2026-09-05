@@ -19,6 +19,7 @@ import {
   compactForumRecoveryState,
   consumeVoiceFrames,
   createBindingRuntime,
+  createForumPollingRuntime,
   createVoiceRuntime,
   attachmentMessageContent,
   fatalEnvelope,
@@ -98,6 +99,23 @@ function activityEmojiCatalog({ stripVariationSelectors = false } = {}) {
     })),
     category: [],
   }
+}
+
+function fakeTimers() {
+  const timers = []
+  const setTimer = (operation, delay) => {
+    const timer = { operation, delay, cancelled: false, unref() {} }
+    timers.push(timer)
+    return timer
+  }
+  const clearTimer = (timer) => { timer.cancelled = true }
+  const active = () => timers.filter((timer) => !timer.cancelled)
+  const fire = (timer = active()[0]) => {
+    assert.ok(timer, 'expected an active timer')
+    timer.cancelled = true
+    timer.operation()
+  }
+  return { timers, setTimer, clearTimer, active, fire }
 }
 
 test('Cloak attachment kinds use a conservative safe fallback', () => {
@@ -452,7 +470,7 @@ test('binding visibility primes metadata but preserves an unknown permission ver
   const observations = await inspectBindingScope({
     fetchChannels: async () => { fetches++; return [] },
     visibleChannelIds: () => [],
-  }, 'server', [target], false)
+  }, 'server', [target], () => false)
   assert.equal(fetches, 1)
   assert.deepEqual(observations, [{ scopeId: 'server', conversationId: 'text',
     threadId: null, available: false, reason: 'visibility_unknown' }])
@@ -499,7 +517,7 @@ test('pre-ready binding configuration stays inert and initial ready reconciles m
   assert.equal(events.some((event) => event.type === 'disconnect_recovery'), false)
 })
 
-test('binding metadata priming converges when it provokes a definitive verdict', async () => {
+test('binding metadata priming uses a definitive verdict provoked by the same fetch', async () => {
   let runtime
   let fetches = 0
   const events = []
@@ -520,10 +538,10 @@ test('binding metadata priming converges when it provokes a definitive verdict',
   runtime.configure({ type: 'binding_targets', targets: [target] })
   runtime.initialReady()
   await runtime.settled()
-  assert.equal(fetches, 2)
+  assert.equal(fetches, 1)
   assert.deepEqual(events.map((event) => [
     event.observations[0].available, event.observations[0].reason,
-  ]), [[false, 'visibility_unknown'], [true, null]])
+  ]), [[true, null]])
 })
 
 test('binding visibility checks each scope once and reports exact unavailable prerequisites', async () => {
@@ -553,7 +571,7 @@ test('binding visibility checks each scope once and reports exact unavailable pr
     fetchThreads: async () => ({ threads: [], hasMore: false }),
   }
   const observations = await inspectBindingScope(
-    activeClient, 'server', targets, true)
+    activeClient, 'server', targets, () => true)
   assert.equal(fetches, 1)
   assert.deepEqual(observations.map(({ conversationId, available, reason }) =>
     [conversationId, available, reason]), [
@@ -583,7 +601,7 @@ test('binding visibility scans fixed threads once per shared parent', async () =
         threadId: target.threadId, serverId: 'server', parentChannelId: 'parent',
       })), hasMore: false }
     },
-  }, 'server', targets, true)
+  }, 'server', targets, () => true)
   assert.equal(threadPages, 1)
   assert.deepEqual(observations.map(({ available, reason }) => [available, reason]), [
     [true, null], [true, null],
@@ -684,6 +702,224 @@ test('transient binding probe failures emit unknown then a definitive success', 
     event.observations[0].available, event.observations[0].reason,
   ]), [[true, null], [false, 'visibility_unknown'], [true, null]])
   assert.deepEqual(errors, [])
+})
+
+test('binding visibility retries a stable permission verdict and clears its warning', async () => {
+  const clock = fakeTimers()
+  let fail = true
+  let fetches = 0
+  const events = []
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      fetches++
+      if (fail) throw new Error('temporary server-select failure')
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event),
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server', 'stable-op-614')
+  runtime.initialReady()
+  await runtime.settled()
+  assert.deepEqual(events.map((event) => event.observations[0].reason),
+    ['visibility_unknown'])
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [1_000])
+
+  fail = false
+  assert.equal(runtime.permissionVerdict('server', 'stable-op-614'), true)
+  await runtime.settled()
+  assert.equal(fetches, 2)
+  assert.deepEqual(events.map((event) => [
+    event.observations[0].available, event.observations[0].reason,
+  ]), [[false, 'visibility_unknown'], [true, null]])
+  assert.deepEqual(clock.active(), [])
+
+  fail = true
+  runtime.refreshScope('server', 'text')
+  await runtime.settled()
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [1_000])
+  runtime.disconnected()
+  assert.deepEqual(clock.active(), [])
+  runtime.stop()
+})
+
+test('binding visibility retry waves are account-wide, bounded, and unaffected by unrelated verdicts', async () => {
+  const clock = fakeTimers()
+  const fetches = new Map()
+  const targets = ['server-a', 'server-b'].map((scopeId) => ({
+    scopeId, conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text',
+  }))
+  const runtime = createBindingRuntime({
+    fetchChannels: async (scopeId) => {
+      fetches.set(scopeId, (fetches.get(scopeId) ?? 0) + 1)
+      throw new Error('still unavailable')
+    },
+    visibleChannelIds: () => [],
+    fetchMessages: async () => [],
+  }, { emitEvent: () => {}, setTimer: clock.setTimer, clearTimer: clock.clearTimer })
+  runtime.configure({ type: 'binding_targets', targets })
+  runtime.initialReady()
+  await runtime.settled()
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [1_000])
+  const retryTimer = clock.active()[0]
+  assert.equal(runtime.permissionVerdict('unconfigured', 'unrelated-verdict'), false)
+  assert.equal(clock.active()[0], retryTimer)
+
+  const delays = []
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const [timer] = clock.active()
+    delays.push(timer.delay)
+    clock.fire(timer)
+    await runtime.settled()
+  }
+  assert.deepEqual(delays, [1_000, 5_000, 30_000])
+  assert.deepEqual([...fetches.entries()], [['server-a', 4], ['server-b', 4]])
+  assert.deepEqual(clock.active(), [])
+})
+
+test('binding missed-wakeup reconciliation does not arm a redundant retry', async () => {
+  const clock = fakeTimers()
+  let releaseSecond
+  const secondGate = new Promise((resolve) => { releaseSecond = resolve })
+  let fetches = 0
+  const events = []
+  let runtime
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      fetches++
+      if (fetches === 1) throw new Error('transient select failure')
+      await secondGate
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => [],
+  }, {
+    emitEvent: (event) => {
+      events.push(event)
+      if (events.length === 1) {
+        runtime.permissionVerdict('server', 'stable-verdict')
+        runtime.refreshScope('server', 'text')
+      }
+    },
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.initialReady()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(fetches, 2)
+  assert.deepEqual(clock.active(), [])
+  releaseSecond()
+  await runtime.settled()
+  assert.equal(fetches, 2)
+  assert.deepEqual(events.map((event) => [
+    event.observations[0].available, event.observations[0].reason,
+  ]), [[false, 'visibility_unknown'], [true, null]])
+  assert.deepEqual(clock.active(), [])
+})
+
+test('binding topology and configuration changes suppress stale visibility results', async () => {
+  let releaseThread
+  const threadGate = new Promise((resolve) => { releaseThread = resolve })
+  let firstThreadRead = true
+  let fetches = 0
+  const events = []
+  const fixed = { scopeId: 'server', conversationId: 'parent', threadId: 'fixed',
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      fetches++
+      return [{ id: 'parent', type: ChannelType.TEXT },
+        { id: 'replacement', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['parent', 'replacement'],
+    fetchThreads: async () => {
+      if (firstThreadRead) {
+        firstThreadRead = false
+        await threadGate
+        return { threads: [{ threadId: 'fixed', serverId: 'server',
+          parentChannelId: 'parent' }], hasMore: false }
+      }
+      return { threads: [], hasMore: false }
+    },
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets: [fixed] })
+  runtime.permissionVerdict('server', 'stable')
+  runtime.initialReady()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(runtime.refreshScope('server', 'parent', 'fixed'), true)
+  releaseThread()
+  await runtime.settled()
+  assert.equal(fetches, 2)
+  assert.deepEqual(events.map((event) => [event.observations[0].available,
+    event.observations[0].reason]), [[false, 'subconversation_unavailable']])
+
+  let releaseOld
+  const oldGate = new Promise((resolve) => { releaseOld = resolve })
+  let blockOld = true
+  const replacementEvents = []
+  const replacing = createBindingRuntime({
+    fetchChannels: async () => {
+      if (blockOld) { blockOld = false; await oldGate }
+      return [{ id: 'old', type: ChannelType.TEXT },
+        { id: 'replacement', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['old', 'replacement'],
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => replacementEvents.push(event) })
+  replacing.configure({ type: 'binding_targets', targets: [{ ...fixed,
+    conversationId: 'old', threadId: null }] })
+  replacing.permissionVerdict('server', 'stable')
+  replacing.initialReady()
+  await new Promise((resolve) => setImmediate(resolve))
+  replacing.configure({ type: 'binding_targets', targets: [{ ...fixed,
+    conversationId: 'replacement', threadId: null }] })
+  releaseOld()
+  await replacing.settled()
+  assert.deepEqual(replacementEvents.map((event) =>
+    event.observations[0].conversationId), ['replacement'])
+})
+
+test('binding reconnect discards an old metadata probe and performs one fresh pass', async () => {
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  let fetches = 0
+  const events = []
+  let runtime
+  const target = { scopeId: 'server', conversationId: 'text', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
+  runtime = createBindingRuntime({
+    fetchChannels: async () => {
+      fetches++
+      if (fetches === 1) await firstGate
+      else runtime.permissionVerdict('server', 'post-reconnect-verdict')
+      return [{ id: 'text', type: ChannelType.TEXT }]
+    },
+    visibleChannelIds: () => ['text'],
+    fetchMessages: async () => [],
+  }, { emitEvent: (event) => events.push(event) })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.permissionVerdict('server', 'initial-verdict')
+  runtime.initialReady()
+  await new Promise((resolve) => setImmediate(resolve))
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000)
+  releaseFirst()
+  await runtime.settled()
+  assert.equal(fetches, 2)
+  assert.deepEqual(events.map((event) => event.type).sort(), [
+    'binding_visibility', 'disconnect_recovery',
+  ])
+  assert.equal(events.find((event) => event.type === 'binding_visibility')
+    .observations[0].available, true)
 })
 
 test('binding topology refresh is exact and coalesces only matching configured targets', async () => {
@@ -1075,6 +1311,65 @@ test('transport-ready reporting does not await asynchronous recovery work', () =
     () => { throw new Error('pre-initial reconnect reported ready') }), false)
 })
 
+test('forum polling is inert before ready and quiesces across a stale disconnect poll', async () => {
+  const clock = fakeTimers()
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  let calls = 0
+  let accepted = 0
+  const runtime = createForumPollingRuntime(async (isCurrent) => {
+    calls++
+    if (calls === 1) await firstGate
+    if (isCurrent()) accepted++
+  }, () => true, { intervalMs: 10_000,
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer })
+  runtime.configurationChanged()
+  assert.deepEqual(clock.active(), [])
+  assert.equal(runtime.initialReady(), true)
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+  clock.fire()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(calls, 1)
+  assert.equal(runtime.disconnected(), true)
+  assert.equal(runtime.reconnected(), true)
+  releaseFirst()
+  await runtime.settled()
+  assert.equal(accepted, 0)
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+  clock.fire()
+  await runtime.settled()
+  assert.equal(calls, 2)
+  assert.equal(accepted, 1)
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [10_000])
+  runtime.stop()
+  assert.deepEqual(clock.active(), [])
+})
+
+test('forum configuration replacement cannot strand or accept an old in-flight poll', async () => {
+  const clock = fakeTimers()
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  let calls = 0
+  const accepted = []
+  const runtime = createForumPollingRuntime(async (isCurrent) => {
+    const call = ++calls
+    if (call === 1) await firstGate
+    if (isCurrent()) accepted.push(call)
+  }, () => true, { setTimer: clock.setTimer, clearTimer: clock.clearTimer })
+  runtime.initialReady()
+  clock.fire()
+  await new Promise((resolve) => setImmediate(resolve))
+  runtime.configurationChanged()
+  releaseFirst()
+  await runtime.settled()
+  assert.deepEqual(accepted, [])
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+  clock.fire()
+  await runtime.settled()
+  assert.deepEqual(accepted, [2])
+  runtime.stop()
+})
+
 test('forum polling advances only through history rows actually observed', () => {
   const previous = Date.parse('2026-09-01T00:00:00Z')
   const first = { messageId: 'first', createdAt: new Date(previous + 1) }
@@ -1317,6 +1612,135 @@ test('voice configuration carries one follow user and exact allowed speakers', (
   }), /speaker limit/)
 })
 
+test('voice follower stays inert before ready and resumes one poll after reconnect', async () => {
+  const clock = fakeTimers()
+  let releaseFirst
+  const firstGate = new Promise((resolve) => { releaseFirst = resolve })
+  let refreshes = 0
+  let joins = 0
+  let interrupts = 0
+  const activeClient = {
+    voiceConnection: () => null,
+    voiceRoster: () => [{ userId: 'target-id' }],
+    refreshVoiceRoster: async () => {
+      refreshes++
+      if (refreshes === 1) await firstGate
+    },
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    join: async () => { joins++ }, repair: async () => {},
+    interrupt: () => { interrupts++ },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    onError: (reason) => { throw reason },
+  })
+  runtime.configure({
+    type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }],
+  })
+  assert.equal(runtime.voiceJoin({ userId: 'target-id', channelId: 'voice' }), false)
+  await runtime.settled()
+  assert.equal(refreshes, 0)
+  assert.deepEqual(clock.active(), [])
+  runtime.initialReady()
+  await new Promise((resolve) => setImmediate(resolve))
+  assert.equal(refreshes, 1)
+  runtime.disconnected()
+  assert.equal(interrupts, 1)
+  assert.equal(runtime.voiceLeave({ userId: 'target-id', channelId: 'voice' }), false)
+  runtime.reconnected()
+  releaseFirst()
+  await runtime.settled()
+  assert.equal(joins, 0)
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+  clock.fire()
+  await runtime.settled()
+  assert.equal(refreshes, 2)
+  assert.equal(joins, 1)
+  runtime.stop()
+})
+
+test('voice configuration replacement reconciles a join completed by stale work', async () => {
+  const clock = fakeTimers()
+  let connection = null
+  let releaseJoin
+  const joinGate = new Promise((resolve) => { releaseJoin = resolve })
+  let leaves = 0
+  const activeClient = {
+    voiceConnection: () => connection,
+    voiceRoster: (channelId) => channelId === 'old'
+      ? [{ userId: 'target-id' }] : [],
+    refreshVoiceRoster: async () => {},
+  }
+  const runtime = createVoiceRuntime(activeClient, {
+    join: async (target) => {
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+      await joinGate
+    },
+    leave: async () => { leaves++; connection = null }, repair: async () => {},
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+    onError: (reason) => { throw reason },
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server', conversationId: 'old', allowedSpeakerIds: [] }] })
+  runtime.initialReady()
+  await new Promise((resolve) => setImmediate(resolve))
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server', conversationId: 'new', allowedSpeakerIds: [] }] })
+  releaseJoin()
+  await runtime.settled()
+  assert.equal(connection?.channelId, 'old')
+  assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+  clock.fire()
+  await runtime.settled()
+  assert.equal(connection, null)
+  assert.equal(leaves, 1)
+  runtime.stop()
+})
+
+test('disabling or emptying voice follow cleans up an in-flight automatic join once', async () => {
+  const disabledConfigurations = [
+    { type: 'voice_configuration', followUserId: null,
+      targets: [{ scopeId: 'server', conversationId: 'old', allowedSpeakerIds: [] }] },
+    { type: 'voice_configuration', followUserId: null, targets: [] },
+  ]
+  for (const disabled of disabledConfigurations) {
+    const clock = fakeTimers()
+    let connection = null
+    let releaseJoin
+    const joinGate = new Promise((resolve) => { releaseJoin = resolve })
+    let leaves = 0
+    const activeClient = {
+      voiceConnection: () => connection,
+      voiceRoster: () => [{ userId: 'target-id' }],
+      refreshVoiceRoster: async () => {},
+    }
+    const runtime = createVoiceRuntime(activeClient, {
+      join: async (target) => {
+        connection = { serverId: target.scopeId, channelId: target.conversationId }
+        await joinGate
+      },
+      leave: async () => { leaves++; connection = null }, repair: async () => {},
+      setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+      onError: (reason) => { throw reason },
+    })
+    runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+      targets: [{ scopeId: 'server', conversationId: 'old', allowedSpeakerIds: [] }] })
+    runtime.initialReady()
+    await new Promise((resolve) => setImmediate(resolve))
+    runtime.configure(disabled)
+    releaseJoin()
+    await runtime.settled()
+    assert.equal(connection?.channelId, 'old')
+    assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+    clock.fire()
+    await runtime.settled()
+    assert.equal(connection, null)
+    assert.equal(leaves, 1)
+    assert.deepEqual(clock.active(), [])
+    runtime.stop()
+  }
+})
+
 test('voice follower joins and leaves only configured rooms occupied by its target', async () => {
   const rosters = new Map([['voice-a', []], ['voice-b', []]])
   let connection = null
@@ -1349,6 +1773,7 @@ test('voice follower joins and leaves only configured rooms occupied by its targ
       { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
     ],
   })
+  runtime.initialReady()
   await runtime.pollNow()
   assert.deepEqual(refreshes, ['server-a'])
   assert.equal(connection, null)
@@ -1456,6 +1881,7 @@ test('disabling voice follow leaves an automatically owned room but preserves sp
   runtime.configure({
     type: 'voice_configuration', followUserId: 'target-id', targets: [target],
   })
+  runtime.initialReady()
   await runtime.pollNow()
   assert.equal(connection?.channelId, 'voice')
 
@@ -1498,6 +1924,7 @@ test('voice follower unwinds a join when the target leaves while it is in flight
     type: 'voice_configuration', followUserId: 'target-id',
     targets: [{ scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] }],
   })
+  runtime.initialReady()
   await runtime.pollNow()
   assert.equal(connection, null)
   assert.equal(leaves, 1)
@@ -1528,7 +1955,8 @@ test('voice follower bounds cross-server roster refreshes to one per second', as
       allowedSpeakerIds: [],
     })),
   })
-  await runtime.pollNow()
+  runtime.initialReady()
+  await runtime.settled()
   assert.deepEqual(refreshes, ['server-0'])
   assert.deepEqual(delays, [1_000])
   runtime.stop()
@@ -1561,6 +1989,7 @@ test('voice follower validates its current server first after reconnect', async 
       { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
     ],
   })
+  runtime.initialReady()
   await runtime.pollNow()
   await runtime.pollNow()
   assert.equal(connection?.channelId, 'voice-b')
@@ -1603,6 +2032,7 @@ test('ambiguous cross-server voice events defer to scoped roster snapshots', asy
       { scopeId: 'server-b', conversationId: 'shared-channel', allowedSpeakerIds: [] },
     ],
   })
+  runtime.initialReady()
   await runtime.pollNow()
   assert.equal(connection?.serverId, 'server-a')
   assert.equal(runtime.voiceLeave({
