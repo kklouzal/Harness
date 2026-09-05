@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "43a3a5f"
+    app.kubernetes.io/version: "a18c3ad"
   annotations:
-    harness.openclaw.dev/source-commit: 43a3a5f7cfa7f58989f2b73e38167cefa9e87655
+    harness.openclaw.dev/source-commit: a18c3ad5a39df4cd09da66ea6da367c3d53ae831
 automountServiceAccountToken: false
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -21,9 +21,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "43a3a5f"
+    app.kubernetes.io/version: "a18c3ad"
   annotations:
-    harness.openclaw.dev/source-commit: 43a3a5f7cfa7f58989f2b73e38167cefa9e87655
+    harness.openclaw.dev/source-commit: a18c3ad5a39df4cd09da66ea6da367c3d53ae831
 rules:
   # Server-side apply requires create in addition to patch. Kubernetes cannot
   # resourceName-scope create, so this is the narrowest namespace-local grant;
@@ -88,9 +88,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "43a3a5f"
+    app.kubernetes.io/version: "a18c3ad"
   annotations:
-    harness.openclaw.dev/source-commit: 43a3a5f7cfa7f58989f2b73e38167cefa9e87655
+    harness.openclaw.dev/source-commit: a18c3ad5a39df4cd09da66ea6da367c3d53ae831
 subjects:
   - kind: ServiceAccount
     name: harness-server
