@@ -248,10 +248,7 @@ internal sealed class RunWorker(
             UPDATE conversation_goal_ledger_updates ledger
             SET status='failed', completed_at=clock_timestamp(),
                 error='Server restarted while goal-ledger observation was running.'
-            WHERE ledger.status='pending'
-              AND EXISTS (
-                  SELECT 1 FROM runs
-                  WHERE runs.id=ledger.run_id AND runs.status='running');
+            WHERE ledger.status='pending';
 
             WITH interrupted_runs AS (
                 UPDATE runs
@@ -2374,21 +2371,35 @@ internal sealed class RunWorker(
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
         var maxCompletionTokens = CalculateCompletionAdmission(
             contextMaximum, promptTokenCount, reservedHeadroom);
-        var sections = new List<string>();
-        if (goalLedgerProjection is not null) sections.Add(goalLedgerProjection.Content);
-        var useSystemRole = false;
+        if (goalLedgerProjection is not null)
+        {
+            if (!TransientPromptEnvelope.TryProject(
+                    messages, [goalLedgerProjection.Content], useSystemRole: false,
+                    out var ledgerProjected))
+                throw new ProviderContextUnavailableException(
+                    "Goal-ledger projection exceeded the provider transcript limit.");
+            var ledgerPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
+                await promptMetrics.CountPromptTokensAsync(
+                    provider, ledgerProjected, toolChoice, cancellationToken));
+            if ((long)contextMaximum - ledgerPromptTokens - reservedHeadroom < 1)
+                throw new ProviderContextUnavailableException(
+                    "Goal-ledger projection does not leave the configured completion headroom.");
+            messages = ledgerProjected;
+            promptTokenCount = ledgerPromptTokens;
+            maxCompletionTokens = CalculateCompletionAdmission(
+                contextMaximum, promptTokenCount, reservedHeadroom);
+        }
         if (runtimeContextStatusService is not null
             && providerRuntimeSystemMessage is not null)
         {
-            useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
+            var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage, cancellationToken);
-            sections.Add(runtimeContextStatusService.Create(
-                provider, reasoningEffort, promptTokenCount, contextMaximum));
-        }
-        if (sections.Count > 0)
-        {
             if (TransientPromptEnvelope.TryProject(
-                    messages, sections, useSystemRole, out var projected))
+                    messages,
+                    [runtimeContextStatusService.Create(
+                        provider, reasoningEffort, promptTokenCount, contextMaximum)],
+                    useSystemRole,
+                    out var projected))
             {
                 var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics.CountPromptTokensAsync(
@@ -2398,25 +2409,7 @@ internal sealed class RunWorker(
                     messages = projected;
                     maxCompletionTokens = CalculateCompletionAdmission(
                         contextMaximum, projectedPromptTokenCount, reservedHeadroom);
-                    return new PreparedPrompt(messages, maxCompletionTokens);
                 }
-            }
-            if (goalLedgerProjection is not null)
-            {
-                if (!TransientPromptEnvelope.TryProject(
-                        messages, [goalLedgerProjection.Content], useSystemRole,
-                        out projected))
-                    throw new ProviderContextUnavailableException(
-                        "Goal-ledger projection exceeded the provider transcript limit.");
-                var ledgerPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics.CountPromptTokensAsync(
-                        provider, projected, toolChoice, cancellationToken));
-                if ((long)contextMaximum - ledgerPromptTokens - reservedHeadroom < 1)
-                    throw new ProviderContextUnavailableException(
-                        "Goal-ledger projection does not leave the configured completion headroom.");
-                messages = projected;
-                maxCompletionTokens = CalculateCompletionAdmission(
-                    contextMaximum, ledgerPromptTokens, reservedHeadroom);
             }
         }
 
@@ -3485,6 +3478,7 @@ internal sealed class RunWorker(
                 "Provider call timed out; partial output was saved.",
             TimeoutException => "Provider call timed out.",
             OperationCanceledException => "Run was cancelled.",
+            GoalLedgerUnavailableException => Bound(exception.Message, MaxErrorLength),
             InvalidOperationException => Bound(exception.Message, MaxErrorLength),
             _ => "Run failed unexpectedly."
         };

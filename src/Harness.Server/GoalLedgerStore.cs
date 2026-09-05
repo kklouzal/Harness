@@ -170,7 +170,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 eventCommand.Parameters.AddWithValue("source_message_id", sourceMessageId);
                 eventCommand.Parameters.AddWithValue("source_created_at", sourceCreatedAt);
                 eventCommand.Parameters.Add(new NpgsqlParameter<Guid?>("previous_message_id",
-                    NpgsqlDbType.Uuid) { TypedValue = previousMessageId });
+                    NpgsqlDbType.Uuid)
+                { TypedValue = previousMessageId });
                 eventCommand.Parameters.Add(new NpgsqlParameter<DateTime>("previous_created_at",
                     NpgsqlDbType.TimestampTz)
                 {
@@ -187,6 +188,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             }
         }
 
+        // Finish all fallible in-memory projection work before making the pending
+        // attempt durable. A preparation failure must not strand a pending row.
+        var selection = SelectBoundedEvents(events, previousLedger);
         var attemptId = Guid.NewGuid();
         await using (var insert = new NpgsqlCommand(insertSql, connection, transaction))
         {
@@ -203,7 +207,6 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             await insert.ExecuteNonQueryAsync(cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
-        var selection = SelectBoundedEvents(events, previousLedger);
         return new(attemptId, revision, sourceMessageId, sourceCreatedAt,
             previousLedger, selection.Events, selection.EarlierEventsOmitted);
     }
@@ -231,11 +234,11 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         command.Parameters.AddWithValue("id", attemptId);
         command.Parameters.AddWithValue("ledger", GoalLedgerContract.Serialize(ledger));
         command.Parameters.Add(new NpgsqlParameter<int?>("prompt_tokens", NpgsqlDbType.Integer)
-            { TypedValue = usage?.PromptTokens });
+        { TypedValue = usage?.PromptTokens });
         command.Parameters.Add(new NpgsqlParameter<int?>("completion_tokens", NpgsqlDbType.Integer)
-            { TypedValue = usage?.CompletionTokens });
+        { TypedValue = usage?.CompletionTokens });
         command.Parameters.Add(new NpgsqlParameter<int?>("total_tokens", NpgsqlDbType.Integer)
-            { TypedValue = usage?.TotalTokens });
+        { TypedValue = usage?.TotalTokens });
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Goal-ledger attempt was no longer pending.");
     }
@@ -360,17 +363,17 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     private static void AddProviderSnapshot(NpgsqlCommand command, ProviderConfig? provider)
     {
         command.Parameters.Add(new NpgsqlParameter<Guid?>("provider_id", NpgsqlDbType.Uuid)
-            { TypedValue = provider?.Id });
+        { TypedValue = provider?.Id });
         command.Parameters.Add(new NpgsqlParameter<string?>("provider_name", NpgsqlDbType.Text)
-            { TypedValue = provider?.Name });
+        { TypedValue = provider?.Name });
         command.Parameters.Add(new NpgsqlParameter<string?>("provider_type", NpgsqlDbType.Text)
-            { TypedValue = provider?.Type });
+        { TypedValue = provider?.Type });
         command.Parameters.Add(new NpgsqlParameter<string?>("provider_base_url", NpgsqlDbType.Text)
-            { TypedValue = provider?.BaseUrl?.AbsoluteUri });
+        { TypedValue = provider?.BaseUrl?.AbsoluteUri });
         command.Parameters.Add(new NpgsqlParameter<string?>("provider_model", NpgsqlDbType.Text)
-            { TypedValue = provider?.Model });
+        { TypedValue = provider?.Model });
         command.Parameters.Add(new NpgsqlParameter<int?>("provider_timeout", NpgsqlDbType.Integer)
-            { TypedValue = provider is null ? null : (int)provider.RequestTimeout.TotalSeconds });
+        { TypedValue = provider is null ? null : (int)provider.RequestTimeout.TotalSeconds });
         command.Parameters.AddWithValue("provider_configuration",
             NpgsqlDbType.Jsonb, provider?.ConfigurationJson ?? "{}");
     }

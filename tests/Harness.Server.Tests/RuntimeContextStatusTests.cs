@@ -303,7 +303,7 @@ public sealed class RuntimeContextStatusTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RunAdmissionCombinesGoalLedgerAndRuntimeStatusIntoOneTransientEnvelope(
+    public async Task RunAdmissionKeepsGoalLedgerAtUserAuthorityAndProjectsRuntimeStatus(
         bool supportsSystemRole)
     {
         var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
@@ -325,12 +325,16 @@ public sealed class RuntimeContextStatusTests
         Assert.Equal("current question", messages[^1].Content);
         Assert.Equal(supportsSystemRole ? 1 : 0, prepared.Messages.Count(item =>
             item.Kind == HarnessMessageKind.RuntimeInstruction));
-        var envelope = supportsSystemRole
+        Assert.Contains("[Harness goal ledger revision 3]", prepared.Messages[^1].Content,
+            StringComparison.Ordinal);
+        var statusEnvelope = supportsSystemRole
             ? prepared.Messages.Single(item => item.Kind == HarnessMessageKind.RuntimeInstruction)
                 .Content
             : prepared.Messages[^1].Content;
-        Assert.Contains("[Harness goal ledger revision 3]", envelope, StringComparison.Ordinal);
-        Assert.Contains("[Harness context status]", envelope, StringComparison.Ordinal);
+        Assert.Contains("[Harness context status]", statusEnvelope, StringComparison.Ordinal);
+        if (supportsSystemRole)
+            Assert.DoesNotContain("[Harness goal ledger revision 3]", statusEnvelope,
+                StringComparison.Ordinal);
         Assert.Equal(1, prepared.Messages.Count(item =>
             item.Content?.Contains("[Harness goal ledger revision 3]", StringComparison.Ordinal)
                 == true));

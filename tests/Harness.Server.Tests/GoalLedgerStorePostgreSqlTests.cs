@@ -7,6 +7,61 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task ObserverRequestTimeoutCoversMetadataDiscovery()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"goal-timeout-{Guid.NewGuid():N}", "Goal timeout owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registryStore = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(await registryStore.GetDefaultChatAsync(
+                owner.Id, CancellationToken.None)) with
+            {
+                RequestTimeout = TimeSpan.FromSeconds(1)
+            };
+            var plugin = new ExactGoalLedgerPlugin(provider.Type) { BlockMetadata = true };
+            var (conversationId, runId) = await InsertRunningConversationAsync(
+                connectionString, owner.Id, "Bound every observer stage.");
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var observer = new GoalLedgerObserver(
+                new GoalLedgerSettings(GoalLedgerRolloutMode.Active,
+                    new HashSet<Guid>(), new HashSet<Guid>()),
+                new GoalLedgerStore(configuration), new StaticGoalLedgerRegistry(provider),
+                new ProviderAdapterCatalog([plugin]), broadcaster,
+                NullLogger<GoalLedgerObserver>.Instance);
+
+            var exception = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() =>
+                observer.ObserveAsync(
+                    owner.Id, conversationId, runId, isolated: false,
+                    CancellationToken.None));
+
+            Assert.Contains("failed before the main provider", exception.Message,
+                StringComparison.Ordinal);
+            Assert.Equal(1, plugin.MetadataCallCount);
+            Assert.Equal(0, plugin.CallCount);
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT status, error
+                FROM conversation_goal_ledger_updates
+                WHERE run_id=@run AND owner_user_id=@owner;
+                """, verify);
+            command.Parameters.AddWithValue("run", runId);
+            command.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("failed", reader.GetString(0));
+            Assert.Equal("Goal-ledger provider timed out.", reader.GetString(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ObserverMakesOneStrictCallPerObservedRunAndShadowNeverProjects()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -58,6 +113,44 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.Contains("Current focus: Implement the requested feature", projection.Content,
                 StringComparison.Ordinal);
             Assert.Equal(1, projection.Revision);
+
+            plugin.CompletionContent = "not JSON";
+            var (failedShadowConversation, failedShadowRun) =
+                await InsertRunningConversationAsync(
+                    connectionString, owner.Id, "Shadow failure must not block this run.");
+            Assert.Null(await shadow.ObserveAsync(
+                owner.Id, failedShadowConversation, failedShadowRun, isolated: false,
+                CancellationToken.None));
+
+            var (failedActiveConversation, failedActiveRun) =
+                await InsertRunningConversationAsync(
+                    connectionString, owner.Id, "Active failure must fail closed.");
+            await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => active.ObserveAsync(
+                owner.Id, failedActiveConversation, failedActiveRun, isolated: false,
+                CancellationToken.None));
+            Assert.Equal(4, plugin.CallCount);
+
+            await using var verify = new NpgsqlConnection(connectionString);
+            await verify.OpenAsync();
+            await using var verifyCommand = new NpgsqlCommand("""
+                SELECT run_id, status, error
+                FROM conversation_goal_ledger_updates
+                WHERE owner_user_id=@owner AND run_id=ANY(@runs)
+                ORDER BY run_id;
+                """, verify);
+            verifyCommand.Parameters.AddWithValue("owner", owner.Id);
+            verifyCommand.Parameters.AddWithValue(
+                "runs", new[] { failedShadowRun, failedActiveRun });
+            await using var reader = await verifyCommand.ExecuteReaderAsync();
+            var failures = new List<(Guid RunId, string Status, string Error)>();
+            while (await reader.ReadAsync())
+                failures.Add((reader.GetGuid(0), reader.GetString(1), reader.GetString(2)));
+            Assert.Equal(2, failures.Count);
+            Assert.All(failures, failure =>
+            {
+                Assert.Equal("failed", failure.Status);
+                Assert.Contains("invalid JSON", failure.Error, StringComparison.Ordinal);
+            });
         }
         finally
         {
@@ -155,6 +248,18 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 Assert.Equal("Run this occurrence alone.", item.Content);
             });
 
+            await using (var failRun = new NpgsqlConnection(connectionString))
+            {
+                await failRun.OpenAsync();
+                await using var failRunCommand = new NpgsqlCommand("""
+                    UPDATE runs
+                    SET status='failed', completed_at=clock_timestamp(), error='worker failed'
+                    WHERE id=@run AND owner_user_id=@owner;
+                    """, failRun);
+                failRunCommand.Parameters.AddWithValue("run", isolatedRun);
+                failRunCommand.Parameters.AddWithValue("owner", owner.Id);
+                Assert.Equal(1, await failRunCommand.ExecuteNonQueryAsync());
+            }
             await RunWorker.FailInterruptedRunsAsync(connectionString);
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
@@ -282,16 +387,25 @@ public sealed class GoalLedgerStorePostgreSqlTests
         internal double? LastTemperature { get; private set; }
         internal HarnessPromptCaching LastPromptCaching { get; private set; }
         internal int LastMaxResponseBytes { get; private set; }
+        internal int MetadataCallCount { get; private set; }
+        internal bool BlockMetadata { get; init; }
+        internal string CompletionContent { get; set; } =
+            """{"focus":"Implement the requested feature","goals":[{"outcome":"Finish the vertical slice","state":"active","details":[]}]}""";
 
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider, CancellationToken cancellationToken) =>
             GetOrchestrationMetadataAsync(provider, cancellationToken);
 
-        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
-            ProviderConfig provider, CancellationToken cancellationToken) => Task.FromResult(
-                new ProviderMetadata(
-                    new ProviderContextCapability(ProviderContextState.Available, 8_192),
-                    new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
+        public async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+            ProviderConfig provider, CancellationToken cancellationToken)
+        {
+            MetadataCallCount++;
+            if (BlockMetadata)
+                await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
+            return new ProviderMetadata(
+                new ProviderContextCapability(ProviderContextState.Available, 8_192),
+                new ProviderCompatibility(ProviderCompatibilityState.Compatible, null));
+        }
 
         public Task<int> CountPromptTokensAsync(
             ProviderConfig provider,
@@ -329,11 +443,9 @@ public sealed class GoalLedgerStorePostgreSqlTests
             LastTemperature = temperature;
             LastPromptCaching = promptCaching;
             LastMaxResponseBytes = maxResponseBytes;
-            const string content = """
-                {"focus":"Implement the requested feature","goals":[{"outcome":"Finish the vertical slice","state":"active","details":[]}]}
-                """;
             return Task.FromResult(new HarnessTextCompletion(
-                content, HarnessFinishReason.Completed, new HarnessTextUsage(100, 30, 130)));
+                CompletionContent, HarnessFinishReason.Completed,
+                new HarnessTextUsage(100, 30, 130)));
         }
     }
 }

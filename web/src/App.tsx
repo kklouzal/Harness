@@ -1501,6 +1501,7 @@ export function App() {
     setRuns([])
     setToolExecutions([])
     setCompactions([])
+    setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
     setExecJobs([])
@@ -3767,7 +3768,7 @@ export function App() {
                       ? `Shadow for ordinary conversations; active for ${goalLedgerDeployment.canaryConversationCount} selected conversation${goalLedgerDeployment.canaryConversationCount === 1 ? '' : 's'} and ${goalLedgerDeployment.canaryOwnerCount} selected owner${goalLedgerDeployment.canaryOwnerCount === 1 ? '' : 's'}.`
                       : 'Every run requires a successful observation and receives the current ledger before its first main-provider call.'}</p>
                 <small>{goalLedgerDeployment.providerConfigured
-                  ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · structured output ready' : ' · not eligible for structured observation'}`
+                  ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · structured-output eligible' : ' · not eligible for structured observation'}`
                   : 'No explicit observer provider is configured. Select one from the Providers registry.'}</small>
               </section>}
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}

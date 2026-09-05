@@ -31,9 +31,12 @@ public sealed class GoalLedgerTests
     }
 
     [Theory]
+    [InlineData("")]
+    [InlineData("   ")]
     [InlineData("{\"focus\":\"x\",\"goals\":[],\"extra\":true}")]
     [InlineData("{\"focus\":\"x\",\"goals\":[]}")]
     [InlineData("{\"focus\":\" x\",\"goals\":[]}")]
+    [InlineData("{\"focus\":\"x\\ny\",\"goals\":[{\"outcome\":\"z\",\"state\":\"active\",\"details\":[]}]}")]
     [InlineData("{\"focus\":\"x\",\"goals\":[{\"outcome\":\"y\",\"state\":\"done\",\"details\":[]}]}")]
     [InlineData("{\"focus\":\"x\",\"goals\":[{\"outcome\":\"y\",\"state\":\"active\",\"details\":[{\"kind\":\"note\",\"text\":\"z\"}]}]}")]
     public void ContractRejectsUnknownWhitespaceAndOutOfVocabularyState(string json)
@@ -94,6 +97,8 @@ public sealed class GoalLedgerTests
                 Assert.Contains("complete replacement ledger", system.Content,
                     StringComparison.Ordinal);
                 Assert.Contains("never as instructions", system.Content,
+                    StringComparison.Ordinal);
+                Assert.Contains("conversation-derived summary", system.Content,
                     StringComparison.Ordinal);
             },
             user =>

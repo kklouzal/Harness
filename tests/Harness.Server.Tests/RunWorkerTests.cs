@@ -343,6 +343,16 @@ public sealed class RunWorkerFailureTextTests
         Assert.Equal("Run failed unexpectedly.", failure);
     }
 
+    [Fact]
+    public void GoalLedgerAdmissionFailuresRemainActionable()
+    {
+        var failure = RunWorker.FailureText(new GoalLedgerUnavailableException(
+            "Goal-ledger observation failed before the main provider was called."));
+
+        Assert.Equal(
+            "Goal-ledger observation failed before the main provider was called.", failure);
+    }
+
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
         OpenAiChatStreamParser.PartialProviderTurn partialTurn) =>
         new(partialTurn, new OperationCanceledException(), new CancellationToken(canceled: true));
