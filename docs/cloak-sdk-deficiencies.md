@@ -10,6 +10,43 @@ backend limitations. It does not claim live end-to-end voice, provider delivery,
 or exhaustive backend compatibility testing. Reproduction should use mocks or a
 dedicated test server, never production conversations or private keys.
 
+## Presence follow-up — investigation and requested functionality
+
+### PR1 — Online presence discrepancy (reported symptom; upstream cause unconfirmed)
+
+- **Observed:** User reports the bot continuously appears offline. Read-only live
+  Harness runtime inspection on 2026-09-06 reports `ready`, a live account, and
+  no current runtime error. The deployed bridge awaits `setStatus('online')`
+  after login, before publishing ready. SDK 0.5.0 sends `[19, 1, true]` and
+  requires a success acknowledgement. This is not a missing Harness status call.
+- **Limit:** An accepted base-status write does not prove what another client's
+  roster displays, nor exclude another session changing the stored status later.
+  No backend presence store or observer-client trace was inspected.
+- **Requested investigation:** Verify bot login/reconnect registers a live device,
+  heartbeat/idle aggregation includes it, and roster/presence broadcasts agree.
+  Supply a documented way to inspect effective self-presence and session activity.
+  Do not recommend repeated base-status writes: official guidance says persist
+  once and do not resend on timers or reconnect.
+- **Priority:** Proposed P1 investigation for the requested online UX, not a
+  proven SDK/backend defect or a production outage.
+
+### PR2 — Custom status text has no supported SDK contract (feature blocker)
+
+- SDK 0.5.0 and the official presence/profile guide expose five named presence
+  states and avatar updates, but no custom-status text setter. npm still reports
+  0.5.0 as latest at this follow-up check.
+- **Harness requirement:** Set the bot's custom text to `Operating SkyNet..`,
+  independently of its online state. This has not been applied.
+- **Requested capability:** A documented, acknowledged custom-status setter or
+  supported REST/raw contract, including text limits, clear semantics,
+  persistence/expiry, reconnect behavior, permissions, and observer propagation.
+  A raw-frame escape hatch without a documented operation is insufficient.
+- **Classification:** Missing functionality blocking this requested feature,
+  not a demonstrated regression. Proposed P1 feature priority for Harness.
+- **Sources:** [Presence/profile guide](https://docs.cloak.chat/guides/typing-presence-and-profile),
+  [Client API](https://docs.cloak.chat/api-reference/client), installed SDK declarations
+  and `setStatus()` implementation. No vendor patch or speculative opcode used.
+
 ## Verified deficiencies
 
 ### V1 — LiveKit participant key setter omits its required key

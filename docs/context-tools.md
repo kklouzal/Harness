@@ -65,7 +65,7 @@ provider prompt; planning costs are not a replacement for that measurement.
 
 Requests one controlled compaction attempt at a safe execution checkpoint. Omit
 `hint` when unnecessary; `{}` is valid. A hint must be a nonblank string of at most
-1,024 UTF-16 code units. Surrounding whitespace is trimmed after validation. Null,
+1,024 Unicode scalar values. Surrounding whitespace is trimmed after validation. Null,
 oversized input, unknown properties, duplicate properties, and malformed input
 produce validation errors rather than silently changing the request.
 
@@ -83,6 +83,22 @@ earlier tools must finish before the checkpoint. A successful compaction must co
 using rebuilt context; a deferred request is not a completed compaction. Native
 continuations require a controlled transition because changing the database alone
 does not replace a provider's already-running context.
+
+Each attempt selects the largest admissible prefix of complete historical groups.
+If a vLLM or llama.cpp prompt-measurement request or response exceeds Harness's bounded measurement size, that
+candidate is rejected and the existing prefix search tries smaller chunks; the
+response limit and exact-count requirement are not relaxed. Timeouts, malformed
+responses, and provider outages remain failures, not signals to retry smaller
+requests. One chunk is committed per attempt. Later maintenance passes or explicit
+requests continue with the remaining history, carrying the committed summaries
+forward. If even one whole group or the existing summaries cannot fit, the prior
+projection remains intact; groups are never silently truncated or skipped.
+
+Whole-conversation prompt measurement has a separate 8 MiB response ceiling for
+rendered templates/token arrays, versus 1 MiB during summary admission. This lets
+maintenance measure a large conversation before selecting smaller summary chunks.
+Requests remain bounded to 4 MiB. Exceeding the whole-context ceiling still fails
+safely; these limits are transport bytes, not the model's context-token budget.
 
 Explicit outcomes (`compacted`, `not_needed`, `no_eligible_history`, `deferred`,
 and `failed`) distinguish completed compaction, no useful change, no eligible

@@ -6,6 +6,15 @@ Evidence, affected methods and verification limits are in the
 [full findings ledger](cloak-sdk-deficiencies.md). An upstream bug can also be a
 Harness blocker; those are separate classifications, not competing categories.
 
+## P1 presence follow-up — investigation and feature blocker
+
+Follow-up presence requirements (2026-09-06, SDK latest still 0.5.0):
+**P1 investigation:** bot is reported offline despite Harness awaiting an
+acknowledged online base status and reporting a ready runtime. Upstream cause is
+not established. **P1 feature blocker:** no documented custom-status text setter
+for the requested `Operating SkyNet..`. See tracking entries PR1/PR2 in the full
+ledger. Neither is a confirmed P0.
+
 ## P0 — confirmed production emergency
 
 **None established by this audit.** No production outage, compromise or live

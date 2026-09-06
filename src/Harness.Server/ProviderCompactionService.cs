@@ -133,6 +133,12 @@ internal sealed class ProviderCompactionService
                 await promptMetrics.CountPlainPromptTokensAsync(
                     provider, messages, cancellationToken));
         }
+        catch (ProviderPromptMeasurementTooLargeException)
+        {
+            // Let whole-prefix admission try a smaller chunk, without weakening
+            // exact counting or treating unrelated provider failures as capacity.
+            return null;
+        }
         catch (Exception exception) when (IsProviderFailure(exception, cancellationToken))
         {
             throw Unavailable("Compaction exact prompt counting was unavailable.", exception);

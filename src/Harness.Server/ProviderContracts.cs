@@ -325,9 +325,14 @@ internal class ProviderProtocolException : InvalidOperationException
 internal class ProviderUnavailableException(string message, Exception? inner = null)
     : Exception(message, inner);
 
-internal sealed class ProviderContextUnavailableException : ProviderUnavailableException
+internal class ProviderContextUnavailableException : ProviderUnavailableException
 {
     internal ProviderContextUnavailableException(string message) : base(message) { }
-    internal ProviderContextUnavailableException(string message, Exception innerException)
+    internal ProviderContextUnavailableException(string message, Exception? innerException)
         : base(message, innerException) { }
 }
+
+// Exact measurement exceeded a bounded transport budget. A smaller prompt may be
+// measurable; this is not evidence that the provider itself is unavailable.
+internal sealed class ProviderPromptMeasurementTooLargeException(string message, Exception? inner = null)
+    : ProviderContextUnavailableException(message, inner);

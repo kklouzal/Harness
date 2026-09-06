@@ -264,10 +264,14 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         => VerifyAdmissiblePrefixAsync(insufficientSavings: false);
 
     [PostgreSqlFact]
+    public Task MeasurementOverflowUsesTheExistingWholePrefixSearch()
+        => VerifyAdmissiblePrefixAsync(insufficientSavings: false, measurementOverflow: true);
+
+    [PostgreSqlFact]
     public Task MaintenanceRetainsProjectionWhenReceiptOverheadEliminatesSavings()
         => VerifyAdmissiblePrefixAsync(insufficientSavings: true);
 
-    private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings)
+    private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings, bool measurementOverflow = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -308,7 +312,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 contextProvider.Type,
                 compactionProviderId,
                 limitedContextMaximum: insufficientSavings ? 150 : 210,
-                contextMaximum: 400);
+                contextMaximum: 400,
+                measurementLimit: measurementOverflow ? 194 : null);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
             var compactionService = new ProviderCompactionService(
@@ -358,6 +363,17 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             Assert.InRange(afterUsage, 0, beforeUsage - 1);
             Assert.Contains("answer one", plugin.LastCompletionSource, StringComparison.Ordinal);
             Assert.DoesNotContain("answer two", plugin.LastCompletionSource, StringComparison.Ordinal);
+            if (measurementOverflow)
+            {
+                await reader.DisposeAsync();
+                var next = await maintenance.CompactAsync(
+                    owner.Id, conversationId, runId, contextProvider, null, CancellationToken.None);
+                Assert.Equal("compacted", next.Status);
+                Assert.Equal(3, plugin.CompletionSources.Count);
+                Assert.Contains(ExactCompactionPlugin.Summary, plugin.CompletionSources[1], StringComparison.Ordinal);
+                Assert.Contains("answer two", plugin.CompletionSources[2], StringComparison.Ordinal);
+                Assert.DoesNotContain("answer one", plugin.CompletionSources[2], StringComparison.Ordinal);
+            }
         }
         finally
         {
@@ -767,7 +783,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         string providerType,
         Guid? limitedProviderId = null,
         int limitedContextMaximum = 200,
-        int contextMaximum = 200) :
+        int contextMaximum = 200,
+        int? measurementLimit = null) :
         IProviderPlugin,
         IProviderPromptMetricsCapability,
         IProviderTextCompletionCapability
@@ -816,6 +833,8 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
+            if (measurementLimit is int limit && Count(messages) > limit)
+                throw new ProviderPromptMeasurementTooLargeException("Test measurement response exceeded its limit.");
             return Task.FromResult(Count(messages));
         }
 

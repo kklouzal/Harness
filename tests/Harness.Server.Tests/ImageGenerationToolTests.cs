@@ -11,6 +11,10 @@ public sealed class ImageGenerationToolTests
     public void SchemaRequiresOnlyTwoPromptsAndExplainsTheirDifferentRoles()
     {
         // Assert the actual request schema independently of argument-parser behavior.
+        Assert.Equal("image_generate", ImageGenerateTool.Name);
+        Assert.Equal(ImageGenerateTool.Name, ImageGenerateTool.ToolDefinition.Name);
+        Assert.Contains("not scripts/direct API calls", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("unless explicitly requested", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
         var schema = ImageGenerateTool.ToolDefinition.InputSchema;
         Assert.Equal(new[] { "prompt", "negative_prompt" }, schema.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
         Assert.Equal(new[] { "prompt", "negative_prompt" }, schema.GetProperty("properties").EnumerateObject().Select(value => value.Name));

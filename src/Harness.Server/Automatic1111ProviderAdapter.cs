@@ -54,9 +54,12 @@ internal sealed class Automatic1111ProviderAdapter(Automatic1111Transport transp
 internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactory)
 {
     internal const string HttpClientName = "automatic1111";
-    internal const int MaxResponseBytes = 14 * 1024 * 1024 + 512 * 1024;
+    // A1111 may echo the request (including ControlNet assets) alongside the image.
+    internal const int MaxResponseBytes = 14 * 1024 * 1024 + 512 * 1024 + MaxSnapshotBytes;
     private const int MaxCatalogBytes = 1024 * 1024;
-    internal const int MaxSnapshotBytes = 1024 * 1024;
+    internal const int MaxSnapshotBytes = 8 * 1024 * 1024;
+    private const int MaxEncodedInputBytes = 2 * 1024 * 1024;
+    private const int MaxAggregateEncodedInputBytes = 6 * 1024 * 1024;
 
     internal async Task<ProviderGeneratedImage> GenerateAsync(ProviderConfig provider,
         ProviderImageGenerationRequest input, CancellationToken cancellationToken)
@@ -68,6 +71,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             new Uri(provider.RequireBaseUrl(), "sdapi/v1/generation/last"));
         using var snapshot = await SendAsync(provider, snapshotRequest, MaxSnapshotBytes, timeout.Token);
         var payload = PrepareReplay(snapshot.RootElement, input);
+        var generationType = snapshot.RootElement.GetProperty("generation_type").GetString()!;
         var checkpoint = payload["override_settings"]!["sd_model_checkpoint"]!.GetValue<string>();
         // A1111 silently ignores unknown checkpoint overrides and generates with its default.
         // Require a current exact catalog title instead of permitting ambiguous aliases.
@@ -97,7 +101,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 throw new ProviderUnavailableException("Last-generation VAE is no longer in the provider catalog. Complete a new A1111 generation; no image was generated.");
         }
         using var request = new HttpRequestMessage(HttpMethod.Post,
-            new Uri(provider.RequireBaseUrl(), "sdapi/v1/txt2img"))
+            new Uri(provider.RequireBaseUrl(), "sdapi/v1/" + generationType))
         {
             Content = JsonContent.Create(payload)
         };
@@ -109,7 +113,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     {
         ValidateUniqueProperties(snapshot);
         if (snapshot.ValueKind != JsonValueKind.Object
-            || !snapshot.TryGetProperty("schema_version", out var version) || version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number != 1
+            || !snapshot.TryGetProperty("schema_version", out var version) || version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number is not (1 or 2)
             || !snapshot.TryGetProperty("completed_at", out var completed) || completed.ValueKind != JsonValueKind.String
             || !completed.TryGetDateTimeOffset(out _)
             || !snapshot.TryGetProperty("generation_type", out var type) || type.ValueKind != JsonValueKind.String
@@ -117,8 +121,11 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             || !snapshot.TryGetProperty("limitations", out var limitations) || limitations.ValueKind != JsonValueKind.Array
             || !snapshot.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new ProviderProtocolException("Image provider returned an invalid or unsupported last-generation snapshot.");
-        if (type.GetString() != "txt2img" || !replayable.GetBoolean() || limitations.GetArrayLength() != 0)
-            throw new ProviderUnavailableException("The last A1111 generation cannot be replayed as text-to-image. Review its replay limitations and complete a supported txt2img generation; no image was generated.");
+        var generationType = type.GetString();
+        if (generationType is not ("txt2img" or "img2img")
+            || (number == 1 && generationType == "img2img")
+            || !replayable.GetBoolean() || limitations.GetArrayLength() != 0)
+            throw new ProviderUnavailableException("The last A1111 generation cannot be replayed. Review its replay limitations and complete a supported generation; no image was generated.");
         if (!parameters.TryGetProperty("override_settings", out var overrides) || overrides.ValueKind != JsonValueKind.Object
             || !overrides.TryGetProperty("sd_model_checkpoint", out var checkpoint) || checkpoint.ValueKind != JsonValueKind.String
             || !ProviderResultContract.ValidText(checkpoint.GetString()!, ProviderConfig.MaxModelLength)
@@ -127,6 +134,23 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             || !parameters.TryGetProperty("sampler_name", out var sampler) || sampler.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(sampler.GetString()))
             throw new ProviderProtocolException("Last-generation snapshot is missing valid effective generation settings.");
         var payload = JsonNode.Parse(parameters.GetRawText())!.AsObject();
+        var inputBytes = 0;
+        if (generationType == "img2img")
+        {
+            if (payload["init_images"] is not JsonArray images || images.Count != 1)
+                throw new ProviderUnavailableException("Image-to-image replay requires exactly one retained source image; no image was generated.");
+            ValidateInputImage(images[0], ref inputBytes);
+            if (payload["denoising_strength"] is not JsonValue denoising
+                || !denoising.TryGetValue<double>(out var strength)
+                || !double.IsFinite(strength) || strength is < 0 or > 1)
+                throw new ProviderProtocolException("Image-to-image replay requires valid denoising strength.");
+            payload["include_init_images"] = false;
+        }
+        else payload.Remove("init_images");
+        // A retained inpainting source is reused as ordinary full-image img2img.
+        foreach (var key in new[] { "mask", "image_mask", "latent_mask", "mask_blur", "mask_blur_x", "mask_blur_y",
+            "inpainting_fill", "inpaint_full_res", "inpaint_full_res_padding", "inpainting_mask_invert" })
+            payload.Remove(key);
         if (payload["enable_hr"] is not null
             && (payload["enable_hr"] is not JsonValue highResolution || !highResolution.TryGetValue<bool>(out _)))
             throw new ProviderProtocolException("Last-generation high-resolution setting is invalid.");
@@ -148,6 +172,9 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         payload["hr_negative_prompt"] = input.NegativePrompt;
         payload["seed"] = -1;
         payload["subseed"] = -1;
+        payload["subseed_strength"] = 0;
+        payload["seed_resize_from_h"] = 0;
+        payload["seed_resize_from_w"] = 0;
         payload["width"] = 1024;
         payload["height"] = 1024;
         payload["firstphase_width"] = 0;
@@ -165,12 +192,41 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             && selectedVae.TryGetValue<string>(out var vaeName) && vaeName is not ("Automatic" or "auto" or ""))
             // An effective VAE snapshot must win over checkpoint-side preferences.
             payload["override_settings"]!["sd_vae_overrides_per_model_preferences"] = true;
-        NormalizeScripts(payload);
+        NormalizeScripts(payload, ref inputBytes);
         return payload;
     }
 
-    private static void NormalizeScripts(JsonObject payload)
+    private static void ValidateInputImage(JsonNode? value, ref int totalBytes)
     {
+        if (value is not JsonValue encoded || !encoded.TryGetValue<string>(out var text)
+            || string.IsNullOrEmpty(text) || text.Length > MaxEncodedInputBytes)
+            throw new ProviderProtocolException("Snapshot image input must be bounded base64 PNG data.");
+        totalBytes = checked(totalBytes + text.Length);
+        if (totalBytes > MaxAggregateEncodedInputBytes)
+            throw new ProviderProtocolException("Snapshot image inputs exceeded their aggregate limit.");
+        byte[] bytes;
+        try { bytes = Convert.FromBase64String(text); }
+        catch (FormatException exception)
+        {
+            throw new ProviderProtocolException("Snapshot image input is not valid base64 PNG data.", exception);
+        }
+        // No remote URLs/local paths; validate the PNG header and bound decoded
+        // dimensions before handing provider-owned image data back to its decoder.
+        if (bytes.Length < 33 || !bytes.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
+            || !bytes.AsSpan(12, 4).SequenceEqual("IHDR"u8))
+            throw new ProviderProtocolException("Snapshot image input is not a PNG image.");
+        var width = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(16, 4));
+        var height = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(bytes.AsSpan(20, 4));
+        if (width is 0 or > 16384 || height is 0 or > 16384 || (ulong)width * height > 64 * 1024 * 1024)
+            throw new ProviderProtocolException("Snapshot image input dimensions exceeded their limit.");
+    }
+
+    private static void NormalizeScripts(JsonObject payload, ref int inputBytes)
+    {
+        if (payload.Any(entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal))
+            && (payload["alwayson_scripts"] is not JsonObject declared
+                || !declared.Any(entry => entry.Key.Equals("controlnet", StringComparison.OrdinalIgnoreCase))))
+            throw UnsupportedScript("ControlNet aliases without explicit units");
         if (payload["alwayson_scripts"] is null) return;
         if (payload["alwayson_scripts"] is not JsonObject scripts)
             throw new ProviderProtocolException("Last-generation extension settings are invalid.");
@@ -184,6 +240,9 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                     if (args.Count != 6) throw UnsupportedScript(entry.Key);
                     args[0] = -1;
                     args[2] = -1;
+                    args[3] = 0;
+                    args[4] = 0;
+                    args[5] = 0;
                     break;
                 case "sampler":
                     if (args.Count != 3) throw UnsupportedScript(entry.Key);
@@ -212,9 +271,37 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                         throw UnsupportedScript(entry.Key);
                     break;
                 case "controlnet":
-                    foreach (var unit in args)
-                        if (unit is not JsonObject control || control["enabled"] is not JsonValue flag || !flag.TryGetValue<bool>(out var controlEnabled) || controlEnabled)
-                            throw UnsupportedScript("ControlNet requiring source images");
+                    if (args.Count == 0 && payload.Any(entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal)))
+                        throw UnsupportedScript("ControlNet aliases without explicit units");
+                    for (var index = 0; index < args.Count; index++)
+                    {
+                        var unit = args[index];
+                        if (unit is JsonObject configured) ApplyControlNetOverrides(payload, configured, index);
+                        if (unit is not JsonObject item || item["enabled"] is not JsonValue flag
+                            || !flag.TryGetValue<bool>(out var controlEnabled))
+                            throw UnsupportedScript("ControlNet with invalid enabled state");
+                        if (!controlEnabled) continue;
+                        foreach (var key in new[] { "module", "model" })
+                            if (item[key] is not JsonValue value || !value.TryGetValue<string>(out var name)
+                                || string.IsNullOrWhiteSpace(name))
+                                throw new ProviderProtocolException("Enabled ControlNet requires explicit module and model settings.");
+                        if (new[] { "module", "model" }.Any(key =>
+                                item[key] is JsonValue text && text.TryGetValue<string>(out var name)
+                                && name.Contains("inpaint", StringComparison.OrdinalIgnoreCase)))
+                        {
+                            item["enabled"] = false;
+                            item.Remove("image");
+                        }
+                        else ValidateInputImage(item["image"], ref inputBytes);
+                        item.Remove("mask");
+                        item.Remove("effective_region_mask");
+                        item["inpaint_crop_input_image"] = false;
+                    }
+                    break;
+                case "soft inpainting":
+                    if (args.Count != 7 || args[0] is not JsonValue soft || !soft.TryGetValue<bool>(out _))
+                        throw UnsupportedScript(entry.Key);
+                    args[0] = false;
                     break;
                 case "extra options":
                     if (args.Count != 0) throw UnsupportedScript("Extra options with unnamed positional settings");
@@ -234,6 +321,32 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 default:
                     throw UnsupportedScript(entry.Key);
             }
+        }
+        // The GB10 API reapplies these aliases after always-on arguments. They
+        // have been folded into the units above; do not let them undo no-inpaint.
+        foreach (var key in payload.Select(entry => entry.Key)
+            .Where(key => key.StartsWith("control_net_", StringComparison.Ordinal)).ToArray())
+            payload.Remove(key);
+    }
+
+    private static void ApplyControlNetOverrides(JsonObject payload, JsonObject unit, int index)
+    {
+        foreach (var (suffix, field) in new[] {
+            ("enabled", "enabled"), ("module", "module"), ("model", "model"), ("weight", "weight"),
+            ("image", "image"), ("resize_mode", "resize_mode"), ("lowvram", "low_vram"),
+            ("pres", "processor_res"), ("pthr_a", "threshold_a"), ("pthr_b", "threshold_b"),
+            ("guidance_start", "guidance_start"), ("guidance_end", "guidance_end"),
+            ("guidance_strength", "guidance_end"), ("control_mode", "control_mode"), ("pixel_perfect", "pixel_perfect") })
+        {
+            var key = "control_net_" + suffix;
+            var value = index > 0 ? payload[key + (index + 1)] : null;
+            if (value is null)
+            {
+                var root = payload[key];
+                value = root is JsonArray values ? (index < values.Count ? values[index] : null)
+                    : suffix != "enabled" || index == 0 ? root : null;
+            }
+            if (value is not null) unit[field] = value.DeepClone();
         }
     }
 

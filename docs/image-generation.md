@@ -13,8 +13,9 @@ generation, up to the existing maximum of 600 seconds.
 
 The customized A1111 installation must expose
 `GET /sdapi/v1/generation/last`. Generate a successful **txt2img** image in A1111
-with the settings you want Harness to reuse. Each tool call fetches a fresh
-schema-version-1 snapshot; there is no cached or default-settings fallback when
+with the settings you want Harness to reuse, or use **img2img** with one source
+image. Each tool call fetches a fresh schema-version-2 snapshot (legacy version-1
+txt2img remains supported); there is no cached or default-settings fallback when
 the snapshot is missing, malformed, or non-replayable. A failed preflight does
 not initiate generation.
 
@@ -30,6 +31,12 @@ its default role before disabling or removing the provider. API equivalents:
 
 ## Agent tool
 
+The canonical name is `image_generate`, not `image_create`. Its shared tool
+description directs agents to use it for image-generation requests instead of
+scripts or direct provider API calls, unless the user explicitly requests those.
+Both chat tool schemas and native dynamic-tool registration use this catalog.
+An enabled provider must also be selected as the image-generation default.
+
 ```json
 {"prompt":"Watercolor painting of a mountain lake at sunrise, wide composition, soft golden light","negative_prompt":"text, watermark, blur, distorted perspective"}
 ```
@@ -39,6 +46,19 @@ Unicode scalar values each. No other tool arguments are accepted. The positive
 prompt describes what should appear: subject, composition, setting, style, and
 lighting. The negative prompt lists unwanted elements or defects; it is not a
 second description of the desired scene. Keep both concrete and relevant.
+
+The snapshot selects txt2img or img2img automatically; agents do not supply a mode
+or image data. Img2img reuses the retained source image and denoising strength.
+Snapshot reads are bounded to 8 MiB; each base64 PNG input to 2 MiB encoded and
+all reused inputs to 6 MiB encoded. Input PNG headers/dimensions are validated
+(maximum 16,384 per axis and 64 megapixels); A1111 performs full image decoding.
+Missing, malformed, or multiple img2img source images fail before generation.
+
+Harness does **not** replay inpainting. It removes root mask/inpainting fields,
+disables Soft Inpainting, removes masks from enabled ControlNet units, and disables
+ControlNet units whose module/model identifies an inpainting mode. The retained
+source is processed as ordinary full-image img2img, not masked editing. It does
+not silently switch the selected checkpoint to a different model.
 
 Harness requests one image with a random seed and fixed **1024×1024 final output**.
 It overrides base and high-resolution prompts, seed/subseed, dimensions, and
@@ -51,9 +71,12 @@ Inherited style names and infotext are removed because they can inject previous
 prompts. High-resolution sampling stays enabled when inherited, with its final
 size fixed explicitly. Grid returns are disabled. Supported extension arguments
 are retained, with seed/sampler/refiner arguments aligned to the effective
-request. Enabled ControlNet, DemoFusion, Tiled Diffusion region prompts/seeds,
+request. DemoFusion, Tiled Diffusion region prompts/seeds,
 selectable scripts, and unknown always-on scripts are rejected before generation;
-disabled ControlNet units are preserved. Support is specific to the inspected
+enabled non-inpainting ControlNet units require retained base64 PNG inputs;
+disabled ControlNet units are preserved. GB10's flat ControlNet overrides are
+folded into the corresponding units before normalization so they cannot re-enable
+inpainting afterward. Support is specific to the inspected
 GB10 extensions, not a promise that arbitrary future extensions are replay-safe.
 
 ## Image privacy and delivery

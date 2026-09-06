@@ -478,6 +478,36 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task VllmCountingClassifiesOversizedResponsesWithoutWeakeningTheLimit(bool declaredLength)
+    {
+        var body = "{\"count\":1,\"padding\":\""
+            + new string('x', OpenAiCompatibleContextService.MaxTemplateResponseBytes) + "\"}";
+        var handler = new RecordingHandler(_ =>
+        {
+            var response = Json(body);
+            // An understated length forces overflow through the bounded stream.
+            if (!declaredLength) response.Content.Headers.ContentLength = 1;
+            return response;
+        });
+        var exception = await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() =>
+            CreateService(handler).CountPlainVllmPromptTokensAsync(
+                Provider(), [HarnessMessage.User("source")], CancellationToken.None));
+        Assert.Contains("token-count response", exception.Message, StringComparison.Ordinal);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task VllmMalformedCountIsNotClassifiedAsOversized()
+    {
+        var handler = new RecordingHandler(_ => Json("{\"count\":\"invalid\"}"));
+        await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
+            CreateService(handler).CountPlainVllmPromptTokensAsync(
+                Provider(), [HarnessMessage.User("source")], CancellationToken.None));
+    }
+
     [Fact]
     public async Task CapabilityAndExactCount_PropagateCallerCancellation()
     {
@@ -604,6 +634,75 @@ public sealed class OpenAiCompatibleContextServiceTests
 
     private static OpenAiCompatibleContextService CreateService(HttpMessageHandler handler) =>
         new(new StubHttpClientFactory(handler));
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WholeContextCountingAllowsLargerResponsesThanSummaryAdmission(bool vllm)
+    {
+        var body = "{\"count\":1,\"tokens\":[1],\"padding\":\""
+            + new string('x', OpenAiCompatibleContextService.MaxTemplateResponseBytes) + "\"}";
+        var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath.EndsWith("apply-template", StringComparison.Ordinal)
+            ? Json("{\"prompt\":\"source\"}") : Json(body));
+        var service = CreateService(handler);
+        IReadOnlyList<HarnessMessage> messages = [HarnessMessage.User("source")];
+        var count = vllm
+            ? await service.CountVllmPromptTokensAsync(Provider(), messages, "auto", CancellationToken.None)
+            : await service.CountPromptTokensAsync(Provider(), messages, CancellationToken.None);
+        Assert.Equal(1, count);
+        await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() => vllm
+            ? service.CountPlainVllmPromptTokensAsync(Provider(), messages, CancellationToken.None)
+            : service.CountPlainPromptTokensAsync(Provider(), messages, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task WholeContextMeasurementRemainsBounded(bool vllm)
+    {
+        var handler = new RecordingHandler(_ =>
+        {
+            var response = Json("{}");
+            response.Content.Headers.ContentLength = OpenAiCompatibleContextService.MaxContextMeasurementResponseBytes + 1;
+            return response;
+        });
+        var service = CreateService(handler);
+        IReadOnlyList<HarnessMessage> messages = [HarnessMessage.User("source")];
+        await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() => vllm
+            ? service.CountVllmPromptTokensAsync(Provider(), messages, "auto", CancellationToken.None)
+            : service.CountPromptTokensAsync(Provider(), messages, CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task EscapedSummaryRequestOverflowIsRejectedBeforeSending(bool vllm)
+    {
+        var handler = new RecordingHandler(_ => Json("{}"));
+        var service = CreateService(handler);
+        IReadOnlyList<HarnessMessage> messages = [HarnessMessage.User(new string('\u0001', 800_000))];
+        await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() => vllm
+            ? service.CountPlainVllmPromptTokensAsync(Provider(), messages, CancellationToken.None)
+            : service.CountPlainPromptTokensAsync(Provider(), messages, CancellationToken.None));
+        Assert.Empty(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task LlamaTemplateOverflowIsASizeFailureWithOrWithoutReliableLength(bool declaredLength)
+    {
+        var handler = new RecordingHandler(_ =>
+        {
+            var response = Json("{\"prompt\":\"" + new string('x', OpenAiCompatibleContextService.MaxTemplateResponseBytes) + "\"}");
+            if (!declaredLength) response.Content.Headers.ContentLength = 1;
+            return response;
+        });
+        await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() =>
+            CreateService(handler).CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("source")], CancellationToken.None));
+        Assert.Single(handler.Requests);
+    }
 
     private static ProviderConfig Provider(string model = "selected") => new(
         Guid.NewGuid(),

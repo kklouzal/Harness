@@ -19,6 +19,10 @@ internal sealed class OpenAiCompatibleContextService
     internal const string HttpClientName = "openai-compatible.context";
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
+    // Whole-context measurement precedes chunk selection. Token-ID arrays can be
+    // substantially larger than the bounded transcript; summary admission retains
+    // the smaller budget so it can select smaller chunks instead.
+    internal const int MaxContextMeasurementResponseBytes = 8 * MaxTemplateResponseBytes;
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
     private const string RuntimeProbeBaseInstruction =
         "Harness runtime-system-message capability probe base instruction.";
@@ -347,7 +351,7 @@ internal sealed class OpenAiCompatibleContextService
             provider,
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
                 provider.Model, messages, toolChoice),
-            cancellationToken);
+            cancellationToken, MaxContextMeasurementResponseBytes);
 
     internal Task<int> CountPlainVllmPromptTokensAsync(
         ProviderConfig provider,
@@ -361,7 +365,8 @@ internal sealed class OpenAiCompatibleContextService
     private async Task<int> CountVllmPromptTokensAsync(
         ProviderConfig provider,
         Func<byte[]> serializeRequest,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int maxResponseBytes = MaxTemplateResponseBytes)
     {
         var providerSettings = new OpenAiCompatibleEndpoint(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
@@ -375,9 +380,10 @@ internal sealed class OpenAiCompatibleContextService
                 HttpMethod.Post,
                 "tokenize",
                 requestBytes,
-                MaxTemplateResponseBytes,
+                maxResponseBytes,
                 timeout.Token,
-                "vLLM");
+                "vLLM",
+                promptMeasurement: true);
             if (!document.RootElement.TryGetProperty("count", out var count)
                 || count.ValueKind != JsonValueKind.Number
                 || !count.TryGetInt32(out var tokenCount)
@@ -446,7 +452,8 @@ internal sealed class OpenAiCompatibleContextService
             using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             tokenizeTimeout.CancelAfter(MinimumTimeout(
                 CapabilityTimeout, provider.RequestTimeout));
-            return await TokenizeAsync(provider, rendered, tokenizeTimeout.Token);
+            return await TokenizeAsync(provider, rendered, tokenizeTimeout.Token,
+                MaxContextMeasurementResponseBytes);
         }
         catch (ProviderContextUnavailableException)
         {
@@ -489,7 +496,8 @@ internal sealed class OpenAiCompatibleContextService
                 "apply-template",
                 requestBytes,
                 MaxTemplateResponseBytes,
-                templateTimeout.Token);
+                templateTimeout.Token,
+                promptMeasurement: true);
             if (!applied.RootElement.TryGetProperty("prompt", out var prompt)
                 || prompt.ValueKind != JsonValueKind.String)
             {
@@ -532,7 +540,7 @@ internal sealed class OpenAiCompatibleContextService
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {
-            throw new ProviderContextUnavailableException(
+            throw new ProviderPromptMeasurementTooLargeException(
                 "vLLM token-count request exceeded the provider request limit.");
         }
         return bytes;
@@ -652,8 +660,9 @@ internal sealed class OpenAiCompatibleContextService
             HttpMethod.Post,
             "apply-template",
             requestBytes,
-            MaxTemplateResponseBytes,
-            cancellationToken);
+            MaxContextMeasurementResponseBytes,
+            cancellationToken,
+            promptMeasurement: true);
         if (!document.RootElement.TryGetProperty("prompt", out var prompt)
             || prompt.ValueKind != JsonValueKind.String)
         {
@@ -663,12 +672,13 @@ internal sealed class OpenAiCompatibleContextService
         return prompt.GetString()!;
     }
 
-    private async Task<int> TokenizeAsync(OpenAiCompatibleEndpoint provider, string content, CancellationToken cancellationToken)
+    private async Task<int> TokenizeAsync(OpenAiCompatibleEndpoint provider, string content,
+        CancellationToken cancellationToken, int maxResponseBytes = MaxTemplateResponseBytes)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { content, add_special = true });
         if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {
-            throw new ProviderContextUnavailableException("llama.cpp token-count request exceeded the provider request limit.");
+            throw new ProviderPromptMeasurementTooLargeException("llama.cpp token-count request exceeded the provider request limit.");
         }
 
         using var document = await SendJsonAsync(
@@ -676,8 +686,9 @@ internal sealed class OpenAiCompatibleContextService
             HttpMethod.Post,
             "tokenize",
             requestBytes,
-            MaxTemplateResponseBytes,
-            cancellationToken);
+            maxResponseBytes,
+            cancellationToken,
+            promptMeasurement: true);
         if (!document.RootElement.TryGetProperty("tokens", out var tokens)
             || tokens.ValueKind != JsonValueKind.Array)
         {
@@ -713,11 +724,15 @@ internal sealed class OpenAiCompatibleContextService
         byte[]? requestBytes,
         int maxBytes,
         CancellationToken cancellationToken,
-        string providerLabel = "llama.cpp")
+        string providerLabel = "llama.cpp",
+        bool promptMeasurement = false)
     {
         using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
         {
+            if (promptMeasurement && requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
+                throw new ProviderPromptMeasurementTooLargeException(
+                    $"{providerLabel} prompt-measurement request exceeded the provider request limit.");
             request.Content = new ByteArrayContent(requestBytes);
             request.Content.Headers.ContentType = new MediaTypeHeaderValue("application/json");
         }
@@ -737,6 +752,9 @@ internal sealed class OpenAiCompatibleContextService
 
         if (response.Content.Headers.ContentLength is long length && length > maxBytes)
         {
+            if (promptMeasurement)
+                throw new ProviderPromptMeasurementTooLargeException(
+                    $"{providerLabel} {endpoint} token-count response exceeded the {maxBytes}-byte measurement limit.");
             throw new ProviderContextUnavailableException($"{providerLabel} context capability response exceeded its limit.");
         }
 
@@ -751,6 +769,11 @@ internal sealed class OpenAiCompatibleContextService
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 32
             }, cancellationToken);
+        }
+        catch (ResponseTooLargeException exception) when (promptMeasurement)
+        {
+            throw new ProviderPromptMeasurementTooLargeException(
+                $"{providerLabel} {endpoint} token-count response exceeded the {maxBytes}-byte measurement limit.", exception);
         }
         catch (Exception exception) when (exception is JsonException or ResponseTooLargeException)
         {

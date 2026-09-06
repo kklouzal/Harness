@@ -287,6 +287,36 @@ public sealed class ProviderCompactionServiceTests
         Assert.DoesNotContain(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ConversationAdmissionOnlyTreatsMeasurementOverflowAsASmallerChunkCandidate(bool oversized)
+    {
+        var owner = Guid.NewGuid();
+        var provider = new ProviderConfig(Guid.NewGuid(), owner, "vLLM", ProviderTypes.Vllm,
+            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(3), true, 0);
+        var factory = new RecordingFactory(_ => oversized
+            ? Json(new string('x', OpenAiCompatibleContextService.MaxTemplateResponseBytes + 1))
+            : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
+        var service = new ProviderCompactionService(Policy(), new StaticProviderRegistryReader(provider),
+            new CurrentIdentity(new CurrentUser(owner, "Owner")), CreateCatalog(factory));
+        var source = new RecentConversationSummarySource(null, null, [HarnessMessage.User("source")]);
+        var admission = new ConversationSummaryAdmission(8192, 1024);
+        if (oversized)
+        {
+            Assert.Null(await service.TryPrepareRecentConversationAsync(
+                provider, source, admission, 512, CancellationToken.None));
+            Assert.Null(await service.TryPrepareArchiveConversationAsync(provider,
+                new ArchiveConversationSummarySource("archive", "recent"), admission, 512, CancellationToken.None));
+        }
+        else
+        {
+            await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+                service.TryPrepareRecentConversationAsync(provider, source, admission, 512, CancellationToken.None));
+        }
+        Assert.All(factory.Requests, request => Assert.Equal("/tokenize", request.Path));
+    }
+
     [Fact]
     public async Task ConversationSummaryAcceptsModelSpillAndTrimsOnlyAtTheFifteenPercentCeiling()
     {
