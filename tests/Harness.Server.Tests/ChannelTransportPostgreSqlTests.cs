@@ -1181,13 +1181,22 @@ public sealed class ChannelTransportPostgreSqlTests
                 connectionString, owner.Id, conversation.Id, firstRun, "private first thought");
             await CompleteRunAsync(
                 connectionString, firstRun, owner.Id, conversation.Id, "first response");
+            await ExecuteAsync(connectionString, """
+                UPDATE runs
+                SET provider_context_tokens=140000, provider_context_maximum_tokens=131072
+                WHERE id=@id;
+                """, firstRun);
             await outbox.ProjectResponsesAsync(CancellationToken.None);
             var firstDelivery = Require(await outbox.ClaimAsync(CancellationToken.None));
             Assert.DoesNotContain(firstDelivery.Delivery.Presentation!.Sections,
                 section => section.Kind == ChannelPresentationSectionKind.Reasoning);
-            Assert.True(firstDelivery.Delivery.Presentation.Metrics!.Count > 0
-                || firstDelivery.Delivery.Presentation.Footer ==
-                    "Context utilization unavailable");
+            var metric = Assert.Single(firstDelivery.Delivery.Presentation.Metrics!);
+            Assert.Equal("Provider context (last report)", metric.Label);
+            Assert.Equal(140000, metric.Current);
+            Assert.Equal(131072, metric.Maximum);
+            Assert.Equal("Provider context (last report): 140,000 / 131,072 tokens (106.8%)",
+                ChannelPresentationContract.MetricText(metric));
+            Assert.Null(firstDelivery.Delivery.Presentation.Footer);
             await outbox.CompleteAsync(firstDelivery,
                 new(ChannelSendOutcome.Indeterminate), CancellationToken.None);
 
@@ -1301,9 +1310,19 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.Equal("first response",
                 Assert.Single(delivery.Delivery.Presentation.Sections,
                     section => section.Kind == ChannelPresentationSectionKind.Answer).Content);
-            Assert.True(delivery.Delivery.Presentation.Metrics!.Count > 0
-                || delivery.Delivery.Presentation.Footer ==
-                    "Context utilization unavailable");
+            if (delivery.Delivery.Presentation.Metrics!.Count > 0)
+            {
+                Assert.Equal("Stored context estimate",
+                    Assert.Single(delivery.Delivery.Presentation.Metrics).Label);
+                Assert.Equal(
+                    "Excludes transient runtime metadata; output space is not reserved. Not live usage or a compaction countdown.",
+                    delivery.Delivery.Presentation.Footer);
+            }
+            else
+            {
+                Assert.Equal("Context utilization unavailable",
+                    delivery.Delivery.Presentation.Footer);
+            }
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT presentation_pending FROM channel_outbox WHERE id=@id",
                 delivery.Id));

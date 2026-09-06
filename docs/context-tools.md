@@ -4,6 +4,15 @@ Harness manages context automatically. The native `context_status` and
 `context_compact` tools give an agent visibility and optional control without
 requiring a context-management ritual or a second persistent ledger.
 
+The injected `[Harness context status]` notice remains a compact provider/model,
+execution-budget and prompt-occupancy snapshot. It states when it was measured
+and excludes its own text and subsequent output. It is not refreshed during
+tool exchanges. It deliberately does not display a numeric distance to automatic
+compaction: that distance is not a budget for how much work the agent can do.
+When newer details would help, `context_status` uses the latest already-counted
+admitted request, including its tool definitions and transient metadata. No extra
+model call, periodic polling or additional token-count request is needed.
+
 ## `context_status({})`
 
 Returns a compact structured snapshot without a provider request, token-counting
@@ -34,6 +43,23 @@ be substituted for current prompt occupancy.
 
 The automatic threshold starts considering maintenance. It is neither the model
 context limit nor a deadline, and crossing it does not guarantee compaction.
+Automatic maintenance is considered between runs, not when ongoing generation
+crosses a number. The active run remains protected. `context_compact` is the
+explicit safe-checkpoint option; neither tool needs to be called on a schedule.
+
+The UI's **Stored context** and channel's **Stored context estimate** are separate
+draft-independent durable-history estimates, not live provider occupancy. They
+exclude transient runtime metadata and do not subtract output headroom. Channels
+label provider-reported occupancy separately as the last report. Percentages can
+exceed 100% when stored history is too large; they are not clamped to hide excess.
+
+Tool-result maintenance keeps bounded per-atom planning costs so oversized
+history can still be reduced before constructing an admissible request. These
+costs include linked assistant text once and the eligible goal ledger. Native
+byte costs use the projected summaries, not raw payloads retained for recovery.
+Assistant text is retained when a tool pair is summarized and therefore is not
+counted as removable savings. Final request admission still counts the actual
+provider prompt; planning costs are not a replacement for that measurement.
 
 ## `context_compact({"hint": "Preserve the exact migration ID and unresolved test failure."})`
 

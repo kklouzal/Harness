@@ -115,6 +115,9 @@ public sealed class ContextToolsTests
         Assert.Contains("no_older_history_candidates", result.CompactionAvailability);
         Assert.True(result.ActiveRunProtected);
         Assert.Contains("not the context limit or a deadline", result.Guidance);
+        Assert.Contains("tool definitions and injected metadata", result.Guidance);
+        Assert.Contains("cached tokens still occupy context", result.Guidance);
+        Assert.Contains("not when generation crosses the threshold", result.Guidance);
         using var json = JsonDocument.Parse(ContextTools.SerializeStatus(result));
         Assert.Equal(700, json.RootElement.GetProperty("measurement").GetProperty("prompt_usage").GetInt64());
         Assert.False(json.RootElement.TryGetProperty("live_usage", out _));

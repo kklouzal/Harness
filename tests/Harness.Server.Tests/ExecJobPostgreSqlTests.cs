@@ -9,6 +9,71 @@ namespace Harness.Server.Tests;
 public sealed class ExecJobPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task JobReadsReportNoticeDispositionWithoutAcknowledgingIt()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var store = Store(fixture, Workspace(fixture), new ExecJobWakeSignal(), broadcaster, cancellations);
+            var jobId = await InsertJob(fixture, "printf notice");
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(TestContext.Current.CancellationToken);
+            foreach (var kind in new[] { "not_queued", "pending", "observed", "turn", "boundary", "steer" })
+            {
+                if (kind != "not_queued")
+                {
+                    await using var update = new NpgsqlCommand("""
+                        INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,
+                            content,wake_at,delivery_kind,delivered_at,delivered_run_id)
+                        VALUES(gen_random_uuid(),@owner,@conversation,'exec_job',@job,'Completed',
+                            clock_timestamp(),NULLIF(@kind,'pending'),
+                            CASE WHEN @kind='pending' THEN NULL ELSE clock_timestamp() END,
+                            CASE WHEN @kind='pending' THEN NULL ELSE @run END)
+                        ON CONFLICT(kind,source_id) DO UPDATE SET
+                            delivery_kind=EXCLUDED.delivery_kind,delivered_at=EXCLUDED.delivered_at,
+                            delivered_run_id=EXCLUDED.delivered_run_id;
+                        """, connection);
+                    update.Parameters.AddWithValue("owner", fixture.UserId);
+                    update.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                    update.Parameters.AddWithValue("job", jobId);
+                    update.Parameters.AddWithValue("run", fixture.RunId);
+                    update.Parameters.AddWithValue("kind", kind);
+                    await update.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+                }
+                var status = JsonSerializer.SerializeToElement(await store.GetProviderPayloadAsync(
+                    fixture.UserId, fixture.ConversationId, jobId, TestContext.Current.CancellationToken));
+                var history = JsonSerializer.SerializeToElement(await store.ListProviderPayloadAsync(
+                    fixture.UserId, fixture.ConversationId,
+                    new ExecHistoryTool.Arguments(5, null, null, null, false),
+                    TestContext.Current.CancellationToken));
+                var listedJob = Assert.Single(history.GetProperty("jobs").EnumerateArray());
+                foreach (var payload in new[] { status, listedJob })
+                {
+                    var notice = payload.GetProperty("completion_notice_at_read");
+                    Assert.Equal(kind, notice.GetProperty("kind").GetString());
+                    if (kind is "not_queued" or "pending")
+                    {
+                        Assert.Equal(JsonValueKind.Null, notice.GetProperty("at").ValueKind);
+                        Assert.Equal(JsonValueKind.Null, notice.GetProperty("run_id").ValueKind);
+                    }
+                    else
+                    {
+                        Assert.Equal(fixture.RunId, notice.GetProperty("run_id").GetGuid());
+                        Assert.True(notice.GetProperty("at").TryGetDateTimeOffset(out _));
+                    }
+                }
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task StopAsyncWaitsForActiveJobTerminalPersistence()
     {
         var fixture = await CreateFixture();

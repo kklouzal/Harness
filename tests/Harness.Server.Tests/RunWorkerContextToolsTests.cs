@@ -62,6 +62,44 @@ public sealed class RunWorkerContextToolsTests
     }
 
     [PostgreSqlFact]
+    public async Task StatusAdvancesWhileInjectedSnapshotStaysFixedWithoutExtraCounting()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var metrics = new Metrics(fixture.Claim.ProviderType, increasingCounts: true);
+        var turns = 0;
+        string? initialNotice = null;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            var notice = Assert.Single(request.Messages,
+                message => message.Kind == HarnessMessageKind.RuntimeInstruction).Content;
+            initialNotice ??= notice;
+            Assert.Equal(initialNotice, notice);
+            Assert.Contains("100 / 10,000 tokens", notice);
+            Assert.Contains("not refreshed during tool exchanges", notice);
+            Assert.Equal(turns + 1, metrics.CountCalls); // Initial before/after notice, then one per request.
+            if (turns > 1)
+            {
+                var result = request.Messages.Last(message => message.Kind == HarnessMessageKind.ToolResult);
+                using var json = JsonDocument.Parse(result.Content!);
+                var measurement = json.RootElement.GetProperty("measurement");
+                Assert.Equal(turns * 100, measurement.GetProperty("prompt_usage").GetInt32());
+                Assert.Equal(turns - 1, measurement.GetProperty("request_sequence").GetInt32());
+            }
+            return Task.FromResult(turns < 3
+                ? Tools(new HarnessToolCall($"snapshot-status-{turns}", ContextTools.StatusName, "{}"))
+                : Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, withRuntimeStatus: true);
+
+        Assert.Equal(3, turns);
+        Assert.Equal(4, metrics.CountCalls);
+        Assert.Equal(0, metrics.CompletionCalls);
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
     public async Task DeferredStatusReusesTheAdmittedMeasurementForMultipleQueries()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -286,7 +324,9 @@ public sealed class RunWorkerContextToolsTests
             Task.FromResult("context-checkpoint-test");
     }
 
-    private sealed class Metrics(string type, bool compactable = false) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability
+    private sealed class Metrics(string type, bool compactable = false, bool increasingCounts = false)
+        : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability,
+          IProviderRuntimeSystemMessageCapability
     {
         internal int CountCalls { get; private set; }
         internal int CompletionCalls { get; private set; }
@@ -304,8 +344,10 @@ public sealed class RunWorkerContextToolsTests
             CountCalls++;
             // Every group's marginal size is zero, deliberately leaving no safe
             // prefix beyond the protected suffix. No summarizer can be invoked.
-            return Task.FromResult(compactable ? Count(messages) : 100);
+            return Task.FromResult(compactable ? Count(messages) : increasingCounts ? CountCalls * 100 : 100);
         }
+        public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            Task.FromResult(true);
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => compactable
                 ? Task.FromResult(Count(messages))
@@ -418,7 +460,8 @@ public sealed class RunWorkerContextToolsTests
         }
 
         internal Task ExecuteAsync(Executor executor, Metrics? metrics,
-            ConversationCompactionMaintenance? maintenance = null, bool native = false) =>
+            ConversationCompactionMaintenance? maintenance = null, bool native = false,
+            bool withRuntimeStatus = false) =>
             RunWorker.ExecuteClaimedRunAsync(ConnectionString, Workspaces, Claim, executor, metrics,
                 native ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
                     : ProviderCapabilities.DeferredToolExecution,
@@ -426,6 +469,8 @@ public sealed class RunWorkerContextToolsTests
                 runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(16),
                 providerNativeContinuation: native ? new NativeScope() : null,
                 conversationCompactionMaintenance: maintenance,
+                runtimeContextStatusService: withRuntimeStatus ? new RuntimeContextStatusService() : null,
+                providerRuntimeSystemMessage: withRuntimeStatus ? metrics : null,
                 contextStatusService: new(new()));
 
         internal async Task<(string Status, string? Outcome)> ToolStateAsync(string callId)

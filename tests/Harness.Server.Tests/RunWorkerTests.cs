@@ -1608,8 +1608,7 @@ public sealed class RunWorkerPostgreSqlTests
                 providerPromptMetrics: metrics,
                 providerCapabilities: ProviderCapabilities.DeferredToolExecution,
                 runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(50),
-                runtimeContextStatusService: new RuntimeContextStatusService(
-                    new CompactionPolicySettings(70)),
+                runtimeContextStatusService: new RuntimeContextStatusService(),
                 providerRuntimeSystemMessage: capability);
 
             Assert.Equal(2, observed.Count);
@@ -1624,7 +1623,7 @@ public sealed class RunWorkerPostgreSqlTests
                 $"model={JsonSerializer.Serialize(claim.ProviderModel)}; thinking=\"high\".",
                 runtimeMessages[0].Content,
                 StringComparison.Ordinal);
-            Assert.Contains("Turn started: ", runtimeMessages[0].Content,
+            Assert.Contains("Snapshot time: ", runtimeMessages[0].Content,
                 StringComparison.Ordinal);
             Assert.Equal(runtimeMessages[0].Content, runtimeMessages[1].Content);
             foreach (var request in observed)

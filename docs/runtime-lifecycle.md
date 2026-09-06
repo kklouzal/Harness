@@ -9,11 +9,29 @@ and atomically queues their terminal notices. Loss of the execution-runtime HTTP
 connection is also reported as interrupted, with completion explicitly unknown.
 Inspect the process/logs before explicitly restarting it.
 
+Newly interrupted conversational runs also atomically queue one recovery wake per
+run, retaining the originating channel and clearing native provider continuation
+state. The existing scheduler admits the continuation when capacity is available.
+Its notice instructs the model to inspect outcomes before continuing: interrupted
+tools may already have had side effects, and cancelled or superseded work must not
+be repeated. Completed, cancelled, historically failed and cron-owned runs are not
+revived by this path; cron recovery remains scheduler-owned.
+
 Interrupted-job notices may steer an active run even when `steer_on_complete` was
 false. Other completion notices retain that preference. Non-steerable providers
 receive due notices at a provider-call boundary or a later admitted run.
 `exec_history` is conversation-scoped, newest-first, defaults to 20 records, and
 honors its explicit filters; an absent listing is not proof that a row was deleted.
+
+Both `exec_status` and `exec_history` include `completion_notice_at_read`, with
+`kind`, delivery timestamp `at`, and `run_id`. Kinds are `pending`, `observed`
+(a saved direct terminal-status/cancel result), or event delivery via `steer`,
+`boundary`, or `turn`. `not_queued` means no notice record exists; it is expected
+for an unfinished job and does not prove why a historical terminal notice is absent.
+Timestamp and run ID are null before delivery. These are snapshots before the
+current read is acknowledged. A terminal status/cancel observation acknowledges a
+pending notice atomically with its successful tool-result save; failed saves cannot
+consume notices. History listing alone never acknowledges them.
 
 `GET /api/runtime` reports server and execution instance IDs/start timestamps,
 configured run/background worker counts, and execution event-buffer occupancy and
@@ -84,6 +102,11 @@ available without an additional automatic instruction source.
   curation; an acknowledgement does not falsely claim those mutations completed.
   `memory_list` returns bounded recent snippets and curation status without a model
   call. Suppressed or successfully curated raw requests remain excluded from fallback.
+  Lexical search ranks wiki pages and eligible explicit remembers together in one
+  database snapshot, so wiki results cannot unconditionally crowd out fresh writes
+  and concurrent curation cannot create a gap between separate source reads.
+  Immediate eligibility is not guaranteed inclusion in a bounded ranked result:
+  use `memory_get` with the acknowledged ID for deterministic verification.
 - `file_edit` already supports strict revision matching with
   `require_sha256_match: true`: a stale hash fails without editing. The existing
   default permits safe unique relocation and is unchanged.

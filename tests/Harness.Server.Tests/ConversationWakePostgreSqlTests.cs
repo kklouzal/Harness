@@ -147,8 +147,21 @@ public sealed class ConversationWakePostgreSqlTests
             Assert.Contains(jobId.ToString(), candidate.Wakes[0].Content,
                 StringComparison.OrdinalIgnoreCase);
 
-            await store.SuppressExecCompletionAsync(
-                jobId, runId, TestContext.Current.CancellationToken);
+            var claim = await ClaimAsync(connectionString, runId);
+            await Assert.ThrowsAsync<InvalidOperationException>(() => RunWorker.PersistStructuredToolCompletedAsync(
+                connectionString, claim, Guid.NewGuid(), "terminal job read", "succeeded", null,
+                TestContext.Current.CancellationToken, jobId));
+            Assert.NotNull(await store.PeekDueAsync(
+                completedAt.AddSeconds(2), TestContext.Current.CancellationToken));
+            // A failed persistence statement must roll back both result and observation.
+            await Assert.ThrowsAsync<PostgresException>(() => RunWorker.PersistStructuredToolCompletedAsync(
+                connectionString, claim, executionId, "terminal job read", "invalid-status", null,
+                TestContext.Current.CancellationToken, jobId));
+            Assert.NotNull(await store.PeekDueAsync(
+                completedAt.AddSeconds(2), TestContext.Current.CancellationToken));
+            await RunWorker.PersistStructuredToolCompletedAsync(
+                connectionString, claim, executionId, "terminal job read", "succeeded", null,
+                TestContext.Current.CancellationToken, jobId);
             Assert.Null(await store.PeekDueAsync(
                 completedAt.AddSeconds(2), TestContext.Current.CancellationToken));
 

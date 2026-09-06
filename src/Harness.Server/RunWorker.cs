@@ -76,6 +76,7 @@ internal sealed class RunWorker(
             await execRuntime.CloseAllInteractiveSessionsAsync(stoppingToken);
             await FailInterruptedRunsAsync(
                 _connectionString, stoppingToken, deltaBroadcaster);
+            conversationWakeSignal.Signal();
             using var workersLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var workers = Enumerable.Range(0, _maxConcurrency)
                 .Select(_ => RunLoopAsync(workersLifetime.Token)).ToArray();
@@ -258,11 +259,28 @@ internal sealed class RunWorker(
 
             WITH interrupted_runs AS (
                 UPDATE runs
-                SET status = 'failed',
+                SET status = CASE WHEN EXISTS (
+                        SELECT 1 FROM cron_job_runs cr
+                        WHERE cr.run_id=runs.id AND cr.cancellation_requested_at IS NOT NULL
+                    ) THEN 'cancelled' ELSE 'failed' END,
                     completed_at = GREATEST(clock_timestamp(), started_at),
-                    error = 'Server restarted while this run was executing.'
+                    error = CASE WHEN EXISTS (
+                        SELECT 1 FROM cron_job_runs cr
+                        WHERE cr.run_id=runs.id AND cr.cancellation_requested_at IS NOT NULL
+                    ) THEN NULL ELSE 'Server restarted while this run was executing.' END
                 WHERE status = 'running'
-                RETURNING owner_user_id, conversation_id
+                RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status
+            ), recovery_wakes AS (
+                INSERT INTO conversation_wakes (
+                    id, owner_user_id, conversation_id, kind, source_id,
+                    content, wake_at, channel_origin_event_id)
+                SELECT gen_random_uuid(), owner_user_id, conversation_id, 'runtime', id,
+                    @recovery_notice || id::text, clock_timestamp(), channel_origin_event_id
+                FROM interrupted_runs
+                WHERE status='failed'
+                  -- Cron scheduling owns its recovery; isolated runs cannot inherit the interrupted context.
+                  AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=interrupted_runs.id)
+                ON CONFLICT (kind, source_id) DO NOTHING
             ), cleared_continuations AS (
                 UPDATE conversations c
                 SET provider_continuation_id = NULL,
@@ -285,7 +303,9 @@ internal sealed class RunWorker(
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
         var changed = new List<(Guid OwnerUserId, Guid ConversationId)>();
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
@@ -295,8 +315,8 @@ internal sealed class RunWorker(
             while (await reader.ReadAsync(cancellationToken))
                 changed.Add((reader.GetGuid(0), reader.GetGuid(1)));
         }
-        // Each UPDATE statement commits when ExecuteReaderAsync is disposed in autocommit
-        // mode, so publish invalidations only after the command reader has closed.
+        await transaction.CommitAsync(cancellationToken);
+        // Failure, tool outcomes, continuation invalidation and recovery wake commit together.
         foreach (var (ownerUserId, conversationId) in changed)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
@@ -1503,6 +1523,7 @@ internal sealed class RunWorker(
             string content;
             string status;
             string? error;
+            Guid? observedExecJobId = null;
 
             if (call.ContextStatus || call.ContextCompact is not null)
             {
@@ -1715,11 +1736,7 @@ internal sealed class RunWorker(
                     cancellationToken,
                     TimeSpan.FromSeconds(call.ExecStatusWaitSeconds),
                     call.ExecStatusTailBytes);
-                if (read.ObservedTerminal && context.ConversationWakeStore is not null)
-                {
-                    await context.ConversationWakeStore.SuppressExecCompletionAsync(
-                        statusJobId, context.Claim.Id, cancellationToken);
-                }
+                if (read.ObservedTerminal) observedExecJobId = statusJobId;
                 content = JsonSerializer.Serialize(read.Payload);
                 status = "succeeded";
                 error = null;
@@ -1746,11 +1763,7 @@ internal sealed class RunWorker(
                     context.Claim.ConversationId,
                     cancelJobId,
                     cancellationToken);
-                if (cancellation.Found && context.ConversationWakeStore is not null)
-                {
-                    await context.ConversationWakeStore.SuppressExecCompletionAsync(
-                        cancelJobId, context.Claim.Id, cancellationToken);
-                }
+                if (cancellation.Found) observedExecJobId = cancelJobId;
                 var payload = cancellation.Cancelled
                     ? new { job_id = cancelJobId, status = cancellation.Status, error = (string?)null }
                     : cancellation.Found
@@ -1838,7 +1851,7 @@ internal sealed class RunWorker(
             {
                 if (context.MemoryWikiStore is null)
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                var wikiResults = await context.MemoryWikiStore.SearchAsync(
+                var storedRecall = await context.MemoryWikiStore.SearchRecallAsync(
                     context.Claim.OwnerUserId,
                     context.AgentId,
                     call.Search.Query,
@@ -1854,20 +1867,8 @@ internal sealed class RunWorker(
                     results.Add(new MemorySearchPayload(
                         MemoryTools.StableId(id), MemoryTools.Snippet(memory)));
                 }
-                foreach (var result in wikiResults)
+                foreach (var result in storedRecall)
                     AddResult(result.Id, result.Content);
-
-                if (results.Count < call.Search.Limit && context.MemoryEditQueue is not null)
-                {
-                    var storedResults = await context.MemoryEditQueue.SearchAsync(
-                        context.Claim.OwnerUserId,
-                        context.AgentId,
-                        call.Search.Query,
-                        call.Search.Limit,
-                        cancellationToken);
-                    foreach (var result in storedResults)
-                        AddResult(result.Id, result.Content);
-                }
 
                 if (results.Count < call.Search.Limit && context.MemoryStore is not null)
                 {
@@ -2041,7 +2042,8 @@ internal sealed class RunWorker(
                 content,
                 status,
                 error,
-                cancellationToken);
+                cancellationToken,
+                observedExecJobId);
             NotifyChanged();
             var question = status == "succeeded" && call.AskUser is not null
                 ? AskUserTool.ToQuestion(call.ExecutionId, call.AskUser)
@@ -2668,12 +2670,19 @@ internal sealed class RunWorker(
             || wordCount <= 24;
     }
 
+    private const string InterruptedRunRecoveryNotice =
+        "[Harness run interrupted]\nHarness stopped or restarted before this turn finished. " +
+        "Inspect recorded tool outcomes and current state before continuing the latest user request. " +
+        "An interrupted tool may already have had side effects; do not blindly repeat it. " +
+        "Do not resume work the user cancelled or superseded.\nInterrupted run: ";
+
     internal static async Task MarkFailedAsync(
         string connectionString,
         Guid runId,
         string error,
         CancellationToken cancellationToken = default,
-        AssistantDeltaBroadcaster? deltaBroadcaster = null)
+        AssistantDeltaBroadcaster? deltaBroadcaster = null,
+        bool resumeAfterInterruption = false)
     {
         const string sql = """
             UPDATE tool_executions
@@ -2705,7 +2714,18 @@ internal sealed class RunWorker(
                     error = CASE WHEN disposition.cancelled THEN NULL ELSE @error END
                 FROM disposition
                 WHERE id = @id AND status = 'running'
-                RETURNING owner_user_id, conversation_id
+                RETURNING id, owner_user_id, conversation_id, channel_origin_event_id, status
+            ), recovery_wakes AS (
+                INSERT INTO conversation_wakes (
+                    id, owner_user_id, conversation_id, kind, source_id,
+                    content, wake_at, channel_origin_event_id)
+                SELECT gen_random_uuid(), owner_user_id, conversation_id, 'runtime', id,
+                    @recovery_notice || id::text, clock_timestamp(), channel_origin_event_id
+                FROM failed
+                WHERE @resume AND status='failed'
+                  -- Do not turn a scheduler-owned invocation into a conversational continuation.
+                  AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=failed.id)
+                ON CONFLICT (kind, source_id) DO NOTHING
             )
             UPDATE conversations c
             SET provider_continuation_id = NULL,
@@ -2722,6 +2742,8 @@ internal sealed class RunWorker(
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("error", Bound(error, MaxErrorLength));
+        command.Parameters.AddWithValue("resume", resumeAfterInterruption);
+        command.Parameters.AddWithValue("recovery_notice", InterruptedRunRecoveryNotice);
         Guid? ownerUserId = null;
         Guid? conversationId = null;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
@@ -2755,7 +2777,8 @@ internal sealed class RunWorker(
                 runId,
                 "Server stopped while this run was executing.",
                 timeout.Token,
-                deltaBroadcaster);
+                deltaBroadcaster,
+                resumeAfterInterruption: true);
         }
         catch (Exception exception)
         {
@@ -3106,25 +3129,39 @@ internal sealed class RunWorker(
         Guid executionId,
         ExecTool.ExecResult result,
         string providerResultContent,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? observedExecJobId = null)
     {
         const string sql = """
-            UPDATE tool_executions
-            SET status = @status,
-                stdout = @stdout,
-                stderr = @stderr,
-                error = @error,
-                exit_code = @exit_code,
-                provider_result_content = @provider_result_content,
-                completed_at = GREATEST(clock_timestamp(), started_at)
-            WHERE id = @id
-              AND run_id = @run_id
-              AND owner_user_id = @owner_user_id
-              AND status = 'running'
-              AND EXISTS (
-                  SELECT 1 FROM runs
-                  WHERE runs.id = @run_id AND runs.owner_user_id = @owner_user_id
-                    AND runs.status = 'running');
+            WITH completed AS (
+                UPDATE tool_executions
+                SET status = @status,
+                    stdout = @stdout,
+                    stderr = @stderr,
+                    error = @error,
+                    exit_code = @exit_code,
+                    provider_result_content = @provider_result_content,
+                    completed_at = GREATEST(clock_timestamp(), started_at)
+                WHERE id = @id
+                  AND run_id = @run_id
+                  AND owner_user_id = @owner_user_id
+                  AND status = 'running'
+                  AND EXISTS (
+                      SELECT 1 FROM runs
+                      WHERE runs.id = @run_id AND runs.owner_user_id = @owner_user_id
+                        AND runs.status = 'running')
+                RETURNING run_id, owner_user_id, conversation_id
+            ), observed AS (
+                UPDATE conversation_wakes wake
+                SET delivered_at=clock_timestamp(), delivery_kind='observed',
+                    delivered_run_id=completed.run_id
+                FROM completed
+                WHERE @status='succeeded' AND wake.kind='exec_job'
+                  AND wake.source_id=@observed_job AND wake.delivered_at IS NULL
+                  AND wake.owner_user_id=completed.owner_user_id
+                  AND wake.conversation_id=completed.conversation_id
+            )
+            SELECT count(*) FROM completed;
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -3138,7 +3175,9 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("error", (object?)result.Error ?? DBNull.Value);
         command.Parameters.AddWithValue("exit_code", (object?)result.ExitCode ?? DBNull.Value);
         command.Parameters.AddWithValue("provider_result_content", providerResultContent);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+        command.Parameters.AddWithValue("observed_job", NpgsqlDbType.Uuid,
+            (object?)observedExecJobId ?? DBNull.Value);
+        if ((long)(await command.ExecuteScalarAsync(cancellationToken))! != 1)
         {
             throw new InvalidOperationException("Tool execution was no longer active while saving its result.");
         }
@@ -3193,14 +3232,15 @@ internal sealed class RunWorker(
         return jobId;
     }
 
-    private static Task PersistStructuredToolCompletedAsync(
+    internal static Task PersistStructuredToolCompletedAsync(
         string connectionString,
         RunClaim claim,
         Guid executionId,
         string providerResultContent,
         string status,
         string? error,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken,
+        Guid? observedExecJobId = null) =>
         PersistToolCompletedAsync(
             connectionString,
             claim,
@@ -3212,7 +3252,8 @@ internal sealed class RunWorker(
                 status == "succeeded" ? 0 : null,
                 error is null ? null : Bound(error, ExecTool.MaxErrorLength)),
             providerResultContent,
-            cancellationToken);
+            cancellationToken,
+            observedExecJobId);
 
     private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
         JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));

@@ -5,10 +5,9 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeContextStatusTests
 {
     [Fact]
-    public void CreateReportsThresholdDistanceAndReachedStatePrecisely()
+    public void CreateReportsPromptSnapshotWithoutACompactionCountdown()
     {
         var service = new RuntimeContextStatusService(
-            new CompactionPolicySettings(70),
             new StaticTimeProvider(new DateTimeOffset(
                 2026, 8, 30, 20, 45, 59, TimeSpan.Zero)));
 
@@ -19,16 +18,23 @@ public sealed class RuntimeContextStatusTests
             "Runtime: provider=\"Provider\" (type=\"llama.cpp\"); " +
             "model=\"model\"; thinking=\"high\".",
             below, StringComparison.Ordinal);
-        Assert.Contains("Turn started: 2026-08-30T20:45Z.", below,
+        Assert.Contains("Snapshot time: 2026-08-30T20:45Z.", below,
             StringComparison.Ordinal);
         Assert.Contains("141,516 / 262,144 tokens (54.0%)", below, StringComparison.Ordinal);
-        Assert.Contains("183,501 tokens (70%); 41,985 remain", below, StringComparison.Ordinal);
+        Assert.Contains("Prompt snapshot (excluding this notice)", below, StringComparison.Ordinal);
         Assert.Contains("thinking=provider-default", reached, StringComparison.Ordinal);
-        Assert.Contains("threshold reached", reached, StringComparison.Ordinal);
-        Assert.DoesNotContain("tokens remain", reached, StringComparison.Ordinal);
-        Assert.Contains("not the model context limit or a deadline", below, StringComparison.Ordinal);
-        Assert.Contains("does not include ongoing generation", below, StringComparison.Ordinal);
+        Assert.Contains("183,501 / 262,144 tokens (70.0%)", reached, StringComparison.Ordinal);
+        foreach (var notice in new[] { below, reached })
+        {
+            Assert.DoesNotContain(" remain", notice, StringComparison.Ordinal);
+            Assert.DoesNotContain("threshold reached", notice, StringComparison.Ordinal);
+            Assert.Contains("not refreshed during tool exchanges", notice, StringComparison.Ordinal);
+            Assert.Contains("excludes later output", notice, StringComparison.Ordinal);
+            Assert.Contains("between runs, not at a token countdown", notice, StringComparison.Ordinal);
+            Assert.Contains("active run stays protected", notice, StringComparison.Ordinal);
+        }
         Assert.Contains("context_status", reached, StringComparison.Ordinal);
+        Assert.Contains("context_compact", reached, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -130,7 +136,7 @@ public sealed class RuntimeContextStatusTests
     [Fact]
     public async Task DetectionCachesDefinitiveResultsByProviderModelAndConfiguration()
     {
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var service = new RuntimeContextStatusService();
         var capability = new RecordingCapability(_ => Task.FromResult(true));
         var provider = Provider();
 
@@ -149,7 +155,7 @@ public sealed class RuntimeContextStatusTests
     [Fact]
     public async Task DetectionCacheEvictsOldProviderConfigurationsAtItsBound()
     {
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var service = new RuntimeContextStatusService();
         var capability = new RecordingCapability(_ => Task.FromResult(true));
         var provider = Provider();
 
@@ -180,7 +186,7 @@ public sealed class RuntimeContextStatusTests
             await release.Task;
             return true;
         });
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var service = new RuntimeContextStatusService();
 
         var calls = Enumerable.Range(0, 12).Select(_ => service.IsSupportedAsync(
             Provider(), capability, CancellationToken.None)).ToArray();
@@ -194,7 +200,7 @@ public sealed class RuntimeContextStatusTests
     [Fact]
     public async Task DetectionCachesUnsupportedButRetriesTransientFailures()
     {
-        var unsupportedService = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var unsupportedService = new RuntimeContextStatusService();
         var unsupported = new RecordingCapability(_ => Task.FromResult(false));
         Assert.False(await unsupportedService.IsSupportedAsync(
             Provider(), unsupported, CancellationToken.None));
@@ -202,7 +208,7 @@ public sealed class RuntimeContextStatusTests
             Provider(), unsupported, CancellationToken.None));
         Assert.Equal(1, unsupported.CallCount);
 
-        var transientService = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var transientService = new RuntimeContextStatusService();
         var transient = new RecordingCapability(call => call == 1
             ? Task.FromException<bool>(new ProviderContextUnavailableException("transient"))
             : Task.FromResult(true));
@@ -219,7 +225,7 @@ public sealed class RuntimeContextStatusTests
         var release = new TaskCompletionSource<bool>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var capability = new RecordingCapability(_ => release.Task);
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings());
+        var service = new RuntimeContextStatusService();
         using var cancellation = new CancellationTokenSource();
 
         var cancelledWaiter = service.IsSupportedAsync(
@@ -241,7 +247,7 @@ public sealed class RuntimeContextStatusTests
     [Fact]
     public async Task RunAdmissionCountsTheSnapshotOnceAndTheInjectedPromptExactly()
     {
-        var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var status = new RuntimeContextStatusService();
         var capability = new RecordingCapability(_ => Task.FromResult(true));
         var metrics = new RecordingMetrics();
         var messages = new List<HarnessMessage>
@@ -272,7 +278,7 @@ public sealed class RuntimeContextStatusTests
     [Fact]
     public async Task RunAdmissionUsesCachedUserFallbackWhenLateSystemRoleIsUnsupported()
     {
-        var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var status = new RuntimeContextStatusService();
         var capability = new RecordingCapability(_ => Task.FromResult(false));
         var metrics = new RecordingMetrics();
         var messages = new List<HarnessMessage>
@@ -310,7 +316,7 @@ public sealed class RuntimeContextStatusTests
     public async Task RunAdmissionKeepsGoalLedgerAtUserAuthorityAndProjectsRuntimeStatus(
         bool supportsSystemRole)
     {
-        var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var status = new RuntimeContextStatusService();
         var capability = new RecordingCapability(_ => Task.FromResult(supportsSystemRole));
         var messages = new List<HarnessMessage>
         {
@@ -352,7 +358,7 @@ public sealed class RuntimeContextStatusTests
     public async Task RunAdmissionOmitsTheOptionalSnapshotWhenItWouldConsumeAllCompletionRoom(
         bool supportsSystemRole)
     {
-        var status = new RuntimeContextStatusService(new CompactionPolicySettings(70));
+        var status = new RuntimeContextStatusService();
         var capability = new RecordingCapability(_ => Task.FromResult(supportsSystemRole));
         var metrics = new RecordingMetrics(contextMaximum: 160);
         var messages = new List<HarnessMessage>

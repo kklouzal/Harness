@@ -20,7 +20,7 @@ public sealed class ExecutionBudgetProjectionTests
                 calls == 1 ? "2 vCPU" : "0.5 vCPU", "3.0 GiB", "14684 pids")));
         });
         var clock = new MutableTimeProvider();
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(), clock, fixture.Client);
+        var service = new RuntimeContextStatusService(clock, fixture.Client);
 
         var first = await CreateAsync(service);
         clock.Now += TimeSpan.FromSeconds(29);
@@ -44,7 +44,7 @@ public sealed class ExecutionBudgetProjectionTests
             await release.Task.WaitAsync(cancellationToken);
             return Json(new ExecutionResourceBudget("2 vCPU", "3.0 GiB", "14684 pids"));
         });
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(), execRuntime: fixture.Client);
+        var service = new RuntimeContextStatusService(execRuntime: fixture.Client);
         using var cancelled = new CancellationTokenSource();
         var first = CreateAsync(service, cancelled.Token);
         var second = CreateAsync(service);
@@ -67,7 +67,7 @@ public sealed class ExecutionBudgetProjectionTests
                 : Json(new ExecutionResourceBudget("1 vCPU", "unlimited", "unknown")));
         });
         var clock = new MutableTimeProvider();
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(), clock, fixture.Client);
+        var service = new RuntimeContextStatusService(clock, fixture.Client);
         Assert.Contains("Exec cgroup: unknown / unknown / unknown", await CreateAsync(service));
         await CreateAsync(service);
         Assert.Equal(1, calls);
@@ -87,7 +87,7 @@ public sealed class ExecutionBudgetProjectionTests
         {
             Content = new StringContent(body)
         }));
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(), execRuntime: fixture.Client);
+        var service = new RuntimeContextStatusService(execRuntime: fixture.Client);
         Assert.Contains("Exec cgroup: unknown / unknown / unknown", await CreateAsync(service));
     }
 
@@ -98,7 +98,7 @@ public sealed class ExecutionBudgetProjectionTests
         {
             Content = new StringContent(new string('x', 4_097))
         }));
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(), execRuntime: fixture.Client);
+        var service = new RuntimeContextStatusService(execRuntime: fixture.Client);
         Assert.Contains("Exec cgroup: unknown / unknown / unknown", await CreateAsync(service));
     }
 
@@ -112,7 +112,7 @@ public sealed class ExecutionBudgetProjectionTests
             catch (OperationCanceledException) { cancelled = true; throw; }
             throw new InvalidOperationException("Unreachable.");
         });
-        var service = new RuntimeContextStatusService(new CompactionPolicySettings(), execRuntime: fixture.Client);
+        var service = new RuntimeContextStatusService(execRuntime: fixture.Client);
         var result = await CreateAsync(service).WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(cancelled);
         Assert.Contains("Exec cgroup: unknown / unknown / unknown", result);

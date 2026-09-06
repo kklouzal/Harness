@@ -1240,7 +1240,7 @@ internal sealed class ChannelOutboxStore(
             return new([], "Context utilization unavailable");
         if (providerContextTokens is long current
             && providerContextMaximum is long maximum)
-            return new([new("Context", current, maximum, "tokens")], null);
+            return new([new("Provider context (last report)", current, maximum, "tokens")], null);
 
         try
         {
@@ -1250,8 +1250,9 @@ internal sealed class ChannelOutboxStore(
                 conversationId.Value, ownerUserId, null, timeout.Token);
             return estimate is null
                 ? new([], "Context utilization unavailable")
-                : new([new("Context", estimate.CurrentPromptTokens,
-                    estimate.ContextMaximum, "tokens")], null);
+                : new([new("Stored context estimate", estimate.CurrentPromptTokens,
+                    estimate.ContextMaximum, "tokens")],
+                    "Excludes transient runtime metadata; output space is not reserved. Not live usage or a compaction countdown.");
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {

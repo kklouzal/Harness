@@ -1,0 +1,186 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ToolPairAccountingTests
+{
+    [PostgreSqlFact]
+    public Task LinkedAssistantTextContributesToPressure() =>
+        CheckAsync(assistantBytes: 15_000, resultBytes: 2_000, expectedSummaries: 2);
+
+    [PostgreSqlFact]
+    public Task SharedAssistantTextIsCountedOnlyOnce() =>
+        CheckAsync(assistantBytes: 5_000, resultBytes: 2_000, expectedSummaries: 0);
+
+    [PostgreSqlFact]
+    public Task RetainedAssistantTextCannotMakeAnExpandingPairSummaryLookUseful() =>
+        CheckAsync(assistantBytes: 20_000, resultBytes: 1, expectedSummaries: 0);
+
+    [PostgreSqlFact]
+    public Task NativeMaintenanceCountsSummariesInsteadOfRetainedRawPayloads() =>
+        CheckAsync(assistantBytes: 1, resultBytes: 5_000, expectedSummaries: 1, native: true);
+
+    [PostgreSqlFact]
+    public Task ActiveLedgerIsProjectedIntoTheUserAtomWithoutAnActiveCompaction() =>
+        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, ledger: true);
+
+    private static async Task CheckAsync(
+        int assistantBytes, int resultBytes, int expectedSummaries,
+        bool native = false, bool ledger = false)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"pair-accounting-{Guid.NewGuid():N}", "Pair accounting owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(
+                await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new CountingPlugin(provider.Type);
+            var adapters = new ProviderAdapterCatalog([plugin, new NativePlugin()]);
+            var policy = new CompactionPolicySettings(70, 10, 16);
+            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            var settings = new GoalLedgerSettings(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>());
+            var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, service,
+                NullLogger<ToolPairCompactionMaintenance>.Instance, settings);
+            var conversation = Guid.NewGuid();
+            var activeRun = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var command = new NpgsqlCommand("""
+                INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                VALUES (@agent, @owner, 'Accounting', 'System.');
+                INSERT INTO conversations (id, owner_user_id, agent_id, title)
+                VALUES (@conversation, @owner, @agent, 'Accounting');
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, created_at, started_at, completed_at)
+                VALUES (@run, @owner, @conversation, 'succeeded', now() - interval '5 minutes',
+                        now() - interval '5 minutes', now() - interval '4 minutes');
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
+                VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user', 'Old request.', now() - interval '5 minutes'),
+                       (@assistant, @owner, @conversation, @run, 1, 'assistant', repeat('a', @assistant_bytes), now() - interval '4 minutes');
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
+                    provider_call_id, provider_turn_id, assistant_message_id, provider_tool_name,
+                    provider_arguments_json, provider_result_content, provider_pair_summary,
+                    provider_pair_summarized_at, provider_pair_compacted_at,
+                    command, status, stdout, stderr, exit_code, requested_at, started_at, completed_at)
+                SELECT gen_random_uuid(), @owner, @agent, @conversation, @run, n, n + 1,
+                       'call-' || n::text, @turn, @assistant, 'exec', '{}',
+                       CASE WHEN @native AND n=1 THEN repeat('r', 900000) ELSE repeat('r', @result_bytes) END,
+                       CASE WHEN @native AND n=1 THEN 'Previously summarized.' ELSE NULL END,
+                       CASE WHEN @native AND n=1 THEN now() ELSE NULL END,
+                       CASE WHEN @native AND n=1 THEN now() ELSE NULL END,
+                       'recorded command', 'succeeded', '', '', 0,
+                       now() - interval '4 minutes', now() - interval '4 minutes', now() - interval '4 minutes'
+                FROM generate_series(1,2) n;
+                INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                VALUES (@active_run, @owner, @conversation, 'running', now());
+                INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                VALUES (gen_random_uuid(), @owner, @conversation, @active_run, 0, 'user', repeat('latest request ', 100));
+                """, connection))
+            {
+                command.Parameters.AddWithValue("agent", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("run", Guid.NewGuid());
+                command.Parameters.AddWithValue("active_run", activeRun);
+                command.Parameters.AddWithValue("assistant", Guid.NewGuid());
+                command.Parameters.AddWithValue("turn", Guid.NewGuid());
+                command.Parameters.AddWithValue("assistant_bytes", assistantBytes);
+                command.Parameters.AddWithValue("result_bytes", resultBytes);
+                command.Parameters.AddWithValue("native", native);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            const string marker = "Unique ledger accounting requirement";
+            if (ledger)
+            {
+                var store = new GoalLedgerStore(configuration);
+                var attempt = await store.BeginAsync(owner.Id, conversation, activeRun, false, null, CancellationToken.None);
+                await store.CompleteAsync(attempt.AttemptId, owner.Id, conversation,
+                    new GoalLedger(marker, [new(marker, "active", [])]), null, CancellationToken.None);
+            }
+
+            await maintenance.MaintainConversationAsync(owner.Id, conversation,
+                native ? provider with { Type = "native-accounting" } : provider,
+                DateTime.UtcNow, CancellationToken.None);
+            await using var count = new NpgsqlCommand("""
+                SELECT count(*) FROM tool_executions
+                WHERE conversation_id=@conversation AND owner_user_id=@owner AND provider_pair_summary IS NOT NULL;
+                """, connection);
+            count.Parameters.AddWithValue("conversation", conversation);
+            count.Parameters.AddWithValue("owner", owner.Id);
+            Assert.Equal((long)expectedSummaries, await count.ExecuteScalarAsync());
+            Assert.Equal(assistantBytes >= 15_000 ? 2 : 0, plugin.Completions);
+            if (ledger)
+            {
+                Assert.Contains(plugin.Counted, messages => messages.Any(message =>
+                    message.Kind == HarnessMessageKind.User
+                    && message.Content!.Contains(marker, StringComparison.Ordinal)
+                    && message.Content.Contains("latest request", StringComparison.Ordinal)));
+                plugin.Counted.Clear();
+                await using var edit = new NpgsqlCommand("""
+                    UPDATE messages SET content='Edited source' WHERE run_id=@run AND role='user';
+                    """, connection);
+                edit.Parameters.AddWithValue("run", activeRun);
+                await edit.ExecuteNonQueryAsync();
+                await maintenance.MaintainConversationAsync(owner.Id, conversation, provider,
+                    DateTime.UtcNow, CancellationToken.None);
+                Assert.DoesNotContain(plugin.Counted, messages => messages.Any(message =>
+                    message.Content?.Contains(marker, StringComparison.Ordinal) == true));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    private sealed class NativePlugin : IProviderPlugin, IProviderNativeContinuationCapability,
+        IProviderInlineToolExecutionCapability, IProviderChatCapability, IProviderTurnExecutor
+    {
+        public ProviderPluginDescriptor Descriptor { get; } = new("native-accounting", "Native accounting",
+            ProviderCapabilities.Chat | ProviderCapabilities.NativeContinuation | ProviderCapabilities.Tools | ProviderCapabilities.InlineToolExecution, []);
+        public string ProviderType => "native-accounting";
+        public IProviderTurnExecutor TurnExecutor => this;
+        public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
+            CancellationToken cancellationToken) => throw new InvalidOperationException("Maintenance must not execute chat turns.");
+        public Task<string> GetContinuationScopeAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            Task.FromResult("scope");
+    }
+
+    private sealed class CountingPlugin(string type) : IProviderPlugin,
+        IProviderPromptMetricsCapability, IProviderTextCompletionCapability
+    {
+        internal List<IReadOnlyList<HarnessMessage>> Counted { get; } = [];
+        internal int Completions { get; private set; }
+        public ProviderPluginDescriptor Descriptor { get; } = new(type, "Counting",
+            ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion, []);
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            Task.FromResult(new ProviderMetadata(new ProviderContextCapability(ProviderContextState.Available, 20_000),
+                new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            GetMetadataAsync(provider, cancellationToken);
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice, CancellationToken cancellationToken)
+        {
+            HarnessTranscript.Validate(messages);
+            Counted.Add(messages.ToArray());
+            return Task.FromResult(1 + HarnessTranscript.MeasureUtf8(messages));
+        }
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            CancellationToken cancellationToken) => Task.FromResult(1 + HarnessTranscript.MeasureUtf8(messages));
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature,
+            int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken)
+        {
+            Completions++;
+            var promptTokens = 1 + HarnessTranscript.MeasureUtf8(messages);
+            return Task.FromResult(new HarnessTextCompletion("Done.", HarnessFinishReason.Completed,
+                new HarnessTextUsage(promptTokens, 2, promptTokens + 2)));
+        }
+    }
+}

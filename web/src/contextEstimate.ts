@@ -53,12 +53,12 @@ export function formatContextPercentage(currentPromptTokens: number, contextMaxi
   if (currentPromptTokens === 0 || contextMaximum <= 0) return '0%'
   const percentage = currentPromptTokens / contextMaximum * 100
   if (percentage < 0.1) return '<0.1%'
-  if (percentage >= 100) return '100%'
+  if (percentage === 100) return '100%'
   return `${percentage.toLocaleString(undefined, { maximumFractionDigits: 1, minimumFractionDigits: 1 })}%`
 }
 
 export function formatCurrentContextEstimate(estimate: ContextEstimate): string {
-  return `Context ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
+  return `Stored context ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
 }
 
 type ContextEstimateStatus = 'pending' | 'loading' | 'unavailable'
@@ -79,10 +79,10 @@ export function composerContextStatus(
     const exclusion = queuedTurnCount > 0 ? '; queued turns excluded' : ''
     return `${readiness} · ${formatCurrentContextEstimate(estimate)}${exclusion}`
   }
-  if (queuedTurnCount > 0) return `${readiness} · Context pending; queued turns excluded`
-  if (status === 'loading') return `${readiness} · Context loading…`
-  if (status === 'unavailable') return `${readiness} · Context unavailable`
-  return `${readiness} · Context pending…`
+  if (queuedTurnCount > 0) return `${readiness} · Stored context pending; queued turns excluded`
+  if (status === 'loading') return `${readiness} · Stored context loading…`
+  if (status === 'unavailable') return `${readiness} · Stored context unavailable`
+  return `${readiness} · Stored context pending…`
 }
 
 export function candidateMessageLabel(

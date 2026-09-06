@@ -15,6 +15,68 @@ internal sealed class MemoryWikiStore
 
     internal MemoryWikiStore(string connectionString) => _connectionString = connectionString;
 
+    // Recall both sources in one database snapshot: curation replaces an explicit
+    // candidate with wiki content atomically, so separate reads can miss both.
+    internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchRecallAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        string query,
+        int limit,
+        CancellationToken cancellationToken = default)
+    {
+        if (limit is < 1 or > MemoryTools.MaxLimit)
+            throw new ArgumentOutOfRangeException(nameof(limit));
+        const string sql = """
+            WITH query_terms AS (
+                SELECT DISTINCT term
+                FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
+                WHERE char_length(term) >= 2
+                ORDER BY term
+                LIMIT 32
+            ), memories AS (
+                SELECT id, markdown AS content, updated_at,
+                       title || ' ' || path || ' ' || markdown AS searchable
+                FROM agent_memory_wiki_pages
+                WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
+                UNION ALL
+                SELECT stored.id, stored.content, stored.updated_at, stored.content
+                FROM memory_write_candidates stored
+                WHERE stored.owner_user_id = @owner_user_id AND stored.agent_id = @agent_id
+                  AND stored.origin = 'explicit' AND stored.action = 'remember'
+                  AND stored.status IN ('pending', 'processing', 'failed')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM agent_memory_recall_suppressions suppression
+                      WHERE suppression.owner_user_id = stored.owner_user_id
+                        AND suppression.agent_id = stored.agent_id
+                        AND suppression.memory_id = stored.id)
+            ), scored AS (
+                SELECT id, content, updated_at,
+                       (SELECT count(*) FROM query_terms term
+                        WHERE lower(searchable) LIKE ('%' || term.term || '%')) AS matched_terms
+                FROM memories
+            )
+            SELECT id, content
+            FROM scored
+            WHERE matched_terms > 0
+            ORDER BY matched_terms DESC, updated_at DESC, id
+            LIMIT @limit;
+            """;
+        // Every row has the same query-term denominator, so counting matched terms
+        // preserves the existing lexical ranking without repeated division.
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("query", query);
+        command.Parameters.AddWithValue("limit", limit);
+        var results = new List<StoredMemorySearchResult>(limit);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            results.Add(new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1)));
+        return results;
+    }
+
     internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
         Guid ownerUserId,
         Guid agentId,

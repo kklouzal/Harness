@@ -229,29 +229,6 @@ internal sealed class ConversationWakeStore(
         await insert.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    internal async Task SuppressExecCompletionAsync(
-        Guid jobId,
-        Guid observingRunId,
-        CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            UPDATE conversation_wakes wake
-            SET delivered_at=clock_timestamp(), delivery_kind='observed',
-                delivered_run_id=@run_id
-            FROM runs observing
-            WHERE wake.kind='exec_job' AND wake.source_id=@job_id
-              AND wake.delivered_at IS NULL
-              AND observing.id=@run_id
-              AND observing.owner_user_id=wake.owner_user_id
-              AND observing.conversation_id=wake.conversation_id;
-            """, connection);
-        command.Parameters.AddWithValue("job_id", jobId);
-        command.Parameters.AddWithValue("run_id", observingRunId);
-        await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
     internal async Task<ConversationWakeCandidate?> PeekDueAsync(
         DateTime utcNow,
         CancellationToken cancellationToken,

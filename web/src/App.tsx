@@ -4433,7 +4433,8 @@ export function App() {
               )}
               {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
               <div className="queue-status" id="message-queue-status">
-                <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status">
+                <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status"
+                  title="Estimate of stored conversation context; excludes the draft and transient runtime metadata. Output space is not reserved. Not live usage or a compaction countdown.">
                   {contextStatus}
                 </span>
                 {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (

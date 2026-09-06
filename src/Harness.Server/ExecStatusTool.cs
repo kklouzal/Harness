@@ -44,7 +44,7 @@ internal static class ExecStatusTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Read status and bounded output tails for one background job. A terminal read consumes its completion notice.",
+        "Read job status, tails and prior notice delivery. A saved terminal read acknowledges its notice.",
         ArgumentsSchema);
 
     internal static bool TryParseArguments(

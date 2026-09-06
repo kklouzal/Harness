@@ -184,8 +184,14 @@ internal sealed class ExecJobStore(
         await using var command = new NpgsqlCommand("""
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id,
-                   steer_on_complete
-            FROM exec_jobs
+                   steer_on_complete,
+                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind, 'pending'),
+                               'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
+                    FROM conversation_wakes wake
+                    WHERE wake.kind='exec_job' AND wake.source_id=job.id
+                      AND wake.owner_user_id=job.owner_user_id
+                      AND wake.conversation_id=job.conversation_id)
+            FROM exec_jobs job
             WHERE id = @id AND owner_user_id = @owner AND conversation_id = @conversation;
             """, connection);
         command.Parameters.AddWithValue("id", jobId);
@@ -224,7 +230,8 @@ internal sealed class ExecJobStore(
             stderr_truncated = stderrBytes > tailBytes,
             stdout_path = stdoutPath,
             stderr_path = stderrPath,
-            steer_on_complete = reader.GetBoolean(13)
+            steer_on_complete = reader.GetBoolean(13),
+            completion_notice_at_read = ReadCompletionNotice(reader, 14)
         }, status);
     }
 
@@ -241,8 +248,14 @@ internal sealed class ExecJobStore(
         await using var command = new NpgsqlCommand("""
             SELECT id, status, created_at, started_at, completed_at, exit_code,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path,
-                   steer_on_complete, error
-            FROM exec_jobs
+                   steer_on_complete, error,
+                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind, 'pending'),
+                               'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
+                    FROM conversation_wakes wake
+                    WHERE wake.kind='exec_job' AND wake.source_id=job.id
+                      AND wake.owner_user_id=job.owner_user_id
+                      AND wake.conversation_id=job.conversation_id)
+            FROM exec_jobs job
             WHERE owner_user_id = @owner AND conversation_id = @conversation
               AND (@since IS NULL OR created_at >= @since)
               AND (@status IS NULL OR status = @status)
@@ -281,11 +294,17 @@ internal sealed class ExecJobStore(
                 stderr_path = VisibleOutputPath(
                     conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log"),
                 steer_on_complete = reader.GetBoolean(10),
-                error = reader.IsDBNull(11) ? null : reader.GetString(11)
+                error = reader.IsDBNull(11) ? null : reader.GetString(11),
+                completion_notice_at_read = ReadCompletionNotice(reader, 12)
             });
         }
         return new { jobs };
     }
+
+    private static JsonElement ReadCompletionNotice(NpgsqlDataReader reader, int ordinal) =>
+        JsonSerializer.Deserialize<JsonElement>(reader.IsDBNull(ordinal)
+            ? "{\"kind\":\"not_queued\",\"at\":null,\"run_id\":null}"
+            : reader.GetString(ordinal));
 
     internal static TailResult ReadTail(
         string agentWorkspace, Guid conversationId, Guid jobId, string? relativePath,

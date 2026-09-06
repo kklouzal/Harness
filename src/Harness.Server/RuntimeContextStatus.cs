@@ -2,7 +2,6 @@ using System.Globalization;
 using System.Text.Json;
 
 internal sealed class RuntimeContextStatusService(
-    CompactionPolicySettings compactionSettings,
     TimeProvider? timeProvider = null,
     IExecRuntime? execRuntime = null)
 {
@@ -124,8 +123,6 @@ internal sealed class RuntimeContextStatusService(
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
-        var threshold = ConversationCompactionPlanner.TriggerTokens(
-            contextMaximum, compactionSettings.TriggerPercentage);
         var percentage = 100d * promptTokens / contextMaximum;
         var budget = executionBudget ?? ExecutionResourceBudget.Unknown;
         var thinking = reasoningEffort is null
@@ -136,26 +133,20 @@ internal sealed class RuntimeContextStatusService(
             $"Runtime: provider={JsonSerializer.Serialize(provider.Name)} " +
             $"(type={JsonSerializer.Serialize(provider.Type)}); " +
             $"model={JsonSerializer.Serialize(provider.Model)}; thinking={thinking}.\n" +
-            $"Turn started: {timeProvider.GetUtcNow().ToString(
+            $"Snapshot time: {timeProvider.GetUtcNow().ToString(
                 "yyyy-MM-dd'T'HH:mm'Z'", CultureInfo.InvariantCulture)}.\n" +
             $"Exec cgroup: {budget.Cpu} / {budget.Memory} / {budget.Pids} " +
             "(visible shared limits, not free).\n" +
             (budget.Runtime is null ? "" : $"Exec runtime started: {budget.Runtime.StartedAt:O}; earlier live jobs/sessions do not survive restart.\n") +
-            $"Turn-start prompt (excluding this message): {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
+            $"Prompt snapshot (excluding this notice): {promptTokens.ToString("N0", CultureInfo.InvariantCulture)} / " +
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";
-        status += promptTokens < threshold
-            ? $"Compaction threshold: " +
-              $"{threshold.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
-              $"({compactionSettings.TriggerPercentage}%); " +
-              $"{(threshold - promptTokens).ToString("N0", CultureInfo.InvariantCulture)} remain.\n"
-            : "Compaction threshold reached. Harness may compact an " +
-              "eligible older prefix at a run boundary.\n";
         return status +
-            "The maintenance threshold is not the model context limit or a deadline. " +
-            "Continue normal work; this snapshot does not include ongoing generation. " +
-            "Use context_status for measurement scope and summary boundaries, and context_compact " +
-            "only when a controlled compaction would be useful.\n" +
+            "This snapshot is not refreshed during tool exchanges and excludes later output. " +
+            "Harness considers automatic maintenance between runs, not at a token countdown; " +
+            "the active run stays protected. Continue normal work. " +
+            "Use context_status when newer last-request usage, thresholds or summary boundaries would help; " +
+            "context_compact requests a safe checkpoint when useful, not on a schedule.\n" +
             "[/Harness context status]";
     }
 

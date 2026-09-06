@@ -17,8 +17,8 @@ internal static class ContextTools
 
     internal static readonly HarnessToolDefinition StatusToolDefinition = new(
         StatusName,
-        "Read last-request capacity/usage and summary boundaries without model calls. " +
-        "Not a live meter; the automatic threshold is not a deadline. Query only when useful.",
+        "Last-request usage, threshold and summary boundaries without model calls. " +
+        "Not a live meter; threshold is not a deadline. Query only when useful.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -191,6 +191,8 @@ internal sealed class ContextStatusService(CompactionPolicySettings settings)
         var guidance =
             "The automatic threshold starts considering maintenance; it is not the context limit or a deadline. " +
             "Continue normal work. Measurements describe the last admitted request, not ongoing generation or subsequent tool results. " +
+            "Token measurements include that request's tool definitions and injected metadata; cached tokens still occupy context. " +
+            "Automatic maintenance is considered between runs, not when generation crosses the threshold. " +
             "The historical cutoff is separate from that threshold. Retained history may contain summarized tool exchanges, " +
             "so it is not necessarily all verbatim. The active run and recent suffix remain protected; " +
             "candidate history does not guarantee safe compaction or useful savings. Summaries are not lossless backups.";

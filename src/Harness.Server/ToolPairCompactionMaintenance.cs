@@ -6,7 +6,8 @@ internal sealed class ToolPairCompactionMaintenance(
     CompactionPolicySettings settings,
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
-    ILogger<ToolPairCompactionMaintenance> logger)
+    ILogger<ToolPairCompactionMaintenance> logger,
+    GoalLedgerSettings? goalLedgerSettings = null)
 {
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
 
@@ -99,9 +100,9 @@ internal sealed class ToolPairCompactionMaintenance(
                 messageTokens[message.Id] = Utf8Bytes(message.Content);
             foreach (var tool in loaded.Tools)
             {
-                toolTokens[tool.Id] = (
-                    SaturatingAdd(64, [Utf8Bytes(tool.ProviderCallId), Utf8Bytes(tool.ToolName), Utf8Bytes(tool.ArgumentsJson)]),
-                    SaturatingAdd(32, [Utf8Bytes(tool.ResultContent)]));
+                var callBytes = HarnessTranscript.MeasureUtf8(ToolCallMessages(tool));
+                var pairBytes = HarnessTranscript.MeasureUtf8(ToolPairMessages(tool));
+                toolTokens[tool.Id] = (callBytes, Math.Max(0, pairBytes - callBytes));
             }
             contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
             protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
@@ -117,6 +118,15 @@ internal sealed class ToolPairCompactionMaintenance(
             .Where(tool => tool.AssistantMessageId.HasValue)
             .Select(tool => tool.AssistantMessageId!.Value)
             .ToHashSet();
+        // Linked assistant output shares a provider turn with the calls. Attach its
+        // planning cost once, without treating that text as removable pair content.
+        var assistantCostByTool = new Dictionary<Guid, int>();
+        foreach (var group in loaded.Tools.Where(tool => tool.AssistantMessageId.HasValue)
+                     .GroupBy(tool => tool.AssistantMessageId!.Value))
+        {
+            var first = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).First();
+            assistantCostByTool[first.Id] = messageTokens[group.Key];
+        }
         var sourceMessages = loaded.Messages
             .Where(message => !linkedAssistantIds.Contains(message.Id))
             .Select(message => new ContextSourceMessage(
@@ -132,7 +142,7 @@ internal sealed class ToolPairCompactionMaintenance(
             tool.RunId,
             tool.RunSequence,
             tool.CreatedAt,
-            toolTokens[tool.Id].Call,
+            SaturatingAdd(toolTokens[tool.Id].Call, [assistantCostByTool.GetValueOrDefault(tool.Id)]),
             toolTokens[tool.Id].Result,
             ParseStatus(tool.Status))).ToArray();
         var units = ConversationCompactionPlanner.BuildUnits(
@@ -210,11 +220,7 @@ internal sealed class ToolPairCompactionMaintenance(
             }
             else
             {
-                summarizedCost = SaturatingAdd(96,
-                [
-                    Utf8Bytes(HarnessTranscript.SummaryDerivedArguments()),
-                    Utf8Bytes(HarnessTranscript.SummaryResultContent(summary))
-                ]);
+                summarizedCost = HarnessTranscript.MeasureUtf8(ToolPairMessages(summarizedTool));
             }
 
             if (!ProvidesUsefulSavings(rawCost, summarizedCost))
@@ -276,7 +282,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit
+                   cc.context_usage_unit, gl.revision, gl.ledger::text
             FROM conversations c
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             LEFT JOIN conversation_compactions cc
@@ -284,6 +290,17 @@ internal sealed class ToolPairCompactionMaintenance(
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
+            LEFT JOIN LATERAL (
+                SELECT revision, ledger
+                FROM conversation_goal_ledger_updates
+                WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
+                  AND status='succeeded' AND NOT isolated
+                  AND source_content_sha256=(
+                      SELECT sha256(convert_to(content, 'UTF8')) FROM messages
+                      WHERE id=source_message_id AND owner_user_id=c.owner_user_id
+                        AND conversation_id=c.id)
+                ORDER BY revision DESC LIMIT 1
+            ) gl ON @goal_ledger_active
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
@@ -326,11 +343,21 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue(
+            "goal_ledger_active", goalLedgerSettings?.IsActive(ownerUserId, conversationId) == true);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
+        GoalLedgerProjection? goalLedger = null;
+        if (!reader.IsDBNull(12) && !reader.IsDBNull(13))
+        {
+            var revision = reader.GetInt64(12);
+            goalLedger = new(
+                GoalLedgerContract.Render(GoalLedgerContract.ParseStored(reader.GetString(13)), revision),
+                revision);
+        }
 
         var messages = new List<LoadedMessage>();
         await reader.NextResultAsync(cancellationToken);
@@ -383,6 +410,19 @@ internal sealed class ToolPairCompactionMaintenance(
             messages = messages.Where(message => messageIds.Contains(message.Id)).ToList();
             tools = tools.Where(tool => toolIds.Contains(tool.Id)
                                         || tool.Status is "pending" or "running").ToList();
+        }
+        if (goalLedger is not null)
+        {
+            var userIndex = messages.FindLastIndex(message => message.Role == "user");
+            if (userIndex < 0)
+                throw new InvalidOperationException("A goal ledger requires an active user message.");
+            var user = messages[userIndex];
+            if (!TransientPromptEnvelope.TryProject(
+                    HarnessTranscript.Create("", [("user", user.Content)]),
+                    [goalLedger.Content], useSystemRole: false, out var projected))
+                throw new ProviderContextUnavailableException(
+                    "Goal-ledger projection exceeded the provider transcript limit.");
+            messages[userIndex] = user with { Content = projected[^1].Content! };
         }
         return new LoadedConversation(
             systemPrompt, activeCompaction,
