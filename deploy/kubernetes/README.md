@@ -1,10 +1,10 @@
 # Kubernetes deployment
 
-These manifests deploy source commit `f1f2b22bbe8a829ba1a6dba792b88d4aa67ae08f` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
+These manifests deploy source commit `6aff7ddc7aeb804e03c058a8eba63affea09800f` as one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
 
 ## Assumptions
 
-- Images `harness-server:f1f2b22`, `harness-exec-runtime:f1f2b22`, and `harness-web:f1f2b22` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- Images `harness-server:6aff7dd`, `harness-exec-runtime:6aff7dd`, and `harness-web:6aff7dd` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
@@ -158,7 +158,7 @@ after an unanswered `ask_user`; it never wakes the LLM.
 
 ## Build, distribute, and deploy
 
-Build `harness-server:f1f2b22` and `harness-exec-runtime:f1f2b22` from the repository root at commit `f1f2b22bbe8a829ba1a6dba792b88d4aa67ae08f`; build `harness-web:f1f2b22` from that same commit. Use the server Dockerfile's default `final` stage for the server and its `exec-runtime` target for the sidecar, and use `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this cluster does not use a registry for local Harness images. Exact transfer commands depend on operator access and are intentionally not automated here.
+Build `harness-server:6aff7dd` and `harness-exec-runtime:6aff7dd` from the repository root at commit `6aff7ddc7aeb804e03c058a8eba63affea09800f`; build `harness-web:6aff7dd` from that same commit. Use the server Dockerfile's default `final` stage for the server and its `exec-runtime` target for the sidecar, and use `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this cluster does not use a registry for local Harness images. Exact transfer commands depend on operator access and are intentionally not automated here.
 
 Before apply, recheck that the requested LAN IP is free or belongs only to the
 canonical Harness Service. A different owner is a hard stop:
