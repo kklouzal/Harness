@@ -934,6 +934,98 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task ImageGenerationDefault_IsOptionalOwnerScopedAndCapabilityChecked()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "image-default-owner");
+        CurrentUser? otherOwner = null;
+        try
+        {
+            otherOwner = await InitializeConfiguredAsync(connectionString, "image-default-other");
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, otherOwner);
+            using var otherClient = otherFactory.CreateClient();
+            var registry = new ProviderRegistryStore(Configuration(connectionString, "unused", "unused"));
+            IProviderRegistryReader reader = registry;
+            Assert.Null(await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None));
+            var chat = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-image-generation/{chat.Id}", null));
+
+            var image = await CreateProviderAsync(client, "Images", "http://example.invalid:7860",
+                "checkpoint", true, 1, type: ProviderTypes.Automatic1111);
+            await AssertStatusAsync(HttpStatusCode.NotFound,
+                otherClient.PutAsync($"/api/providers/default-image-generation/{image.Id}", null));
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE provider_defaults SET default_image_generation_provider_id=@provider
+                    WHERE owner_user_id=@owner
+                    """, connection);
+                command.Parameters.AddWithValue("provider", image.Id);
+                command.Parameters.AddWithValue("owner", otherOwner.Id);
+                var failure = await Assert.ThrowsAsync<PostgresException>(async () =>
+                    await command.ExecuteNonQueryAsync());
+                Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, failure.SqlState);
+            }
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-chat/{image.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.PutAsync($"/api/providers/default-image-generation/{image.Id}", null));
+            Assert.Equal(image.Id, (await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.Null(await reader.GetDefaultImageGenerationAsync(otherOwner.Id, CancellationToken.None));
+            var listed = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.True(listed.Single(provider => provider.Id == image.Id).IsDefaultImageGeneration);
+            Assert.True(listed.Single(provider => provider.Id == chat.Id).IsDefaultChat);
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsJsonAsync($"/api/providers/{image.Id}", new
+                {
+                    name = "Images",
+                    type = ProviderTypes.LlamaCpp,
+                    baseUrl = "http://example.invalid:7860",
+                    model = "checkpoint",
+                    requestTimeoutSeconds = 120,
+                    enabled = true,
+                    displayOrder = 1
+                }));
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsJsonAsync($"/api/providers/{image.Id}", new
+                {
+                    name = "Images",
+                    type = ProviderTypes.Automatic1111,
+                    baseUrl = "http://example.invalid:7860",
+                    model = "checkpoint",
+                    requestTimeoutSeconds = 120,
+                    enabled = false,
+                    displayOrder = 1
+                }));
+            using var preview = await client.GetAsync($"/api/providers/{image.Id}/deletion-preview");
+            Assert.Equal(HttpStatusCode.OK, preview.StatusCode);
+            Assert.Contains("Image generation", await preview.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{image.Id}"));
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                otherClient.DeleteAsync("/api/providers/default-image-generation"));
+            Assert.Equal(image.Id, (await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None))!.Id);
+            await AssertStatusAsync(HttpStatusCode.NoContent,
+                client.DeleteAsync("/api/providers/default-image-generation"));
+            Assert.Null(await reader.GetDefaultImageGenerationAsync(owner.Id, CancellationToken.None));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync($"/api/providers/{image.Id}"));
+
+            var disabled = await CreateProviderAsync(client, "Disabled images", "http://example.invalid:7860",
+                "checkpoint", false, 1, type: ProviderTypes.Automatic1111);
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-image-generation/{disabled.Id}", null));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString,
+                otherOwner is null ? [owner.Id] : [owner.Id, otherOwner.Id]);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MemoryCuratorDefault_RegistryFallsBackFromExplicitToCompactionToChat()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -1544,7 +1636,8 @@ public sealed class ProviderRegistryTests
         bool IsDefaultEmbedding,
         bool IsDefaultSpeechToText,
         bool IsDefaultTextToSpeech,
-        bool IsDefaultGoalLedger);
+        bool IsDefaultGoalLedger,
+        bool IsDefaultImageGeneration);
 
     private sealed record ProviderConversationResponse(
         Guid Id,

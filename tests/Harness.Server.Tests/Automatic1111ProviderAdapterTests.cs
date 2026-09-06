@@ -1,0 +1,537 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class Automatic1111ProviderAdapterTests
+{
+    private static readonly byte[] Png = Convert.FromBase64String(
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII=");
+
+    [Fact]
+    public void DescriptorExposesImagePurposeWithoutChatOrSpeech()
+    {
+        var descriptor = Automatic1111ProviderAdapter.PluginDescriptor;
+        Assert.True(descriptor.Supports(ProviderPurpose.ImageGeneration));
+        Assert.False(descriptor.Supports(ProviderPurpose.Chat));
+        Assert.False(descriptor.Supports(ProviderPurpose.TextToSpeech));
+        Assert.True(descriptor.Supports(ProviderCapabilities.ModelCatalog | ProviderCapabilities.Health));
+        Assert.Contains(descriptor.ConfigurationFields, field => field.Key == "baseUrl" && field.Required);
+    }
+
+    [Fact]
+    public async Task GenerationUsesSingleImageAndRequestLocalCheckpointWithoutProviderMutation()
+    {
+        var calls = 0;
+        var adapter = Adapter(async (request, _) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Post, request.Method);
+            Assert.Equal("https://images.invalid/root/sdapi/v1/txt2img", request.RequestUri!.AbsoluteUri);
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var root = document.RootElement;
+            Assert.Equal("A lighthouse", root.GetProperty("prompt").GetString());
+            Assert.Equal("fog", root.GetProperty("negative_prompt").GetString());
+            Assert.Equal(1024, root.GetProperty("width").GetInt32());
+            Assert.Equal(1024, root.GetProperty("height").GetInt32());
+            Assert.Equal(-1, root.GetProperty("seed").GetInt64());
+            Assert.Equal(12, root.GetProperty("steps").GetInt32());
+            Assert.Equal(5, root.GetProperty("cfg_scale").GetInt32());
+            Assert.Equal("Euler", root.GetProperty("sampler_name").GetString());
+            Assert.Equal(1, root.GetProperty("batch_size").GetInt32());
+            Assert.Equal(1, root.GetProperty("n_iter").GetInt32());
+            Assert.True(root.GetProperty("send_images").GetBoolean());
+            Assert.True(root.GetProperty("save_images").GetBoolean());
+            Assert.False(root.GetProperty("override_settings").GetProperty("return_grid").GetBoolean());
+            Assert.True(root.GetProperty("override_settings").GetProperty("sd_vae_overrides_per_model_preferences").GetBoolean());
+            Assert.True(root.GetProperty("override_settings_restore_afterwards").GetBoolean());
+            Assert.Equal("checkpoint.safetensors", root.GetProperty("override_settings")
+                .GetProperty("sd_model_checkpoint").GetString());
+            return ImageResponse(info: "{\"seed\":42,\"width\":1024,\"height\":1024}");
+        });
+
+        var result = await adapter.GenerateAsync(Provider("""{"width":1024,"height":512,"steps":12,"cfgScale":5,"sampler":"Euler"}"""),
+            new("A lighthouse", "fog"), CancellationToken.None);
+
+        Assert.Equal(1, calls);
+        Assert.Equal("image/png", result.MediaType);
+        Assert.Equal(Png, result.Content);
+        Assert.Equal(1024, result.Width);
+        Assert.Equal(1024, result.Height);
+        Assert.Equal(42, result.Seed);
+    }
+
+    [Fact]
+    public async Task DefaultsDoNotNeedSamplerDiscovery()
+    {
+        var adapter = Adapter(async (request, _) =>
+        {
+            using var document = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var root = document.RootElement;
+            Assert.Equal(1024, root.GetProperty("width").GetInt32());
+            Assert.Equal(1024, root.GetProperty("height").GetInt32());
+            Assert.Equal(12, root.GetProperty("steps").GetInt32());
+            Assert.Equal(5, root.GetProperty("cfg_scale").GetInt32());
+            Assert.Equal(-1, root.GetProperty("seed").GetInt64());
+            Assert.Equal("Euler", root.GetProperty("sampler_name").GetString());
+            return ImageResponse();
+        });
+        var result = await adapter.GenerateAsync(Provider(), new("A lighthouse", "fog"), CancellationToken.None);
+        Assert.Null(result.Seed);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"images\":[]}")]
+    [InlineData("{\"images\":[\"a\",\"b\"]}")]
+    [InlineData("{\"images\":[false]}")]
+    [InlineData("{\"images\":[\"not base64\"]}")]
+    [InlineData("{\"images\":[\"YWJj\"]}")]
+    [InlineData("null")]
+    [InlineData("not json")]
+    public async Task MalformedOutputFailsExplicitly(string json)
+    {
+        var adapter = Adapter((_, _) => Task.FromResult(Json(json)));
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(
+            Provider(), new("A lighthouse", "fog"), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("not json")]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{\"seed\":\"42\"}")]
+    [InlineData("{\"seed\":-1}")]
+    [InlineData("{\"width\":512}")]
+    [InlineData("{\"height\":false}")]
+    public async Task MalformedOrInconsistentMetadataFailsExplicitly(string info)
+    {
+        var adapter = Adapter((_, _) => Task.FromResult(ImageResponse(info: info)));
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(
+            Provider(), new("A lighthouse", "fog"), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("{\"width\":65}")]
+    [InlineData("{\"height\":3000}")]
+    [InlineData("{\"steps\":0}")]
+    [InlineData("{\"cfgScale\":31}")]
+    [InlineData("{\"steps\":\"30\"}")]
+    [InlineData("{\"sampler\":false}")]
+    public async Task ObsoleteManualConfigurationDoesNotOverrideSnapshot(string configuration)
+    {
+        var calls = 0;
+        var adapter = Adapter((_, _) => { calls++; return Task.FromResult(ImageResponse()); });
+        await adapter.GenerateAsync(Provider(configuration), new("A lighthouse", "fog"), CancellationToken.None);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task CatalogUsesCheckpointTitlesAndDoesNotRequireHashes()
+    {
+        var adapter = Adapter((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            Assert.EndsWith("/sdapi/v1/sd-models", request.RequestUri!.AbsoluteUri, StringComparison.Ordinal);
+            return Task.FromResult(Json("""[{"title":"folder/checkpoint.safetensors","hash":null,"model_name":"other"}]"""));
+        }, serveCatalog: false);
+        var models = await adapter.ListModelsAsync(Provider(), CancellationToken.None);
+        Assert.Equal("last-generation", Assert.Single(models).Id);
+        Assert.Equal(ProviderHealthState.Reachable,
+            (await adapter.GetHealthAsync(Provider(), CancellationToken.None)).State);
+    }
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("[{}]")]
+    [InlineData("[{\"title\":\"\"}]")]
+    [InlineData("[{\"title\":\"same\"},{\"title\":\"same\"}]")]
+    public async Task CatalogRejectsInvalidContractsAndHealthReportsUnavailable(string json)
+    {
+        var adapter = Adapter((_, _) => Task.FromResult(Json(json)), serveCatalog: false);
+        await Assert.ThrowsAsync<ProviderModelCatalogException>(() => adapter.ListModelsAsync(Provider(), CancellationToken.None));
+        Assert.Equal(ProviderHealthState.Unavailable,
+            (await adapter.GetHealthAsync(Provider(), CancellationToken.None)).State);
+    }
+
+    [Theory]
+    [InlineData("missing.safetensors")]
+    [InlineData("checkpoint")]
+    [InlineData("CHECKPOINT.safetensors")]
+    public async Task MissingOrAliasSnapshotCheckpointNeverGenerates(string configuredModel)
+    {
+        var calls = 0;
+        var adapter = Adapter((request, _) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            if (request.RequestUri!.AbsolutePath.EndsWith("/generation/last", StringComparison.Ordinal))
+            {
+                var snapshot = SnapshotNode();
+                snapshot["parameters"]!["override_settings"]!["sd_model_checkpoint"] = configuredModel;
+                return Task.FromResult(Json(snapshot.ToJsonString()));
+            }
+            return Task.FromResult(Json("""[{"title":"checkpoint.safetensors"}]"""));
+        }, serveCatalog: false);
+        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(
+            Provider() with { Model = configuredModel }, new("A lighthouse", "fog"), CancellationToken.None));
+        Assert.Contains("no image was generated", error.Message, StringComparison.Ordinal);
+        Assert.Equal(2, calls);
+    }
+
+    [Fact]
+    public async Task EachGenerationChecksFreshCatalogBeforePosting()
+    {
+        var methods = new List<HttpMethod>();
+        var adapter = Adapter((request, _) =>
+        {
+            methods.Add(request.Method);
+            return Task.FromResult(request.RequestUri!.AbsolutePath.EndsWith("/generation/last", StringComparison.Ordinal)
+                ? Json(SnapshotNode().ToJsonString()) : request.Method == HttpMethod.Get
+                    ? request.RequestUri.AbsolutePath.EndsWith("/sd-vae", StringComparison.Ordinal)
+                        ? Json("""[{"model_name":"vae.safetensors"}]""")
+                        : Json("""[{"title":"checkpoint.safetensors"}]""") : ImageResponse());
+        }, serveCatalog: false);
+        await adapter.GenerateAsync(Provider(), new("A lighthouse", "fog"), CancellationToken.None);
+        await adapter.GenerateAsync(Provider(), new("A lighthouse", "fog"), CancellationToken.None);
+        Assert.Equal(new[] { HttpMethod.Get, HttpMethod.Get, HttpMethod.Get, HttpMethod.Post, HttpMethod.Get, HttpMethod.Get, HttpMethod.Get, HttpMethod.Post }, methods);
+    }
+
+    [Fact]
+    public async Task InvalidToolArgumentsDoNotEvenFetchCatalog()
+    {
+        var calls = 0;
+        var adapter = Adapter((_, _) => { calls++; return Task.FromResult(ImageResponse()); }, serveCatalog: false);
+        await Assert.ThrowsAsync<ArgumentException>(() => adapter.GenerateAsync(
+            Provider(), new("", "fog"), CancellationToken.None));
+        Assert.Equal(0, calls);
+    }
+
+    [Fact]
+    public async Task CatalogTimeoutPreventsGeneration()
+    {
+        var calls = 0;
+        var adapter = Adapter(async (request, token) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("Unreachable");
+        }, serveCatalog: false);
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(
+            Provider() with { RequestTimeout = TimeSpan.FromMilliseconds(30) },
+            new("A lighthouse", "fog"), CancellationToken.None));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task FailureIsNotRetriedAndDoesNotExposeProviderBody()
+    {
+        var calls = 0;
+        var adapter = Adapter((_, _) =>
+        {
+            calls++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.InternalServerError)
+            { Content = new StringContent("private-provider-body") });
+        });
+        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(
+            Provider(), new("A lighthouse", "fog"), CancellationToken.None));
+        Assert.Equal(1, calls);
+        Assert.Contains("500", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("private-provider-body", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task CallerCancellationDoesNotCallGlobalInterruptOrRetry()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var cancellation = new CancellationTokenSource();
+        var calls = 0;
+        var adapter = Adapter(async (_, token) =>
+        {
+            calls++;
+            entered.SetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("Unreachable");
+        });
+        var operation = adapter.GenerateAsync(Provider(), new("A lighthouse", "fog"), cancellation.Token);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task ProviderTimeoutIsUnavailableAndNotRetried()
+    {
+        var calls = 0;
+        var adapter = Adapter(async (_, token) =>
+        {
+            calls++;
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new InvalidOperationException("Unreachable");
+        });
+        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(
+            Provider() with { RequestTimeout = TimeSpan.FromMilliseconds(30) },
+            new("A lighthouse", "fog"), CancellationToken.None));
+        Assert.Contains("may still be running", error.Message, StringComparison.Ordinal);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task DeclaredResponseLimitIsCheckedBeforeReading()
+    {
+        var adapter = Adapter((_, _) =>
+        {
+            var response = ImageResponse();
+            response.Content.Headers.ContentLength = Automatic1111Transport.MaxResponseBytes + 1;
+            return Task.FromResult(response);
+        });
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(
+            Provider(), new("A lighthouse", "fog"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task UndeclaredResponseLimitIsEnforcedWhileReading()
+    {
+        var adapter = Adapter((_, _) =>
+        {
+            var bytes = new byte[Automatic1111Transport.MaxResponseBytes + 1];
+            Array.Fill(bytes, (byte)' ');
+            var stream = new BoundedReadStream(new MemoryStream(bytes), bytes.Length,
+                () => new InvalidOperationException("Fixture limit exceeded."));
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) });
+        });
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(
+            Provider(), new("A lighthouse", "fog"), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task DecodedImageLimitRejectsBase64RoundingAllowance()
+    {
+        var bytes = new byte[ProviderImageGenerationContract.MaxImageBytes + 1];
+        Png.CopyTo(bytes, 0);
+        var adapter = Adapter((_, _) => Task.FromResult(ImageResponse(bytes)));
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(
+            Provider(), new("A lighthouse", "fog"), CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("/9j/", "image/jpeg")]
+    [InlineData("UklGRgAAAABXRUJQ", "image/webp")]
+    public void FormatUsesImageBytesRatherThanAssumingPng(string base64, string expected)
+    {
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(new { images = new[] { base64 } }));
+        var result = Automatic1111Transport.ParseImage(document.RootElement, 1024, 1024);
+        Assert.Equal(expected, result.MediaType);
+    }
+
+    [Fact]
+    public void SnapshotReplayPreservesSamplingAndExtensionsButReplacesBothPromptsSeedAndSize()
+    {
+        var snapshot = SnapshotNode();
+        var scripts = snapshot["parameters"]!["alwayson_scripts"]!.AsObject();
+        scripts["Tiled Diffusion"] = JsonNode.Parse("""{"args":[true,"MultiDiffusion",true,true,2048,1536,96,96,48,4,"None",2,false,10,1,1,64,false,false,false,false]}""");
+        scripts["Detail Daemon"] = JsonNode.Parse("""{"args":[true,false,false,"both",0.2,0.8,0.5,0.1,1,0,0,0,true]}""");
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("new subject", "unwanted features"));
+        Assert.Equal("new subject", replay["prompt"]!.GetValue<string>());
+        Assert.Equal("unwanted features", replay["negative_prompt"]!.GetValue<string>());
+        Assert.Equal("new subject", replay["hr_prompt"]!.GetValue<string>());
+        Assert.Equal("unwanted features", replay["hr_negative_prompt"]!.GetValue<string>());
+        Assert.Empty(replay["styles"]!.AsArray());
+        foreach (var key in new[] { "seed", "subseed" }) Assert.Equal(-1, replay[key]!.GetValue<int>());
+        foreach (var key in new[] { "width", "height", "hr_resize_x", "hr_resize_y" }) Assert.Equal(1024, replay[key]!.GetValue<int>());
+        Assert.True(replay["enable_hr"]!.GetValue<bool>());
+        Assert.Equal(9, replay["hr_second_pass_steps"]!.GetValue<int>());
+        Assert.Equal(0.4, replay["denoising_strength"]!.GetValue<double>());
+        Assert.True(replay["override_settings"]!["enable_pnginfo"]!.GetValue<bool>());
+        Assert.Equal("vae.safetensors", replay["override_settings"]!["sd_vae"]!.GetValue<string>());
+        var replayScripts = replay["alwayson_scripts"]!;
+        Assert.Equal(-1, replayScripts["Seed"]!["args"]![0]!.GetValue<int>());
+        Assert.Equal(-1, replayScripts["Seed"]!["args"]![2]!.GetValue<int>());
+        Assert.Equal(12, replayScripts["Sampler"]!["args"]![0]!.GetValue<int>());
+        Assert.Equal("Euler", replayScripts["Sampler"]!["args"]![1]!.GetValue<string>());
+        Assert.Equal(1024, replayScripts["Tiled Diffusion"]!["args"]![4]!.GetValue<int>());
+        Assert.Equal(1024, replayScripts["Tiled Diffusion"]!["args"]![5]!.GetValue<int>());
+        Assert.True(JsonNode.DeepEquals(scripts["Detail Daemon"], replayScripts["Detail Daemon"]));
+        Assert.True(JsonNode.DeepEquals(scripts["ControlNet"], replayScripts["ControlNet"]));
+        Assert.Equal("old", snapshot["parameters"]!["prompt"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData("schema_version", "\"1\"")]
+    [InlineData("schema_version", "2")]
+    [InlineData("completed_at", "\"yesterday\"")]
+    [InlineData("parameters", "[]")]
+    [InlineData("limitations", "null")]
+    [InlineData("replayable", "\"true\"")]
+    public void MalformedSnapshotIsProtocolFailure(string field, string json)
+    {
+        var snapshot = SnapshotNode();
+        snapshot[field] = JsonNode.Parse(json);
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+    }
+
+    [Theory]
+    [InlineData("generation_type", "\"img2img\"")]
+    [InlineData("replayable", "false")]
+    [InlineData("limitations", "[\"missing input\"]")]
+    public void NonReplayableSnapshotFailsWithoutFallback(string field, string json)
+    {
+        var snapshot = SnapshotNode();
+        snapshot[field] = JsonNode.Parse(json);
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+    }
+
+    [Theory]
+    [InlineData("Unknown", "[]")]
+    [InlineData("Extra options", "[true]")]
+    [InlineData("demofusion", "[true]")]
+    [InlineData("ControlNet", "[{\"enabled\":true}]")]
+    [InlineData("Seed", "[-1]")]
+    [InlineData("Tiled Diffusion", "[true,\"MultiDiffusion\",true,true,1024,1024,96,96,48,4,\"None\",2,false,10,1,1,64,false,true,false,false]")]
+    public void UnsupportedExtensionContractsFailExplicitly(string name, string args)
+    {
+        var snapshot = SnapshotNode();
+        snapshot["parameters"]!["alwayson_scripts"]![name] = new JsonObject { ["args"] = JsonNode.Parse(args) };
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+    }
+
+    [Fact]
+    public void DuplicateSnapshotFieldsFailExplicitly()
+    {
+        using var document = JsonDocument.Parse("""{"schema_version":1,"schema_version":1}""");
+        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
+    }
+
+    [Theory]
+    [InlineData("Automatic", false)]
+    [InlineData("auto", false)]
+    [InlineData("None", true)]
+    [InlineData("vae.safetensors", true)]
+    public void ExplicitVaeSelectionWinsOverPerCheckpointPreferences(string vae, bool expected)
+    {
+        var snapshot = SnapshotNode();
+        snapshot["parameters"]!["override_settings"]!["sd_vae"] = vae;
+        snapshot["parameters"]!["override_settings"]!["sd_vae_overrides_per_model_preferences"] = false;
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        Assert.Equal(expected, replay["override_settings"]!["sd_vae_overrides_per_model_preferences"]!.GetValue<bool>());
+    }
+
+    [Fact]
+    public async Task MissingSnapshotNeverFetchesCatalogOrGenerates()
+    {
+        var calls = 0;
+        var adapter = Adapter((request, _) =>
+        {
+            calls++;
+            Assert.EndsWith("/generation/last", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
+        }, serveCatalog: false);
+        var exception = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(Provider(), new("subject", "avoid"), CancellationToken.None));
+        Assert.Contains("successful txt2img", exception.Message, StringComparison.Ordinal);
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task SnapshotResponseIsBoundedBeforeGeneration()
+    {
+        var calls = 0;
+        var adapter = Adapter((_, _) =>
+        {
+            calls++;
+            var response = Json(SnapshotNode().ToJsonString());
+            response.Content.Headers.ContentLength = Automatic1111Transport.MaxSnapshotBytes + 1;
+            return Task.FromResult(response);
+        }, serveCatalog: false);
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(Provider(), new("subject", "avoid"), CancellationToken.None));
+        Assert.Equal(1, calls);
+    }
+
+    [Fact]
+    public async Task MissingVaeNeverGeneratesWithSilentFallback()
+    {
+        var paths = new List<string>();
+        var adapter = Adapter((request, _) =>
+        {
+            Assert.Equal(HttpMethod.Get, request.Method);
+            var path = request.RequestUri!.AbsolutePath;
+            paths.Add(path);
+            return Task.FromResult(path.EndsWith("/generation/last", StringComparison.Ordinal)
+                ? Json(SnapshotNode().ToJsonString()) : path.EndsWith("/sd-models", StringComparison.Ordinal)
+                    ? Json("""[{"title":"checkpoint.safetensors"}]""") : Json("[]"));
+        }, serveCatalog: false);
+        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.GenerateAsync(Provider(), new("subject", "avoid"), CancellationToken.None));
+        Assert.Contains("VAE", error.Message, StringComparison.Ordinal);
+        Assert.Equal(3, paths.Count);
+        Assert.EndsWith("/sd-vae", paths[^1], StringComparison.Ordinal);
+    }
+
+    private static ProviderConfig Provider(string configuration = "{}") => new(
+        Guid.NewGuid(), Guid.NewGuid(), "Images", ProviderTypes.Automatic1111,
+        new Uri("https://images.invalid/root/"), "checkpoint.safetensors", TimeSpan.FromSeconds(10),
+        true, 0, ConfigurationJson: configuration);
+
+    private static Automatic1111ProviderAdapter Adapter(
+        Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler, bool serveCatalog = true) =>
+        new(new(new StubFactory(new StubHandler((request, token) =>
+            serveCatalog && request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath.EndsWith("/sdapi/v1/generation/last", StringComparison.Ordinal)
+                ? Task.FromResult(Json(SnapshotNode().ToJsonString()))
+                : serveCatalog && request.Method == HttpMethod.Get
+                    && request.RequestUri!.AbsolutePath.EndsWith("/sdapi/v1/sd-vae", StringComparison.Ordinal)
+                    ? Task.FromResult(Json("""[{"model_name":"vae.safetensors"}]"""))
+                : serveCatalog && request.Method == HttpMethod.Get
+                && request.RequestUri!.AbsolutePath.EndsWith("/sdapi/v1/sd-models", StringComparison.Ordinal)
+                ? Task.FromResult(Json("""[{"title":"checkpoint.safetensors","hash":null}]"""))
+                : handler(request, token)))));
+
+    private static JsonObject SnapshotNode() => JsonNode.Parse("""
+        {"schema_version":1,"completed_at":"2026-09-06T20:11:09.119038Z","generation_type":"txt2img","replayable":true,"limitations":[],
+         "parameters":{"prompt":"old","negative_prompt":"old negative","styles":["old style"],"steps":12,"cfg_scale":5,"sampler_name":"Euler","scheduler":"Automatic",
+          "seed":123,"subseed":456,"width":512,"height":768,"enable_hr":true,"hr_scale":2,"hr_second_pass_steps":9,"denoising_strength":0.4,
+          "override_settings":{"sd_model_checkpoint":"checkpoint.safetensors","sd_vae":"vae.safetensors","CLIP_stop_at_last_layers":2,"enable_pnginfo":true},
+          "alwayson_scripts":{"Seed":{"args":[123,false,456,0,0,0]},"Sampler":{"args":[20,"DPM++ 2M","Automatic"]},"Refiner":{"args":[false,"",0.8]},
+           "Extra options":{"args":[]},"Hypertile":{"args":[]},"Tiled VAE":{"args":[false,3072,256,true,true,true,false]},
+           "OpenClaw Denoise Ramp":{"args":[0]},"OpenClaw Multi-Sampler":{"args":[false,"",1,0,"Approx cheap"]},
+           "ControlNet":{"args":[{"enabled":false,"module":"none","model":"None","weight":1,"resize_mode":"Crop and Resize"},{"enabled":false},{"enabled":false}]},
+           "demofusion":{"args":[false,"DemoFusion",false,128,64,4,2,false,10,1,1,64,false,true,3,1,1,true,0.85,0.6,4,false]},
+           "Dynamic Thresholding (CFG Scale Fix)":{"args":[false,7,100,"Constant",null,"Constant",null,4,true,"MEAN","AD",1]},
+           "Incantations":{"args":[false,11,0,150,false,0,0,150,false,"Constant",0,100,false]},
+           "TeaCache":{"args":[false,0.25,4,0.35,0.9]},"Comments":{"args":[]}}}}
+        """)!.AsObject();
+
+    private static HttpResponseMessage ImageResponse(byte[]? image = null, string? info = null)
+    {
+        var payload = new Dictionary<string, object> { ["images"] = new[] { Convert.ToBase64String(image ?? Png) } };
+        if (info is not null) payload["info"] = info;
+        return Json(JsonSerializer.Serialize(payload));
+    }
+
+    private static HttpResponseMessage Json(string json) => new(HttpStatusCode.OK)
+    { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    private sealed class StubFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name)
+        {
+            Assert.Equal(Automatic1111Transport.HttpClientName, name);
+            return new(handler, disposeHandler: false) { Timeout = Timeout.InfiniteTimeSpan };
+        }
+    }
+
+    private sealed class StubHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> handler)
+        : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => handler(request, cancellationToken);
+    }
+}

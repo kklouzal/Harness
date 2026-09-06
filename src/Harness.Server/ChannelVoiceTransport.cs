@@ -432,6 +432,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                 item.AccountId.ToString("N"));
             Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, $"{Guid.NewGuid():N}.audio");
+            var transferred = false;
             try
             {
                 await using (var destination = new FileStream(path, FileMode.CreateNew,
@@ -439,11 +440,12 @@ internal sealed class ChannelVoiceOutboxWorker(
                     FileOptions.Asynchronous | FileOptions.SequentialScan))
                     await speech.SynthesizeAsync(item.OwnerUserId,
                         new(chunk), destination, cancellationToken);
-                await cloak.PlayVoiceAsync(item.AccountId, item.Target, path, cancellationToken);
+                transferred = true;
+                await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, path, cancellationToken);
             }
             finally
             {
-                try { File.Delete(path); }
+                try { if (!transferred) File.Delete(path); }
                 catch (Exception exception) when (
                     exception is IOException or UnauthorizedAccessException)
                 {

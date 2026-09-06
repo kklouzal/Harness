@@ -9,6 +9,36 @@ namespace Harness.Server.Tests;
 public sealed class ChannelCapabilityTests
 {
     [Fact]
+    public void QuestionCorrelationIsOnlyAllowedOnTextMessages()
+    {
+        var question = Guid.NewGuid();
+        var message = new ChannelInboundEnvelope("event", "message", "group", new("server", "channel", null),
+            "user", null, "message", null, "answer", DateTime.UtcNow, QuestionId: question);
+        Assert.Equal(question, ChannelInboundContract.Validate(message).QuestionId);
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { QuestionId = Guid.Empty }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Kind = "cancel", Content = null }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { ChannelMode = "voice" }));
+    }
+
+    [Fact]
+    public void SentReceiptRequiresBoundedNativeIdentityAndNoFailureFields()
+    {
+        new ChannelSendResult(ChannelSendOutcome.Sent, ExternalMessageId: "native-message").Validate();
+        new ChannelSendResult(ChannelSendOutcome.Indeterminate).Validate();
+        foreach (var id in new string?[] { null, "", " ", " padded", "line\nfeed", new('x', 501) })
+            Assert.Throws<ChannelProtocolException>(() =>
+                new ChannelSendResult(ChannelSendOutcome.Sent, ExternalMessageId: id).Validate());
+        Assert.Throws<ChannelProtocolException>(() =>
+            new ChannelSendResult(ChannelSendOutcome.Sent, "failure", ExternalMessageId: "id").Validate());
+        Assert.Throws<ChannelProtocolException>(() =>
+            new ChannelSendResult(ChannelSendOutcome.Sent, RejectionCode: -1, ExternalMessageId: "id").Validate());
+        Assert.Throws<ChannelProtocolException>(() =>
+            new ChannelSendResult(ChannelSendOutcome.Indeterminate, ExternalMessageId: "id").Validate());
+        Assert.Throws<ChannelProtocolException>(() =>
+            new ChannelSendResult((ChannelSendOutcome)123).Validate());
+    }
+
+    [Fact]
     public void EmptyCatalogIsValidBeforeTheFirstExternalAdapterIsInstalled()
     {
         var catalog = new ChannelAdapterCatalog([]);

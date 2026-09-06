@@ -118,7 +118,8 @@ internal static class TextToSpeechTool
 
 internal sealed class AssistantAttachmentService(
     IConfiguration configuration,
-    ProviderSpeechService speech)
+    ProviderSpeechService speech,
+    ProviderImageGenerationService? images = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -169,6 +170,23 @@ internal sealed class AssistantAttachmentService(
             fileName, mediaType, audio.ToArray(), cancellationToken);
     }
 
+    internal async Task<string> GenerateImageAsync(
+        RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string workspace,
+        ProviderImageGenerationRequest arguments, CancellationToken cancellationToken)
+    {
+        if (images is null) throw new InvalidOperationException("Image generation is unavailable for this run.");
+        var image = await images.GenerateAsync(claim.OwnerUserId, arguments, cancellationToken);
+        var extension = image.MediaType switch
+        {
+            "image/png" => ".png",
+            "image/jpeg" => ".jpg",
+            "image/webp" => ".webp",
+            _ => throw new ProviderProtocolException("Image provider returned unsupported media.")
+        };
+        return await PersistAsync(claim, agentId, toolExecutionId, workspace, ImageGenerateTool.Name,
+            "generated" + extension, image.MediaType, image.Content, cancellationToken, image);
+    }
+
     private async Task<string> PersistAsync(
         RunWorker.RunClaim claim,
         Guid agentId,
@@ -178,7 +196,8 @@ internal sealed class AssistantAttachmentService(
         string fileName,
         string? declaredMediaType,
         byte[] bytes,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ProviderGeneratedImage? image = null)
     {
         if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
             throw new IOException("Attachments may not exceed 10 MiB.");
@@ -188,18 +207,21 @@ internal sealed class AssistantAttachmentService(
             .Replace(Path.DirectorySeparatorChar, '/');
         var (kind, mediaType) = AttachmentMedia.Classify(declaredMediaType, fileName);
         var hash = SHA256.HashData(bytes);
-        var providerContent = JsonSerializer.Serialize(new
+        var payload = new Dictionary<string, object?>
         {
-            status = "attached",
-            attachment_id = attachmentId,
-            file_name = fileName,
-            kind,
-            media_type = mediaType,
-            byte_length = bytes.LongLength,
-            sha256 = Convert.ToHexString(hash).ToLowerInvariant(),
-            workspace_path = relativePath,
-            delivery = "next_assistant_message"
-        });
+            ["status"] = "attached",
+            ["attachment_id"] = attachmentId,
+            ["file_name"] = fileName,
+            ["kind"] = kind,
+            ["media_type"] = mediaType,
+            ["byte_length"] = bytes.LongLength,
+            ["sha256"] = Convert.ToHexString(hash).ToLowerInvariant(),
+            ["workspace_path"] = relativePath,
+            ["delivery"] = "next_assistant_message"
+        };
+        if (image is not null)
+            payload["generation"] = new { requested_width = image.Width, requested_height = image.Height, seed = image.Seed };
+        var providerContent = JsonSerializer.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relativePath, workspace, bytes, cancellationToken);

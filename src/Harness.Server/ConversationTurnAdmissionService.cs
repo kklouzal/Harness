@@ -13,7 +13,8 @@ internal enum ConversationTurnAdmissionStatus
     WakePending,
     RequestConflict,
     SourceRemoved,
-    SourceChanged
+    SourceChanged,
+    StaleQuestion
 }
 
 internal sealed record ConversationTurnAdmissionOutcome(
@@ -81,7 +82,8 @@ internal sealed class ConversationTurnAdmissionService(
         string content,
         string? requestId,
         IReadOnlyList<Guid>? attachmentIds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? expectedQuestionId = null)
     {
         var attachments = attachmentIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
@@ -166,6 +168,23 @@ internal sealed class ConversationTurnAdmissionService(
             if (!providerPlugins.TryGet(providerType, out var descriptor)
                 || !descriptor.Supports(ProviderPurpose.Chat))
                 return new(ConversationTurnAdmissionStatus.ProviderUnsupported);
+        }
+        if (expectedQuestionId is { } questionId)
+        {
+            // The route has been authorized and the conversation is locked. Lock
+            // the exact pending question through admission/clear so an old card
+            // cannot answer a different question or become an ordinary new turn.
+            await using var question = new NpgsqlCommand("""
+                SELECT 1 FROM pending_user_questions
+                WHERE owner_user_id=@owner AND conversation_id=@conversation
+                  AND tool_execution_id=@question
+                FOR UPDATE;
+                """, connection, transaction);
+            question.Parameters.AddWithValue("owner", ownerUserId);
+            question.Parameters.AddWithValue("conversation", conversationId);
+            question.Parameters.AddWithValue("question", questionId);
+            if (await question.ExecuteScalarAsync(cancellationToken) is null)
+                return new(ConversationTurnAdmissionStatus.StaleQuestion);
         }
         await using (var active = new NpgsqlCommand(activeSql, connection, transaction))
         {

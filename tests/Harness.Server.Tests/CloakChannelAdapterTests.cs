@@ -6,6 +6,53 @@ namespace Harness.Server.Tests;
 
 public sealed class CloakChannelAdapterTests
 {
+    [Theory]
+    [InlineData("sent", "native-message-id", true)]
+    [InlineData("sent", null, false)]
+    [InlineData("sent", "", false)]
+    [InlineData("sent", " bad ", false)]
+    [InlineData("sent", "bad\nvalue", false)]
+    [InlineData("indeterminate", "native-message-id", false)]
+    [InlineData("indeterminate", null, true)]
+    [InlineData("unknown", null, false)]
+    public void BridgeReceiptsRequireAnExplicitBoundedSuccessfulIdentity(string outcome, string? externalMessageId, bool valid)
+    {
+        var id = Guid.NewGuid();
+        var parsed = CloakBridgeProcess.TryReadSendResult(JsonSerializer.SerializeToElement(new
+        {
+            deliveryId = id,
+            outcome,
+            externalMessageId
+        }), out var deliveryId, out var result);
+        Assert.Equal(valid, parsed);
+        if (!valid) return;
+        Assert.Equal(id, deliveryId);
+        Assert.Equal(externalMessageId, result!.ExternalMessageId);
+        Assert.Equal(outcome == "sent" ? ChannelSendOutcome.Sent : ChannelSendOutcome.Indeterminate, result.Outcome);
+    }
+
+    [Theory]
+    [InlineData("[]")]
+    [InlineData("{\"deliveryId\":1,\"outcome\":\"sent\"}")]
+    [InlineData("{\"deliveryId\":\"00000000-0000-0000-0000-000000000000\",\"outcome\":\"sent\"}")]
+    public void MalformedBridgeReceiptCannotBecomeSuccess(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.False(CloakBridgeProcess.TryReadSendResult(document.RootElement, out _, out _));
+    }
+
+    [Theory]
+    [InlineData("error", "123")]
+    [InlineData("rejectionCode", "\"123\"")]
+    [InlineData("rejectionCode", "1.5")]
+    public void MalformedReceiptFailureFieldsCannotBeDiscarded(string property, string value)
+    {
+        using var document = JsonDocument.Parse($$"""
+            {"deliveryId":"{{Guid.NewGuid()}}","outcome":"sent","externalMessageId":"native","{{property}}":{{value}}}
+            """);
+        Assert.False(CloakBridgeProcess.TryReadSendResult(document.RootElement, out _, out _));
+    }
+
     [Fact]
     public void AccountConfigurationKeepsSelfHostedServiceLanesExplicitAndSecure()
     {

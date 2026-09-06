@@ -869,7 +869,7 @@ export function ChannelSettings({
               <div><dt>Maintenance waiting / failed</dt><dd>{runtime.pendingMaintenance} / {runtime.failedMaintenance}</dd></div>
             </dl>}
             {runtime?.lastError && <p className="error" role="status">{runtime.lastError}</p>}
-            {runtime && <small>“Delivery unknown” is expected when Cloak accepted a frame locally: Cloak does not provide positive delivery acknowledgements.</small>}
+            {runtime && <small>“Delivery unknown” means the provider did not confirm persistence. These sends are not automatically retried because that could duplicate a message. Confirmed sends do not imply that a person has read them.</small>}
           </section>
 
           <section aria-labelledby="channel-bindings-title" className={workspaceClasses.surface}>

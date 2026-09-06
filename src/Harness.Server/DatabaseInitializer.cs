@@ -265,6 +265,7 @@ internal sealed class DatabaseInitializer(
             default_embedding_provider_id uuid,
             default_speech_to_text_provider_id uuid,
             default_text_to_speech_provider_id uuid,
+            default_image_generation_provider_id uuid,
             FOREIGN KEY (default_chat_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id),
             CONSTRAINT provider_defaults_goal_ledger_fkey
@@ -283,6 +284,9 @@ internal sealed class DatabaseInitializer(
                 REFERENCES providers (id, owner_user_id),
             CONSTRAINT provider_defaults_text_to_speech_fkey
                 FOREIGN KEY (default_text_to_speech_provider_id, owner_user_id)
+                REFERENCES providers (id, owner_user_id),
+            CONSTRAINT provider_defaults_image_generation_fkey
+                FOREIGN KEY (default_image_generation_provider_id, owner_user_id)
                 REFERENCES providers (id, owner_user_id)
         );
 
@@ -291,6 +295,7 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_embedding_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_speech_to_text_provider_id uuid;
         ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_text_to_speech_provider_id uuid;
+        ALTER TABLE provider_defaults ADD COLUMN IF NOT EXISTS default_image_generation_provider_id uuid;
         DO $migration$
         BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_goal_ledger_fkey') THEN
@@ -316,6 +321,11 @@ internal sealed class DatabaseInitializer(
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_text_to_speech_fkey') THEN
                 ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_text_to_speech_fkey
                     FOREIGN KEY (default_text_to_speech_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'provider_defaults'::regclass AND conname = 'provider_defaults_image_generation_fkey') THEN
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_image_generation_fkey
+                    FOREIGN KEY (default_image_generation_provider_id, owner_user_id)
                     REFERENCES providers (id, owner_user_id);
             END IF;
         END
@@ -4601,6 +4611,10 @@ internal sealed class DatabaseInitializer(
 
         -- Edit/delete hooks carry no trusted author. Core correlates them to an
         -- immutable original receipt and records the exact lifecycle decision.
+        -- Correlation is historical input identity, not a foreign key: pruning a
+        -- completed tool must not erase an inbound receipt or make an old card current.
+        ALTER TABLE channel_inbound_events ADD COLUMN IF NOT EXISTS question_id uuid;
+
         CREATE TABLE IF NOT EXISTS channel_message_mutations (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -4660,7 +4674,8 @@ internal sealed class DatabaseInitializer(
 
         -- A queued row means Core has committed the exact plaintext that should
         -- cross the adapter boundary. "indeterminate" is deliberately terminal:
-        -- Cloak send promises acknowledge only that a frame reached the wire.
+        -- Only a provider persistence receipt permits terminal "sent" status;
+        -- a local write or an acknowledgement timeout is not delivery proof.
         CREATE TABLE IF NOT EXISTS channel_outbox (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -4680,7 +4695,9 @@ internal sealed class DatabaseInitializer(
             native_group_id text,
             content text NOT NULL CHECK (char_length(content) BETWEEN 1 AND 1048576),
             status text NOT NULL DEFAULT 'queued' CHECK (
-                status IN ('queued', 'sending', 'indeterminate', 'rejected', 'failed')),
+                status IN ('queued', 'sending', 'sent', 'indeterminate', 'rejected', 'failed')),
+            external_message_id text CHECK (
+                external_message_id IS NULL OR char_length(external_message_id) BETWEEN 1 AND 500),
             attempt_count integer NOT NULL DEFAULT 0 CHECK (attempt_count >= 0),
             available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             lease_until timestamp with time zone,
@@ -4706,6 +4723,18 @@ internal sealed class DatabaseInitializer(
         -- validate their own requirements (Cloak groups still require a server ID).
         ALTER TABLE channel_outbox
             DROP CONSTRAINT IF EXISTS channel_outbox_check;
+        ALTER TABLE channel_outbox
+            ADD COLUMN IF NOT EXISTS external_message_id text;
+        ALTER TABLE channel_outbox
+            DROP CONSTRAINT IF EXISTS channel_outbox_status_check;
+        ALTER TABLE channel_outbox
+            ADD CONSTRAINT channel_outbox_status_check CHECK (
+                status IN ('queued', 'sending', 'sent', 'indeterminate', 'rejected', 'failed'));
+        ALTER TABLE channel_outbox
+            DROP CONSTRAINT IF EXISTS channel_outbox_external_message_id_check;
+        ALTER TABLE channel_outbox
+            ADD CONSTRAINT channel_outbox_external_message_id_check CHECK (
+                external_message_id IS NULL OR char_length(external_message_id) BETWEEN 1 AND 500);
         ALTER TABLE channel_outbox
             ADD COLUMN IF NOT EXISTS source_message_id uuid REFERENCES messages (id)
                 ON DELETE SET NULL;
@@ -4918,7 +4947,7 @@ internal sealed class DatabaseInitializer(
             outbox_id uuid NOT NULL REFERENCES channel_outbox (id) ON DELETE CASCADE,
             attempt_number integer NOT NULL CHECK (attempt_number >= 1),
             outcome text NOT NULL CHECK (
-                outcome IN ('sending', 'retryable', 'indeterminate', 'rejected', 'failed')),
+                outcome IN ('sending', 'sent', 'retryable', 'indeterminate', 'rejected', 'failed')),
             error text CHECK (error IS NULL OR char_length(error) <= 1000),
             rejection_code integer,
             started_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
@@ -4926,6 +4955,12 @@ internal sealed class DatabaseInitializer(
             UNIQUE (outbox_id, attempt_number),
             CHECK (completed_at IS NULL OR completed_at >= started_at)
         );
+
+        ALTER TABLE channel_delivery_attempts
+            DROP CONSTRAINT IF EXISTS channel_delivery_attempts_outcome_check;
+        ALTER TABLE channel_delivery_attempts
+            ADD CONSTRAINT channel_delivery_attempts_outcome_check CHECK (
+                outcome IN ('sending', 'sent', 'retryable', 'indeterminate', 'rejected', 'failed'));
 
         CREATE TABLE IF NOT EXISTS channel_account_runtime (
             account_id uuid NOT NULL,

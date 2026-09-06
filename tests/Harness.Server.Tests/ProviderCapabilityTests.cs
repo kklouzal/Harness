@@ -5,6 +5,24 @@ using Xunit;
 public sealed class ProviderCapabilityTests
 {
     [Fact]
+    public void ImageGenerationIsAnIndependentKnownPurpose()
+    {
+        var descriptor = new ProviderPluginDescriptor(
+            ProviderTypes.Automatic1111, "AUTOMATIC1111", ProviderCapabilities.ImageGeneration, []);
+        Assert.True(descriptor.Supports(ProviderPurpose.ImageGeneration));
+        Assert.False(descriptor.Supports(ProviderPurpose.Chat));
+        Assert.False(descriptor.Supports(ProviderPurpose.TextToSpeech));
+        Assert.Contains("imageGeneration", descriptor.CapabilityNames);
+        Assert.Equal(["imageGeneration"], descriptor.SupportedPurposes);
+        Assert.Equal(ProviderCapabilities.ImageGeneration,
+            ProviderPluginDescriptor.KnownCapabilities & ProviderCapabilities.ImageGeneration);
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            new ProviderAdapterCatalog([new DescriptorOnlyPlugin(descriptor)]));
+        Assert.Contains("advertised=True but implemented=False", error.Message,
+            StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void BuiltInDescriptorsExpressWorkflowEligibilityWithoutTransportChecks()
     {
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(ProviderPurpose.Chat));

@@ -23,6 +23,13 @@ These manifests deploy source commit `73bf56d52879ab01b4c92b61a08f913d089cf5a9` 
 
 On the trusted LAN, `GET /api/provider-plugins/codex/authentication` returns non-secret account/authentication status. `POST /api/provider-plugins/codex/authentication/login` starts a device-code login and returns an opaque login ID, HTTPS verification URL, user code, 15-minute expiry, and bounded polling guidance. Poll `GET /api/provider-plugins/codex/authentication/login/{loginId}?waitSeconds=0..25`; it returns `pending`, `succeeded`, or `failed`, with unknown and expired IDs reported as `404` and `410`. At most one Codex login process is active at once. API responses never include credentials or protocol diagnostics; Codex remains solely responsible for writing `auth.json` beneath the dedicated `CODEX_HOME` PVC. The route shape and response contract are provider-neutral; support is discovered through each provider plugin's interactive-authentication capability.
 
+The server's Cloak bridge pins Bot SDK 0.5.0, LiveKit rtc-node 0.13.31, and
+rtc-ffi-bindings 0.12.60. Package installation does not patch vendor files.
+The bundled first-party `voice-engine.mjs` is required beside `bridge.mjs`; its
+version/layout guards reject unsupported voice runtime changes. See the
+[Cloak integration and upstream deficiency ledger](../../docs/cloak-sdk-deficiencies.md)
+before changing those pins. Build/test success is not a live encrypted-audio test.
+
 ## Agent execution runtime and package lifetime
 
 Foreground and durable background commands are sent over a per-Pod Unix socket to a dedicated execution sidecar. The init container creates a random control token in the socket's memory-backed `emptyDir`; both trusted processes read it, but it is neither inherited by commands nor mounted beneath a Landlock-allowed path. The sidecar has no Codex state, database credentials, identity secret, Kubernetes service-account token, or access to the server's separate `/tmp`. It and its commands run as UID/GID `1654`, with every Linux capability dropped and a read-only container root outside its workspace, `/tmp`, and `/dev/shm` mounts. The image includes Node.js 24.20.0, `build-essential` (`gcc`, `g++`, and `make`), CMake, GDB with gdbserver, Valgrind, strace, ccache, `pkg-config`, Bash, Git with LFS, GitHub CLI, curl, wget, jq, ripgrep, fd, fzf, Python 3 with venv support, SQLite, FFmpeg, tmux, rsync, patch, file/process/socket tools, DNS/TCP diagnostics, less, tree, `xxd`, `unzip`, `zip`, `xz`, `zstd`, the OpenSSH client, and exact-version Playwright CLI with bundled headless Chromium. The native `playwright_page` tool and the advanced `playwright-cli` escape hatch both execute inside this same sidecar; see [Browser automation](../../docs/browser-automation.md) for their bounded contract and Chromium sandbox tradeoff.
@@ -155,6 +162,13 @@ Harness's 15-second SSE heartbeat. After the CA is trusted and the HTTPS page is
 open, grant notification permission explicitly in **Settings → Desktop
 notifications**. The server sends one notification-only reminder 900 seconds
 after an unanswered `ask_user`; it never wakes the LLM.
+
+Browser site permission and operating-system notification policy are separate.
+On Edge/Windows, push subscription can be rejected even with website permission
+granted and an activated service worker when Windows notifications are disabled.
+Check Windows notification settings and any controlling organizational policy;
+Harness cannot override a GPO. Setup errors identify the failing stage so a
+browser push-registration rejection is not mistaken for a Harness server failure.
 
 ## Build, distribute, and deploy
 

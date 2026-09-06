@@ -78,6 +78,7 @@ internal static class HarnessToolCatalog
         FileTools.CreateToolDefinition,
         AttachFileTool.ToolDefinition,
         TextToSpeechTool.ToolDefinition,
+        ImageGenerateTool.ToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
         MemoryTools.ListToolDefinition,

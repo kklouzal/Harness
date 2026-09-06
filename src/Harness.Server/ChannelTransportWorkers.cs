@@ -26,7 +26,8 @@ internal sealed record ChannelInboundReceipt(
     IReadOnlyList<ChannelMentionTarget> Mentions,
     IReadOnlyList<ChannelAttachmentReference> Attachments,
     int AttemptCount,
-    int TurnRevision);
+    int TurnRevision,
+    Guid? QuestionId = null);
 
 internal sealed class ChannelInboxStore(
     IConfiguration configuration,
@@ -50,13 +51,13 @@ internal sealed class ChannelInboxStore(
                 native_group_id, content, occurred_at, channel_mode,
                 native_reply_message_id, native_reply_user_id,
                 native_reply_occurred_at, native_reply_content,
-                native_mentions, native_attachments)
+                native_mentions, native_attachments, question_id)
             VALUES (
                 @id, @owner_user_id, @account_id, @event_key, @kind,
                 @conversation_kind, @scope_id, @conversation_id, @thread_id,
                 @user_id, @user_display_name, @message_id, @group_id, @content,
                 @occurred_at, @channel_mode, @reply_message_id, @reply_user_id,
-                @reply_occurred_at, @reply_content, @mentions, @attachments)
+                @reply_occurred_at, @reply_content, @mentions, @attachments, @question_id)
             ON CONFLICT (owner_user_id, account_id, event_key) DO NOTHING;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -67,6 +68,7 @@ internal sealed class ChannelInboxStore(
         command.Parameters.AddWithValue("account_id", account.Id);
         command.Parameters.AddWithValue("event_key", input.EventKey);
         command.Parameters.AddWithValue("kind", input.Kind);
+        command.Parameters.Add("question_id", NpgsqlDbType.Uuid).Value = (object?)input.QuestionId ?? DBNull.Value;
         command.Parameters.AddWithValue("conversation_kind", input.ConversationKind);
         AddNullableText(command, "scope_id", input.Address.ScopeId);
         command.Parameters.AddWithValue("conversation_id", input.Address.ConversationId);
@@ -133,7 +135,7 @@ internal sealed class ChannelInboxStore(
                       e.native_reply_message_id, e.native_reply_user_id,
                       e.native_reply_occurred_at, e.native_reply_content,
                       e.native_mentions::text, e.native_attachments::text,
-                      e.attempt_count, e.turn_revision;
+                      e.attempt_count, e.turn_revision, e.question_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -155,7 +157,7 @@ internal sealed class ChannelInboxStore(
                 reader.IsDBNull(19) ? null : reader.GetString(19)),
             DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
-            reader.GetInt32(22), reader.GetInt32(23));
+            reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24));
     }
 
     internal async Task<bool> FinishAsync(
@@ -490,6 +492,11 @@ internal sealed class ChannelInboxWorker(
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_active_run", cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.StaleQuestion:
+                await store.FinishWithResponseAsync(receipt, "ignored", "stale_question",
+                    "That Harness question is no longer pending. Please use the current conversation instead.", cancellationToken);
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
+                break;
             case ConversationTurnAdmissionStatus.WakePending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_conversation_wake", cancellationToken);
@@ -642,7 +649,7 @@ internal sealed class ChannelInboxWorker(
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,
             ProjectContent(receipt), $"channel:{receipt.Id:N}:{turnRevision}", attachmentIds,
-            cancellationToken);
+            cancellationToken, receipt.QuestionId);
         if (outcome.Status is not (
                 ConversationTurnAdmissionStatus.Admitted or
                 ConversationTurnAdmissionStatus.Replayed))
@@ -761,7 +768,8 @@ internal sealed class ChannelTypingWorker(
         const string sql = """
             SELECT e.id, a.id, a.owner_user_id, a.type, a.configuration::text,
                    e.conversation_kind, e.native_scope_id,
-                   e.native_conversation_id, e.native_thread_id, e.native_group_id
+                   e.native_conversation_id, e.native_thread_id, e.native_group_id,
+                   e.native_user_id
             FROM channel_inbound_events e
             INNER JOIN runs r
               ON r.channel_origin_event_id=e.id
@@ -790,7 +798,8 @@ internal sealed class ChannelTypingWorker(
                 new(reader.IsDBNull(6) ? null : reader.GetString(6),
                     reader.GetString(7),
                     reader.IsDBNull(8) ? null : reader.GetString(8)),
-                reader.IsDBNull(9) ? null : reader.GetString(9));
+                reader.IsDBNull(9) ? null : reader.GetString(9),
+                reader.GetString(5) == "direct" ? reader.GetString(10) : null);
             result.Add(id, new(account, indicator));
         }
         return result;
@@ -1517,8 +1526,10 @@ internal sealed class ChannelOutboxStore(
         ChannelSendResult result,
         CancellationToken cancellationToken)
     {
+        result.Validate();
         var (status, attemptOutcome, delay) = result.Outcome switch
         {
+            ChannelSendOutcome.Sent => ("sent", "sent", TimeSpan.Zero),
             ChannelSendOutcome.Retryable when item.AttemptNumber < 8 =>
                 ("queued", "retryable", RetryDelay(item)),
             ChannelSendOutcome.Retryable => ("failed", "failed", TimeSpan.Zero),
@@ -1531,7 +1542,8 @@ internal sealed class ChannelOutboxStore(
             UPDATE channel_outbox
             SET status=@status, available_at=clock_timestamp()+@delay,
                 lease_until=NULL, last_error=@error, rejection_code=@code,
-                dispatched_at=CASE WHEN @status='indeterminate'
+                external_message_id=@external_message_id,
+                dispatched_at=CASE WHEN @status IN ('sent', 'indeterminate')
                     THEN clock_timestamp() ELSE dispatched_at END,
                 updated_at=clock_timestamp()
             WHERE id=@id AND status='sending' AND attempt_count=@attempt
@@ -1551,6 +1563,7 @@ internal sealed class ChannelOutboxStore(
         command.Parameters.AddWithValue("attempt", item.AttemptNumber);
         command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("outcome", attemptOutcome);
+        ChannelInboxStore.AddNullableText(command, "external_message_id", result.ExternalMessageId);
         command.Parameters.AddWithValue("delay", delay);
         ChannelInboxStore.AddNullableText(command, "error", result.Error is null
             ? null : ChannelInboxStore.Bound(result.Error, 1_000));
@@ -1600,6 +1613,9 @@ internal sealed class ChannelOutboxStore(
         string attribution,
         CancellationToken cancellationToken)
     {
+        // A heuristic attribution is diagnostic evidence, not authority to
+        // overwrite one delivery's terminal outcome. Retain historical labels.
+        if (attribution != "exact") return;
         const string sql = """
             WITH changed AS (
             UPDATE channel_outbox
@@ -1640,16 +1656,32 @@ internal sealed class ChannelOutboxWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelOutboxWorker> logger) : BackgroundService
 {
+    internal const int DispatchConcurrency = 4;
+
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         await readiness.WaitAsync(stoppingToken);
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        var inFlight = new HashSet<Task>();
         try
         {
             while (!stoppingToken.IsCancellationRequested)
             {
+                foreach (var completed in inFlight.Where(task => task.IsCompleted).ToArray())
+                {
+                    inFlight.Remove(completed);
+                    await completed;
+                }
+                if (inFlight.Count == DispatchConcurrency)
+                {
+                    await Task.WhenAny(inFlight);
+                    continue;
+                }
                 ChannelOutboxItem? item;
                 try
                 {
+                    // A single producer keeps idle polling/enrichment unchanged;
+                    // only already-claimed network deliveries run concurrently.
                     await store.ProjectResponsesAsync(stoppingToken);
                     item = await store.ClaimAsync(stoppingToken);
                 }
@@ -1665,48 +1697,66 @@ internal sealed class ChannelOutboxWorker(
                     await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
                     continue;
                 }
-                ChannelSendResult result;
-                try
-                {
-                    var descriptor = adapters.GetDescriptor(item.ChannelType);
-                    var delivery = descriptor.Supports(
-                        ChannelCapabilities.OutboundRichMessages)
-                        ? item.Delivery
-                        : item.Delivery with { Presentation = null };
-                    result = delivery.Attachments is { Count: > 0 }
-                             && !descriptor.Supports(ChannelCapabilities.OutboundAttachments)
-                        ? new(ChannelSendOutcome.Failed,
-                            $"Channel adapter '{item.ChannelType}' does not support outbound attachments.")
-                        : await runtimes.Resolve(item.ChannelType)
-                            .SendAsync(item.AccountId, delivery, stoppingToken);
-                }
-                catch (Exception exception) when (
-                    exception is UnsupportedChannelTypeException
-                        or UnsupportedChannelCapabilityException)
-                {
-                    // Adapter discovery happens before a transport can dispatch.
-                    result = new(ChannelSendOutcome.Failed, exception.Message);
-                }
-                catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
-                {
-                    logger.LogWarning(exception,
-                        "Channel delivery {DeliveryId} failed locally", item.Id);
-                    // A transport must explicitly return Retryable only when it knows
-                    // nothing crossed the wire. An exception provides no such proof.
-                    result = new(ChannelSendOutcome.Indeterminate, exception.Message);
-                }
-                try { await store.CompleteAsync(item, result, stoppingToken); }
-                catch (Exception exception) when (
-                    exception is NpgsqlException or TimeoutException)
-                {
-                    // Never redispatch an expired "sending" row: recovery marks it
-                    // indeterminate because the frame may already be on the wire.
-                    logger.LogWarning(exception,
-                        "Channel delivery {DeliveryId} outcome could not be persisted; its lease will recover it as indeterminate",
-                        item.Id);
-                }
+                inFlight.Add(DispatchAsync(item, lifetime.Token));
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally
+        {
+            // No unclaimed work is buffered. Stop and join every claimed send
+            // before disposing its cancellation lifetime or exiting the worker.
+            await lifetime.CancelAsync();
+            await Task.WhenAll(inFlight);
+        }
+    }
+
+    private async Task DispatchAsync(ChannelOutboxItem item, CancellationToken stoppingToken)
+    {
+        try
+        {
+            ChannelSendResult result;
+            try
+            {
+                var descriptor = adapters.GetDescriptor(item.ChannelType);
+                var delivery = descriptor.Supports(
+                    ChannelCapabilities.OutboundRichMessages)
+                    ? item.Delivery
+                    : item.Delivery with { Presentation = null };
+                result = delivery.Attachments is { Count: > 0 }
+                         && !descriptor.Supports(ChannelCapabilities.OutboundAttachments)
+                    ? new(ChannelSendOutcome.Failed,
+                        $"Channel adapter '{item.ChannelType}' does not support outbound attachments.")
+                    : await runtimes.Resolve(item.ChannelType)
+                        .SendAsync(item.AccountId, delivery, stoppingToken);
+                result.Validate();
+            }
+            catch (Exception exception) when (
+                exception is UnsupportedChannelTypeException
+                    or UnsupportedChannelCapabilityException)
+            {
+                // Adapter discovery happens before a transport can dispatch.
+                result = new(ChannelSendOutcome.Failed, exception.Message);
+            }
+            catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
+            {
+                logger.LogWarning(exception,
+                    "Channel delivery {DeliveryId} failed locally", item.Id);
+                // A transport must explicitly return Retryable only when it knows
+                // nothing crossed the wire. An exception provides no such proof.
+                result = new(ChannelSendOutcome.Indeterminate, exception.Message);
+            }
+            try { await store.CompleteAsync(item, result, stoppingToken); }
+            catch (Exception exception) when (
+                exception is NpgsqlException or TimeoutException)
+            {
+                // Never redispatch an expired "sending" row: recovery marks it
+                // indeterminate because the frame may already be on the wire.
+                logger.LogWarning(exception,
+                    "Channel delivery {DeliveryId} outcome could not be persisted; its lease will recover it as indeterminate",
+                    item.Id);
+            }
+        }
+        catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        finally { wakeSignal.Signal(); }
     }
 }

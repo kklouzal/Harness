@@ -57,6 +57,8 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/providers/default-speech-to-text", ClearDefaultSpeechToTextProviderAsync);
         app.MapPut("/api/providers/default-text-to-speech/{providerId:guid}", SetDefaultTextToSpeechProviderAsync);
         app.MapDelete("/api/providers/default-text-to-speech", ClearDefaultTextToSpeechProviderAsync);
+        app.MapPut("/api/providers/default-image-generation/{providerId:guid}", SetDefaultImageGenerationProviderAsync);
+        app.MapDelete("/api/providers/default-image-generation", ClearDefaultImageGenerationProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
         app.MapGet("/api/providers/{providerId:guid}/authentication", GetProviderAuthenticationAsync);
@@ -78,7 +80,8 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
-                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE)
+                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
+                   COALESCE(p.id = d.default_image_generation_provider_id, FALSE)
             FROM providers p LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
             WHERE p.owner_user_id = @owner ORDER BY p.display_order, p.id;
             """;
@@ -124,7 +127,7 @@ internal static class FeatureEndpoints
         return Results.Created($"/api/providers/{id}", new ProviderResponse(id, currentIdentity.User.Id, input.Name, input.Type,
             input.BaseUrl, input.Model, input.RequestTimeoutSeconds, input.Enabled, input.DisplayOrder,
             input.EmbeddingDimensions, ProviderConfiguration.Parse(input.ConfigurationJson),
-            false, false, false, false, false, false, false));
+            false, false, false, false, false, false, false, false));
     }
 
     private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
@@ -146,7 +149,8 @@ internal static class FeatureEndpoints
                    COALESCE(p.id = d.default_embedding_provider_id, FALSE),
                    COALESCE(p.id = d.default_speech_to_text_provider_id, FALSE),
                    COALESCE(p.id = d.default_text_to_speech_provider_id, FALSE),
-                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE)
+                   COALESCE(p.id = d.default_goal_ledger_provider_id, FALSE),
+                   COALESCE(p.id = d.default_image_generation_provider_id, FALSE)
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id = p.owner_user_id
             WHERE p.id = @id AND p.owner_user_id = @owner;
@@ -160,6 +164,7 @@ internal static class FeatureEndpoints
         bool isDefaultSpeechToText;
         bool isDefaultTextToSpeech;
         bool isDefaultGoalLedger;
+        bool isDefaultImageGeneration;
         await using (var state = new NpgsqlCommand(stateSql, connection, transaction))
         {
             state.Parameters.AddWithValue("id", providerId);
@@ -175,6 +180,7 @@ internal static class FeatureEndpoints
             isDefaultSpeechToText = reader.GetBoolean(6);
             isDefaultTextToSpeech = reader.GetBoolean(7);
             isDefaultGoalLedger = reader.GetBoolean(8);
+            isDefaultImageGeneration = reader.GetBoolean(9);
         }
         if (!string.Equals(existingType, input!.Type, StringComparison.Ordinal))
             return Results.Conflict(new
@@ -183,7 +189,8 @@ internal static class FeatureEndpoints
             });
         var isDefault = isDefaultChat || isDefaultCompaction
             || isDefaultMemoryCurator || isDefaultEmbedding
-            || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger;
+            || isDefaultSpeechToText || isDefaultTextToSpeech || isDefaultGoalLedger
+            || isDefaultImageGeneration;
         if (!input.Enabled && isDefault)
             return Results.Conflict(new { error = "A current default provider cannot be disabled." });
         var descriptor = providerPlugins.Get(input.Type);
@@ -214,6 +221,7 @@ internal static class FeatureEndpoints
                 || !embeddingDimensionsAvailable))
             || (isDefaultSpeechToText && !descriptor.Supports(ProviderPurpose.SpeechToText))
             || (isDefaultTextToSpeech && !descriptor.Supports(ProviderPurpose.TextToSpeech))
+            || (isDefaultImageGeneration && !descriptor.Supports(ProviderPurpose.ImageGeneration))
             || (isDefaultGoalLedger && !descriptor.Supports(ProviderPurpose.GoalLedger)))
             return Results.Conflict(new
             {
@@ -279,6 +287,7 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, i, t);
     private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, i, t);
     private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, i, t);
+    private static Task<IResult> SetDefaultImageGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.ImageGeneration, c, p, a, i, t);
     private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
     {
         var column = purpose switch
@@ -290,6 +299,7 @@ internal static class FeatureEndpoints
             ProviderPurpose.Embedding => "default_embedding_provider_id",
             ProviderPurpose.SpeechToText => "default_speech_to_text_provider_id",
             ProviderPurpose.TextToSpeech => "default_text_to_speech_provider_id",
+            ProviderPurpose.ImageGeneration => "default_image_generation_provider_id",
             _ => throw new ArgumentOutOfRangeException(nameof(purpose))
         };
         var sql = $"UPDATE provider_defaults SET {column}=@id WHERE owner_user_id=@owner";
@@ -364,6 +374,12 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken) => ClearDefaultAsync(
             "default_text_to_speech_provider_id", configuration, currentIdentity, cancellationToken);
+
+    private static Task<IResult> ClearDefaultImageGenerationProviderAsync(
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken) => ClearDefaultAsync(
+            "default_image_generation_provider_id", configuration, currentIdentity, cancellationToken);
 
     private static async Task<IResult> ClearDefaultAsync(
         string column,
@@ -854,7 +870,7 @@ internal static class FeatureEndpoints
         r.GetBoolean(7), r.GetInt32(8), r.IsDBNull(9) ? null : r.GetInt32(9),
         ProviderConfiguration.Parse(r.GetString(10)),
         r.GetBoolean(11), r.GetBoolean(12), r.GetBoolean(13), r.GetBoolean(14),
-        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17));
+        r.GetBoolean(15), r.GetBoolean(16), r.GetBoolean(17), r.GetBoolean(18));
 
     private static async Task<IResult> ListAgentsAsync(
         IConfiguration configuration,
@@ -2170,7 +2186,7 @@ internal static class FeatureEndpoints
         JsonElement Configuration,
         bool IsDefaultChat, bool IsDefaultCompaction, bool IsDefaultMemoryCurator,
         bool IsDefaultEmbedding, bool IsDefaultSpeechToText, bool IsDefaultTextToSpeech,
-        bool IsDefaultGoalLedger);
+        bool IsDefaultGoalLedger, bool IsDefaultImageGeneration);
     private sealed record ProviderModelsResponse(
         Guid ProviderId,
         string ProviderType,

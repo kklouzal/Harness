@@ -4,15 +4,16 @@ COPY src/Harness.Server/Harness.Server.csproj src/Harness.Server/
 RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
 COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
+COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-engine.mjs
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
 
 FROM node:24.20.0-bookworm-slim AS cloak-adapter
 WORKDIR /cloak
 COPY src/Harness.CloakAdapter/package.json src/Harness.CloakAdapter/package-lock.json ./
-COPY src/Harness.CloakAdapter/patches ./patches
-RUN npm ci \
+RUN npm ci --ignore-scripts \
     && npm cache clean --force
 COPY src/Harness.CloakAdapter/bridge.mjs ./bridge.mjs
+COPY src/Harness.CloakAdapter/voice-engine.mjs ./voice-engine.mjs
 
 FROM node:24.20.0-bookworm-slim AS browser-tools
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers

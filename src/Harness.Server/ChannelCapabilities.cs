@@ -311,7 +311,8 @@ internal sealed record ChannelTypingIndicator(
     Guid Id,
     string ConversationKind,
     ChannelNativeAddress Address,
-    string? NativeGroupId);
+    string? NativeGroupId,
+    string? TargetUserId = null);
 
 internal interface IChannelOutboundTypingIndicatorsCapability
 {
@@ -482,13 +483,17 @@ internal sealed record ChannelInboundEnvelope(
     string ChannelMode = "text",
     ChannelNativeReply? RepliedTo = null,
     IReadOnlyList<ChannelMentionTarget>? Mentions = null,
-    IReadOnlyList<ChannelAttachmentReference>? Attachments = null);
+    IReadOnlyList<ChannelAttachmentReference>? Attachments = null,
+    Guid? QuestionId = null);
 
 internal static class ChannelInboundContract
 {
     internal static ChannelInboundEnvelope Validate(ChannelInboundEnvelope input)
     {
         ArgumentNullException.ThrowIfNull(input);
+        if (input.QuestionId is { } questionId &&
+            (questionId == Guid.Empty || input.Kind != "message" || input.ChannelMode != "text"))
+            throw new ChannelProtocolException("Channel adapter returned an invalid question correlation.");
         var eventKey = ChannelManagementValidation.ValidateRequiredText(
             input.EventKey, "Channel event key", 500);
         if (input.Kind is not ("message" or "start_fresh" or "cancel" or "status"
@@ -632,13 +637,28 @@ internal enum ChannelSendOutcome
     Retryable,
     Indeterminate,
     Rejected,
-    Failed
+    Failed,
+    // The provider confirmed persistence, not that a human read the message.
+    Sent
 }
 
 internal sealed record ChannelSendResult(
     ChannelSendOutcome Outcome,
     string? Error = null,
-    int? RejectionCode = null);
+    int? RejectionCode = null,
+    string? ExternalMessageId = null)
+{
+    internal void Validate()
+    {
+        if (!Enum.IsDefined(Outcome)
+            || Outcome == ChannelSendOutcome.Sent &&
+                (string.IsNullOrWhiteSpace(ExternalMessageId) || ExternalMessageId.Length > 500
+                 || ExternalMessageId != ExternalMessageId.Trim() || ExternalMessageId.Any(char.IsControl)
+                 || Error is not null || RejectionCode is not null)
+            || Outcome != ChannelSendOutcome.Sent && ExternalMessageId is not null)
+            throw new ChannelProtocolException("Channel adapter returned an invalid delivery receipt.");
+    }
+}
 
 internal interface IChannelRuntimeTransport
 {

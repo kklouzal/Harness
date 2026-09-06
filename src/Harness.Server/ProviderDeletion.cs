@@ -131,7 +131,8 @@ internal static class ProviderDeletion
                     CASE WHEN d.default_memory_curator_provider_id=p.id THEN 'Memory curator' END,
                     CASE WHEN d.default_embedding_provider_id=p.id THEN 'Embeddings' END,
                     CASE WHEN d.default_speech_to_text_provider_id=p.id THEN 'Speech to text' END,
-                    CASE WHEN d.default_text_to_speech_provider_id=p.id THEN 'Text to speech' END], NULL),
+                    CASE WHEN d.default_text_to_speech_provider_id=p.id THEN 'Text to speech' END,
+                    CASE WHEN d.default_image_generation_provider_id=p.id THEN 'Image generation' END], NULL),
                 replacement.id, replacement.name, replacement.model, replacement.enabled, replacement.type,
                 EXISTS (SELECT 1 FROM runs r WHERE r.owner_user_id=@owner
                     AND r.status IN ('queued','running') AND (r.provider_id=p.id OR EXISTS (

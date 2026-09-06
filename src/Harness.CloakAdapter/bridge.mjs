@@ -4,8 +4,9 @@ import { createWriteStream } from 'node:fs'
 import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
+import { loadHarnessVoiceEngine } from './voice-engine.mjs'
 import {
-  ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError,
+  ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakSendTimeoutError,
   Op, VoiceMediaSession,
   assertCardMessage, encodeBotEmbed,
   channelTypeName, ffmpegResource, pcmFrameBytes,
@@ -29,8 +30,6 @@ const VOICE_PRE_ROLL_MS = 250
 const VOICE_MIN_SPEECH_MS = 200
 const VOICE_TRAILING_SILENCE_MS = 750
 const VOICE_MAX_UTTERANCE_MS = 60_000
-const RECENT_SEND_MS = 30_000
-const MAX_RECENT_SENDS = 10_000
 const MAX_RECENT_MESSAGES = 1_000
 const THREAD_RECOVERY_MAX_AGE_MS = 60_000
 const THREAD_RECOVERY_CLOCK_SKEW_MS = 2_000
@@ -44,7 +43,7 @@ const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
 const MAX_DISCONNECT_RECOVERY_CALLS = 10
 const DISCONNECT_RECOVERY_PAGE_SIZE = 100
-// SDK 0.4.0 pageHistory uses strictly-newer timestamp cursors, including for
+// SDK 0.5.0 pageHistory uses strictly-newer timestamp cursors, including for
 // Message cursors, and internally advances after 25-row wire batches. Neither
 // a full SDK page nor a shorter internally-paged result proves tied rows were
 // exhausted. Keep this aligned with the pinned SDK when upgrading it.
@@ -79,7 +78,7 @@ let client = null
 let stopping = false
 let terminalFailure = false
 let inputStarted = false
-let sendChain = Promise.resolve()
+const sendQueue = createBoundedSerialQueue(64)
 let voiceChain = Promise.resolve()
 let credentialToRedact = null
 let mediaRoot = null
@@ -90,7 +89,6 @@ let voiceRuntime = null
 let forumRuntime = null
 let activityReactionIds = null
 const forumParentKeys = new Set()
-const recentSends = []
 const recentMessages = new Map()
 let topologySequence = 0
 let nativeObservedAt = 0
@@ -550,9 +548,13 @@ export function validateAttachmentCommand(command) {
 }
 
 export function validateTypingCommand(command) {
+  const direct = command?.conversationKind === 'direct'
   if (!command || typeof command !== 'object'
       || !validString(command.indicatorId, 100)
-      || !validString(command.scopeId)
+      || command.stateId != null && !validString(command.stateId, 100)
+      || (direct ? command.scopeId != null || !validString(command.targetUserId)
+        || command.threadId != null || command.groupId != null : !validString(command.scopeId))
+      || command.conversationKind != null && !['direct', 'group'].includes(command.conversationKind)
       || !validString(command.conversationId)
       || command.threadId != null && !validString(command.threadId)
       || command.groupId != null && !validString(command.groupId)
@@ -1032,6 +1034,7 @@ export function createBindingRuntime(activeClient, {
   let openWindow = null
   let pendingWindow = null
   let activeWindow = null
+  let replayCoversOpenWindow = false
   let recoveryGeneration = 0
   let recoveryTask = null
   const permissionVerdicts = new Map()
@@ -1304,6 +1307,9 @@ export function createBindingRuntime(activeClient, {
       recoveryGeneration++
       visibilityGeneration++
       connected = false
+      // A successful SDK resume covers this socket's gap, not an older
+      // interrupted backfill that was merged into it.
+      replayCoversOpenWindow = openWindow === null && pendingWindow === null && activeWindow === null
       openWindow = mergeWindows(
         openWindow, pendingWindow, activeWindow, { from: at, through: at })
       pendingWindow = null
@@ -1313,18 +1319,19 @@ export function createBindingRuntime(activeClient, {
       clearRetryTimer()
       return true
     },
-    reconnected(at = now()) {
+    reconnected(at = now(), resumed = false) {
       if (stopped || !hasInitialReady || !Number.isFinite(at)) return false
       visibilityGeneration++
       connected = true
       establishRetryEpoch()
       queueReconcile(allScopes())
-      if (openWindow !== null) {
+      if (openWindow !== null && !(resumed === true && replayCoversOpenWindow)) {
         pendingWindow = mergeWindows(pendingWindow, {
           from: openWindow.from, through: Math.max(openWindow.through, at),
         })
-        openWindow = null
       }
+      openWindow = null
+      replayCoversOpenWindow = false
       pumpRecovery()
       return true
     },
@@ -1353,12 +1360,12 @@ export function createBindingRuntime(activeClient, {
   }
 }
 
-export function resumeBindingAfterReconnect(runtime, emitEvent = emit) {
+export function resumeBindingAfterReconnect(runtime, emitEvent = emit, resumed = false) {
   if (runtime != null && typeof runtime.reconnected !== 'function'
       || typeof emitEvent !== 'function') {
     throw new Error('Invalid Cloak reconnect completion target.')
   }
-  if (runtime?.reconnected() === false) return false
+  if (runtime?.reconnected(undefined, resumed) === false) return false
   emitEvent({ type: 'lifecycle', status: 'ready' })
   return true
 }
@@ -1606,6 +1613,7 @@ async function attachVoiceMedia(connection) {
   if (!runtime?.available) throw new Error(runtime?.error ?? 'Cloak voice runtime is unavailable.')
   const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
   const session = await VoiceMediaSession.attach({
+    engine: await loadHarnessVoiceEngine(),
     url: connection.url,
     token: connection.token,
     botId: client.user.id,
@@ -2587,24 +2595,6 @@ export function parseRecoveredServerControl(content) {
   return parseDirectControl(content) ?? { kind: 'help', argument: null }
 }
 
-function rememberSend(command) {
-  const now = Date.now()
-  while (recentSends.length && recentSends[0].at < now - RECENT_SEND_MS) recentSends.shift()
-  if (recentSends.length >= MAX_RECENT_SENDS) recentSends.shift()
-  recentSends.push({ deliveryId: command.deliveryId, at: now,
-    serverId: command.scopeId ?? null, channelId: command.conversationId ?? null,
-    threadId: command.threadId ?? null })
-}
-
-export function attributeRejection(rejection, sends = recentSends, now = Date.now()) {
-  const eligible = sends.filter((candidate) => candidate.at >= now - RECENT_SEND_MS
-    && (rejection.serverId === null || rejection.serverId === candidate.serverId)
-    && (rejection.channelId === null || rejection.channelId === candidate.channelId
-        || rejection.channelId === candidate.threadId))
-  const ids = [...new Set(eligible.map((candidate) => candidate.deliveryId))]
-  return ids.length === 1 ? ids[0] : null
-}
-
 export function splitForSend(content, maximumBytes = MAX_SEND_CHUNK_BYTES) {
   if (!validString(content, MAX_CONTENT_CHARS) || !Number.isInteger(maximumBytes)
       || maximumBytes < 1) throw new Error('Invalid Cloak outbound content.')
@@ -2792,14 +2782,21 @@ function forumParentKey(scopeId, conversationId) {
   return JSON.stringify([scopeId, conversationId])
 }
 
-export async function resolveSubconversationKind(command, activeClient = client) {
+export async function resolveSubconversationKind(command, activeClient = client, knownForumParents = forumParentKeys) {
   if (!validString(command?.threadId)) return null
   if (!validString(command.scopeId) || !validString(command.conversationId)
       || !activeClient) throw new Error('Invalid Cloak subconversation target.')
-  if (activeClient.postParent?.(command.threadId) === command.conversationId
-      || forumParentKeys.has(forumParentKey(command.scopeId, command.conversationId)))
+  if (activeClient.postParent?.(command.threadId) === command.conversationId)
     return 'post'
   if (activeClient.threadParent?.(command.threadId) === command.conversationId) return 'thread'
+  if (activeClient.capabilities?.()?.resolveContainer === true) {
+    const container = await activeClient.resolveContainer(command.scopeId, command.threadId)
+    if (!container || container.parentChannelId !== command.conversationId
+        || !['thread', 'post'].includes(container.kind))
+      throw new Error('Cloak subconversation does not belong to the configured parent.')
+    return container.kind
+  }
+  if (knownForumParents.has(forumParentKey(command.scopeId, command.conversationId))) return 'post'
   let channel = activeClient.getChannel?.(command.scopeId, command.conversationId)
   if (!channel && typeof activeClient.fetchChannels === 'function') {
     const channels = await activeClient.fetchChannels(command.scopeId)
@@ -2828,15 +2825,21 @@ export function interactionInboundEnvelope(interaction, content, activeClient) {
   const direct = interaction.serverId == null
   const childId = direct ? null : interaction.postId ?? interaction.threadId ?? null
   const conversationId = interaction.postId != null
-    ? activeClient.postParent(interaction.postId)
+    ? interaction.parentChannelId ?? activeClient.postParent(interaction.postId)
     : interaction.threadId != null
-      ? activeClient.threadParent(interaction.threadId) : interaction.channelId
+      ? interaction.parentChannelId ?? activeClient.threadParent(interaction.threadId) : interaction.channelId
   if (!validString(conversationId))
     throw inboundError('Cloak did not provide a complete interaction address.',
       'invalid_native_address')
+  const questionId = typeof interaction.customId === 'string'
+    ? /^harness:q:(?:one|many|modal):([0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12})$/i
+      .exec(interaction.customId)?.[1] : null
+  if (interaction.customId != null && !questionId)
+    throw inboundError('Cloak did not provide a valid Harness question identity.')
   return {
     type: 'inbound', eventKey: `interaction:${interaction.id}`, kind: 'message',
     messageId: `interaction:${interaction.id}`,
+    ...(questionId ? { questionId } : {}),
     scopeId: interaction.serverId,
     conversationId,
     threadId: childId,
@@ -2898,7 +2901,18 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
   const botId = activeClient.user?.id
   if (!validString(botId)) return null
   let messages
-  if (interaction.serverId == null) {
+  // SDK 0.5.0 fetchMessage decodes a container's parent as its own child ID,
+  // breaking action closures. Parent-addressed history remains authoritative.
+  if (activeClient.capabilities?.()?.fetchMessage === true
+      && interaction.threadId == null && interaction.postId == null) {
+    try {
+      messages = [await fetchPointMessage(activeClient, interaction.serverId,
+        interaction.channelId, interaction.messageId, interaction.userId)]
+    } catch (reason) {
+      if (reason instanceof CloakActionError && reason.code === -5) return null
+      throw reason
+    }
+  } else if (interaction.serverId == null) {
     messages = await activeClient.fetchDmMessages(interaction.userId, { limit })
   } else {
     let parentId = interaction.channelId
@@ -2921,8 +2935,98 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
     : null
 }
 
-function classifySendError(reason) {
+async function fetchPointMessage(activeClient, serverId, channelId, messageId, peerId) {
+  try { return await activeClient.fetchMessage(serverId, channelId, messageId) }
+  catch (reason) {
+    // SDK 0.5 does not seed its DM-peer map from an interaction after restart.
+    // Initialize that read-only session route through the public history API;
+    // do not retry transport failures or definite server denials.
+    if (serverId !== null || !validString(peerId)
+        || !(reason instanceof Error)
+        || !/^\[cloak-sdk\] fetchMessage: the peer of dm .+ is unknown to this session;/.test(reason.message))
+      throw reason
+    await activeClient.fetchDmMessages(peerId, { limit: 1 })
+    return activeClient.fetchMessage(serverId, channelId, messageId)
+  }
+}
+
+export async function recoverQuestionCardWithCache(interaction, activeClient, state) {
+  const id = interaction.messageId
+  const remembered = state.cards.get(id)
+  if (remembered) return remembered
+  if (state.pending.has(id)) return state.pending.get(id)
+  if (state.attempts.has(id)) return null
+  if (state.pending.size >= 16) {
+    state.onError('Cloak question history recovery is busy; retry the response shortly.')
+    return null
+  }
+  if (state.attempts.size >= MAX_RECENT_MESSAGES)
+    state.attempts.delete(state.attempts.values().next().value)
+  state.attempts.add(id)
+  const recovery = fetchQuestionCard(interaction, activeClient)
+    .then((message) => {
+      if (message) state.remember(message)
+      return state.cards.get(id) ?? null
+    })
+    .catch((reason) => {
+      // Cache successful negative lookups, not failed reads. A later human
+      // click may retry; concurrent clicks still share the in-flight read.
+      state.attempts.delete(id)
+      state.onError(`Cloak question history recovery failed: ${safeError(reason)}`)
+      return null
+    })
+    .finally(() => state.pending.delete(id))
+  state.pending.set(id, recovery)
+  return recovery
+}
+
+export function createBoundedSerialQueue(maximum) {
+  if (!Number.isSafeInteger(maximum) || maximum < 1)
+    throw new Error('Invalid Cloak command queue limit.')
+  let chain = Promise.resolve()
+  let pending = 0
+  const latest = new Map()
+  return {
+    run(work, coalesce = null) {
+      if (pending >= maximum) {
+        const reason = new Error('Cloak command queue is full; this operation was not dispatched.')
+        reason.retryable = true
+        return Promise.reject(reason)
+      }
+      pending++
+      const ticket = coalesce ? {} : null
+      if (coalesce) latest.set(coalesce.key, ticket)
+      const result = chain.then(() => coalesce && latest.get(coalesce.key) !== ticket
+        ? coalesce.superseded() : work()).finally(() => {
+        pending--
+        if (coalesce && latest.get(coalesce.key) === ticket) latest.delete(coalesce.key)
+      })
+      // Keep one failed operation from poisoning subsequent independent work.
+      chain = result.catch(() => {})
+      return result
+    },
+  }
+}
+
+function enqueueTyping(command) {
+  try {
+    validateTypingCommand(command)
+    return sendQueue.run(() => handleTyping(command), {
+      // indicatorId correlates this call; stateId identifies the stable desired
+      // indicator across reconciliations. Only queued, transient typing is coalesced.
+      key: command.stateId ?? command.indicatorId,
+      superseded: () => emit({ type: 'typing_result', indicatorId: command.indicatorId,
+        succeeded: true, superseded: true }),
+    })
+  } catch (reason) { return Promise.reject(reason) }
+}
+
+export function classifySendError(reason, mayHaveDispatched = true) {
   const error = safeError(reason)
+  if (reason instanceof CloakSendTimeoutError || reason?.indeterminate === true)
+    return { outcome: 'indeterminate', error }
+  if (reason instanceof CloakComponentError || reason instanceof CloakEmbedError)
+    return { outcome: 'failed', error }
   if (/no conversation key|key.*not.*available|key acquisition/i.test(error))
     return { outcome: 'retryable', error }
   if (reason && typeof reason === 'object' && Number.isInteger(reason.code))
@@ -2930,7 +3034,8 @@ function classifySendError(reason) {
   if (Number.isInteger(reason?.status)
       && (reason.status === 0 || reason.status === 429 || reason.status >= 500))
     return { outcome: 'retryable', error }
-  return { outcome: 'failed', error }
+  // A raw transport.send rejection does not prove zero bytes were written.
+  return { outcome: mayHaveDispatched ? 'indeterminate' : 'failed', error }
 }
 
 async function readOutboundAttachment(attachment) {
@@ -2949,78 +3054,100 @@ async function readOutboundAttachment(attachment) {
     ...(attachment.mediaType == null ? {} : { contentType: attachment.mediaType }) }
 }
 
-async function handleSend(command) {
-  if (!client?.user) throw new Error('Cloak client is not ready.')
+export function validateSendReceipt(message, command, activeClient) {
+  const direct = command.conversationKind === 'direct'
+  const child = command.threadId ?? null
+  if (!validString(message?.messageId) || message.authorId !== activeClient.user.id
+      || !(message.createdAt instanceof Date) || !Number.isFinite(message.createdAt.getTime())
+      || message.isDM !== direct
+      || (direct ? message.serverId != null || message.channelId !== command.conversationId
+        : message.serverId !== command.scopeId
+          || message.channelId !== (child ?? command.conversationId)))
+    throw new CloakSendTimeoutError('Cloak returned an invalid or mismatched send receipt.', {
+      serverId: command.scopeId ?? null, channelId: command.conversationId,
+    })
+  return message.messageId
+}
+
+export async function executeSend(command, activeClient, readAttachment = readOutboundAttachment) {
+  if (!activeClient?.user) throw new Error('Cloak client is not ready.')
   validateSendCommand(command)
   let dispatched = false
-  let remembered = false
-  const rememberDispatch = () => {
-    if (!remembered) { rememberSend(command); remembered = true }
+  let remoteAttempted = false
+  let externalMessageId = null
+  const deadline = Date.now() + 100_000
+  const acknowledgement = () => {
+    const remaining = deadline - Date.now()
+    if (remaining <= 0) throw new CloakSendTimeoutError(
+      'Cloak delivery exceeded its acknowledgement budget.', {
+        serverId: command.scopeId ?? null, channelId: command.conversationId,
+      })
+    return { ack: true, ackTimeoutMs: Math.min(15_000, remaining) }
+  }
+  const accept = (message) => {
+    dispatched = true
+    const id = validateSendReceipt(message, command, activeClient)
+    externalMessageId ??= id
   }
   try {
     const native = nativeSendProjection(command)
     const subconversationKind = command.conversationKind === 'group'
-      ? await resolveSubconversationKind(command) : null
+      ? await resolveSubconversationKind(command, activeClient) : null
     const card = cloakCardProjection(command, native, subconversationKind ?? 'thread')
     if (card && (command.conversationKind === 'direct'
-      || canSendServerCard(client, command.scopeId))) {
-      rememberDispatch()
+      || canSendServerCard(activeClient, command.scopeId))) {
+      remoteAttempted = true
       if (command.conversationKind === 'direct')
-        await client.sendCardDM(command.targetUserId, card)
-      else await client.sendCard(command.scopeId, command.conversationId, card)
-      dispatched = true
-      emit({ type: 'send_result', deliveryId: command.deliveryId, outcome: 'indeterminate' })
-      return
+        accept(await activeClient.sendCardDM(command.targetUserId, { ...card, ...acknowledgement() }))
+      else accept(await activeClient.sendCard(command.scopeId, command.conversationId,
+        { ...card, ...acknowledgement() }))
+      return { outcome: 'sent', externalMessageId }
     }
     const chunks = splitForSend(native.content)
     const attachments = command.attachments ?? []
     let index = 0
     if (attachments.length > 0) {
-      const file = await readOutboundAttachment(attachments[0])
-      rememberDispatch()
+      const files = []
+      for (const attachment of attachments) files.push(await readAttachment(attachment))
+      // SDK 0.5's signal bounds uploads, not the subsequent queued send. Keep
+      // time for its receipt; never race an un-cancellable send then retry it.
+      const signal = AbortSignal.timeout(Math.max(1, deadline - Date.now() - 15_000))
+      remoteAttempted = true
       if (command.conversationKind === 'direct') {
-        await client.sendFileDM(command.targetUserId, file, {
-          text: chunks[0], ...(native.replyTo ? { replyTo: native.replyTo } : {}),
-        })
+        accept(await activeClient.sendFilesDM(command.targetUserId, files, {
+          ...acknowledgement(), signal, text: chunks[0], ...(native.replyTo ? { replyTo: native.replyTo } : {}),
+        }))
       } else {
-        await client.sendFile(command.scopeId, command.conversationId, file, {
+        accept(await activeClient.sendFiles(command.scopeId, command.conversationId, files, {
+          ...acknowledgement(), signal,
           ...(groupSendOptions(command, native, subconversationKind) ?? {}), text: chunks[0],
-        })
+        }))
       }
-      dispatched = true
       index = 1
     }
     for (; index < chunks.length; index++) {
       const chunk = chunks[index]
       const first = index === 0 ? native : null
-      rememberDispatch()
+      remoteAttempted = true
       if (command.conversationKind === 'direct') {
-        await client.sendDM(command.targetUserId, chunk,
-          first?.replyTo ? { replyTo: first.replyTo } : undefined)
+        accept(await activeClient.sendDM(command.targetUserId, chunk,
+          { ...acknowledgement(), ...(first?.replyTo ? { replyTo: first.replyTo } : {}) }))
       } else {
-        await client.send(command.scopeId, command.conversationId, chunk,
-          groupSendOptions(command, first, subconversationKind))
+        accept(await activeClient.send(command.scopeId, command.conversationId, chunk,
+          { ...groupSendOptions(command, first, subconversationKind), ...acknowledgement() }))
       }
-      dispatched = true
     }
-    for (let attachmentIndex = 1; attachmentIndex < attachments.length;
-      attachmentIndex++) {
-      const file = await readOutboundAttachment(attachments[attachmentIndex])
-      rememberDispatch()
-      if (command.conversationKind === 'direct')
-        await client.sendFileDM(command.targetUserId, file)
-      else
-        await client.sendFile(command.scopeId, command.conversationId, file,
-          groupSendOptions(command, null, subconversationKind))
-      dispatched = true
-    }
-    emit({ type: 'send_result', deliveryId: command.deliveryId, outcome: 'indeterminate' })
+    return { outcome: 'sent', externalMessageId }
   } catch (reason) {
-    emit({ type: 'send_result', deliveryId: command.deliveryId,
-      ...(dispatched
+    return dispatched
         ? { outcome: 'indeterminate', error: `A multi-part Cloak send may be partial: ${safeError(reason)}` }
-        : classifySendError(reason)) })
+        : classifySendError(reason, remoteAttempted)
   }
+}
+
+async function handleSend(command) {
+  emit({ type: 'send_result', deliveryId: command.deliveryId,
+    ...await executeSend(command, client) })
 }
 
 export function attachmentErrorRetryable(reason) {
@@ -3041,15 +3168,22 @@ export async function attachmentCapabilityEnvelope(activeClient) {
   }
 }
 
+export async function downloadAttachmentBytes(command, activeClient) {
+  if (!activeClient?.user) throw new Error('Cloak client is not ready.')
+  validateAttachmentCommand(command)
+  // The SDK forwards this deadline to its HTTP download. It does not bound
+  // credential/key acquisition or allocation before its full-body read.
+  const { bytes } = await activeClient.downloadAttachment(
+    command.nativeId, command.scopeId ?? null, { signal: AbortSignal.timeout(90_000) })
+  if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ATTACHMENT_BYTES)
+    throw Object.assign(new Error('Cloak attachment exceeds the Harness size limit.'),
+      { permanent: true })
+  return bytes
+}
+
 async function handleAttachmentDownload(command) {
   try {
-    if (!client?.user) throw new Error('Cloak client is not ready.')
-    validateAttachmentCommand(command)
-    const { bytes } = await client.downloadAttachment(
-      command.nativeId, command.scopeId ?? null)
-    if (!Buffer.isBuffer(bytes) || bytes.length > MAX_ATTACHMENT_BYTES)
-      throw Object.assign(new Error('Cloak attachment exceeds the Harness size limit.'),
-        { permanent: true })
+    const bytes = await downloadAttachmentBytes(command, client)
     const path = resolve(mediaRoot, `${command.operationId}.attachment`)
     await writeFile(path, bytes, { flag: 'wx', mode: 0o600 })
     emit({ type: 'attachment_result', operationId: command.operationId,
@@ -3065,15 +3199,21 @@ async function handleTyping(command) {
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
     validateTypingCommand(command)
-    if (command.threadId != null)
-      throw new Error('Cloak does not expose thread-scoped typing indicators.')
-    await client.sendTyping(command.scopeId, command.conversationId,
-      command.isTyping, validString(command.groupId) ? command.groupId : undefined)
+    await executeTyping(command, client)
     emit({ type: 'typing_result', indicatorId: command.indicatorId, succeeded: true })
   } catch (reason) {
     emit({ type: 'typing_result', indicatorId: safeCorrelationId(command?.indicatorId),
       succeeded: false, error: safeError(reason) })
   }
+}
+
+export async function executeTyping(command, activeClient) {
+  validateTypingCommand(command)
+  if (command.conversationKind === 'direct')
+    return activeClient.sendTypingDM(command.targetUserId, command.isTyping)
+  const kind = await resolveSubconversationKind(command, activeClient)
+  return activeClient.sendTyping(command.scopeId, command.conversationId,
+    command.isTyping, groupSendOptions(command, null, kind))
 }
 
 async function handleChannelResolve(command) {
@@ -3185,10 +3325,7 @@ async function resolveActivityMessage(command) {
   if (cached && reusableActivityMessage(command, cached.message)) return cached
   const subconversationKind = command.conversationKind === 'group'
     ? await resolveSubconversationKind(command) : null
-  const options = activityHistoryOptions(command, subconversationKind)
-  const messages = command.conversationKind === 'direct'
-    ? await client.fetchDmMessages(command.userId, options)
-    : await client.fetchMessages(command.scopeId, command.conversationId, options)
+  const messages = await fetchActivityMessages(command, client, subconversationKind)
   let message = Array.isArray(messages)
     ? messages.find((candidate) => matchesActivityMessage(command, candidate)) : null
   if (!message && subconversationKind === 'post') {
@@ -3205,6 +3342,22 @@ async function resolveActivityMessage(command) {
     recentMessages.delete(recentMessages.keys().next().value)
   recentMessages.set(command.messageId, recovered)
   return recovered
+}
+
+export async function fetchActivityMessages(command, activeClient, subconversationKind = 'thread') {
+  if (activeClient.capabilities?.()?.fetchMessage === true && command.threadId == null) {
+    try {
+      return [await fetchPointMessage(activeClient, command.scopeId ?? null,
+        command.conversationId, command.messageId, command.userId)]
+    } catch (reason) {
+      if (reason instanceof CloakActionError && reason.code === -5) return []
+      throw reason
+    }
+  }
+  const options = activityHistoryOptions(command, subconversationKind)
+  return command.conversationKind === 'direct'
+    ? activeClient.fetchDmMessages(command.userId, options)
+    : activeClient.fetchMessages(command.scopeId, command.conversationId, options)
 }
 
 export function activityHistoryOptions(command, subconversationKind = 'thread') {
@@ -3912,7 +4065,7 @@ async function start(raw) {
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
     voiceRuntime?.reconnected()
     forumRuntime?.reconnected()
-    if (!stopping) resumeBindingAfterReconnect(bindingRuntime)
+    if (!stopping) resumeBindingAfterReconnect(bindingRuntime, emit, activeClient.resumedLastLogin === true)
   })
   activeClient.on('disconnect', (reason) => {
     if (stopping || terminalFailure) return
@@ -4023,32 +4176,18 @@ async function start(raw) {
       ownQuestionCards.delete(ownQuestionCards.keys().next().value)
     ownQuestionCards.set(msg.messageId, msg)
   }
-  const recoverQuestionCard = async (interaction) => {
-    const remembered = ownQuestionCards.get(interaction.messageId)
-    if (remembered) return remembered
-    if (questionRecoveries.has(interaction.messageId))
-      return questionRecoveries.get(interaction.messageId)
-    if (questionRecoveryAttempts.has(interaction.messageId)) return null
-    if (questionRecoveryAttempts.size >= MAX_RECENT_MESSAGES)
-      questionRecoveryAttempts.delete(questionRecoveryAttempts.values().next().value)
-    questionRecoveryAttempts.add(interaction.messageId)
-    const recovery = fetchQuestionCard(interaction, activeClient)
-      .then((message) => {
-        if (message) rememberOwnMessage(message)
-        return ownQuestionCards.get(interaction.messageId) ?? null
-      })
-      .catch((reason) => {
-        emit({ type: 'error',
-          error: `Cloak question history recovery failed: ${safeError(reason)}` })
-        return null
-      })
-      .finally(() => questionRecoveries.delete(interaction.messageId))
-    questionRecoveries.set(interaction.messageId, recovery)
-    return recovery
+  const questionRecoveryState = {
+    cards: ownQuestionCards, attempts: questionRecoveryAttempts,
+    pending: questionRecoveries, remember: rememberOwnMessage,
+    onError: (error) => emit({ type: 'error', error }),
   }
+  const recoverQuestionCard = (interaction) =>
+    recoverQuestionCardWithCache(interaction, activeClient, questionRecoveryState)
   activeClient.on('sendRejected', (rejection) => emit({
-    type: 'send_rejected', deliveryId: attributeRejection(rejection),
-    attribution: 'best_effort', code: rejection.code,
+    // The ACK promise owns exact delivery correlation. Route hints cannot
+    // identify one Harness delivery when several share a conversation.
+    type: 'send_rejected', deliveryId: null,
+    attribution: rejection.attribution ?? 'none', code: rejection.code,
     error: safeError(rejection.message), serverId: rejection.serverId,
     channelId: rejection.channelId,
   }))
@@ -4437,22 +4576,22 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       })
     } else if (value?.type === 'stop') void shutdown(0)
     else if (value?.type === 'send') {
-      sendChain = sendChain.then(() => handleSend(value)).catch((reason) => emit({
+      void sendQueue.run(() => handleSend(value)).catch((reason) => emit({
         type: 'send_result', deliveryId: safeCorrelationId(value?.deliveryId),
-        outcome: 'failed', error: safeError(reason),
+        outcome: reason?.retryable === true ? 'retryable' : 'failed', error: safeError(reason),
       }))
     } else if (value?.type === 'typing') {
-      sendChain = sendChain.then(() => handleTyping(value)).catch((reason) => emit({
+      void enqueueTyping(value).catch((reason) => emit({
         type: 'typing_result', indicatorId: safeCorrelationId(value?.indicatorId),
         succeeded: false, error: safeError(reason),
       }))
     } else if (value?.type === 'channel_resolve') {
-      sendChain = sendChain.then(() => handleChannelResolve(value)).catch((reason) => emit({
+      void sendQueue.run(() => handleChannelResolve(value)).catch((reason) => emit({
         type: 'channel_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
     } else if (value?.type === 'attachment_download') {
-      sendChain = sendChain.then(() => handleAttachmentDownload(value)).catch((reason) => emit({
+      void sendQueue.run(() => handleAttachmentDownload(value)).catch((reason) => emit({
         type: 'attachment_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))
@@ -4466,7 +4605,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       try { voiceRuntime?.configure(value) }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'activity') {
-      sendChain = sendChain.then(() => handleActivity(value)).catch((reason) => emit({
+      void sendQueue.run(() => handleActivity(value)).catch((reason) => emit({
         type: 'activity_result', activityId: safeCorrelationId(value?.activityId),
         succeeded: false, retryable: true, error: safeError(reason),
       }))

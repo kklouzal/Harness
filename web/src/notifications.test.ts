@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test from 'node:test'
+import test, { type TestContext } from 'node:test'
 import {
   isHarnessNotification,
   isNotificationState,
@@ -8,6 +8,7 @@ import {
   updatePushPreferences,
   disablePush,
   defaultPushPreferences,
+  enablePush,
 } from './notifications.ts'
 
 const pending = {
@@ -20,6 +21,106 @@ test('attention state validates durable pending question identity and times', ()
   assert.equal(isNotificationState({ pendingQuestions: [pending] }), true)
   assert.equal(isNotificationState({ pendingQuestions: [{ ...pending, executionId: '' }] }), false)
   assert.equal(isNotificationState({ pendingQuestions: [{ ...pending, reminderDueAt: 'later' }] }), false)
+})
+
+const pushConfiguration = {
+  available: true, publicKey: 'AQID', reminderSeconds: 900, secureContextRequired: true,
+}
+
+function pushBrowser(context: TestContext, permission: NotificationPermission = 'granted') {
+  const calls: string[] = []
+  const notification = {
+    permission,
+    async requestPermission(): Promise<NotificationPermission> { calls.push('permission'); return 'granted' },
+  }
+  const subscription = {
+    options: { applicationServerKey: new Uint8Array([1, 2, 3]).buffer },
+    toJSON() { return { endpoint: 'https://push.example.test/subscription', keys: { p256dh: 'public', auth: 'auth' } } },
+  }
+  const pushManager = {
+    async getSubscription(): Promise<typeof subscription | null> { calls.push('lookup'); return null },
+    async subscribe(options: PushSubscriptionOptionsInit) {
+      calls.push('subscribe')
+      assert.equal(options.userVisibleOnly, true)
+      assert.deepEqual(options.applicationServerKey, new Uint8Array([1, 2, 3]))
+      return subscription
+    },
+  }
+  const serviceWorker = {
+    async register() { calls.push('register'); return { pushManager } },
+  }
+  const globals = {
+    window: { isSecureContext: true, Notification: notification, PushManager: {} },
+    Notification: notification,
+    navigator: { serviceWorker },
+    localStorage: { getItem() { return null }, setItem() {}, removeItem() {} },
+    fetch: async () => {
+      calls.push('save')
+      return new Response(JSON.stringify({ id: '12345678-1234-1234-1234-123456789abc' }),
+        { headers: { 'Content-Type': 'application/json' } })
+    },
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const descriptor = Object.getOwnPropertyDescriptor(globalThis, key)
+    context.after(() => {
+      if (descriptor) Object.defineProperty(globalThis, key, descriptor)
+      else Reflect.deleteProperty(globalThis, key)
+    })
+    Object.defineProperty(globalThis, key, { configurable: true, writable: true, value })
+  }
+  return { calls, notification, pushManager, serviceWorker, subscription }
+}
+
+test('push enable requests new permission synchronously before registration or network I/O', async (context) => {
+  const browser = pushBrowser(context, 'default')
+  const enabling = enablePush(pushConfiguration, defaultPushPreferences)
+  assert.deepEqual(browser.calls, ['permission'])
+  await enabling
+  assert.deepEqual(browser.calls, ['permission', 'register', 'lookup', 'subscribe', 'save'])
+})
+
+test('push enable does not request already-granted permission again', async (context) => {
+  const browser = pushBrowser(context)
+  await enablePush(pushConfiguration, defaultPushPreferences)
+  assert.deepEqual(browser.calls, ['register', 'lookup', 'subscribe', 'save'])
+})
+
+test('push permission dismissal is distinguished from a blocked site without subscription work', async (context) => {
+  const browser = pushBrowser(context, 'default')
+  context.mock.method(browser.notification, 'requestPermission', async () => 'default')
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /dismissed or suppressed/)
+  browser.notification.permission = 'denied'
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /blocked for this site/)
+  assert.deepEqual(browser.calls, [])
+})
+
+test('granted site permission plus rejected push identifies the stage and preserves the cause', async (context) => {
+  const browser = pushBrowser(context)
+  const rejection = new DOMException('Registration failed - permission denied', 'NotAllowedError')
+  context.mock.method(browser.pushManager, 'subscribe', async () => { throw rejection })
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), (error: Error) => {
+    assert.match(error.message, /Push subscription failed \(NotAllowedError:/)
+    assert.match(error.message, /Website permission is granted/)
+    assert.match(error.message, /operating-system notification settings/)
+    assert.equal(error.cause, rejection)
+    return true
+  })
+  assert.deepEqual(browser.calls, ['register', 'lookup'])
+})
+
+test('worker registration failures are not mislabeled as push permission failures', async (context) => {
+  const browser = pushBrowser(context)
+  context.mock.method(browser.serviceWorker, 'register', async () => { throw new Error('Worker unavailable') })
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /Service-worker registration failed/)
+  assert.deepEqual(browser.calls, [])
+})
+
+test('a valid subscription is reused and server-save failures identify Harness', async (context) => {
+  const browser = pushBrowser(context)
+  context.mock.method(browser.pushManager, 'getSubscription', async () => browser.subscription)
+  context.mock.method(globalThis, 'fetch', async () => { throw new Error('Connection unavailable') })
+  await assert.rejects(enablePush(pushConfiguration, defaultPushPreferences), /Saving the push subscription in Harness failed/)
+  assert.deepEqual(browser.calls, ['register'])
 })
 
 test('notification events are bounded and produce concise user-facing copy', () => {

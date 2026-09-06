@@ -8,6 +8,7 @@ internal static class ProviderTypes
     internal const string Codex = "codex";
     internal const string OpenAiSpeechToText = "openai-speech-to-text";
     internal const string OpenAiTextToSpeech = "openai-text-to-speech";
+    internal const string Automatic1111 = "automatic1111";
 }
 
 internal sealed record ProviderConfig(
@@ -161,6 +162,9 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultTextToSpeechAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+    Task<ProviderConfig?> GetDefaultImageGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
 }
 
 internal sealed class ProviderRegistryStore(IConfiguration configuration) : IProviderRegistryReader
@@ -175,6 +179,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         + "d.default_compaction_provider_id, d.default_chat_provider_id)";
     private const string DefaultSpeechToTextSelector = "d.default_speech_to_text_provider_id";
     private const string DefaultTextToSpeechSelector = "d.default_text_to_speech_provider_id";
+    private const string DefaultImageGenerationSelector = "d.default_image_generation_provider_id";
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -228,6 +233,11 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultTextToSpeechSelector, ownerUserId, cancellationToken);
 
+    internal Task<ProviderConfig?> GetDefaultImageGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultImageGenerationSelector, ownerUserId, cancellationToken);
+
     private async Task<ProviderConfig?> GetDefaultAsync(
         string providerIdSelector,
         Guid ownerUserId,
@@ -279,6 +289,10 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultTextToSpeechAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultTextToSpeechAsync(ownerUserId, cancellationToken);
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultImageGenerationAsync(
+        Guid ownerUserId,
+        CancellationToken cancellationToken) => GetDefaultImageGenerationAsync(ownerUserId, cancellationToken);
 
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultEmbeddingAsync(
         Guid ownerUserId,

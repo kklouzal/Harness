@@ -448,6 +448,8 @@ internal sealed class ProviderAdapterCatalog
             plugin, descriptor, ProviderCapabilities.SpeechToText);
         ValidateCapability<IProviderTextToSpeechCapability>(
             plugin, descriptor, ProviderCapabilities.TextToSpeech);
+        ValidateCapability<IProviderImageGenerationCapability>(
+            plugin, descriptor, ProviderCapabilities.ImageGeneration);
 
         if (plugin is IProviderChatCapability chat)
         {

@@ -15,6 +15,7 @@ export type ProviderRecord = {
   isDefaultEmbedding: boolean
   isDefaultSpeechToText: boolean
   isDefaultTextToSpeech: boolean
+  isDefaultImageGeneration: boolean
   isDefaultGoalLedger: boolean
 }
 
@@ -55,7 +56,7 @@ export type ProviderPluginDescriptor = {
 }
 
 type ProviderPurpose = 'chat' | 'goalLedger' | 'compaction' | 'memoryCurator' | 'embedding'
-  | 'speechToText' | 'textToSpeech'
+  | 'speechToText' | 'textToSpeech' | 'imageGeneration'
 type ProviderCapabilityName =
   | 'health'
   | 'authentication'
@@ -204,6 +205,12 @@ export function defaultTextToSpeechProviderPath(providerId?: string): string {
     : '/api/providers/default-text-to-speech'
 }
 
+export function defaultImageGenerationProviderPath(providerId?: string): string {
+  return providerId
+    ? `/api/providers/default-image-generation/${encodeURIComponent(providerId)}`
+    : '/api/providers/default-image-generation'
+}
+
 const requireString = (value: unknown, field: string) => {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider ${field} is invalid.`)
   return value
@@ -295,6 +302,7 @@ export function decodeProviders(
     const isDefaultEmbedding = record.isDefaultEmbedding ?? false
     const isDefaultSpeechToText = record.isDefaultSpeechToText ?? false
     const isDefaultTextToSpeech = record.isDefaultTextToSpeech ?? false
+    const isDefaultImageGeneration = record.isDefaultImageGeneration ?? false
     const isDefaultGoalLedger = record.isDefaultGoalLedger ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
@@ -317,6 +325,7 @@ export function decodeProviders(
         || typeof isDefaultEmbedding !== 'boolean'
         || typeof isDefaultSpeechToText !== 'boolean'
         || typeof isDefaultTextToSpeech !== 'boolean'
+        || typeof isDefaultImageGeneration !== 'boolean'
         || typeof isDefaultGoalLedger !== 'boolean') {
       throw new Error('Provider state is invalid.')
     }
@@ -337,6 +346,7 @@ export function decodeProviders(
       isDefaultEmbedding,
       isDefaultSpeechToText,
       isDefaultTextToSpeech,
+      isDefaultImageGeneration,
       isDefaultGoalLedger,
     }
   })
@@ -353,7 +363,7 @@ export function providerDraft(
   return provider ? {
     name: provider.name,
     type: provider.type,
-    model: provider.model,
+    model: providerModelValue(provider.type, provider.model),
     requestTimeoutSeconds: String(provider.requestTimeoutSeconds),
     configuration: Object.fromEntries(Object.entries(provider.configuration)
       .map(([key, value]) => [key, typeof value === 'boolean' ? value : String(value)])),
@@ -361,13 +371,17 @@ export function providerDraft(
   } : {
     name: '',
     type: plugins[0]?.type ?? '',
-    model: '',
+    model: providerModelValue(plugins[0]?.type ?? '', ''),
     requestTimeoutSeconds: '120',
     configuration: Object.fromEntries((plugins[0]?.configurationFields ?? [])
       .filter((field) => field.kind === 'boolean')
       .map((field) => [field.key, false])),
     enabled: true,
   }
+}
+
+export function providerModelValue(type: string, model: string): string {
+  return type === 'automatic1111' ? 'last-generation' : model.trim()
 }
 
 export function validateProviderDraft(
@@ -379,7 +393,7 @@ export function validateProviderDraft(
   if (name.length < 1 || name.length > 100) errors.name = 'Enter 1–100 characters.'
   const plugin = plugins.find((item) => item.type === draft.type)
   if (!plugin) errors.type = 'Choose an available provider plugin.'
-  const model = draft.model.trim()
+  const model = providerModelValue(draft.type, draft.model)
   if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
   if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
@@ -437,7 +451,7 @@ export function providerRequest(
   const request: Record<string, unknown> = {
     name: draft.name.trim(),
     type: draft.type,
-    model: draft.model.trim(),
+    model: providerModelValue(draft.type, draft.model),
     requestTimeoutSeconds: Number(draft.requestTimeoutSeconds),
     enabled: draft.enabled,
     displayOrder,
@@ -468,6 +482,7 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
   const allowed = new Set<ProviderPurpose>([
     'chat', 'goalLedger', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
+    'imageGeneration',
   ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')
   if (purposes.some((purpose) => !allowed.has(purpose as ProviderPurpose))) {

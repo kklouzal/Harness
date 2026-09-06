@@ -281,13 +281,20 @@ internal static class CloakInboundMapper
                     "Cloak bridge returned an invalid timestamp.");
             occurredAt = occurred.ToUniversalTime();
         }
+        Guid? questionId = null;
+        if (Optional(value, "questionId", 50) is { } question)
+        {
+            if (kind != "message" || !Guid.TryParse(question, out var parsedQuestion) || parsedQuestion == Guid.Empty)
+                throw new ChannelProtocolException("Cloak bridge returned an invalid question identity.");
+            questionId = parsedQuestion;
+        }
         return new(
             Required(value, "eventKey", 500), kind, conversationKind, address,
             Required(value, "userId", 500), Optional(value, "userDisplayName", 500),
             Required(value, "messageId", 500), Optional(value, "groupId", 500),
             content, occurredAt, RepliedTo: ReadReply(value),
             Mentions: ReadMentions(value),
-            Attachments: ReadAttachments(value, address));
+            Attachments: ReadAttachments(value, address), QuestionId: questionId);
     }
 
     private static ChannelNativeReply? ReadReply(JsonElement value)
@@ -608,16 +615,32 @@ internal sealed class CloakRuntimeHost(
             : await process.LeaveVoiceAsync(cancellationToken);
     }
 
-    internal async Task<ChannelVoiceSession> PlayVoiceAsync(
+    // Ownership transfers at entry, including cancellation or an unavailable account.
+    internal async Task<ChannelVoiceSession> PlayOwnedAudioAsync(
         Guid accountId,
         ChannelVoiceTarget target,
         string audioPath,
         CancellationToken cancellationToken)
     {
-        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
-            ?? throw new ChannelAuthenticationUnavailableException(
-                "The Cloak account is not connected.");
-        return await process.PlayVoiceAsync(target, audioPath, cancellationToken);
+        var transferred = false;
+        try
+        {
+            var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+                ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+            transferred = true;
+            return await process.PlayOwnedAudioAsync(target, audioPath, cancellationToken);
+        }
+        finally
+        {
+            if (!transferred)
+            {
+                try { File.Delete(audioPath); }
+                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                {
+                    logger.LogWarning(exception, "Could not remove unplayed Cloak audio {AudioPath}", audioPath);
+                }
+            }
+        }
     }
 
     private async Task<CloakBridgeProcess?> ReadReadyProcessAsync(
@@ -832,18 +855,27 @@ internal sealed class CloakRuntimeHost(
                         Interlocked.Exchange(ref readyObserved, 1);
                     return HandleEventAsync(account.Context, account.Revision, value);
                 }, cancellationToken);
-            await _gate.WaitAsync(cancellationToken);
+            var registered = false;
             try
             {
-                if (!_running.TryAdd(account.Context.Id,
+                await _gate.WaitAsync(cancellationToken);
+                try
+                {
+                    registered = _running.TryAdd(account.Context.Id,
                         new(account.Context.Id, account.Revision, process,
-                            Ready: Volatile.Read(ref readyObserved) == 1)))
-                    await process.DisposeAsync();
+                            Ready: Volatile.Read(ref readyObserved) == 1));
+                }
+                finally { _gate.Release(); }
                 // Retain any prior failure count until the bridge emits ready.
                 // Process creation alone does not prove that login, presence
                 // publication, and the rest of startup have succeeded.
             }
-            finally { _gate.Release(); }
+            finally
+            {
+                // The reader callback also acquires _gate. Join it only after
+                // releasing that gate, including cancellation before registration.
+                if (!registered) await process.DisposeAsync();
+            }
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -1130,7 +1162,7 @@ internal sealed class CloakRuntimeHost(
                 if (ReadRejection(value) is { } rejection)
                     await outbox.ApplyRejectionAsync(
                         account, rejection.DeliveryId, rejection.Code, rejection.Error,
-                        "best_effort", CancellationToken.None);
+                        "exact", CancellationToken.None);
                 break;
             case "disconnect_recovery":
                 {
@@ -1683,10 +1715,13 @@ internal sealed class CloakRuntimeHost(
 
     private static CloakRejection? ReadRejection(JsonElement value)
     {
-        if (!value.TryGetProperty("deliveryId", out var idValue)
+        if (!value.TryGetProperty("attribution", out var attribution)
+            || attribution.ValueKind != JsonValueKind.String || attribution.GetString() != "exact"
+            || !value.TryGetProperty("deliveryId", out var idValue)
             || idValue.ValueKind != JsonValueKind.String
-            || !Guid.TryParse(idValue.GetString(), out var deliveryId)) return null;
+            || !Guid.TryParse(idValue.GetString(), out var deliveryId) || deliveryId == Guid.Empty) return null;
         int? code = value.TryGetProperty("code", out var codeValue)
+                    && codeValue.ValueKind == JsonValueKind.Number
                     && codeValue.TryGetInt32(out var parsed) ? parsed : null;
         var error = ReadOptionalError(value) ?? "Cloak rejected the send.";
         return new(deliveryId, code, error);

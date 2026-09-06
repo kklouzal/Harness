@@ -2,12 +2,14 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   defaultGoalLedgerProviderPath,
+  defaultImageGenerationProviderPath,
   defaultMemoryCuratorProviderPath,
   defaultSpeechToTextProviderPath,
   defaultTextToSpeechProviderPath,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
   providerDraft as makeProviderDraft,
+  providerModelValue,
   providerRequest as makeProviderRequest,
   providerSupports,
   providerSupportsPurpose,
@@ -257,6 +259,69 @@ test('speech default actions use the provider registry API routes', () => {
   assert.equal(defaultSpeechToTextProviderPath('../provider/1'), '/api/providers/default-speech-to-text/..%2Fprovider%2F1')
   assert.equal(defaultTextToSpeechProviderPath('../provider/1'), '/api/providers/default-text-to-speech/..%2Fprovider%2F1')
   assert.equal(defaultTextToSpeechProviderPath(), '/api/providers/default-text-to-speech')
+})
+
+test('image generation is a descriptor-driven optional role, not a chat provider', () => {
+  const imagePlugins = decodeProviderPlugins([{
+    type: 'automatic1111', displayName: 'AUTOMATIC1111', capabilities: 0,
+    capabilityNames: ['health'], supportedPurposes: ['imageGeneration'],
+    configurationFields: [httpConfigurationFields[0]],
+  }])
+  assert.equal(providerSupportsPurpose(imagePlugins[0], 'imageGeneration'), true)
+  assert.equal(providerSupportsPurpose(imagePlugins[0], 'chat'), false)
+  assert.equal(providerSupportsPurpose(imagePlugins[0], 'compaction'), false)
+  assert.equal(providerSupportsPurpose(plugins[0], 'imageGeneration'), false)
+  assert.equal(providerSupportsPurpose(undefined, 'imageGeneration'), false)
+
+  const [provider] = decodeProviderRecords([rawProvider({
+    type: 'automatic1111', isDefaultChat: false, isDefaultImageGeneration: true,
+  })], imagePlugins)
+  assert.equal(provider.isDefaultImageGeneration, true)
+  assert.equal(provider.isDefaultChat, false)
+  const draft = makeProviderDraft(provider, imagePlugins)
+  assert.equal(draft.model, 'last-generation')
+  assert.deepEqual(validateDraft(draft, imagePlugins), {})
+  assert.equal(makeProviderRequest(draft, 0, imagePlugins).type, 'automatic1111')
+  assert.equal(makeProviderRequest(draft, 0, imagePlugins).model, 'last-generation')
+  assert.deepEqual(makeProviderRequest(draft, 0, imagePlugins).configuration,
+    { baseUrl: 'http://local.invalid/root/' })
+})
+
+test('A1111 drafts and requests use snapshot replay instead of legacy model/settings', () => {
+  const imagePlugins = decodeProviderPlugins([{
+    type: 'automatic1111', displayName: 'AUTOMATIC1111', capabilities: 0,
+    capabilityNames: ['health'], supportedPurposes: ['imageGeneration'],
+    configurationFields: [httpConfigurationFields[0]],
+  }])
+  const fresh = makeProviderDraft(undefined, imagePlugins)
+  assert.equal(fresh.model, 'last-generation')
+  const draft = {
+    ...fresh, name: 'GB10', model: '',
+    configuration: { baseUrl: 'http://local.invalid/', width: '512', steps: '30' },
+  }
+  assert.deepEqual(validateDraft(draft, imagePlugins), {})
+  const request = makeProviderRequest(draft, 0, imagePlugins)
+  assert.equal(request.model, 'last-generation')
+  assert.deepEqual(request.configuration, { baseUrl: 'http://local.invalid/' })
+  assert.equal(providerModelValue('automatic1111', 'old-checkpoint'), 'last-generation')
+  assert.equal(providerModelValue('openai-compatible', ' chat-model '), 'chat-model')
+  assert.equal(providerModelValue('openai-compatible', ''), '')
+  assert.ok(validateDraft({ ...draft, type: plugins[0].type }, plugins).model)
+})
+
+test('image default parsing supports older responses and rejects malformed flags', () => {
+  assert.equal(decodeProviders([rawProvider()])[0].isDefaultImageGeneration, false)
+  assert.equal(decodeProviders([rawProvider({ isDefaultImageGeneration: false })])[0].isDefaultImageGeneration, false)
+  assert.throws(() => decodeProviders([rawProvider({ isDefaultImageGeneration: 'true' })]),
+    /state is invalid/)
+})
+
+test('image default actions use encoded provider IDs and support clearing', () => {
+  assert.equal(defaultImageGenerationProviderPath('provider-1'),
+    '/api/providers/default-image-generation/provider-1')
+  assert.equal(defaultImageGenerationProviderPath('../provider/1'),
+    '/api/providers/default-image-generation/..%2Fprovider%2F1')
+  assert.equal(defaultImageGenerationProviderPath(), '/api/providers/default-image-generation')
 })
 
 test('provider validation mirrors registry input bounds', () => {

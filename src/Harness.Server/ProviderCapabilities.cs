@@ -8,7 +8,8 @@ internal enum ProviderPurpose
     MemoryCurator,
     Embedding,
     SpeechToText,
-    TextToSpeech
+    TextToSpeech,
+    ImageGeneration
 }
 
 [Flags]
@@ -34,7 +35,8 @@ internal enum ProviderCapabilities
     SpeechToText = 1 << 16,
     TextToSpeech = 1 << 17,
     RunSteering = 1 << 18,
-    StructuredOutput = 1 << 19
+    StructuredOutput = 1 << 19,
+    ImageGeneration = 1 << 20
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -63,7 +65,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.SpeechToText |
         ProviderCapabilities.TextToSpeech |
         ProviderCapabilities.RunSteering |
-        ProviderCapabilities.StructuredOutput;
+        ProviderCapabilities.StructuredOutput |
+        ProviderCapabilities.ImageGeneration;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -102,6 +105,7 @@ internal sealed record ProviderPluginDescriptor(
         ProviderPurpose.Embedding => Supports(ProviderCapabilities.Embeddings),
         ProviderPurpose.SpeechToText => Supports(ProviderCapabilities.SpeechToText),
         ProviderPurpose.TextToSpeech => Supports(ProviderCapabilities.TextToSpeech),
+        ProviderPurpose.ImageGeneration => Supports(ProviderCapabilities.ImageGeneration),
         _ => false
     };
 

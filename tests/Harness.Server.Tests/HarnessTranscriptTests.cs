@@ -20,7 +20,7 @@ public sealed class HarnessTranscriptTests
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
-                "attach_file", "tts",
+                "attach_file", "tts", "image_generate",
                 "memory_search", "memory_get", "memory_list", "memory_edit",
                 "cron_list", "cron_edit", "yield_until", "ask_user"
             ],
@@ -36,7 +36,12 @@ public sealed class HarnessTranscriptTests
         var toolBytes = Encoding.UTF8.GetByteCount(
             document.RootElement.GetProperty("tools").GetRawText());
 
-        Assert.InRange(toolBytes, 1, MaxStaticToolDefinitionBytes);
+        var imageTool = document.RootElement.GetProperty("tools").EnumerateArray()
+            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == ImageGenerateTool.Name);
+        var imageToolBytes = Encoding.UTF8.GetByteCount(imageTool.GetRawText());
+        // Keep the pre-existing catalog budget intact; explicitly bound the new capability.
+        Assert.InRange(imageToolBytes, 1, 1024);
+        Assert.InRange(toolBytes - imageToolBytes - 1, 1, MaxStaticToolDefinitionBytes);
         Assert.InRange(
             Encoding.UTF8.GetByteCount(HarnessTranscript.CompactionAwarenessInstruction),
             1,

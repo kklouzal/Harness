@@ -197,20 +197,42 @@ export async function enablePush(
 ): Promise<void> {
   if (!configuration.available || !configuration.publicKey || !window.isSecureContext)
     throw new Error('Desktop notifications require the configured HTTPS Harness origin.')
-  const permission = await Notification.requestPermission()
-  if (permission !== 'granted') throw new Error('Browser notification permission was not granted.')
-  const registration = await registerHarnessServiceWorker()
+  if (!('Notification' in window) || !('PushManager' in window) || !('serviceWorker' in navigator))
+    throw new Error('This browser does not support desktop push notifications.')
+  // Keep a new permission request on the original click stack, before any I/O.
+  const permission = Notification.permission === 'default'
+    ? await Notification.requestPermission() : Notification.permission
+  if (permission === 'denied')
+    throw new Error('Notifications are blocked for this site. Allow them in the browser’s site permissions, then reload.')
+  if (permission !== 'granted')
+    throw new Error('The browser did not grant notification permission. Check its address-bar permission indicator; the request may have been dismissed or suppressed.')
+  const registration = await pushSetupStep('Service-worker registration', registerHarnessServiceWorker)
   if (!registration) throw new Error('This browser does not support service-worker notifications.')
-  let existing = await registration.pushManager.getSubscription()
+  let existing = await pushSetupStep('Existing push subscription lookup',
+    () => registration.pushManager.getSubscription())
   if (existing && !subscriptionUsesKey(existing, configuration.publicKey)) {
-    await removeSavedSubscription(existing)
+    await pushSetupStep('Outdated push subscription removal', () => removeSavedSubscription(existing))
     existing = null
   }
-  const subscription = existing ?? await registration.pushManager.subscribe({
+  const key = applicationServerKey(configuration.publicKey)
+  const subscription = existing ?? await pushSetupStep('Push subscription', () => registration.pushManager.subscribe({
     userVisibleOnly: true,
-    applicationServerKey: applicationServerKey(configuration.publicKey),
-  })
-  await saveSubscription(subscription, preferences)
+    applicationServerKey: key,
+  }))
+  await pushSetupStep('Saving the push subscription in Harness', () => saveSubscription(subscription, preferences))
+}
+
+async function pushSetupStep<T>(stage: string, operation: () => Promise<T>): Promise<T> {
+  try {
+    return await operation()
+  } catch (error) {
+    const detail = error instanceof Error ? `${error.name}: ${error.message}`.slice(0, 300) : 'Unknown error'
+    const guidance = stage === 'Push subscription' && error instanceof Error &&
+      error.name === 'NotAllowedError' && Notification.permission === 'granted'
+      ? ' Website permission is granted, but the browser rejected push registration. Check operating-system notification settings for the browser and managed browser policies. No push subscription was saved in Harness.'
+      : ''
+    throw new Error(`${stage} failed (${detail}).${guidance}`, { cause: error })
+  }
 }
 
 export async function updatePushPreferences(preferences: PushPreferences): Promise<void> {

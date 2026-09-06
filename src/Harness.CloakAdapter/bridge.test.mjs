@@ -3,9 +3,13 @@ import assert from 'node:assert/strict'
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
-import { ChannelType, CloakActionError, Op } from '@cloak-software/bot-sdk'
+import { ChannelType, CloakActionError, CloakSendTimeoutError, Op } from '@cloak-software/bot-sdk'
 import {
-  attributeRejection,
+  classifySendError,
+  executeSend,
+  executeTyping,
+  downloadAttachmentBytes,
+  validateSendReceipt,
   activityCounterReactionCleanupIds,
   activityMessageCacheEntry,
   activityReactionCleanupIds,
@@ -28,6 +32,9 @@ import {
   fatalEnvelope,
   fetchForumRecoveryPosts,
   fetchQuestionCard,
+  recoverQuestionCardWithCache,
+  createBoundedSerialQueue,
+  fetchActivityMessages,
   findForumPost,
   findThread,
   forumRecoveryBatch,
@@ -451,6 +458,9 @@ test('typing commands require an exact server-channel target and boolean state',
   const command = { indicatorId: 'indicator', scopeId: 'server',
     conversationId: 'channel', groupId: 'group', isTyping: true }
   assert.equal(validateTypingCommand(command), command)
+  assert.equal(validateTypingCommand({ ...command, stateId: 'stable-turn' }).stateId, 'stable-turn')
+  assert.throws(() => validateTypingCommand({ ...command, stateId: '' }), /Invalid Cloak typing/)
+  assert.throws(() => validateTypingCommand({ ...command, stateId: 'x'.repeat(101) }), /Invalid Cloak typing/)
   assert.throws(() => validateTypingCommand({ ...command, scopeId: null }),
     /Invalid Cloak typing/)
   assert.throws(() => validateTypingCommand({ ...command, isTyping: 'true' }),
@@ -1224,7 +1234,7 @@ test('disconnect recovery reports timestamp cursor ambiguity without claiming kn
 test('disconnect recovery accounts for timestamp pagination inside the pinned SDK', async () => {
   const target = { scopeId: 'server', conversationId: 'text', threadId: null,
     conversationKind: 'group', routingMode: 'single', channelMode: 'text' }
-  // SDK 0.4.0 pages strictly after timestamps in 25-row wire batches. This
+  // SDK 0.5.0 pages strictly after timestamps in 25-row wire batches. This
   // response can hide a 26th tied row even though the requested limit is 100.
   const rows = Array.from({ length: 25 }, (_, index) => ({
     messageId: `boundary-${index}`, createdAt: new Date(1_500),
@@ -1285,6 +1295,28 @@ test('reconnect recovery stays cold until an in-process disconnect and emits its
   assert.equal(historyReads, 1)
   assert.deepEqual(events, [{ type: 'disconnect_recovery', complete: true,
     recoveredCount: 0, warning: null }])
+})
+
+test('wire replay skips only a fresh disconnect gap and preserves older merged recovery', async () => {
+  let reads = 0
+  const target = { scopeId: null, conversationId: 'dm', threadId: null,
+    conversationKind: 'direct', routingMode: 'single', channelMode: 'text' }
+  const runtime = createBindingRuntime({ fetchChannels: async () => [],
+    fetchMessages: async () => { reads++; return [] },
+  }, { emitEvent: () => {}, now: () => 3_000 })
+  runtime.configure({ type: 'binding_targets', targets: [target] })
+  runtime.initialReady()
+  await runtime.settled()
+  runtime.disconnected(1_000)
+  runtime.reconnected(2_000, true)
+  await runtime.settled()
+  assert.equal(reads, 0)
+  runtime.disconnected(2_100)
+  runtime.disconnected(2_200)
+  runtime.reconnected(3_000, true)
+  await runtime.settled()
+  assert.equal(reads, 1)
+  runtime.stop()
 })
 
 test('rapid reconnect flaps keep one in-flight read and one merged pending window', async () => {
@@ -3300,6 +3332,189 @@ test('Cloak interactions become ordinary durable replies without losing post rou
   }, '1', { postParent: () => undefined }), /complete interaction address/)
 })
 
+test('Cloak question interactions carry their durable question identity and explicit parent', () => {
+  const questionId = 'a4827c9a-57b0-40ed-8fb0-070655932481'
+  const interaction = { id: 'click', messageId: 'card', userId: 'user', serverId: 'server',
+    channelId: 'post', threadId: null, postId: 'post', parentChannelId: 'forum',
+    createdAt: null, customId: `harness:q:one:${questionId}` }
+  const event = interactionInboundEnvelope(interaction, '1', {})
+  assert.equal(event.questionId, questionId)
+  assert.equal(event.conversationId, 'forum')
+  assert.equal(event.threadId, 'post')
+  for (const customId of ['harness:q:one:invalid', `other:${questionId}`, `harness:q:custom:${questionId}`])
+    assert.throws(() => interactionInboundEnvelope({ ...interaction, customId }, '1', {}),
+      /question identity/)
+})
+
+test('point message reads recover exact question cards without scanning a bounded recent page', async () => {
+  const interaction = { id: 'click', messageId: 'old-card', userId: 'peer', serverId: null,
+    channelId: 'dm', threadId: null, postId: null }
+  const card = { messageId: 'old-card', authorId: 'bot', card: { components: [{ type: 'row',
+    components: [{ type: 'select', customId: 'harness:q:one:q1' }] }] } }
+  let calls = 0
+  assert.equal(await fetchQuestionCard(interaction, { user: { id: 'bot' },
+    capabilities: () => ({ fetchMessage: true }), async fetchMessage(...args) {
+      calls++; assert.deepEqual(args, [null, 'dm', 'old-card']); return card
+    },
+  }), card)
+  assert.equal(calls, 1)
+  assert.equal(await fetchQuestionCard(interaction, { user: { id: 'bot' },
+    capabilities: () => ({ fetchMessage: true }),
+    fetchMessage: async () => ({ ...card, authorId: 'other' }),
+  }), null)
+})
+
+test('cold DM point reads initialize the public read-only peer route once without retrying other errors', async () => {
+  const interaction = { id: 'click', messageId: 'old-card', userId: 'peer', serverId: null,
+    channelId: 'dm', threadId: null, postId: null }
+  const card = { messageId: 'old-card', authorId: 'bot', card: { components: [{ type: 'row',
+    components: [{ type: 'select', customId: 'harness:q:one:q1' }] }] } }
+  let points = 0
+  let initialized = 0
+  const client = { user: { id: 'bot' }, capabilities: () => ({ fetchMessage: true }),
+    async fetchMessage() {
+      points++
+      if (!initialized) throw new Error('[cloak-sdk] fetchMessage: the peer of dm dm is unknown to this session; send or receive in it first')
+      return card
+    },
+    async fetchDmMessages(peer, options) {
+      initialized++; assert.equal(peer, 'peer'); assert.deepEqual(options, { limit: 1 }); return []
+    },
+  }
+  assert.equal(await fetchQuestionCard(interaction, client), card)
+  assert.equal(points, 2)
+  assert.equal(initialized, 1)
+  await assert.rejects(fetchQuestionCard(interaction, { ...client,
+    fetchMessage: async () => { throw new Error('Network unavailable') },
+  }), /Network unavailable/)
+  assert.equal(initialized, 1)
+})
+
+test('failed question recovery can retry on a later click while in-flight and negative reads stay coalesced', async () => {
+  const interaction = { id: 'click', messageId: 'card', userId: 'peer', serverId: null,
+    channelId: 'dm', threadId: null, postId: null }
+  const card = { messageId: 'card', authorId: 'bot', card: { components: [{ type: 'row',
+    components: [{ type: 'select', customId: 'harness:q:one:q1' }] }] } }
+  const errors = []
+  const cards = new Map()
+  const state = { cards, attempts: new Set(), pending: new Map(),
+    remember: (message) => cards.set(message.messageId, message), onError: (error) => errors.push(error) }
+  let calls = 0
+  let fail
+  const client = { user: { id: 'bot' }, capabilities: () => ({ fetchMessage: true }),
+    fetchMessage: () => { calls++; return new Promise((resolve, reject) => { fail = reject }) } }
+  const first = recoverQuestionCardWithCache(interaction, client, state)
+  const concurrent = recoverQuestionCardWithCache(interaction, client, state)
+  assert.equal(calls, 1)
+  fail(new Error('Temporary read failure'))
+  assert.deepEqual(await Promise.all([first, concurrent]), [null, null])
+  assert.equal(state.pending.size, 0)
+  assert.equal(state.attempts.size, 0)
+  assert.equal(errors.length, 1)
+  client.fetchMessage = async () => { calls++; return card }
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), card)
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), card)
+  assert.equal(calls, 2)
+  cards.clear(); state.attempts.clear()
+  client.fetchMessage = async () => { calls++; return { ...card, authorId: 'other' } }
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), null)
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), null)
+  assert.equal(calls, 3)
+})
+
+test('missing point-read question cards are cached as absent, not mistaken for failed reads', async () => {
+  const interaction = { messageId: 'gone', userId: 'peer', serverId: null,
+    channelId: 'dm', threadId: null, postId: null }
+  let reads = 0
+  const state = { cards: new Map(), attempts: new Set(), pending: new Map(),
+    remember: () => assert.fail('No card exists'), onError: () => assert.fail('Missing is not a failed read') }
+  const client = { user: { id: 'bot' }, capabilities: () => ({ fetchMessage: true }),
+    async fetchMessage() { reads++; throw new CloakActionError(804, -5, 'No such message') } }
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), null)
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), null)
+  assert.equal(reads, 1)
+})
+
+test('question recovery bounds distinct in-flight reads without caching overload', async () => {
+  const errors = []
+  const state = { cards: new Map(), attempts: new Set(),
+    pending: new Map(Array.from({ length: 16 }, (_, index) => [`pending-${index}`, Promise.resolve(null)])),
+    remember: () => {}, onError: (error) => errors.push(error) }
+  const interaction = { messageId: 'new-card', userId: 'peer', serverId: null,
+    channelId: 'dm', threadId: null, postId: null }
+  const client = { user: { id: 'bot' }, capabilities: () => ({ fetchMessage: true }),
+    fetchMessage: () => assert.fail('Overload must not start another SDK read') }
+  assert.equal(await recoverQuestionCardWithCache(interaction, client, state), null)
+  assert.equal(state.attempts.has('new-card'), false)
+  assert.match(errors[0], /busy/)
+})
+
+test('bounded serial command queue rejects undispatched overload and survives failed work', async () => {
+  assert.throws(() => createBoundedSerialQueue(0), /queue limit/)
+  const queue = createBoundedSerialQueue(2)
+  const order = []
+  let finish
+  const first = queue.run(() => new Promise((resolve) => { order.push('first'); finish = resolve }))
+  const second = queue.run(async () => { order.push('second'); throw new Error('Operation failed') })
+  await assert.rejects(queue.run(() => assert.fail('Overloaded work was never accepted')),
+    (error) => error.retryable === true && /not dispatched/.test(error.message))
+  assert.deepEqual(order, ['first'])
+  finish('done')
+  assert.equal(await first, 'done')
+  await assert.rejects(second, /Operation failed/)
+  assert.equal(await queue.run(async () => { order.push('third'); return 3 }), 3)
+  assert.deepEqual(order, ['first', 'second', 'third'])
+})
+
+test('queued transient typing keeps only the latest accepted desired state without merging operation receipts', async () => {
+  const queue = createBoundedSerialQueue(4)
+  let finish
+  const blocker = queue.run(() => new Promise((resolve) => { finish = resolve }))
+  const sdkCalls = []
+  const results = []
+  const typing = (indicatorId, stateId, isTyping) => queue.run(async () => {
+    sdkCalls.push([stateId, isTyping]); results.push([indicatorId, 'applied'])
+  }, { key: stateId, superseded: () => results.push([indicatorId, 'superseded']) })
+  const stale = typing('call-1', 'turn-a', true)
+  const latest = typing('call-2', 'turn-a', false)
+  const independent = typing('call-3', 'turn-b', true)
+  // Refused work must not supersede an already admitted desired state.
+  await assert.rejects(typing('refused', 'turn-a', true), /queue is full/)
+  finish()
+  await Promise.all([blocker, stale, latest, independent])
+  assert.deepEqual(sdkCalls, [['turn-a', false], ['turn-b', true]])
+  assert.deepEqual(results, [['call-1', 'superseded'], ['call-2', 'applied'], ['call-3', 'applied']])
+  await typing('call-4', 'turn-a', true)
+  assert.deepEqual(sdkCalls.at(-1), ['turn-a', true])
+})
+
+test('activity recovery uses exact message lookup when advertised and propagates denied reads', async () => {
+  const command = sendFixture({ messageId: 'old' })
+  const message = receiptFixture({ messageId: 'old' })
+  const client = { capabilities: () => ({ fetchMessage: true }), async fetchMessage(...args) {
+    assert.deepEqual(args, ['server', 'channel', 'old']); return message
+  } }
+  assert.deepEqual(await fetchActivityMessages(command, client, 'post'), [message])
+  assert.deepEqual(await fetchActivityMessages(command, { ...client,
+    fetchMessage: async () => { throw new CloakActionError(804, -5, 'Not found') },
+  }), [])
+  await assert.rejects(fetchActivityMessages(command, { ...client,
+    fetchMessage: async () => { throw new CloakActionError(804, -4, 'Denied') },
+  }), /Denied/)
+})
+
+test('container recovery preserves actionable parent-addressed history despite SDK point-read capability', async () => {
+  const message = receiptFixture({ channelId: 'post', postId: 'post', forumChannelId: 'channel' })
+  const client = { capabilities: () => ({ fetchMessage: true }),
+    async fetchMessage() { assert.fail('SDK 0.5 container point read has invalid parent routing') },
+    async fetchMessages(server, channel, options) {
+      assert.deepEqual([server, channel, options.postId], ['server', 'channel', 'post'])
+      return [message]
+    },
+  }
+  assert.deepEqual(await fetchActivityMessages(sendFixture({ threadId: 'post' }), client, 'post'), [message])
+})
+
 test('Cloak question selections use readable labels with numeric fallback after restart', () => {
   const message = { card: { components: [{ type: 'row', components: [{
     type: 'select', customId: 'harness:q:many:q1', options: [
@@ -3512,22 +3727,170 @@ test('channel controls translate Cloak syntax into provider-neutral operations',
   })
 })
 
-test('rejection attribution fails closed when more than one send matches', () => {
-  const one = [{ deliveryId: 'one', at: 100, serverId: 's', channelId: 'c' }]
-  assert.equal(attributeRejection({ serverId: 's', channelId: 'c' }, one, 200), 'one')
-  assert.equal(attributeRejection({ serverId: 's', channelId: 'post' }, [
-    { ...one[0], threadId: 'post' }], 200), 'one')
-  assert.equal(attributeRejection({ serverId: null, channelId: null }, [
-    ...one, { deliveryId: 'two', at: 150, serverId: 's', channelId: 'c' }], 200), null)
-  assert.equal(attributeRejection({ serverId: 's', channelId: 'c' }, one, 31_000), null)
-})
-
 test('large outbound text is split on unicode boundaries within the byte ceiling', () => {
   const chunks = splitForSend(`ab😀cd😀ef`, 6)
   assert.deepEqual(chunks, ['ab😀', 'cd😀', 'ef'])
   assert.ok(chunks.every((chunk) => Buffer.byteLength(chunk, 'utf8') <= 6))
   assert.deepEqual(splitForSend('abc', 1), ['a', 'b', 'c'])
   assert.throws(() => splitForSend('😀', 3), /cannot contain one Unicode character/)
+})
+
+function receiptFixture(overrides = {}) {
+  return { messageId: 'persisted', authorId: 'bot', createdAt: new Date('2026-09-06T00:00:00Z'),
+    isDM: false, serverId: 'server', channelId: 'channel', ...overrides }
+}
+
+function sendFixture(overrides = {}) {
+  return { deliveryId: 'delivery', content: 'hello', conversationKind: 'group',
+    conversationId: 'channel', scopeId: 'server', targetUserId: null,
+    threadId: null, groupId: null, replyTo: null, mentions: [], ...overrides }
+}
+
+test('SDK receipts confirm persisted sends and uncertain receipts never become retries', async () => {
+  // sendAck advertises the new wire-4 acceptance frame, not legacy own-echo
+  // receipts. A wire-3 server can still settle ack:true through its firehose.
+  const client = { user: { id: 'bot' }, capabilities: () => ({ wire: 3, sendAck: false }),
+    async send(server, channel, text, options) {
+    assert.deepEqual([server, channel, text], ['server', 'channel', 'hello'])
+    assert.equal(options.ack, true)
+    assert.equal(options.ackTimeoutMs, 15_000)
+    return receiptFixture()
+  } }
+  assert.deepEqual(await executeSend(sendFixture(), client), {
+    outcome: 'sent', externalMessageId: 'persisted',
+  })
+  for (const change of [{ authorId: 'other' }, { channelId: 'elsewhere' },
+    { serverId: 'elsewhere' }, { createdAt: null }, { messageId: '' }, { isDM: true }])
+    assert.throws(() => validateSendReceipt(receiptFixture(change), sendFixture(), client),
+      CloakSendTimeoutError)
+  const timeout = new CloakSendTimeoutError('No receipt', { serverId: 'server', channelId: 'channel' })
+  assert.equal(classifySendError(timeout).outcome, 'indeterminate')
+  assert.equal((await executeSend(sendFixture(), {
+    user: client.user, async send() { throw timeout },
+  })).outcome, 'indeterminate')
+  assert.equal((await executeSend(sendFixture(), {
+    user: client.user, async send() { throw new CloakActionError(1, -4, 'Denied') },
+  })).outcome, 'rejected')
+})
+
+test('multi-file delivery uploads one message with one receipt and no plaintext file bytes in result', async () => {
+  const attachments = ['one', 'two'].map((name) => ({ path: `/private/${name}`,
+    fileName: `${name}.txt`, kind: 'file', byteLength: 3, mediaType: 'text/plain' }))
+  let calls = 0
+  const result = await executeSend(sendFixture({ attachments }), {
+    user: { id: 'bot' }, async sendFiles(server, channel, files, options) {
+      calls++
+      assert.equal(files.length, 2)
+      assert.equal(options.text, 'hello')
+      assert.equal(options.ack, true)
+      assert.ok(options.signal instanceof AbortSignal)
+      return receiptFixture()
+    },
+  }, async (attachment) => ({ name: attachment.fileName, bytes: Buffer.from('abc') }))
+  assert.equal(calls, 1)
+  assert.deepEqual(result, { outcome: 'sent', externalMessageId: 'persisted' })
+})
+
+test('partial multipart acknowledgements are indeterminate without automatic resend', async () => {
+  let calls = 0
+  const result = await executeSend(sendFixture({ content: 'x'.repeat(524_289) }), {
+    user: { id: 'bot' }, async send() {
+      if (++calls === 1) return receiptFixture()
+      throw new CloakActionError(1, -4, 'Denied')
+    },
+  })
+  assert.equal(calls, 2)
+  assert.equal(result.outcome, 'indeterminate')
+  assert.match(result.error, /partial/)
+})
+
+test('raw SDK send errors remain uncertain while local spool failures are definitely unsent', async () => {
+  assert.equal((await executeSend(sendFixture(), { user: { id: 'bot' },
+    async send() { throw new Error('Socket write failed') },
+  })).outcome, 'indeterminate')
+  const attachment = { path: '/private/missing', fileName: 'missing.txt', kind: 'file', byteLength: 1 }
+  assert.equal((await executeSend(sendFixture({ attachments: [attachment] }), {
+    user: { id: 'bot' }, async sendFiles() { assert.fail('No SDK call before local read succeeds') },
+  }, async () => { throw new Error('Spool missing') })).outcome, 'failed')
+})
+
+test('attachment downloads pass the supported 90-second signal and preserve timeout failures', async (context) => {
+  const controller = new AbortController()
+  let deadlines = 0
+  context.mock.method(AbortSignal, 'timeout', (milliseconds) => {
+    deadlines++; assert.equal(milliseconds, 90_000); return controller.signal
+  })
+  const command = { operationId: '2e3891fa-54e1-468e-88be-16614c51f847',
+    nativeId: 'file', scopeId: 'server' }
+  const client = { user: { id: 'bot' }, async downloadAttachment(file, server, options) {
+    assert.deepEqual([file, server], ['file', 'server'])
+    assert.equal(options.signal, controller.signal)
+    return { bytes: Buffer.from('file contents') }
+  } }
+  assert.deepEqual(await downloadAttachmentBytes(command, client), Buffer.from('file contents'))
+  const expired = new DOMException('Download timed out', 'TimeoutError')
+  controller.abort(expired)
+  await assert.rejects(downloadAttachmentBytes(command, { ...client,
+    async downloadAttachment(file, server, options) { options.signal.throwIfAborted() },
+  }), (error) => error === expired)
+  assert.equal(deadlines, 2)
+  await assert.rejects(downloadAttachmentBytes(command, { ...client,
+    downloadAttachment: async () => ({ bytes: Buffer.alloc(10 * 1024 * 1024 + 1) }),
+  }), (error) => error.permanent === true)
+})
+
+test('DM and forum sends validate persisted native routes', async () => {
+  const dm = sendFixture({ conversationKind: 'direct', conversationId: 'dm', scopeId: null,
+    targetUserId: 'peer' })
+  assert.equal((await executeSend(dm, { user: { id: 'bot' },
+    async sendDM(peer, text, options) {
+      assert.equal(peer, 'peer'); assert.equal(options.ack, true)
+      return receiptFixture({ isDM: true, serverId: null, channelId: 'dm' })
+    },
+  })).outcome, 'sent')
+  assert.equal((await executeSend(sendFixture({ threadId: 'post' }), {
+    user: { id: 'bot' }, postParent: () => 'channel',
+    async send(server, channel, text, options) {
+      assert.equal(options.postId, 'post'); assert.equal(options.threadId, undefined)
+      return receiptFixture({ channelId: 'post' })
+    },
+  })).outcome, 'sent')
+})
+
+test('typing targets direct peers and the actual thread or forum post', async () => {
+  const base = { indicatorId: 'typing', scopeId: 'server', conversationId: 'channel', isTyping: true }
+  const calls = []
+  const client = { postParent: () => 'channel',
+    async sendTyping(...args) { calls.push(args) }, async sendTypingDM(...args) { calls.push(args) } }
+  await executeTyping({ ...base, threadId: 'post' }, client)
+  assert.deepEqual(calls.pop(), ['server', 'channel', true, { postId: 'post' }])
+  await executeTyping({ ...base, conversationKind: 'direct', scopeId: null,
+    conversationId: 'dm', targetUserId: 'peer' }, client)
+  assert.deepEqual(calls.pop(), ['peer', true])
+  await assert.rejects(executeTyping({ ...base, conversationKind: 'direct',
+    targetUserId: 'peer' }, client), /Invalid Cloak typing/)
+})
+
+test('point container lookup avoids scans and rejects cross-parent results', async () => {
+  const command = sendFixture({ threadId: 'child' })
+  let calls = 0
+  const client = { capabilities: () => ({ resolveContainer: true }),
+    async resolveContainer(server, child) {
+      calls++; assert.deepEqual([server, child], ['server', 'child'])
+      return { kind: 'post', parentChannelId: 'channel' }
+    } }
+  assert.equal(await resolveSubconversationKind(command, client), 'post')
+  assert.equal(calls, 1)
+  await assert.rejects(resolveSubconversationKind(command, { ...client,
+    resolveContainer: async () => ({ kind: 'post', parentChannelId: 'other' }),
+  }), /configured parent/)
+  // Knowing that a configured parent is a forum does not prove the child is
+  // one of its posts. Prefer the advertised point lookup on a cold child.
+  await assert.rejects(resolveSubconversationKind(command, { ...client,
+    resolveContainer: async () => ({ kind: 'post', parentChannelId: 'other' }),
+  }, new Set([JSON.stringify(['server', 'channel'])])), /configured parent/)
+  assert.equal(await resolveSubconversationKind(command, {},
+    new Set([JSON.stringify(['server', 'channel'])])), 'post')
 })
 
 test('a fatal startup closes even while the supervisor keeps its stdin pipe open', async () => {

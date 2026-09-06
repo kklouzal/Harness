@@ -7,12 +7,11 @@
     "node": "^20.19.0 || >=22.12.0"
   },
   "scripts": {
-    "postinstall": "patch-package --error-on-fail",
     "test": "node --test"
   },
   "dependencies": {
-    "@cloak-software/bot-sdk": "0.4.0",
-    "@livekit/rtc-node": "0.13.31",
-    "patch-package": "8.0.1"
+    "@cloak-software/bot-sdk": "0.5.0",
+    "@livekit/rtc-ffi-bindings": "0.12.60",
+    "@livekit/rtc-node": "0.13.31"
   }
 }

@@ -139,10 +139,12 @@ import {
   decodeProviders,
   decodeProviderPlugins,
   defaultGoalLedgerProviderPath,
+  defaultImageGenerationProviderPath,
   defaultMemoryCuratorProviderPath,
   defaultSpeechToTextProviderPath,
   defaultTextToSpeechProviderPath,
   providerDraft,
+  providerModelValue,
   providerRequest,
   providerSupports,
   providerSupportsPurpose,
@@ -539,7 +541,8 @@ export function App() {
     : EMPTY_EXEC_JOBS
   const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
   const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
-  const enabledProviders = providers.filter((provider) => provider.enabled)
+  const enabledProviders = providers.filter((provider) => provider.enabled
+    && providerSupportsPurpose(providerPlugins.find((plugin) => plugin.type === provider.type), 'chat'))
   const selectedRegistryProvider = providers.find((provider) => provider.id === selectedSettingsProviderId) ?? null
   const settingsSectionPresentation = SETTINGS_SECTION_PRESENTATION[settingsSection]
   const selectedRegistryPlugin = providerPlugins.find(
@@ -3572,7 +3575,7 @@ export function App() {
                 {providers.map((provider, index) => (
                   <article className={`provider-rail-card ${selectedSettingsProviderId === provider.id ? 'selected' : ''}`} key={provider.id}>
                     <button aria-current={selectedSettingsProviderId === provider.id ? 'true' : undefined} className="provider-card-select" onClick={() => openProviderForm(provider)} type="button">
-                      <span><strong>{provider.name}</strong><small>{provider.model}</small></span>
+                      <span><strong>{provider.name}</strong><small>{provider.type === 'automatic1111' ? 'Last A1111 generation settings' : provider.model}</small></span>
                       <span className={`status-chip ${provider.enabled ? 'reachable' : 'unavailable'}`}>{provider.enabled ? 'enabled' : 'disabled'}</span>
                     </button>
                     <div className="provider-badges">
@@ -3581,6 +3584,7 @@ export function App() {
                       {provider.isDefaultCompaction && <span>Compaction default</span>}
                       {provider.isDefaultMemoryCurator && <span>Default memory curator</span>}
                       {provider.isDefaultEmbedding && <span>Embedding default</span>}
+                      {provider.isDefaultImageGeneration && <span>Image default</span>}
                       {provider.isDefaultGoalLedger && <span>Goal ledger</span>}
                     </div>
                     <div className="provider-row-actions">
@@ -3676,6 +3680,7 @@ export function App() {
                       setProviderForm({
                         ...providerForm,
                         type,
+                        model: providerModelValue(type, providerForm.type === 'automatic1111' ? '' : providerForm.model),
                         configuration: Object.fromEntries((plugin?.configurationFields ?? [])
                           .filter((field) => field.kind === 'boolean')
                           .map((field) => [field.key, false])),
@@ -3685,7 +3690,9 @@ export function App() {
                       ? <label className="provider-checkbox" key={field.key}><input aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
                       : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
                     {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
-                    <label>Model<input aria-describedby={[providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') ? 'provider-model-help' : null, visibleProviderFormErrors.model ? 'provider-model-error' : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small id="provider-model-help">Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>
+                    {providerForm.type === 'automatic1111'
+                      ? <div className="provider-wide-field"><strong>Settings from A1111</strong><small>Reuses the last completed replayable text-to-image generation, including its checkpoint. Agents supply both prompts; Harness fixes output to one 1024×1024 image with a random seed.</small></div>
+                      : <label>Model<input aria-describedby={[providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') ? 'provider-model-help' : null, visibleProviderFormErrors.model ? 'provider-model-error' : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small id="provider-model-help">Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
                     <label>Timeout (seconds)<input aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
                   </div>
                   <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
@@ -3702,6 +3709,7 @@ export function App() {
                 const supportsEmbeddings = providerSupportsPurpose(plugin, 'embedding')
                 const supportsSpeechToText = providerSupportsPurpose(plugin, 'speechToText')
                 const supportsTextToSpeech = providerSupportsPurpose(plugin, 'textToSpeech')
+                const supportsImageGeneration = providerSupportsPurpose(plugin, 'imageGeneration')
                 return (
                 <article className={`${workspaceClasses.surface} provider-detail-card`} key={provider.id}>
                   <WorkspaceSurfaceHeader
@@ -3716,6 +3724,7 @@ export function App() {
                     {provider.isDefaultEmbedding && <span>Default embedding</span>}
                     {provider.isDefaultSpeechToText && <span>Default speech to text</span>}
                     {provider.isDefaultTextToSpeech && <span>Default text to speech</span>}
+                    {provider.isDefaultImageGeneration && <span>Default image generation</span>}
                     {provider.isDefaultGoalLedger && <span>Goal ledger observer</span>}
                   </div>
                   <div className="provider-live-status" aria-live="polite">
@@ -3743,6 +3752,9 @@ export function App() {
                     {supportsTextToSpeech && (provider.isDefaultTextToSpeech
                       ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button>
                       : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>)}
+                    {supportsImageGeneration && (provider.isDefaultImageGeneration
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultImageGenerationProviderPath(), 'DELETE', 'clear-image-generation', 'Image-generation default cleared.')} type="button">Clear image default</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultImageGenerationProviderPath(provider.id), 'PUT', `default-image-generation:${provider.id}`, 'Default image-generation provider saved.')} type="button">Set image default</button>)}
                   </div>
                   <details className="provider-danger-zone">
                     <summary><span><strong>Remove provider</strong><small>Move conversations to the chat default; preserve history.</small></span><span aria-hidden="true">›</span></summary>

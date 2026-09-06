@@ -1661,6 +1661,12 @@ internal sealed class RunWorker(
                     TextToSpeech: arguments)
                 : Malformed(error);
         }
+        if (call.Name == ImageGenerateTool.Name)
+        {
+            return ImageGenerateTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, ImageGeneration: arguments)
+                : Malformed(error);
+        }
         if (call.Name == MemoryTools.SearchName)
         {
             return MemoryTools.TryParseSearchArguments(
@@ -2082,6 +2088,16 @@ internal sealed class RunWorker(
                 content = await context.AssistantAttachments.SynthesizeAsync(
                     context.Claim, context.AgentId, call.ExecutionId,
                     context.Workspace, call.TextToSpeech, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
+            }
+            else if (call.ImageGeneration is not null)
+            {
+                if (context.AssistantAttachments is null)
+                    throw new InvalidOperationException("Image attachment storage is unavailable for this run.");
+                content = await context.AssistantAttachments.GenerateImageAsync(
+                    context.Claim, context.AgentId, call.ExecutionId,
+                    context.Workspace, call.ImageGeneration, cancellationToken);
                 NotifyChanged();
                 return new(content, Success: true);
             }
@@ -4148,6 +4164,7 @@ internal sealed class RunWorker(
         PlaywrightPageTool.Arguments? Playwright = null,
         AttachFileArguments? Attachment = null,
         TextToSpeechArguments? TextToSpeech = null,
+        ProviderImageGenerationRequest? ImageGeneration = null,
         bool ContextStatus = false,
         ContextCompactArguments? ContextCompact = null,
         MemoryTools.MemoryListArguments? MemoryList = null);
