@@ -323,7 +323,7 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .cron-provider-controls select { width: 100%; }
 .cron-provider-controls > .field-error { grid-column: 1 / -1; }
 .cron-timing-controls { display: grid; gap: var(--space-3); }
-.cron-duration-fields { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: var(--space-3); margin: 0; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
+.cron-duration-fields { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: var(--space-3); margin: 0; padding: var(--space-3); border: 1px solid var(--color-border); border-radius: var(--radius-control); }
 .cron-duration-fields legend { padding-inline: 0.35rem; color: var(--color-text-soft); font-size: 0.75rem; font-weight: 800; }
 .cron-duration-fields label { display: grid; gap: 0.35rem; color: var(--color-muted); font-size: 0.7rem; }
 .cron-duration-fields input { width: 100%; margin: 0; }

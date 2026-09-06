@@ -10,6 +10,21 @@ public sealed class DeploymentConfigurationTests
         Path.Combine(AppContext.BaseDirectory, "../../../../../"));
 
     [Fact]
+    public void ExecutionImageRemovesAptOnlyAfterInstallingItsToolchain()
+    {
+        var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));
+        var runtime = dockerfile.Split(" AS exec-runtime", StringSplitOptions.None)[1]
+            .Split("\nFROM ", StringSplitOptions.None)[0];
+        var removal = runtime.IndexOf("RUN apt-get purge -y --allow-remove-essential apt", StringComparison.Ordinal);
+        Assert.True(removal > runtime.IndexOf("playwright install-deps chromium", StringComparison.Ordinal));
+        Assert.DoesNotContain("apt-get install", runtime[removal..], StringComparison.Ordinal);
+        Assert.DoesNotContain("apt-get update", runtime[removal..], StringComparison.Ordinal);
+        Assert.Contains("for tool in apt apt-get apt-cache apt-config apt-mark apt-key", runtime, StringComparison.Ordinal);
+        Assert.Contains("&& dpkg --audit", runtime, StringComparison.Ordinal);
+        Assert.DoesNotContain("apt-get autoremove", runtime, StringComparison.Ordinal);
+    }
+
+    [Fact]
     public void KubernetesServerUsesDedicatedEmbeddingEndpointAndIdentity()
     {
         var yaml = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/kubernetes/server.yaml"));

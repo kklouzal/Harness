@@ -341,6 +341,44 @@ public sealed class ProviderAdapterCatalogTests
         Assert.StartsWith("vLLM returned invalid JSON", exception.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task VllmAdapter_BoundsToolCompositionToArgumentStreamEvenOnFailure(bool malformed)
+    {
+        var composition = new List<bool>();
+        var factory = new RecordingHttpClientFactory(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-1\",\"type\":\"function\",\"function\":{\"name\":\"lookup\",\"arguments\":\"{\"}}]},\"finish_reason\":null}]}\n\n"
+                + (malformed ? "data: nope\n\n" :
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"}\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n"),
+                Encoding.UTF8, "text/event-stream")
+        }));
+        var adapter = new VllmProviderAdapter(CreateContextService(), new ProviderStatusProbe(factory),
+            new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
+            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(30), true, 0);
+        Task<HarnessTurnResult> ExecuteAsync() => adapter.CompleteChatAsync(provider,
+            new HarnessTurnRequest([HarnessMessage.User("hello")], provider.Model, MaxCompletionTokens: 128,
+                ToolCallStartedCallback: _ =>
+                {
+                    Assert.Equal(new[] { true }, composition);
+                    return ValueTask.CompletedTask;
+                },
+                ToolCompositionCallback: active =>
+                {
+                    composition.Add(active);
+                    return ValueTask.CompletedTask;
+                }), CancellationToken.None);
+
+        if (malformed)
+            await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(ExecuteAsync);
+        else
+            Assert.Single((await ExecuteAsync()).ToolCalls);
+        Assert.Equal(new[] { true, false }, composition);
+    }
+
     private static OpenAiCompatibleContextService CreateContextService() =>
         new(new StubHttpClientFactory());
 

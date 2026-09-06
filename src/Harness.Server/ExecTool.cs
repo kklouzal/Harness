@@ -46,7 +46,7 @@ internal static class ExecTool
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Queue the command as a durable conversation-scoped background job instead of waiting for it."
+                    description = "Queue a tracked job. Keep servers in its foreground; children stop when the command exits. Restart survival is not guaranteed."
                 },
                 parallel = new
                 {
@@ -349,7 +349,7 @@ internal static class ExecTool
             catch (OperationCanceledException) when (timeoutSource.IsCancellationRequested
                                                      && !cancellationToken.IsCancellationRequested)
             {
-                await TerminateExecutionAsync(process, processGroupId);
+                await TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
                 await FinishReadersBestEffortAsync(
                     process, readerShutdown, stdoutTask, stderrTask);
                 var appliedTimeout = timeout ?? Timeout;
@@ -360,14 +360,14 @@ internal static class ExecTool
             }
             catch (OperationCanceledException)
             {
-                await TerminateExecutionAsync(process, processGroupId);
+                await TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
                 await FinishReadersBestEffortAsync(
                     process, readerShutdown, stdoutTask, stderrTask);
                 throw;
             }
             catch
             {
-                await TerminateExecutionAsync(process, processGroupId);
+                await TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
                 await FinishReadersBestEffortAsync(
                     process, readerShutdown, stdoutTask, stderrTask);
                 throw;
@@ -580,8 +580,25 @@ internal static class ExecTool
         await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace);
     }
 
-    internal static async Task TerminateExecutionAsync(Process process, int processGroupId)
+    internal static async Task TerminateExecutionAsync(
+        Process process, int processGroupId, bool supervised = false)
     {
+        if (supervised && !process.HasExited)
+        {
+            // Keep the trusted launcher alive while it cleans up its owned
+            // descendants. Its native TERM/KILL budget is four seconds.
+            if (kill(process.Id, SigTerm) == 0)
+            {
+                using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(6));
+                try
+                {
+                    await process.WaitForExitAsync(cleanupDeadline.Token);
+                    return;
+                }
+                catch (OperationCanceledException) when (cleanupDeadline.IsCancellationRequested)
+                { /* Escalate a stuck supervisor below. */ }
+            }
+        }
         try
         {
             process.Kill(entireProcessTree: true);

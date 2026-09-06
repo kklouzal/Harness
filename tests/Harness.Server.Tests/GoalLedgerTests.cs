@@ -6,6 +6,71 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerTests
 {
     [Fact]
+    public void EvidenceSignalsAreConversationScopedAndOldRunCannotRemoveSuccessor()
+    {
+        var observer = new GoalLedgerObserver(
+            new(GoalLedgerRolloutMode.Disabled, new HashSet<Guid>(), new HashSet<Guid>()),
+            null!, null!, null!, null!, null!, null!);
+        var owner = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var first = 0;
+        var successor = 0;
+        var invalidated = false;
+        using var old = observer.Listen(owner, conversation, _ => first++);
+        observer.NotifyEvidence(Guid.NewGuid(), conversation);
+        observer.NotifyEvidence(owner, Guid.NewGuid());
+        Assert.Equal(0, first);
+        observer.NotifyEvidence(owner, conversation);
+        Assert.Equal(1, first);
+        using var current = observer.Listen(owner, conversation, changed =>
+        {
+            successor++;
+            invalidated = changed;
+        });
+        old.Dispose();
+        observer.NotifyEvidence(owner, conversation, invalidatesProjection: true);
+        Assert.Equal(1, successor);
+        Assert.True(invalidated);
+        current.Dispose();
+        observer.NotifyEvidence(owner, conversation);
+        Assert.Equal(1, successor);
+    }
+
+    [Theory]
+    [InlineData(8192, 1000, 4096, 3096)]
+    [InlineData(8192, 1000, 1, 4096)]
+    [InlineData(8192, 4096, 4096, 0)]
+    [InlineData(8192, 8000, 4096, 0)]
+    [InlineData(int.MaxValue, int.MaxValue, int.MaxValue, 0)]
+    public void ObserverHeadroomMatchesMainAdmissionWithoutArithmeticOverflow(
+        int context, int prompt, int headroom, int expected) =>
+        Assert.Equal(expected, GoalLedgerObserver.CompletionAllowance(context, prompt, headroom));
+
+    [Fact]
+    public void CompactLedgerCanRetainMoreThanEightDistinctUnresolvedGoals()
+    {
+        var ledger = new GoalLedger("Finish the first task, then resume deferred work",
+            Enumerable.Range(1, 32).Select(n => new GoalLedgerGoal($"Task {n}",
+                n == 1 ? "active" : "paused", [])).ToArray());
+        Assert.Equal(32, GoalLedgerContract.Parse(GoalLedgerContract.Serialize(ledger)).Goals.Count);
+        Assert.Throws<ProviderProtocolException>(() => GoalLedgerContract.Parse(
+            "{\"capacityExceeded\":true}"));
+        Assert.Contains("Preserve every still-intended active or paused goal", GoalLedgerObserver.SystemPrompt,
+            StringComparison.Ordinal);
+        Assert.Contains("Tool outcomes are evidence", GoalLedgerObserver.SystemPrompt, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void LedgerFieldBoundsCountUnicodeScalarsRatherThanUtf16Units()
+    {
+        var focus = string.Concat(Enumerable.Repeat("\U0001F680", 251));
+        var ledger = new GoalLedger(focus, [new("Continue work", "active", [])]);
+        Assert.Equal(focus, GoalLedgerContract.Parse(GoalLedgerContract.Serialize(ledger)).Focus);
+        Assert.Throws<ProviderProtocolException>(() => GoalLedgerContract.Serialize(
+            ledger with { Focus = new string('a', 501) }));
+    }
+
+    [Fact]
     public void StoredFormattingDoesNotConsumeTheCompactLedgerBudget()
     {
         var ledger = new GoalLedger(new string('f', 400),

@@ -403,7 +403,7 @@ public sealed class RunWorkerWakeSignalTests
     }
 }
 
-public sealed class RunWorkerPostgreSqlTests
+public sealed partial class RunWorkerPostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task InitializationCreatesQueueClaimOrderIndex()
@@ -645,6 +645,162 @@ public sealed class RunWorkerPostgreSqlTests
         }
         finally
         {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InlineProviderCannotIgnoreCancelledCallbackOrAdmitToolsAfterReturning()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? callback = null;
+            var invocation = new HarnessToolInvocation(
+                new HarnessToolCall("cancelled-call", ExecTool.Name, "{\"command\":\"true\"}"), []);
+            var executor = new DelegateTurnExecutor(async (_, request, _) =>
+            {
+                callback = request.OrderedToolCallback!;
+                await Assert.ThrowsAnyAsync<OperationCanceledException>(() => callback(invocation, new CancellationToken(true)));
+                return new HarnessTurnResult("thread", "turn", "Ignored cancellation", null, [],
+                    new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed, []);
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Unexpected HTTP request.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
+            var error = await Assert.ThrowsAsync<InvalidOperationException>(() => callback!(invocation, CancellationToken.None));
+            Assert.Contains("no longer accepts", error.Message);
+            Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InlineProviderCancellationWaitsForOwnedToolCleanup()
+    {
+        var fixture = await CreateFixture();
+        var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cleanupEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCleanup = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var providerReturned = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<HarnessToolResult>? callback = null;
+        Task? execution = null;
+        using var cancellation = new CancellationTokenSource();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var execRuntime = new RecordingExecRuntime(Workspace(fixture))
+            {
+                ExecutionOverride = async token =>
+                {
+                    started.TrySetResult();
+                    try { await Task.Delay(Timeout.InfiniteTimeSpan, token); }
+                    finally
+                    {
+                        cleanupEntered.TrySetResult();
+                        await releaseCleanup.Task;
+                    }
+                    throw new InvalidOperationException("Tool unexpectedly completed.");
+                }
+            };
+            var executor = new DelegateTurnExecutor(async (_, request, token) =>
+            {
+                callback = request.OrderedToolCallback!(new HarnessToolInvocation(
+                    new HarnessToolCall("cleanup-call", ExecTool.Name, "{\"command\":\"true\"}"), []), token);
+                try
+                {
+                    await callback.WaitAsync(token);
+                    throw new InvalidOperationException("Callback unexpectedly completed.");
+                }
+                finally { providerReturned.TrySetResult(); }
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Unexpected HTTP request.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            execution = ExecuteClaimedRunAsync(fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim, cancellationToken: cancellation.Token,
+                providerTurnExecutor: executor, execRuntime: execRuntime,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
+            await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await cancellation.CancelAsync();
+            await cleanupEntered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await providerReturned.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(callback!.IsCompleted);
+            Assert.False(execution.IsCompleted);
+            releaseCleanup.TrySetResult();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.True(callback.IsCompleted);
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => callback);
+        }
+        finally
+        {
+            releaseCleanup.TrySetResult();
+            await cancellation.CancelAsync();
+            if (execution is not null)
+            {
+                try { await execution; }
+                catch (OperationCanceledException) { }
+            }
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task InlineAcceptanceFailurePreservesPrecedingOutputWithoutExecutingTool()
+    {
+        var fixture = await CreateFixture();
+        var triggerName = $"inline_recovery_{Guid.NewGuid():N}";
+        await using var setup = new NpgsqlConnection(fixture.ConnectionString);
+        await setup.OpenAsync();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            // Unique test-only trigger, restricted to this fixture's run. The
+            // acceptance transaction rolls back; recovery inserts no tool row.
+            await using (var install = new NpgsqlCommand($"""
+                CREATE FUNCTION pg_temp.{triggerName}() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'injected acceptance failure'; END $$;
+                CREATE TRIGGER {triggerName} BEFORE INSERT ON tool_executions
+                FOR EACH ROW WHEN (NEW.run_id = '{fixture.RunId:D}'::uuid)
+                EXECUTE FUNCTION pg_temp.{triggerName}();
+                """, setup))
+                await install.ExecuteNonQueryAsync();
+            var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
+            {
+                await request.ContentDeltaCallback!("Commentary before acceptance.");
+                await request.OrderedToolCallback!(new HarnessToolInvocation(
+                    new HarnessToolCall("recovery-call", ExecTool.Name, "{\"command\":\"true\"}"),
+                    [new HarnessOutputItem(false, "Commentary before acceptance.")]), cancellationToken);
+                throw new InvalidOperationException("Acceptance unexpectedly succeeded.");
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Unexpected HTTP request.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await Assert.ThrowsAsync<PostgresException>(() => ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Single(state.Messages, message => message == "Commentary before acceptance.");
+            Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await using var remove = new NpgsqlCommand($"DROP TRIGGER IF EXISTS {triggerName} ON tool_executions", setup);
+            await remove.ExecuteNonQueryAsync();
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
@@ -3764,6 +3920,47 @@ public sealed class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task MemoryGetReturnsCompletedReceiptWithoutResurrectingCuratedContent()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var queue = new MemoryEditQueue(fixture.ConnectionString);
+            var saved = await queue.EnqueueAsync(fixture.UserId, fixture.AgentId,
+                MemoryEditAction.Remember, "obsolete original content");
+            var claimed = await queue.ClaimBatchAsync(10);
+            Assert.Equal(saved.Id, Assert.Single(claimed).Id);
+            Assert.True(await queue.ApplyAndCompleteAsync(claimed, [], [], [], []));
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(
+                ++providerCalls == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream("get_curated_receipt", MemoryTools.GetName,
+                        JsonSerializer.Serialize(new { id = MemoryTools.StableId(saved.Id) })))
+                    : Sse(HttpStatusCode.OK, TextStream("done")))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService(), memoryEditQueue: queue);
+            var execution = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("succeeded", execution.Status);
+            using var result = JsonDocument.Parse(execution.ProviderResultContent!);
+            Assert.True(result.RootElement.GetProperty("found").GetBoolean());
+            Assert.Equal(JsonValueKind.Null, result.RootElement.GetProperty("memory").ValueKind);
+            var receipt = result.RootElement.GetProperty("receipt");
+            Assert.Equal(MemoryTools.StableId(saved.Id), receipt.GetProperty("id").GetString());
+            Assert.Equal("remember", receipt.GetProperty("action").GetString());
+            Assert.Equal("curated", receipt.GetProperty("curation_status").GetString());
+            Assert.False(receipt.GetProperty("recall_suppressed").GetBoolean());
+            Assert.DoesNotContain("obsolete original content", execution.ProviderResultContent!);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task MemoryEditQueuesDurablyWithoutSynchronousWikiMutation()
     {
         var fixture = await CreateFixture();
@@ -3827,6 +4024,8 @@ public sealed class RunWorkerPostgreSqlTests
             Assert.Equal(candidateReference, remembered.GetProperty("id").GetString());
             Assert.Equal("stable preference", remembered.GetProperty("content").GetString());
             Assert.Equal(2, remembered.EnumerateObject().Count());
+            Assert.Equal("pending", receiptResult.RootElement.GetProperty("receipt")
+                .GetProperty("curation_status").GetString());
 
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
@@ -5317,6 +5516,7 @@ public sealed class RunWorkerPostgreSqlTests
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
     {
+        internal Func<CancellationToken, Task<ExecTool.ExecResult>>? ExecutionOverride { get; init; }
         public int CallCount { get; private set; }
         public Guid AgentId { get; private set; }
         public Guid InteractiveSessionId { get; } = Guid.NewGuid();
@@ -5332,6 +5532,7 @@ public sealed class RunWorkerPostgreSqlTests
         {
             CallCount++;
             AgentId = agentId;
+            if (ExecutionOverride is not null) return ExecutionOverride(cancellationToken);
             return ExecTool.ExecuteAsync(
                 command,
                 workspaces.EnsureAgentWorkspace(agentId),

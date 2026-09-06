@@ -98,7 +98,7 @@ internal sealed class ExecJobWorker(
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status = 'interrupted',
                 completed_at = GREATEST(clock_timestamp(), started_at),
-                error = 'Server restarted while this background command was executing.'
+                error = 'Server restarted while this background command was executing; process completion is unknown. Inspect the process and logs before restarting it. No command was replayed.'
             WHERE status = 'running'
             RETURNING id, owner_user_id, conversation_id, command, status,
                       completed_at, exit_code, error, stdout_bytes, stderr_bytes;

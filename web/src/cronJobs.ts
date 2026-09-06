@@ -2,7 +2,7 @@ const CRON_MINIMUM_SECONDS = 60
 export const CRON_MAXIMUM_INTERVAL_SECONDS = 365 * 24 * 60 * 60
 export const CRON_MAXIMUM_DURATION_SECONDS = 30 * 24 * 60 * 60
 
-export type DurationParts = { days: number; hours: number; minutes: number }
+export type DurationParts = { days: number; hours: number; minutes: number; seconds: number }
 
 type CronRun = {
   id: string
@@ -50,14 +50,17 @@ export function durationParts(totalSeconds: number): DurationParts {
   const days = Math.floor(totalSeconds / 86_400)
   const remainder = totalSeconds - days * 86_400
   const hours = Math.floor(remainder / 3_600)
-  return { days, hours, minutes: Math.floor((remainder - hours * 3_600) / 60) }
+  const minutes = Math.floor((remainder - hours * 3_600) / 60)
+  return { days, hours, minutes, seconds: remainder - hours * 3_600 - minutes * 60 }
 }
 
 export function durationSeconds(parts: DurationParts): number | null {
-  if (![parts.days, parts.hours, parts.minutes].every(Number.isSafeInteger)
+  if (![parts.days, parts.hours, parts.minutes, parts.seconds].every(Number.isSafeInteger)
       || parts.days < 0 || parts.hours < 0 || parts.hours > 23
-      || parts.minutes < 0 || parts.minutes > 59) return null
-  return parts.days * 86_400 + parts.hours * 3_600 + parts.minutes * 60
+      || parts.minutes < 0 || parts.minutes > 59
+      || parts.seconds < 0 || parts.seconds > 59) return null
+  const total = parts.days * 86_400 + parts.hours * 3_600 + parts.minutes * 60 + parts.seconds
+  return Number.isSafeInteger(total) ? total : null
 }
 
 export function validateCronDuration(
@@ -66,7 +69,7 @@ export function validateCronDuration(
   label: string,
 ): string | null {
   const seconds = durationSeconds(parts)
-  if (seconds === null) return `${label} must use whole non-negative days, 0–23 hours, and 0–59 minutes.`
+  if (seconds === null) return `${label} must use whole non-negative days, 0–23 hours, and 0–59 minutes and seconds.`
   if (seconds < CRON_MINIMUM_SECONDS || seconds > maximumSeconds) {
     const maximumDays = maximumSeconds / 86_400
     return `${label} must be from 1 minute to ${maximumDays} days.`
@@ -80,6 +83,7 @@ export function formatCronDuration(totalSeconds: number): string {
     parts.days ? `${parts.days}d` : '',
     parts.hours ? `${parts.hours}h` : '',
     parts.minutes ? `${parts.minutes}m` : '',
+    parts.seconds ? `${parts.seconds}s` : '',
   ].filter(Boolean).join(' ') || '0m'
 }
 

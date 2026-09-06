@@ -202,9 +202,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => IsVllm
             ? contextService.CountPlainVllmPromptTokensAsync(
-                provider, messages, cancellationToken, options.DisableThinking)
+                provider, messages, cancellationToken, options.EnableThinking)
             : contextService.CountPlainPromptTokensAsync(
-                provider, messages, cancellationToken, options.DisableThinking),
+                provider, messages, cancellationToken, options.EnableThinking),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
     public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
@@ -236,7 +236,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             () => chatTransport.CompleteNonStreamingAsync(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
             maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
-            disableThinking: options.DisableThinking,
+            enableThinking: options.EnableThinking,
             jsonSchema: options.JsonSchema),
             $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
     }
@@ -244,23 +244,46 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public async Task<HarnessTurnResult> CompleteChatAsync(
         ProviderConfig provider,
         HarnessTurnRequest request,
-        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => chatTransport.CompleteStreamingWithToolsAsync(
-            provider,
-            Descriptor.DisplayName,
-            request.Messages,
-            request.MaxCompletionTokens!.Value,
-            ToolChoiceWireValue(request.ToolChoice),
-            request.Tools ?? [],
-            request.ContentDeltaCallback ?? (_ => ValueTask.CompletedTask),
-            request.ReasoningDeltaCallback ?? (_ => ValueTask.CompletedTask),
-            request.ToolCallStartedCallback ?? (_ => ValueTask.CompletedTask),
-            request.ResponseProgress ?? (_ => { }),
-            cancellationToken,
-            IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
-            request.ProviderProgressCallback,
-            CacheOptionsFor(request.PromptCaching)),
-        $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        var composingTools = false;
+        async ValueTask ToolStartedAsync(HarnessToolCallStart call)
+        {
+            if (!composingTools)
+            {
+                composingTools = true;
+                if (request.ToolCompositionCallback is not null)
+                    await request.ToolCompositionCallback(true);
+            }
+            if (request.ToolCallStartedCallback is not null)
+                await request.ToolCallStartedCallback(call);
+        }
+        try
+        {
+            return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+                () => chatTransport.CompleteStreamingWithToolsAsync(
+                    provider,
+                    Descriptor.DisplayName,
+                    request.Messages,
+                    request.MaxCompletionTokens!.Value,
+                    ToolChoiceWireValue(request.ToolChoice),
+                    request.Tools ?? [],
+                    request.ContentDeltaCallback ?? (_ => ValueTask.CompletedTask),
+                    request.ReasoningDeltaCallback ?? (_ => ValueTask.CompletedTask),
+                    ToolStartedAsync,
+                    request.ResponseProgress ?? (_ => { }),
+                    cancellationToken,
+                    IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
+                    request.ProviderProgressCallback,
+                    CacheOptionsFor(request.PromptCaching)),
+                $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
+        }
+        finally
+        {
+            if (composingTools && request.ToolCompositionCallback is not null)
+                await request.ToolCompositionCallback(false);
+        }
+    }
 
     private static string ToolChoiceWireValue(HarnessToolChoice choice) => choice switch
     {

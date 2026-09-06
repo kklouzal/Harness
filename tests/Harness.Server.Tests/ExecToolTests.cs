@@ -895,6 +895,43 @@ public sealed class ExecToolTests : IDisposable
     }
 
     [Fact]
+    public async Task SupervisedTerminationAllowsCleanupBeforeForceKill()
+    {
+        using var process = new System.Diagnostics.Process
+        {
+            StartInfo = new System.Diagnostics.ProcessStartInfo("/bin/bash")
+            {
+                UseShellExecute = false,
+                RedirectStandardOutput = true,
+                WorkingDirectory = _workspace
+            }
+        };
+        process.StartInfo.ArgumentList.Add("--noprofile");
+        process.StartInfo.ArgumentList.Add("--norc");
+        process.StartInfo.ArgumentList.Add("-c");
+        process.StartInfo.ArgumentList.Add(
+            "trap 'printf cleaned > supervised-cleanup; exit 0' TERM; printf 'ready\\n'; while :; do sleep 1; done");
+        Assert.True(process.Start());
+        try
+        {
+            Assert.Equal("ready", await process.StandardOutput.ReadLineAsync()
+                .WaitAsync(TimeSpan.FromSeconds(5)));
+            await ExecTool.TerminateExecutionAsync(process, process.Id, supervised: true);
+            Assert.True(process.HasExited);
+            Assert.Equal(0, process.ExitCode);
+            Assert.Equal("cleaned", await File.ReadAllTextAsync(Path.Combine(_workspace, "supervised-cleanup")));
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync();
+            }
+        }
+    }
+
+    [Fact]
     public async Task ExecuteFailsAndKillsRedirectedBackgroundChildAfterShellExit()
     {
         var marker = Path.Combine(_workspace, "redirected-leak-marker");

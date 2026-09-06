@@ -86,6 +86,7 @@ import {
   reconcileMemoryWikiSelection,
 } from './memoryWikiState.ts'
 import { messageUsageLabel } from './messageUsage.ts'
+import { goalLedgerFailureConsequence, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
 import {
@@ -4188,16 +4189,17 @@ export function App() {
           {selectedConversation && goalLedger && <details className={`goal-ledger-inspector ${goalLedger.status}`}>
             <summary>
               <span><strong>Goal ledger</strong><small>{goalLedger.ledger?.focus ?? 'No successful ledger yet'}</small></span>
-              <span>{goalLedger.status === 'pending' ? 'observing…' : goalLedger.status === 'failed' ? 'last observation failed' : goalLedger.revision !== goalLedger.attemptRevision ? 'refresh needed' : `revision ${goalLedger.revision}`}</span>
+              <span>{goalLedgerStatusLabel(goalLedger)}</span>
             </summary>
             <div className="goal-ledger-inspector-body">
               <div className="goal-ledger-meta">
                 <span>{goalLedger.isolated ? 'Occurrence-local' : 'Conversation ledger'}</span>
-                {goalLedger.processedThroughCreatedAt && <span>Processed through {new Date(goalLedger.processedThroughCreatedAt).toLocaleString()}</span>}
+                {goalLedger.revision !== null && <span>Saved revision {goalLedger.revision}</span>}
+                {goalLedger.processedThroughCreatedAt && <span>Source message through {new Date(goalLedger.processedThroughCreatedAt).toLocaleString()}</span>}
                 {goalLedger.providerName && <span>{goalLedger.providerName} · {goalLedger.providerModel}</span>}
               </div>
-              {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedger.isolated ? 'This occurrence has no usable ledger.' : 'The last successful ledger remains unchanged.'}</p>}
-              {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh. The next run will rebuild it from current conversation input.</p>}
+              {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
+              {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh before it can guide a new response.</p>}
               {goalLedger.ledger && <>
                 <p><strong>Current focus</strong>{goalLedger.ledger.focus}</p>
                 <ol>{goalLedger.ledger.goals.map((goal, index) => <li key={`${goal.outcome}-${index}`}>

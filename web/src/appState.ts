@@ -329,9 +329,15 @@ const isNullableTimestamp = (value: unknown): value is string | null =>
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
 
-const isBoundedTrimmedText = (value: unknown, maximum: number): value is string =>
-  typeof value === 'string' && value.length > 0 && value.length <= maximum &&
-  value.trim() === value
+const isBoundedTrimmedText = (value: unknown, maximum: number): value is string => {
+  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) return false
+  // Ledger schema limits count Unicode scalars, not UTF-16 code units.
+  let characters = 0
+  for (const _character of value) {
+    if (++characters > maximum) return false
+  }
+  return true
+}
 
 const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger | null => {
   if (value === null) return true
@@ -354,7 +360,7 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
   if (value.ledger === null) return true
   if (!isRecord(value.ledger) || !isBoundedTrimmedText(value.ledger.focus, 500) ||
       !Array.isArray(value.ledger.goals) || value.ledger.goals.length < 1 ||
-      value.ledger.goals.length > 8) return false
+      value.ledger.goals.length > 32) return false
   return value.ledger.goals.every((goal) => isRecord(goal) &&
     isBoundedTrimmedText(goal.outcome, 500) && typeof goal.state === 'string' &&
     goalStates.has(goal.state) && Array.isArray(goal.details) && goal.details.length <= 8 &&

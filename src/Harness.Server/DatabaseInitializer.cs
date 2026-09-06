@@ -1004,6 +1004,15 @@ internal sealed class DatabaseInitializer(
             WHERE status = 'queued';
 
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_id text;
+        -- Canonical user messages can acquire steering/wake content after admission.
+        -- Keep request identity independent of that mutable transcript. Legacy rows
+        -- stay null because their original content cannot be safely reconstructed.
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_content_sha256 bytea;
+        DO $$ BEGIN
+            ALTER TABLE runs ADD CONSTRAINT runs_request_content_sha256_check
+                CHECK (request_content_sha256 IS NULL
+                    OR (request_id IS NOT NULL AND octet_length(request_content_sha256)=32));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS prompt_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS completion_tokens bigint;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS total_tokens bigint;
@@ -2890,6 +2899,98 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE conversation_goal_ledger_updates
             ADD COLUMN IF NOT EXISTS source_content_sha256 bytea;
+        ALTER TABLE conversation_goal_ledger_updates
+            DROP CONSTRAINT IF EXISTS conversation_goal_ledger_updates_run_id_key;
+        CREATE INDEX IF NOT EXISTS conversation_goal_ledger_updates_run_idx
+            ON conversation_goal_ledger_updates (run_id);
+        ALTER TABLE conversation_goal_ledger_updates
+            ADD COLUMN IF NOT EXISTS observation_cursor jsonb,
+            ADD COLUMN IF NOT EXISTS base_revision bigint NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS evidence_version bigint NOT NULL DEFAULT 0;
+        ALTER TABLE conversations
+            ADD COLUMN IF NOT EXISTS goal_ledger_evidence_version bigint NOT NULL DEFAULT 0;
+        ALTER TABLE messages
+            ADD COLUMN IF NOT EXISTS goal_ledger_changed_at timestamp with time zone;
+        ALTER TABLE tool_executions
+            ADD COLUMN IF NOT EXISTS goal_ledger_changed_at timestamp with time zone;
+        CREATE INDEX IF NOT EXISTS messages_goal_ledger_observation_idx
+            ON messages (conversation_id, (COALESCE(goal_ledger_changed_at,created_at)), id)
+            WHERE role IN ('user','assistant');
+        DROP INDEX IF EXISTS tool_executions_goal_ledger_observation_idx;
+
+        CREATE OR REPLACE FUNCTION goal_ledger_evidence_timestamp(
+            owner_id uuid, target_conversation_id uuid, candidate timestamp with time zone)
+        RETURNS timestamp with time zone LANGUAGE plpgsql AS $$
+        DECLARE
+            observed_through timestamp with time zone;
+        BEGIN
+            -- Observation takes FOR UPDATE: it must wait for every evidence writer
+            -- to commit. KEY SHARE remains compatible with cancellation's ordinary
+            -- conversation UPDATE, avoiding a tool-row/conversation lock inversion.
+            PERFORM 1 FROM conversations
+            WHERE id=target_conversation_id AND owner_user_id=owner_id FOR KEY SHARE;
+            SELECT (ledger.observation_cursor->>'At')::timestamp with time zone
+            INTO observed_through
+            FROM conversation_goal_ledger_updates ledger
+            WHERE ledger.owner_user_id=owner_id AND ledger.conversation_id=target_conversation_id
+            ORDER BY ledger.revision DESC LIMIT 1;
+            -- Include pending snapshots: evidence arriving during generation must
+            -- remain after that snapshot even when supplied timestamps are older.
+            RETURN GREATEST(candidate, observed_through + interval '1 microsecond');
+        END;
+        $$;
+
+        CREATE OR REPLACE FUNCTION stamp_inserted_goal_ledger_evidence()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_TABLE_NAME='messages' THEN
+                NEW.goal_ledger_changed_at=goal_ledger_evidence_timestamp(
+                    NEW.owner_user_id,NEW.conversation_id,NEW.created_at);
+            ELSE
+                NEW.goal_ledger_changed_at=goal_ledger_evidence_timestamp(
+                    NEW.owner_user_id,NEW.conversation_id,NEW.completed_at);
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        DROP TRIGGER IF EXISTS messages_goal_ledger_insert ON messages;
+        CREATE TRIGGER messages_goal_ledger_insert
+            BEFORE INSERT ON messages FOR EACH ROW
+            EXECUTE FUNCTION stamp_inserted_goal_ledger_evidence();
+        DROP TRIGGER IF EXISTS tool_executions_goal_ledger_insert ON tool_executions;
+        CREATE TRIGGER tool_executions_goal_ledger_insert
+            BEFORE INSERT ON tool_executions FOR EACH ROW
+            WHEN (NEW.completed_at IS NOT NULL)
+            EXECUTE FUNCTION stamp_inserted_goal_ledger_evidence();
+        DROP TRIGGER IF EXISTS tool_executions_goal_ledger_complete ON tool_executions;
+        CREATE TRIGGER tool_executions_goal_ledger_complete
+            BEFORE UPDATE OF completed_at ON tool_executions FOR EACH ROW
+            WHEN (OLD.completed_at IS NULL AND NEW.completed_at IS NOT NULL)
+            EXECUTE FUNCTION stamp_inserted_goal_ledger_evidence();
+        CREATE INDEX IF NOT EXISTS tool_executions_goal_ledger_changed_observation_idx
+            ON tool_executions (conversation_id, (COALESCE(goal_ledger_changed_at,completed_at)), id)
+            WHERE completed_at IS NOT NULL;
+
+        CREATE OR REPLACE FUNCTION invalidate_edited_goal_ledger_evidence()
+        RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            NEW.goal_ledger_changed_at=goal_ledger_evidence_timestamp(
+                NEW.owner_user_id,NEW.conversation_id,clock_timestamp());
+            -- Steering and completion notices append to the canonical user message.
+            -- They are new evidence, not corrections to already observed history.
+            IF NOT starts_with(NEW.content,OLD.content) THEN
+                UPDATE conversations
+                SET goal_ledger_evidence_version=goal_ledger_evidence_version+1
+                WHERE id=NEW.conversation_id AND owner_user_id=NEW.owner_user_id;
+            END IF;
+            RETURN NEW;
+        END;
+        $$;
+        DROP TRIGGER IF EXISTS messages_goal_ledger_edit ON messages;
+        CREATE TRIGGER messages_goal_ledger_edit
+            BEFORE UPDATE OF content ON messages FOR EACH ROW
+            WHEN (OLD.content IS DISTINCT FROM NEW.content)
+            EXECUTE FUNCTION invalidate_edited_goal_ledger_evidence();
         ALTER TABLE conversation_goal_ledger_updates
             DROP CONSTRAINT IF EXISTS conversation_goal_ledger_updates_provider_fkey;
 

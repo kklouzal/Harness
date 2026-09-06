@@ -528,7 +528,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
                     provider, Prompt(systemPrompt, source),
-                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
+                    new HarnessTextCompletionOptions(EnableThinking: false), cancellationToken));
             return promptTokens <= promptLimit;
         }
         if (candidates.Count == 0) return 0;
@@ -577,7 +577,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
                     provider, Prompt(systemPrompt, source),
-                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
+                    new HarnessTextCompletionOptions(EnableThinking: false), cancellationToken));
             return promptTokens <= promptLimit;
         }
         var low = 1;
@@ -615,7 +615,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         var emptyPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await metrics.CountPlainPromptTokensAsync(provider,
                 Prompt(systemPrompt, SerializeDreamSource([], DreamStage(systemPrompt))),
-                new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
+                new HarnessTextCompletionOptions(EnableThinking: false), cancellationToken));
         var usablePayloadTokens = contextMaximum
             - MaxDreamCompletionTokens - emptyPromptTokens;
         if (usablePayloadTokens < 1)
@@ -653,7 +653,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var tokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(
                     provider, Prompt(ConsolidationSystemPrompt, source),
-                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
+                    new HarnessTextCompletionOptions(EnableThinking: false), cancellationToken));
             return tokens <= promptLimit;
         }
         var count = candidates.Count;
@@ -693,7 +693,7 @@ internal sealed class MemoryMaintenanceCoordinator(
         var emptyTokens = ProviderResultContract.ValidatePromptTokenCount(
             await metrics.CountPlainPromptTokensAsync(
                 provider, Prompt(systemPrompt, emptySource),
-                new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
+                new HarnessTextCompletionOptions(EnableThinking: false), cancellationToken));
         var usable = contextMaximum - MaxConsolidationCompletionTokens - emptyTokens;
         if (usable < 1)
             throw new ProviderContextUnavailableException(
@@ -746,7 +746,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var tokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(provider,
                     Prompt(ConsolidationChunkSystemPrompt, source),
-                    new HarnessTextCompletionOptions(DisableThinking: true), cancellationToken));
+                    new HarnessTextCompletionOptions(EnableThinking: false), cancellationToken));
             return tokens <= promptLimit;
         }
         if (await Fits(runeEnds.Count)) return remaining;
@@ -835,7 +835,7 @@ internal sealed class MemoryMaintenanceCoordinator(
                 provider, Prompt(systemPrompt, source), maxCompletionTokens, 0,
                 MaxResponseBytes, HarnessPromptCaching.PreferReuse,
                 new HarnessTextCompletionOptions(
-                    DisableThinking: true, JsonSchema: jsonSchema),
+                    EnableThinking: false, JsonSchema: jsonSchema),
                 cancellationToken),
             MaxResponseBytes);
         return new VerifiedCompletion(

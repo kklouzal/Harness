@@ -7,8 +7,8 @@ internal static class ContextTools
     internal const string StatusName = "context_status";
     internal const string CompactName = "context_compact";
     internal const int MaxHintCharacters = 1_024;
-    // A fully escaped hint can require six JSON characters per decoded character.
-    private const int MaxArgumentsCharacters = MaxHintCharacters * 6 + 128;
+    // A supplementary Unicode scalar is a pair of six-character JSON escapes.
+    private const int MaxArgumentsCharacters = MaxHintCharacters * 12 + 128;
 
     internal static readonly JsonSerializerOptions JsonOptions = new()
     {
@@ -79,7 +79,7 @@ internal static class ContextTools
                 }
                 if (text is null
                     || string.IsNullOrWhiteSpace(text)
-                    || text.Length > MaxHintCharacters)
+                    || text.EnumerateRunes().Count() > MaxHintCharacters)
                 {
                     error = $"context_compact hint must be a nonblank string of at most {MaxHintCharacters} characters; omit it when unnecessary.";
                     return false;

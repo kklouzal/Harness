@@ -73,6 +73,7 @@ function DurationFields({
       <label htmlFor={`${id}-days`}>Days<input id={`${id}-days`} min="0" step="1" type="number" value={value.days} onChange={(event) => onChange({ ...value, days: Number(event.target.value) })} /></label>
       <label htmlFor={`${id}-hours`}>Hours<input id={`${id}-hours`} max="23" min="0" step="1" type="number" value={value.hours} onChange={(event) => onChange({ ...value, hours: Number(event.target.value) })} /></label>
       <label htmlFor={`${id}-minutes`}>Minutes<input id={`${id}-minutes`} max="59" min="0" step="1" type="number" value={value.minutes} onChange={(event) => onChange({ ...value, minutes: Number(event.target.value) })} /></label>
+      <label htmlFor={`${id}-seconds`}>Seconds<input id={`${id}-seconds`} max="59" min="0" step="1" type="number" value={value.seconds} onChange={(event) => onChange({ ...value, seconds: Number(event.target.value) })} /></label>
     </fieldset>
   )
 }
@@ -90,8 +91,8 @@ export function CronJobsView({
   const [formMode, setFormMode] = useState<'closed' | 'create' | 'edit'>('closed')
   const [prompt, setPrompt] = useState('')
   const [selection, setSelection] = useState<ConversationProviderSelection | null>(null)
-  const [cadence, setCadence] = useState<DurationParts>({ days: 1, hours: 0, minutes: 0 })
-  const [maximumDuration, setMaximumDuration] = useState<DurationParts>({ days: 0, hours: 1, minutes: 0 })
+  const [cadence, setCadence] = useState<DurationParts>({ days: 1, hours: 0, minutes: 0, seconds: 0 })
+  const [maximumDuration, setMaximumDuration] = useState<DurationParts>({ days: 0, hours: 1, minutes: 0, seconds: 0 })
   const [isolated, setIsolated] = useState(false)
   const [oneShot, setOneShot] = useState(false)
   const [catalog, setCatalog] = useState<ProviderModelCatalog | null>(null)
@@ -250,8 +251,8 @@ export function CronJobsView({
     const provider = eligibleProviders.find((item) => item.isDefaultChat) ?? eligibleProviders[0]
     setSelectedJobId(null)
     setPrompt('')
-    setCadence({ days: 1, hours: 0, minutes: 0 })
-    setMaximumDuration({ days: 0, hours: 1, minutes: 0 })
+    setCadence({ days: 1, hours: 0, minutes: 0, seconds: 0 })
+    setMaximumDuration({ days: 0, hours: 1, minutes: 0, seconds: 0 })
     setIsolated(false)
     setOneShot(false)
     setSelection(provider ? { providerId: provider.id, model: provider.model, reasoningEffort: null } : null)

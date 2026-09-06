@@ -379,7 +379,7 @@ internal sealed class MemoryEditQueue
             .ThenBy(item => item.Id).ToArray();
     }
 
-    internal async Task<StoredMemorySearchResult?> GetAsync(
+    internal async Task<MemoryWriteReceipt?> GetReceiptAsync(
         Guid ownerUserId,
         Guid agentId,
         Guid requestId,
@@ -388,26 +388,31 @@ internal sealed class MemoryEditQueue
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
-            SELECT id, content
-            FROM memory_write_candidates
-            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
-              AND action = 'remember'
-              AND origin = 'explicit'
-              AND status IN ('pending', 'processing', 'failed')
-              AND NOT EXISTS (
-                  SELECT 1
-                  FROM agent_memory_recall_suppressions suppression
-                  WHERE suppression.owner_user_id = memory_write_candidates.owner_user_id
-                    AND suppression.agent_id = memory_write_candidates.agent_id
-                    AND suppression.memory_id = memory_write_candidates.id);
+            SELECT candidate.id, candidate.action, candidate.status,
+                   suppression.memory_id IS NOT NULL,
+                   CASE WHEN candidate.action = 'remember'
+                             AND candidate.status IN ('pending', 'processing', 'failed')
+                             AND suppression.memory_id IS NULL
+                        THEN candidate.content ELSE NULL END
+            FROM memory_write_candidates candidate
+            LEFT JOIN agent_memory_recall_suppressions suppression
+              ON suppression.owner_user_id = candidate.owner_user_id
+             AND suppression.agent_id = candidate.agent_id
+             AND suppression.memory_id = candidate.id
+            WHERE candidate.id = @id AND candidate.owner_user_id = @owner_user_id
+              AND candidate.agent_id = @agent_id AND candidate.origin = 'explicit';
             """, connection);
         command.Parameters.AddWithValue("id", requestId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new StoredMemorySearchResult(reader.GetGuid(0), reader.GetString(1));
+        return new MemoryWriteReceipt(reader.GetGuid(0), reader.GetString(1), reader.GetString(2),
+            reader.GetBoolean(3), reader.IsDBNull(4) ? null : reader.GetString(4));
     }
+
+    internal sealed record MemoryWriteReceipt(
+        Guid Id, string Action, string CurationStatus, bool RecallSuppressed, string? Content);
 
     internal async Task<IReadOnlyList<StoredMemorySearchResult>> SearchAsync(
         Guid ownerUserId,

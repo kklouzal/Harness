@@ -115,6 +115,15 @@ RUN apt-get update \
     && locale-gen en_US.UTF-8 \
     && ln -s /usr/bin/fdfind /usr/local/bin/fd \
     && rm -rf /var/lib/apt/lists/*
+# All system dependencies are installed above. This immutable, non-root runtime
+# cannot support apt; remove its CLI rather than advertise a broken capability.
+# The base image marks apt essential, so this build-only removal is explicit.
+# Keep dpkg and installed dependencies; do not autoremove the toolchain.
+RUN apt-get purge -y --allow-remove-essential apt \
+    && hash -r \
+    && for tool in apt apt-get apt-cache apt-config apt-mark apt-key; do \
+        if command -v "$tool" >/dev/null 2>&1; then exit 1; fi; done \
+    && dpkg --audit
 COPY --chmod=0755 src/Harness.BrowserRuntime/playwright-cli /usr/local/bin/playwright-cli
 COPY src/Harness.ExecLauncher/launcher.c /tmp/harness-exec-launcher.c
 RUN gcc -O2 -Wall -Wextra -Werror -static -s \

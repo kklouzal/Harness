@@ -24,7 +24,8 @@ internal sealed class RunSteeringService(
     RunSteeringCoordinator steeringCoordinator,
     RunCancellationCoordinator cancellationCoordinator,
     AssistantDeltaBroadcaster broadcaster,
-    UserNotificationBroadcaster notificationBroadcaster)
+    UserNotificationBroadcaster notificationBroadcaster,
+    GoalLedgerObserver? goalLedgerObserver = null)
 {
     private const int MaxTranscriptBytes = 1_048_576;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -189,6 +190,7 @@ internal sealed class RunSteeringService(
             ownerUserId, conversationId, runId, requestId, content,
             pendingQuestionExecutionId, deliveryCommit.Token);
         broadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+        goalLedgerObserver?.NotifyEvidence(ownerUserId, conversationId);
         if (clearedPendingQuestion)
             notificationBroadcaster.NotifyAttentionChanged(ownerUserId);
         return new(RunSteeringRequestStatus.Steered, conversationId);

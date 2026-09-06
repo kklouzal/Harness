@@ -319,8 +319,10 @@ static int signal_matching_processes(
     const char *description)
 {
     DIR *directory = opendir("/proc");
-    if (directory == NULL)
-        return 0;
+    if (directory == NULL) {
+        fprintf(stderr, "Harness execution cleanup could not inspect owned processes (errno %d).\n", errno);
+        return -1;
+    }
     int live = 0;
     struct dirent *entry;
     while ((entry = readdir(directory)) != NULL) {
@@ -335,7 +337,7 @@ static int signal_matching_processes(
         live++;
         if (signal_number != 0 && kill(pid, signal_number) != 0 && errno != ESRCH)
             fprintf(stderr,
-                "Harness interactive cleanup could not signal %sprocess %ld.\n",
+                "Harness execution cleanup could not signal %sprocess %ld.\n",
                 description, value);
     }
     closedir(directory);
@@ -356,8 +358,8 @@ static int signal_children(pid_t parent_pid, int signal_number)
 
 static void terminate_session(pid_t session_id)
 {
-    signal_session(session_id, SIGTERM);
-    signal_children(getpid(), SIGTERM);
+    if (signal_session(session_id, SIGTERM) < 0 || signal_children(getpid(), SIGTERM) < 0)
+        return;
     const struct timespec delay = {
         .tv_sec = 0,
         .tv_nsec = SESSION_SHUTDOWN_DELAY_NANOSECONDS
@@ -365,13 +367,15 @@ static void terminate_session(pid_t session_id)
     for (int attempt = 0; attempt < SESSION_SHUTDOWN_ATTEMPTS; attempt++) {
         int session_live = signal_session(session_id, 0);
         int child_live = signal_children(getpid(), SIGTERM);
+        if (session_live < 0 || child_live < 0)
+            return;
         if (session_live == 0 && child_live == 0)
             return;
         nanosleep(&delay, NULL);
     }
     for (int attempt = 0; attempt < SESSION_SHUTDOWN_ATTEMPTS; attempt++) {
-        signal_session(session_id, SIGKILL);
-        signal_children(getpid(), SIGKILL);
+        if (signal_session(session_id, SIGKILL) < 0 || signal_children(getpid(), SIGKILL) < 0)
+            return;
         nanosleep(&delay, NULL);
         if (signal_session(session_id, 0) == 0 && signal_children(getpid(), 0) == 0)
             return;
@@ -461,6 +465,87 @@ static int command_exit_code(int status)
         return value > 255 ? 255 : value;
     }
     return 125;
+}
+
+// Ordinary commands own their descendants until the command exits. Keeping the
+// supervisor outside the command session also lets it clean up after cancellation.
+// Playwright intentionally has a separate, longer-lived daemon contract.
+static int run_supervised_command(const char *command_text)
+{
+    if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
+        fail("could not configure command descendant cleanup");
+    install_shutdown_handlers();
+    sigset_t shutdown_mask;
+    sigset_t previous_mask;
+    sigemptyset(&shutdown_mask);
+    sigaddset(&shutdown_mask, SIGTERM);
+    sigaddset(&shutdown_mask, SIGINT);
+    sigaddset(&shutdown_mask, SIGHUP);
+    sigaddset(&shutdown_mask, SIGCHLD);
+    if (sigprocmask(SIG_BLOCK, &shutdown_mask, &previous_mask) != 0)
+        fail("could not block command shutdown signals");
+    if (stop_requested) {
+        if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0)
+            fail("could not restore command shutdown signals");
+        return stop_signal > 0 ? 128 + stop_signal : 125;
+    }
+
+    pid_t child = fork();
+    if (child < 0)
+        fail("could not fork command");
+    if (child == 0) {
+        restore_child_shutdown_signals(&previous_mask);
+        if (setsid() < 0)
+            fail("could not create child command session");
+        exec_command(command_text);
+    }
+    cleanup_child = child;
+
+    int status = 0;
+    int child_exited = 0;
+    while (!stop_requested) {
+        // Keep child/shutdown signals blocked from the nonblocking reap through
+        // the atomic signal wait: a shutdown arriving between them stays pending.
+        // Reap adopted children while the command is still running as well.
+        pid_t waited = waitpid(-1, &status, WNOHANG);
+        if (waited == child) {
+            child_exited = 1;
+            break;
+        }
+        if (waited < 0 && errno != EINTR)
+            fail("could not wait for command");
+        if (waited != 0)
+            continue;
+        int received = sigwaitinfo(&shutdown_mask, NULL);
+        if (received == SIGTERM || received == SIGINT || received == SIGHUP)
+            request_stop(received);
+        else if (received < 0 && errno != EINTR)
+            fail("could not wait for command signal");
+    }
+    if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0)
+        fail("could not restore command shutdown signals");
+
+    int leftovers = child_exited &&
+        (signal_session(child, 0) != 0 || signal_children(getpid(), 0) != 0);
+    terminate_session(child);
+    if (!child_exited) {
+        while (waitpid(child, &status, 0) < 0) {
+            if (errno != EINTR)
+                fail("could not reap command");
+        }
+    }
+    int adopted_status;
+    while (waitpid(-1, &adopted_status, WNOHANG) > 0) { }
+    cleanup_child = -1;
+    int unresolved = signal_session(child, 0) != 0 || signal_children(getpid(), 0) != 0;
+    if (unresolved)
+        fprintf(stderr, "Harness command cleanup could not confirm all owned descendants stopped.\n");
+    else if (leftovers)
+        fprintf(stderr, "Harness stopped descendants left running after the command exited; use a tracked background job with a foreground command for persistent work.\n");
+    if (stop_signal > 0)
+        return 128 + stop_signal;
+    int result = command_exit_code(status);
+    return result == 0 && (leftovers || unresolved) ? 125 : result;
 }
 
 static int relay_interactive(pid_t child, int master)
@@ -735,6 +820,5 @@ int main(int argc, char **argv)
         fail("could not create command process group");
     if (playwright)
         exec_playwright(&argv[2]);
-    exec_command(command_text);
-    return 125;
+    return run_supervised_command(command_text);
 }

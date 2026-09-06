@@ -5,6 +5,9 @@ import {
   isNotificationState,
   notificationText,
   pushSubscriptionPath,
+  updatePushPreferences,
+  disablePush,
+  defaultPushPreferences,
 } from './notifications.ts'
 
 const pending = {
@@ -38,4 +41,33 @@ test('stored subscription IDs remain one encoded URL segment', () => {
   )
   assert.equal(pushSubscriptionPath('../../agents/agent-a?force=true'), null)
   assert.equal(pushSubscriptionPath('\ud800'), null)
+})
+
+test('notification controls settle when the service-worker registration disappeared', async (context) => {
+  const navigatorDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  const storageDescriptor = Object.getOwnPropertyDescriptor(globalThis, 'localStorage')
+  const removed: string[] = []
+  context.after(() => {
+    if (navigatorDescriptor) Object.defineProperty(globalThis, 'navigator', navigatorDescriptor)
+    else Reflect.deleteProperty(globalThis, 'navigator')
+    if (storageDescriptor) Object.defineProperty(globalThis, 'localStorage', storageDescriptor)
+    else Reflect.deleteProperty(globalThis, 'localStorage')
+  })
+  Object.defineProperty(globalThis, 'navigator', { configurable: true, value: {
+    serviceWorker: {
+      get ready() { throw new Error('Must not wait for a future worker registration.') },
+      async getRegistration(scope: string) {
+        assert.equal(scope, '/')
+        return undefined
+      },
+    },
+  } })
+  Object.defineProperty(globalThis, 'localStorage', { configurable: true, value: {
+    getItem() { return null },
+    removeItem(key: string) { removed.push(key) },
+  } })
+  await assert.rejects(updatePushPreferences(defaultPushPreferences),
+    /Desktop notifications are not enabled/)
+  await disablePush()
+  assert.deepEqual(removed, ['harness-push-subscription-id-v1'])
 })

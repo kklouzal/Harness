@@ -415,7 +415,7 @@ internal sealed class ProviderCompactionService
 
     internal static void ValidateCompactionHint(string? hint)
     {
-        if (hint?.Length > ContextTools.MaxHintCharacters)
+        if (hint?.EnumerateRunes().Count() > ContextTools.MaxHintCharacters)
             throw new ArgumentException($"Compaction hint must not exceed {ContextTools.MaxHintCharacters} characters.", nameof(hint));
     }
 

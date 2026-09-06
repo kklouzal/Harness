@@ -314,7 +314,7 @@ internal sealed class MemoryCuratorWorker(
                 "Memory curator provider context capability was unavailable.");
         var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await promptMetrics.CountPlainPromptTokensAsync(
-                provider, messages, new HarnessTextCompletionOptions(DisableThinking: true),
+                provider, messages, new HarnessTextCompletionOptions(EnableThinking: false),
                 cancellationToken));
         if ((long)promptTokens + MaxCompletionTokens > contextMaximum)
             throw new ProviderContextUnavailableException(
@@ -324,7 +324,7 @@ internal sealed class MemoryCuratorWorker(
                 provider, messages, MaxCompletionTokens, 0, MaxResponseBytes,
                 HarnessPromptCaching.PreferReuse,
                 new HarnessTextCompletionOptions(
-                    DisableThinking: true, JsonSchema: MemoryCompletionSchemas.Curator),
+                    EnableThinking: false, JsonSchema: MemoryCompletionSchemas.Curator),
                 cancellationToken),
             MaxResponseBytes);
         return ReadCompletionContent(completion);

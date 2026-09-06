@@ -102,7 +102,8 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         if (expectedCount is < 1 or > 32)
             throw new ProviderProtocolException(
                 "Embedding provider returned an invalid embedding response.");
-        if (!root.TryGetProperty("data", out var data)
+        if (root.ValueKind != JsonValueKind.Object
+            || !root.TryGetProperty("data", out var data)
             || data.ValueKind != JsonValueKind.Array
             || data.GetArrayLength() != expectedCount)
             throw new ProviderProtocolException(
@@ -113,6 +114,7 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         {
             if (item.ValueKind != JsonValueKind.Object
                 || !item.TryGetProperty("index", out var index)
+                || index.ValueKind != JsonValueKind.Number
                 || !index.TryGetInt32(out var indexValue)
                 || indexValue < 0 || indexValue >= expectedCount || seen[indexValue]
                 || !item.TryGetProperty("embedding", out var embeddingValue)

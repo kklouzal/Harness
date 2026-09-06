@@ -98,6 +98,19 @@ public sealed class ContextToolsTests
     }
 
     [Fact]
+    public void HintBoundsCountUnicodeScalarsIncludingEscapedSurrogatePairs()
+    {
+        var maximum = string.Concat(Enumerable.Repeat("\U0001F680", ContextTools.MaxHintCharacters));
+        Assert.True(ContextTools.TryParseCompactArguments(
+            JsonSerializer.Serialize(new { hint = maximum }), out var args, out var error), error);
+        Assert.Equal(maximum, args!.Hint);
+        ProviderCompactionService.ValidateCompactionHint(maximum);
+        Assert.False(ContextTools.TryParseCompactArguments(
+            JsonSerializer.Serialize(new { hint = maximum + "a" }), out _, out _));
+        Assert.Throws<ArgumentException>(() => ProviderCompactionService.ValidateCompactionHint(maximum + "a"));
+    }
+
+    [Fact]
     public void TokenStatusReportsAdmittedSnapshotRatherThanCumulativeOrLiveUsage()
     {
         var run = Guid.NewGuid();

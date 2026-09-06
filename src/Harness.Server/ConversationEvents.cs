@@ -486,10 +486,13 @@ internal static class ConversationEvents
                 WHERE candidate.owner_user_id=@owner_user_id
                   AND candidate.conversation_id=@conversation_id
                   AND candidate.status='succeeded'
-                  AND candidate.source_content_sha256=(
+                  AND candidate.evidence_version=(
+                      SELECT goal_ledger_evidence_version FROM conversations
+                      WHERE id=@conversation_id AND owner_user_id=@owner_user_id)
+                  AND (candidate.observation_cursor IS NOT NULL OR candidate.source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=candidate.source_message_id AND owner_user_id=@owner_user_id
-                        AND conversation_id=@conversation_id)
+                        AND conversation_id=@conversation_id))
                   AND ((NOT latest.isolated AND NOT candidate.isolated)
                        OR (latest.isolated AND candidate.run_id=latest.run_id))
                 ORDER BY candidate.revision DESC LIMIT 1

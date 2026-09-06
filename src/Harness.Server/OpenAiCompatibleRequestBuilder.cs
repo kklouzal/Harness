@@ -80,7 +80,7 @@ internal static class OpenAiCompatibleRequestBuilder
         int maxCompletionTokens,
         double? temperature = null,
         OpenAiCompatibleCacheOptions cacheOptions = default,
-        bool disableThinking = false,
+        bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null)
     {
         var payload = new Dictionary<string, object?>
@@ -93,8 +93,8 @@ internal static class OpenAiCompatibleRequestBuilder
         if (temperature is not null) payload["temperature"] = temperature.Value;
         if (cacheOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
-        if (disableThinking)
-            payload["chat_template_kwargs"] = new { enable_thinking = false };
+        if (enableThinking is bool thinking)
+            payload["chat_template_kwargs"] = new { enable_thinking = thinking };
         if (jsonSchema is not null)
         {
             if (string.IsNullOrWhiteSpace(jsonSchema.Name)

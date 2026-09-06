@@ -97,10 +97,11 @@ internal sealed class ConversationContextService(
                 FROM conversation_goal_ledger_updates
                 WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
                   AND status='succeeded' AND NOT isolated
-                  AND source_content_sha256=(
+                  AND evidence_version=c.goal_ledger_evidence_version
+                  AND (observation_cursor IS NOT NULL OR source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=source_message_id AND owner_user_id=c.owner_user_id
-                        AND conversation_id=c.id)
+                        AND conversation_id=c.id))
                 ORDER BY revision DESC LIMIT 1
             ) gl ON @goal_ledger_active
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;

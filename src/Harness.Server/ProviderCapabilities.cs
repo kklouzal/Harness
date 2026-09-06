@@ -440,7 +440,9 @@ internal interface IProviderTextCompletionCapability
 internal interface IProviderStructuredOutputCapability;
 
 internal sealed record HarnessTextCompletionOptions(
-    bool DisableThinking,
+    // Null retains provider policy; true/false explicitly select the same template
+    // mode for exact prompt counting and generation.
+    bool? EnableThinking,
     HarnessJsonSchema? JsonSchema = null);
 
 internal sealed record HarnessJsonSchema(string Name, JsonElement Schema);

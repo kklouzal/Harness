@@ -97,7 +97,10 @@ internal sealed class ConversationTurnAdmissionService(
             FOR UPDATE OF c;
             """;
         const string replaySql = """
-            SELECT m.id, m.content, r.id
+            SELECT m.id,
+                CASE WHEN r.request_content_sha256 IS NULL THEN m.content=@content
+                     ELSE r.request_content_sha256=sha256(convert_to(@content, 'UTF8')) END,
+                r.id
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -110,7 +113,12 @@ internal sealed class ConversationTurnAdmissionService(
             """;
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
         const string dueWakeSql = "SELECT EXISTS (SELECT 1 FROM conversation_wakes WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp())";
-        const string runSql = "INSERT INTO runs (id, owner_user_id, conversation_id, request_id, status) VALUES (@id, @owner_user_id, @conversation_id, @request_id, 'queued')";
+        const string runSql = """
+            INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, status)
+            VALUES (@id, @owner_user_id, @conversation_id, @request_id,
+                CASE WHEN @request_id IS NULL THEN NULL ELSE sha256(convert_to(@content, 'UTF8')) END,
+                'queued');
+            """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content)";
 
         await using (var ownerLock = new NpgsqlCommand(
@@ -135,11 +143,11 @@ internal sealed class ConversationTurnAdmissionService(
                 replay.Parameters.AddWithValue("owner_user_id", ownerUserId);
                 replay.Parameters.AddWithValue("conversation_id", conversationId);
                 replay.Parameters.AddWithValue("request_id", requestId);
+                replay.Parameters.AddWithValue("content", content);
                 await using var replayReader = await replay.ExecuteReaderAsync(cancellationToken);
                 if (await replayReader.ReadAsync(cancellationToken))
                 {
-                    if (!string.Equals(replayReader.GetString(1), content,
-                            StringComparison.Ordinal))
+                    if (!replayReader.GetBoolean(1))
                         return new(ConversationTurnAdmissionStatus.ContentConflict);
                     var replayMessageId = replayReader.GetGuid(0);
                     var replayRunId = replayReader.GetGuid(2);
@@ -213,7 +221,8 @@ internal sealed class ConversationTurnAdmissionService(
             run.Parameters.AddWithValue("id", runId);
             run.Parameters.AddWithValue("owner_user_id", ownerUserId);
             run.Parameters.AddWithValue("conversation_id", conversationId);
-            run.Parameters.AddWithValue("request_id", (object?)requestId ?? DBNull.Value);
+            run.Parameters.Add("request_id", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)requestId ?? DBNull.Value;
+            run.Parameters.AddWithValue("content", content);
             await run.ExecuteNonQueryAsync(cancellationToken);
         }
         await using (var message = new NpgsqlCommand(messageSql, connection, transaction))

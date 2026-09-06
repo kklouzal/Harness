@@ -420,6 +420,8 @@ internal static class ExecRuntimeHost
             ExecRuntimeRequest request,
             HttpContext context) =>
         {
+            using var executionLifetime = CancellationTokenSource.CreateLinkedTokenSource(
+                context.RequestAborted, app.Lifetime.ApplicationStopping);
             try
             {
                 Validate(request);
@@ -430,7 +432,7 @@ internal static class ExecRuntimeHost
                         request.Command,
                         workspace,
                         TimeSpan.FromSeconds(request.TimeoutSeconds!.Value),
-                        context.RequestAborted,
+                        executionLifetime.Token,
                         request.ExecutionId,
                         useTrustedLauncher: true);
                     return Results.Ok(result);
@@ -444,7 +446,7 @@ internal static class ExecRuntimeHost
                     request.TimeoutSeconds is null
                         ? null
                         : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
-                    context.RequestAborted,
+                    executionLifetime.Token,
                     useTrustedLauncher: true);
                 return Results.Ok(fileResult);
             }
@@ -693,7 +695,7 @@ internal static class ExecFileExecution
         catch (OperationCanceledException) when (
             timeoutSource?.IsCancellationRequested == true && !cancellationToken.IsCancellationRequested)
         {
-            await ExecTool.TerminateExecutionAsync(process, processGroupId);
+            await ExecTool.TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
             await ExecTool.FinishReadersBestEffortAsync(
                 process, readerShutdown, stdoutTask, stderrTask);
             await stdout.FlushAsync(CancellationToken.None);
@@ -707,14 +709,14 @@ internal static class ExecFileExecution
         }
         catch (OperationCanceledException)
         {
-            await ExecTool.TerminateExecutionAsync(process, processGroupId);
+            await ExecTool.TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
             await ExecTool.FinishReadersBestEffortAsync(
                 process, readerShutdown, stdoutTask, stderrTask);
             throw;
         }
         catch
         {
-            await ExecTool.TerminateExecutionAsync(process, processGroupId);
+            await ExecTool.TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
             await ExecTool.FinishReadersBestEffortAsync(
                 process, readerShutdown, stdoutTask, stderrTask);
             throw;

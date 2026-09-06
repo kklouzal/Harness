@@ -314,7 +314,13 @@ internal sealed class CodexProviderAdapter(
                 DeveloperInstructions: input.DeveloperInstructions,
                 HistoryItems: input.HistoryItems,
                 SubagentActivityCallback: request.SubagentActivityCallback,
-                Steering: request.Steering);
+                Steering: request.Steering,
+                OutputCompletedCallback: request.OutputCompletedCallback is null
+                    ? null
+                    : (output, token) => request.OutputCompletedCallback(
+                        output.Select(item => new HarnessOutputItem(item.Reasoning, item.Text)).ToArray(),
+                        token),
+                ToolCompositionCallback: request.ToolCompositionCallback);
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,

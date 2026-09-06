@@ -360,6 +360,35 @@ test('conversation-state validation accepts a complete sparse goal ledger', () =
     },
   } }
   assert.equal(isConversationState(state, 'conversation-a'), true)
+  for (const field of ['focus', 'outcome', 'detail'] as const) {
+    const withText = (text: string) => ({
+      ...state,
+      goalLedger: { ...state.goalLedger, ledger: {
+        focus: field === 'focus' ? text : 'Continue work',
+        goals: [{
+          outcome: field === 'outcome' ? text : 'Complete task', state: 'active',
+          details: [{ kind: 'constraint', text: field === 'detail' ? text : 'Keep it simple' }],
+        }],
+      } },
+    })
+    assert.equal(isConversationState(withText('🚀'.repeat(251)), 'conversation-a'), true, field)
+    assert.equal(isConversationState(withText('a'.repeat(501)), 'conversation-a'), false, field)
+  }
+  const expandedGoals = Array.from({ length: 32 }, (_, index) => ({
+    outcome: `Goal ${index + 1}`, state: 'paused', details: [],
+  }))
+  const expanded = {
+    ...state,
+    goalLedger: { ...state.goalLedger, ledger: { focus: 'Keep pending work', goals: expandedGoals } },
+  }
+  assert.equal(isConversationState(expanded, 'conversation-a'), true)
+  assert.equal(isConversationState({
+    ...expanded,
+    goalLedger: { ...expanded.goalLedger, ledger: {
+      ...expanded.goalLedger.ledger,
+      goals: [...expandedGoals, { outcome: 'One too many', state: 'paused', details: [] }],
+    } },
+  }, 'conversation-a'), false)
 })
 
 test('conversation-state validation rejects empty or contradictory goal ledgers', () => {

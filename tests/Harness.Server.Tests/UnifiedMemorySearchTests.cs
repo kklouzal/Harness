@@ -66,9 +66,10 @@ public sealed class UnifiedMemorySearchTests
             Assert.Equal(new[] { page.Id, pending.Id, failed.Id, processing.Id }.Order(), results.Select(result => result.Id).Order());
             Assert.Empty(await wiki.SearchRecallAsync(Guid.NewGuid(), agent, "marker", 12));
             Assert.Empty(await wiki.SearchRecallAsync(owner, Guid.NewGuid(), "marker", 12));
-            Assert.NotNull(await queue.GetAsync(owner, agent, pending.Id));
-            Assert.Null(await queue.GetAsync(owner, agent, suppressed.Id));
-            Assert.Null(await queue.GetAsync(owner, agent, curated.Id));
+            Assert.NotNull((await queue.GetReceiptAsync(owner, agent, pending.Id))!.Content);
+            Assert.Null((await queue.GetReceiptAsync(owner, agent, suppressed.Id))!.Content);
+            Assert.Null((await queue.GetReceiptAsync(owner, agent, curated.Id))!.Content);
+            Assert.Null(await queue.GetReceiptAsync(owner, agent, dreamed.Id));
         });
 
     [PostgreSqlFact]
@@ -115,7 +116,7 @@ public sealed class UnifiedMemorySearchTests
             var result = Assert.Single(await wiki.SearchRecallAsync(owner, agent, "transition marker", 12));
             Assert.Equal((await wiki.GetAsync(owner, agent, "transition"))!.Id, result.Id);
             Assert.Equal("transition marker curated", result.Content);
-            Assert.Null(await queue.GetAsync(owner, agent, saved.Id));
+            Assert.Null((await queue.GetReceiptAsync(owner, agent, saved.Id))!.Content);
         });
 
     private static async Task WithScope(Func<string, Guid, Guid, Task> test)

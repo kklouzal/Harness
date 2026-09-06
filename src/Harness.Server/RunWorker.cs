@@ -179,6 +179,7 @@ internal sealed class RunWorker(
                 await MarkFailedAsync(
                     _connectionString, claim.Id, FailureText(exception, providerDisplayName),
                     stoppingToken, deltaBroadcaster);
+                await RefreshTerminalGoalLedgerAsync(goalLedgerObserver, claim, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -193,6 +194,8 @@ internal sealed class RunWorker(
                 await MarkFailedAsync(
                     _connectionString, claim.Id, FailureText(exception, providerDisplayName),
                     stoppingToken, deltaBroadcaster);
+                if (exception is not GoalLedgerUnavailableException)
+                    await RefreshTerminalGoalLedgerAsync(goalLedgerObserver, claim, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
             finally
@@ -436,6 +439,33 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
+        await using var ledgerRefresh = goalLedgerObserver is { Enabled: true }
+            ? new GoalLedgerRefreshSession(
+                token => goalLedgerObserver.ObserveAsync(claim.OwnerUserId, claim.ConversationId,
+                    claim.Id, claim.Isolated, token, failClosed: false),
+                null, cancellationToken,
+                exception => logger?.LogWarning(exception,
+                    "Background goal-ledger refresh failed for run {RunId}", claim.Id), timeProvider)
+            : null;
+        using var ledgerListener = ledgerRefresh is null ? null
+            : goalLedgerObserver!.Listen(claim.OwnerUserId, claim.ConversationId, invalidatesProjection =>
+            {
+                if (invalidatesProjection) ledgerRefresh.InvalidateProjection();
+                else ledgerRefresh.Request();
+            });
+        // Register before observing: a committed edit must invalidate even an
+        // initial projection that has not reached the main request yet.
+        var initialProjectionGeneration = ledgerRefresh?.ProjectionGeneration ?? 0;
+        var goalLedgerProjection = goalLedgerObserver is null
+            ? null
+            : await goalLedgerObserver.ObserveAsync(
+                claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated,
+                cancellationToken);
+        if ((ledgerRefresh?.ProjectionGeneration ?? 0) != initialProjectionGeneration)
+            throw new GoalLedgerUnavailableException(
+                "Conversation input changed while preparing its initial goal ledger.");
+        // Observe before maintenance can replace raw evidence with summaries;
+        // load the main-model context after maintenance.
         if (!claim.Isolated && toolPairCompactionMaintenance is not null)
         {
             await toolPairCompactionMaintenance.TryMaintainConversationAsync(
@@ -455,14 +485,12 @@ internal sealed class RunWorker(
                 cancellationToken);
         }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken);
+        if ((ledgerRefresh?.ProjectionGeneration ?? 0) != initialProjectionGeneration)
+            throw new GoalLedgerUnavailableException(
+                "Conversation input changed before initial goal-ledger context admission.");
         var contextTools = new ContextToolSession(contextStatusService, context,
             (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
             timeProvider ?? TimeProvider.System, conversationCompactionMaintenance is not null);
-        var goalLedgerProjection = goalLedgerObserver is null
-            ? null
-            : await goalLedgerObserver.ObserveAsync(
-                claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated,
-                cancellationToken);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         var messages = context.Messages;
         if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
@@ -498,6 +526,8 @@ internal sealed class RunWorker(
                 conversationWakeStore,
                 assistantAttachments,
                 goalLedgerProjection,
+                goalLedgerObserver,
+                ledgerRefresh,
                 contextTools,
                 conversationCompactionMaintenance);
             return;
@@ -515,6 +545,7 @@ internal sealed class RunWorker(
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
                 provider.Type, nameof(IProviderPromptMetricsCapability));
+        var canonicalPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
         var preparedPrompt = await PreparePromptAsync(
             provider,
             messages,
@@ -528,7 +559,9 @@ internal sealed class RunWorker(
             goalLedgerProjection,
             contextTools.RecordMeasurement);
         messages = preparedPrompt.Messages;
+        var projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
+        var appliedProjectionGeneration = initialProjectionGeneration;
 
         while (true)
         {
@@ -613,7 +646,12 @@ internal sealed class RunWorker(
                         },
                         ResponseProgress: ResetProviderInactivityDeadline,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
-                        Steering: steering),
+                        Steering: steering,
+                        ToolCompositionCallback: composing =>
+                        {
+                            ledgerRefresh?.SetToolComposition(composing);
+                            return ValueTask.CompletedTask;
+                        }),
                     providerTimeout.Token);
                 requireToolOnNextTurn = false;
             }
@@ -647,6 +685,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                ledgerRefresh?.SetToolComposition(false);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
             if (!string.IsNullOrWhiteSpace(turn.AssistantContent))
@@ -706,6 +745,7 @@ internal sealed class RunWorker(
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
                     null, cancellationToken);
+                await RefreshTerminalGoalLedgerAsync(goalLedgerObserver, claim, cancellationToken);
                 return;
             }
 
@@ -759,6 +799,7 @@ internal sealed class RunWorker(
             messages.Add(HarnessMessage.Assistant(
                 turn.AssistantContent,
                 turn.ToolCalls));
+            if (!string.IsNullOrWhiteSpace(turn.AssistantContent)) ledgerRefresh?.Request();
 
             var toolContext = new ToolExecutionContext(
                 connectionString,
@@ -826,6 +867,7 @@ internal sealed class RunWorker(
                         result.TerminalContent,
                         result.Question is null ? null : parsedCall.ExecutionId,
                         cancellationToken);
+                    await RefreshTerminalGoalLedgerAsync(goalLedgerObserver, claim, cancellationToken);
                     return;
                 }
                 messages.Add(ToolResultMessage(
@@ -835,17 +877,6 @@ internal sealed class RunWorker(
             // Native steering owns wake delivery for steering-capable providers. Keeping
             // boundary delivery on the non-steering lane avoids racing an accepted offer
             // with the durable boundary claim.
-            if (contextTools.Pending is not null)
-            {
-                context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
-                    contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
-                var refreshed = await PreparePromptAsync(provider, context.Messages,
-                    HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
-                    runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
-                    claim.ProviderReasoningEffort, goalLedgerProjection, contextTools.RecordMeasurement);
-                messages = refreshed.Messages;
-                preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
-            }
             if (conversationWakeStore is not null
                 && (providerCapabilities & ProviderCapabilities.RunSteering) == 0)
             {
@@ -860,6 +891,45 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                 }
+            }
+            ledgerRefresh?.Request(); // The complete tool group (and any boundary input) is durable.
+            var previousGoalLedgerProjection = goalLedgerProjection;
+            var projectionGeneration = ledgerRefresh?.ProjectionGeneration ?? 0;
+            if (projectionGeneration != appliedProjectionGeneration)
+            {
+                appliedProjectionGeneration = projectionGeneration;
+                goalLedgerProjection = null;
+            }
+            if (goalLedgerObserver is not null && contextTools.Pending is not null)
+                goalLedgerProjection = await goalLedgerObserver!.ObserveAsync(
+                    claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated, cancellationToken);
+            else if (ledgerRefresh?.LatestProjection is { } latestProjection
+                && latestProjection.Revision > (goalLedgerProjection?.Revision ?? 0))
+                goalLedgerProjection = latestProjection;
+            if (contextTools.Pending is not null)
+            {
+                context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
+                    contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
+                canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
+                var refreshed = await PreparePromptAsync(provider, context.Messages,
+                    HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
+                    runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
+                    claim.ProviderReasoningEffort, goalLedgerProjection, contextTools.RecordMeasurement);
+                messages = refreshed.Messages;
+                projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
+                preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
+            }
+            else if (goalLedgerProjection != previousGoalLedgerProjection)
+            {
+                RestoreProjectedPromptUser(messages, canonicalPromptUser, projectedPromptUser);
+                canonicalPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
+                var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
+                    promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
+                    providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
+                    goalLedgerProjection, contextTools.RecordMeasurement);
+                messages = refreshed.Messages;
+                projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
+                preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
         }
     }
@@ -895,6 +965,8 @@ internal sealed class RunWorker(
         ConversationWakeStore? conversationWakeStore,
         AssistantAttachmentService? assistantAttachments,
         GoalLedgerProjection? goalLedgerProjection,
+        GoalLedgerObserver? goalLedgerObserver,
+        GoalLedgerRefreshSession? ledgerRefresh,
         ContextToolSession contextTools,
         ConversationCompactionMaintenance? conversationCompactionMaintenance)
     {
@@ -1003,6 +1075,73 @@ internal sealed class RunWorker(
                 }
             }
             using var callbackGate = new SemaphoreSlim(1, 1);
+            var activeCallbacks = new HashSet<Task>();
+            var callbacksClosed = false;
+            Exception? callbackFailure = null;
+            var outputPersistenceFailed = false;
+            string? completedAssistantContent = null;
+            Task<HarnessToolResult> AdmitToolAsync(
+                HarnessToolInvocation invocation, CancellationToken token) =>
+                AdmitCallback(() => HandleToolAsync(invocation, token));
+
+            Task<T> AdmitCallback<T>(Func<Task<T>> start)
+            {
+                lock (activeCallbacks)
+                {
+                    if (callbacksClosed)
+                        throw new InvalidOperationException("The provider turn no longer accepts tool callbacks.");
+                    var task = start();
+                    activeCallbacks.Add(task);
+                    _ = task.ContinueWith(completed =>
+                    {
+                        lock (activeCallbacks)
+                        {
+                            activeCallbacks.Remove(completed);
+                            if (completed.Exception is { } failure)
+                                callbackFailure ??= failure.GetBaseException();
+                            else if (completed.IsCanceled)
+                                callbackFailure ??= new TaskCanceledException(completed);
+                        }
+                    }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
+                        TaskScheduler.Default);
+                    return task;
+                }
+            }
+            Task AdmitOutputAsync(IReadOnlyList<HarnessOutputItem> output, CancellationToken token) =>
+                AdmitCallback(async () =>
+                {
+                    ProviderResultContract.ValidateOrderedOutput(output);
+                    await callbackGate.WaitAsync(token);
+                    try
+                    {
+                        // Terminal tool text belongs to Core; subsequent provider
+                        // prose must not become an extra durable answer.
+                        if (pendingTerminalContent is not null) return true;
+                        try
+                        {
+                            runSequence = await CompletedOutputPersistence.PersistAsync(
+                                connectionString, claim, runSequence, output, token);
+                        }
+                        catch
+                        {
+                            // An unacknowledged commit cannot safely be replayed as
+                            // an aggregated partial message at a different sequence.
+                            outputPersistenceFailed = true;
+                            throw;
+                        }
+                        var assistant = output.LastOrDefault(item => !item.Reasoning
+                            && !string.IsNullOrWhiteSpace(item.Content));
+                        if (assistant is not null)
+                        {
+                            completedAssistantContent = assistant.Content;
+                            ledgerRefresh?.Request();
+                        }
+                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                        return true;
+                    }
+                    finally { callbackGate.Release(); }
+                });
             async Task<HarnessToolResult> HandleToolAsync(
                 HarnessToolInvocation invocation,
                 CancellationToken callbackCancellationToken)
@@ -1030,13 +1169,38 @@ internal sealed class RunWorker(
                     var precedingOutput = invocation.PrecedingOutput
                         .Where(item => !string.IsNullOrWhiteSpace(item.Content))
                         .ToArray();
-                    await PersistAcceptedProviderTurnAsync(
-                        connectionString, claim, context.AgentId,
-                        null, null, null, null,
-                        toolSequence + 1, runSequence + precedingOutput.Length, [parsedCall],
-                        callbackCancellationToken,
-                        Guid.NewGuid(),
-                        precedingOutput);
+                    try
+                    {
+                        await PersistAcceptedProviderTurnAsync(
+                            connectionString, claim, context.AgentId,
+                            null, null, null, null,
+                            toolSequence + 1, runSequence + precedingOutput.Length, [parsedCall],
+                            callbackCancellationToken,
+                            Guid.NewGuid(),
+                            precedingOutput);
+                    }
+                    catch (Exception acceptanceFailure) when (
+                        !callbackCancellationToken.IsCancellationRequested && precedingOutput.Length > 0)
+                    {
+                        // The native transport has handed this output to us. Recover it
+                        // only if acceptance did not commit; a lost commit response must
+                        // not duplicate commentary already saved alongside the tool.
+                        try
+                        {
+                            runSequence = await PersistUnacceptedInlineOutputAsync(
+                                connectionString, claim, parsedCall.ExecutionId,
+                                runSequence, precedingOutput, callbackCancellationToken);
+                            deltaBroadcaster?.NotifyDurableStateChanged(
+                                claim.OwnerUserId, claim.ConversationId);
+                        }
+                        catch (Exception recoveryFailure)
+                        {
+                            throw new AggregateException(
+                                "Saving accepted provider output failed, and its recovery also failed.",
+                                acceptanceFailure, recoveryFailure);
+                        }
+                        throw;
+                    }
                     toolSequence++;
                     runSequence += precedingOutput.Length + 1;
                     deltaBroadcaster?.AcknowledgeToolCallStarted(
@@ -1050,14 +1214,18 @@ internal sealed class RunWorker(
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
 
+                    if (precedingOutput.Any(item => !item.Reasoning)) ledgerRefresh?.Request();
+
                     if (parsedCall.ArgumentError is not null)
                     {
+                        ledgerRefresh?.Request();
                         return new HarnessToolResult(
                             MalformedToolResultContent(parsedCall.ArgumentError),
                             Success: false);
                     }
                     var toolResult = await ExecuteAcceptedToolAsync(
                         toolContext, parsedCall, callbackCancellationToken);
+                    ledgerRefresh?.Request();
                     if (toolResult.TerminalContent is not null)
                     {
                         pendingTerminalContent = toolResult.TerminalContent;
@@ -1082,79 +1250,116 @@ internal sealed class RunWorker(
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
-                result = await providerTurnExecutor.ExecuteTurnAsync(
-                    provider,
-                    new HarnessTurnRequest(
-                    messages,
-                    provider.Model,
-                    continuationId,
-                    Tools: HarnessToolCatalog.All,
-                    ReasoningEffort: claim.ProviderReasoningEffort,
-                    ToolCallback: (call, callbackCancellationToken) =>
-                        HandleToolAsync(new HarnessToolInvocation(call, []), callbackCancellationToken),
-                    OrderedToolCallback: HandleToolAsync,
-                    ContentDeltaCallback: delta =>
-                    {
-                        ProviderResultContract.AccumulateStreamingDelta(
-                            ref streamedAssistantBytes, delta,
-                            MaxAssistantContentBytes, "assistant output");
-                        deltaBroadcaster?.Publish(
-                            claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-                        activityTracker?.ProviderProgress(claim.Id, responding: true);
-                        return ValueTask.CompletedTask;
-                    },
-                        ReasoningDeltaCallback: delta =>
-                    {
-                        ProviderResultContract.AccumulateStreamingDelta(
-                            ref streamedReasoningBytes, delta,
-                            MaxReasoningContentBytes, "reasoning output");
-                        deltaBroadcaster?.PublishReasoning(
-                            claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
-                        activityTracker?.ProviderProgress(claim.Id);
-                        return ValueTask.CompletedTask;
-                    },
-                        MaxCompletionTokens: maxCompletionTokens,
-                        WorkingDirectory: workspace,
-                        ToolCallStartedCallback: call =>
+                var providerFailed = false;
+                try
+                {
+                    result = await providerTurnExecutor.ExecuteTurnAsync(
+                        provider,
+                        new HarnessTurnRequest(
+                        messages,
+                        provider.Model,
+                        continuationId,
+                        Tools: HarnessToolCatalog.All,
+                        ReasoningEffort: claim.ProviderReasoningEffort,
+                        ToolCallback: (call, callbackCancellationToken) =>
+                            AdmitToolAsync(new HarnessToolInvocation(call, []), callbackCancellationToken),
+                        OrderedToolCallback: AdmitToolAsync,
+                        ContentDeltaCallback: delta =>
                         {
-                            ProviderResultContract.ValidateToolCallStart(call);
-                            deltaBroadcaster?.PublishToolCallStarted(
-                                claim.OwnerUserId, claim.ConversationId, claim.Id, call);
+                            ProviderResultContract.AccumulateStreamingDelta(
+                                ref streamedAssistantBytes, delta,
+                                MaxAssistantContentBytes, "assistant output");
+                            deltaBroadcaster?.Publish(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
+                            activityTracker?.ProviderProgress(claim.Id, responding: true);
+                            return ValueTask.CompletedTask;
+                        },
+                            ReasoningDeltaCallback: delta =>
+                        {
+                            ProviderResultContract.AccumulateStreamingDelta(
+                                ref streamedReasoningBytes, delta,
+                                MaxReasoningContentBytes, "reasoning output");
+                            deltaBroadcaster?.PublishReasoning(
+                                claim.OwnerUserId, claim.ConversationId, claim.Id, delta);
                             activityTracker?.ProviderProgress(claim.Id);
                             return ValueTask.CompletedTask;
                         },
-                        ProviderProgressCallback: progress =>
-                        {
-                            ProviderTelemetryContract.ValidateProgress(progress);
-                            deltaBroadcaster?.PublishProviderProgress(
-                                claim.OwnerUserId, claim.ConversationId, claim.Id, progress);
-                            activityTracker?.ProviderProgress(claim.Id);
-                            return ValueTask.CompletedTask;
-                        },
-                        SubagentActivityCallback: activity =>
-                        {
-                            activityTracker?.ApplySubagent(claim.Id, activity);
-                            return ValueTask.CompletedTask;
-                        },
-                        PromptCaching: HarnessPromptCaching.PreferReuse,
-                        Steering: steering,
-                        ContextCheckpointResume: resumeContextCheckpoint),
-                    cancellationToken);
+                            MaxCompletionTokens: maxCompletionTokens,
+                            WorkingDirectory: workspace,
+                            ToolCallStartedCallback: call =>
+                            {
+                                ProviderResultContract.ValidateToolCallStart(call);
+                                deltaBroadcaster?.PublishToolCallStarted(
+                                    claim.OwnerUserId, claim.ConversationId, claim.Id, call);
+                                activityTracker?.ProviderProgress(claim.Id);
+                                return ValueTask.CompletedTask;
+                            },
+                            ProviderProgressCallback: progress =>
+                            {
+                                ProviderTelemetryContract.ValidateProgress(progress);
+                                deltaBroadcaster?.PublishProviderProgress(
+                                    claim.OwnerUserId, claim.ConversationId, claim.Id, progress);
+                                activityTracker?.ProviderProgress(claim.Id);
+                                return ValueTask.CompletedTask;
+                            },
+                            SubagentActivityCallback: activity =>
+                            {
+                                activityTracker?.ApplySubagent(claim.Id, activity);
+                                return ValueTask.CompletedTask;
+                            },
+                            PromptCaching: HarnessPromptCaching.PreferReuse,
+                            Steering: steering,
+                            ContextCheckpointResume: resumeContextCheckpoint,
+                            OutputCompletedCallback: AdmitOutputAsync,
+                            ToolCompositionCallback: composing =>
+                            {
+                                ledgerRefresh?.SetToolComposition(composing);
+                                return ValueTask.CompletedTask;
+                            }),
+                        cancellationToken);
+                }
+                catch
+                {
+                    providerFailed = true;
+                    throw;
+                }
+                finally
+                {
+                    Task[] pendingCallbacks;
+                    lock (activeCallbacks)
+                    {
+                        callbacksClosed = true;
+                        pendingCallbacks = activeCallbacks.ToArray();
+                    }
+                    // Providers may cancel their await before our tools have finished
+                    // cancellation cleanup. Keep turn-owned resources alive until all
+                    // admitted first-party callbacks actually settle.
+                    try { await Task.WhenAll(pendingCallbacks); }
+                    catch when (providerFailed) { /* Preserve the original provider failure. */ }
+                    if (!providerFailed)
+                    {
+                        lock (activeCallbacks)
+                            if (callbackFailure is not null)
+                                System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(callbackFailure).Throw();
+                    }
+                }
             }
             catch (Exception exception) when (
                 exception is IHarnessProviderStreamFailure failure
                 && (exception is not OperationCanceledException
                     || !cancellationToken.IsCancellationRequested))
             {
-                await PersistPartialProviderTurnAsync(
-                    connectionString, claim, runSequence,
-                    failure.PartialTurn, cancellationToken);
+                if (!outputPersistenceFailed)
+                    await PersistPartialProviderTurnAsync(
+                        connectionString, claim, runSequence,
+                        failure.PartialTurn, cancellationToken);
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 throw;
             }
             finally
             {
+                ledgerRefresh?.SetToolComposition(false);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
 
@@ -1177,6 +1382,9 @@ internal sealed class RunWorker(
                 if (!result.ContextCheckpoint)
                     throw new InvalidOperationException("Provider did not acknowledge the requested context checkpoint.");
                 activityTracker?.ContextCheckpointCompleted(claim.Id);
+                if (goalLedgerObserver is not null)
+                    goalLedgerProjection = await goalLedgerObserver.ObserveAsync(
+                        claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated, cancellationToken);
                 context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 if (context.ProviderContinuationId is not null)
@@ -1222,6 +1430,8 @@ internal sealed class RunWorker(
                 : string.Join('\n', result.OrderedOutput
                     .Where(item => !item.Reasoning && !string.IsNullOrWhiteSpace(item.Content))
                     .Select(item => item.Content));
+            if (string.IsNullOrWhiteSpace(terminalAssistantContent))
+                terminalAssistantContent = completedAssistantContent;
             if (pendingTerminalContent is not null)
                 terminalAssistantContent = pendingTerminalContent;
             if (string.IsNullOrWhiteSpace(terminalAssistantContent))
@@ -1273,7 +1483,35 @@ internal sealed class RunWorker(
                 continuationFingerprint, systemPrompt,
                 pendingQuestionExecutionId,
                 cancellationToken);
+            await RefreshTerminalGoalLedgerAsync(goalLedgerObserver, claim, cancellationToken);
             return;
+        }
+    }
+
+    // Restore only the exact immutable message Core projected. Later steering/user
+    // messages and all intervening provider/tool output remain untouched.
+    internal static void RestoreProjectedPromptUser(
+        List<HarnessMessage> messages, HarnessMessage canonicalUser, HarnessMessage projectedUser)
+    {
+        var index = messages.FindIndex(message => ReferenceEquals(message, projectedUser));
+        if (index < 0)
+            throw new InvalidOperationException("The projected prompt user message was lost before refresh.");
+        messages[index] = canonicalUser;
+        messages.RemoveAll(message => message.Kind == HarnessMessageKind.RuntimeInstruction);
+    }
+
+    private static async Task RefreshTerminalGoalLedgerAsync(
+        GoalLedgerObserver? observer, RunClaim claim, CancellationToken cancellationToken)
+    {
+        if (observer is null || cancellationToken.IsCancellationRequested) return;
+        try
+        {
+            await observer.ObserveAsync(claim.OwnerUserId, claim.ConversationId, claim.Id,
+                claim.Isolated, cancellationToken, failClosed: false);
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // Main work is already terminal; the observer leaves its evidence pending.
         }
     }
 
@@ -1915,7 +2153,7 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
                 var stored = call.Get.Source is "memory" or "candidate"
                              && context.MemoryEditQueue is not null
-                    ? await context.MemoryEditQueue.GetAsync(
+                    ? await context.MemoryEditQueue.GetReceiptAsync(
                         context.Claim.OwnerUserId,
                         context.AgentId,
                         call.Get.Id,
@@ -1942,9 +2180,26 @@ internal sealed class RunWorker(
                             call.Get.Id,
                             cancellationToken)
                     : null;
-                var rememberedId = stored?.Id ?? page?.Id ?? result?.Id;
-                var rememberedContent = stored?.Content ?? page?.Markdown ?? result?.Content;
-                content = JsonSerializer.Serialize(rememberedId is null
+                var rememberedId = page?.Id ?? result?.Id;
+                var rememberedContent = page?.Markdown ?? result?.Content;
+                content = stored is not null
+                    ? JsonSerializer.Serialize(new
+                    {
+                        found = true,
+                        memory = stored.Content is null ? null : new
+                        {
+                            id = MemoryTools.StableId(stored.Id),
+                            content = stored.Content
+                        },
+                        receipt = new
+                        {
+                            id = MemoryTools.StableId(stored.Id),
+                            action = stored.Action,
+                            curation_status = stored.CurationStatus,
+                            recall_suppressed = stored.RecallSuppressed
+                        }
+                    })
+                    : JsonSerializer.Serialize(rememberedId is null
                     ? new { found = false, memory = (object?)null }
                     : new
                     {
@@ -2489,7 +2744,7 @@ internal sealed class RunWorker(
         await transaction.CommitAsync(cancellationToken);
     }
 
-    private static async Task InsertNativeOutputAsync(
+    internal static async Task InsertNativeOutputAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         RunClaim claim,
@@ -3303,6 +3558,52 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Run was no longer active while saving reasoning content.");
+    }
+
+    internal static async Task<int> PersistUnacceptedInlineOutputAsync(
+        string connectionString,
+        RunClaim claim,
+        Guid executionId,
+        int runSequence,
+        IReadOnlyList<HarnessOutputItem> output,
+        CancellationToken cancellationToken)
+    {
+        ProviderResultContract.ValidateOrderedOutput(output);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var runLock = new NpgsqlCommand("""
+            SELECT 1 FROM runs
+            WHERE id=@run_id AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id AND status='running'
+            FOR UPDATE;
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(runLock, claim);
+            if (await runLock.ExecuteScalarAsync(cancellationToken) is null)
+                throw new InvalidOperationException("Run was no longer active while recovering provider output.");
+        }
+        // Separate command after obtaining the acceptance transaction's run lock:
+        // under READ COMMITTED this sees even an ambiguously acknowledged commit.
+        await using (var accepted = new NpgsqlCommand("""
+            SELECT EXISTS (SELECT 1 FROM tool_executions
+                WHERE id=@execution AND run_id=@run_id
+                  AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id);
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(accepted, claim);
+            accepted.Parameters.AddWithValue("execution", executionId);
+            if (await accepted.ExecuteScalarAsync(cancellationToken) is true)
+            {
+                await transaction.CommitAsync(cancellationToken);
+                return runSequence + output.Count + 1;
+            }
+        }
+        foreach (var item in output)
+            await InsertNativeOutputAsync(connection, transaction, claim,
+                runSequence++, item.Content, item.Reasoning, cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
+        return runSequence;
     }
 
     internal static async Task<int> PersistPartialProviderTurnAsync(

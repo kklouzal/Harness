@@ -17,14 +17,17 @@ internal sealed record GoalLedgerSettings(
     internal const int MaxLedgerBytes = 4_096;
     // The completion transport limits the complete OpenAI-compatible response envelope,
     // while MaxLedgerBytes applies only to the ledger JSON carried inside that envelope.
-    internal const int MaxProviderResponseBytes = 16_384;
+    // The envelope may also contain bounded provider reasoning; it is never
+    // injected into the main conversation or persisted as ledger contents.
+    internal const int MaxProviderResponseBytes = 65_536;
     internal const int MaxObserverInputBytes = 65_536;
-    internal const int MaxGoals = 8;
+    internal const int MaxGoals = 32;
     internal const int MaxDetailsPerGoal = 8;
     internal const int MaxFocusCharacters = 500;
     internal const int MaxOutcomeCharacters = 500;
     internal const int MaxDetailCharacters = 500;
-    internal const int MaxCompletionTokens = 1_536;
+    internal const int MaxCompletionTokens = 4_096;
+    internal const int MaxBatchesPerObservation = 8;
     internal const int MinimumCompletionTokens = 256;
 
     internal static GoalLedgerSettings FromConfiguration(IConfiguration configuration)
@@ -134,9 +137,7 @@ internal static class GoalLedgerContract
         ["constraint", "acceptance", "progress", "blocker", "question", "dependency"];
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    internal static readonly HarnessJsonSchema JsonSchema = new(
-        "harness_goal_ledger",
-        JsonDocument.Parse("""
+    private static readonly JsonElement LedgerSchema = JsonDocument.Parse("""
             {
               "type": "object",
               "additionalProperties": false,
@@ -146,7 +147,7 @@ internal static class GoalLedgerContract
                 "goals": {
                   "type": "array",
                   "minItems": 1,
-                  "maxItems": 8,
+                  "maxItems": 32,
                   "items": {
                     "type": "object",
                     "additionalProperties": false,
@@ -172,7 +173,28 @@ internal static class GoalLedgerContract
                 }
               }
             }
-            """).RootElement.Clone());
+            """).RootElement.Clone();
+
+    // A capacity refusal is deliberately not a replacement ledger: accepting a
+    // lossy replacement would also acknowledge evidence the observer could not keep.
+    internal static readonly HarnessJsonSchema JsonSchema = new(
+        "harness_goal_ledger", JsonSerializer.SerializeToElement(new
+        {
+            anyOf = new[]
+            {
+                LedgerSchema,
+                JsonSerializer.SerializeToElement(new
+                {
+                    type = "object",
+                    additionalProperties = false,
+                    required = new[] { "capacityExceeded" },
+                    properties = new
+                    {
+                        capacityExceeded = new { type = "boolean", @enum = new[] { true } }
+                    }
+                })
+            }
+        }));
 
     internal static GoalLedger Parse(string json) => Parse(json, GoalLedgerSettings.MaxLedgerBytes);
 
@@ -201,6 +223,11 @@ internal static class GoalLedgerContract
                 MaxDepth = 8
             });
             var root = document.RootElement;
+            if (root.ValueKind == JsonValueKind.Object
+                && root.TryGetProperty("capacityExceeded", out var capacity)
+                && capacity.ValueKind == JsonValueKind.True)
+                throw new ProviderProtocolException(
+                    "Goal-ledger capacity exceeded; unresolved intent could not fit. Previous ledger and pending evidence were preserved.");
             RequireProperties(root, "focus", "goals");
             var focus = ReadText(root.GetProperty("focus"), "focus",
                 GoalLedgerSettings.MaxFocusCharacters);
@@ -306,7 +333,7 @@ internal static class GoalLedgerContract
     private static string ReadModelText(string? value, string field, int maximum)
     {
         if (string.IsNullOrWhiteSpace(value) || value != value.Trim()
-            || value.Length > maximum || value.Any(char.IsControl))
+            || value.EnumerateRunes().Count() > maximum || value.Any(char.IsControl))
             throw Invalid(field);
         return value;
     }

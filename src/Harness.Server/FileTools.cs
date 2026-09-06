@@ -575,14 +575,23 @@ internal static class FileTools
                         truncated = true;
                         break;
                     }
-                    var (text, actualBytes) = await ReadSearchTextAsync(stream, cancellationToken);
-                    if (scannedBytes + actualBytes > MaxSearchAggregateBytes)
+                    scannedFiles++;
+                    string text;
+                    var startPosition = stream.Position;
+                    try
+                    {
+                        text = await ReadSearchTextAsync(stream, cancellationToken);
+                    }
+                    finally
+                    {
+                        // Invalid UTF-8 and interrupted reads still consume the scan budget.
+                        scannedBytes += stream.Position - startPosition;
+                    }
+                    if (scannedBytes > MaxSearchAggregateBytes)
                     {
                         truncated = true;
                         break;
                     }
-                    scannedFiles++;
-                    scannedBytes += actualBytes;
                     using var reader = new StringReader(text);
                     var lineNumber = 0;
                     while (reader.ReadLine() is { } line)
@@ -1520,7 +1529,7 @@ internal static class FileTools
     private static string NormalizeRelativePath(string path) =>
         path.Replace(Path.DirectorySeparatorChar, '/');
 
-    private static async Task<(string Text, int Bytes)> ReadSearchTextAsync(
+    private static async Task<string> ReadSearchTextAsync(
         FileStream stream,
         CancellationToken cancellationToken)
     {
@@ -1543,7 +1552,7 @@ internal static class FileTools
                     && bytes[2] == 0xbf
             ? 3
             : 0;
-        return (StrictUtf8.GetString(bytes, start, bytes.Length - start), bytes.Length);
+        return StrictUtf8.GetString(bytes, start, bytes.Length - start);
     }
 
     private static string SearchLine(string line, int matchIndex)
@@ -1801,7 +1810,8 @@ internal static class FileTools
         var maximumContent = binary ? BinaryReadLimit(arguments.Encoding) : MaxReadContentBytes;
         var decoder = binary ? null : StrictUtf8.GetDecoder();
         var buffer = new byte[81_920];
-        var characters = binary ? [] : new char[buffer.Length];
+        // A decoder can carry a partial code point into the next full byte chunk.
+        var characters = binary ? [] : new char[StrictUtf8.GetMaxCharCount(buffer.Length)];
         await using var content = new MemoryStream(maximumContent + 1);
         long totalBytes = 0;
         var newlineCount = 0;

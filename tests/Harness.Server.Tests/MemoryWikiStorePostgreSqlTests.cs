@@ -10,6 +10,49 @@ namespace Harness.Server.Tests;
 public sealed class MemoryWikiStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task ExplicitWriteReceiptsSurviveNoOpCurationWithoutRecallingOriginalText()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-receipt-{Guid.NewGuid():N}", "Memory Receipt"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "receipt-agent");
+            var queue = new MemoryEditQueue(connectionString);
+            foreach (var action in new[] { MemoryEditAction.Remember, MemoryEditAction.Revise, MemoryEditAction.Forget })
+            {
+                var saved = await queue.EnqueueAsync(owner.Id, agent, action, "receipt-only-content");
+                var pending = await queue.GetReceiptAsync(owner.Id, agent, saved.Id);
+                Assert.NotNull(pending);
+                Assert.Equal(action.ToContractValue(), pending.Action);
+                Assert.Equal("pending", pending.CurationStatus);
+                Assert.Equal(action == MemoryEditAction.Remember ? "receipt-only-content" : null, pending.Content);
+                Assert.False(pending.RecallSuppressed);
+                Assert.Null(await queue.GetReceiptAsync(Guid.NewGuid(), agent, saved.Id));
+                Assert.Null(await queue.GetReceiptAsync(owner.Id, Guid.NewGuid(), saved.Id));
+                Assert.Null(await queue.GetReceiptAsync(owner.Id, agent, Guid.NewGuid()));
+
+                var claimed = await queue.ClaimBatchAsync(10);
+                Assert.Equal(saved.Id, Assert.Single(claimed).Id);
+                Assert.Equal("processing", (await queue.GetReceiptAsync(owner.Id, agent, saved.Id))!.CurationStatus);
+                // Successful reconciliation may intentionally retain no new knowledge.
+                Assert.True(await queue.ApplyAndCompleteAsync(claimed, [], [], [], []));
+                var completed = await new MemoryEditQueue(connectionString).GetReceiptAsync(owner.Id, agent, saved.Id);
+                Assert.NotNull(completed);
+                Assert.Equal(saved.Id, completed.Id);
+                Assert.Equal("curated", completed.CurationStatus);
+                Assert.Null(completed.Content);
+                Assert.Empty(await queue.SearchAsync(owner.Id, agent, "receipt-only-content", 4));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task RememberIsImmediatelyRecallableAndCuratorFailureDoesNotSilentlyLoseIt()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -28,17 +71,19 @@ public sealed class MemoryWikiStorePostgreSqlTests
             // Independent store instance represents a later/isolated run of the same agent.
             var laterRun = new MemoryEditQueue(connectionString);
             Assert.Equal(saved.Id, Assert.Single(await laterRun.SearchAsync(owner.Id, agent, "deterministic-marker", 4)).Id);
-            Assert.Equal("deterministic-marker", (await laterRun.GetAsync(owner.Id, agent, saved.Id))!.Content);
+            Assert.Equal("deterministic-marker", (await laterRun.GetReceiptAsync(owner.Id, agent, saved.Id))!.Content);
             Assert.Empty(await laterRun.ListRecentAsync(owner.Id, otherAgent, 4));
-            Assert.Null(await laterRun.GetAsync(owner.Id, otherAgent, saved.Id));
+            Assert.Null(await laterRun.GetReceiptAsync(owner.Id, otherAgent, saved.Id));
             Assert.Empty(await laterRun.ListRecentAsync(Guid.NewGuid(), agent, 4));
             var requests = await queue.ClaimBatchAsync(10);
             Assert.Single(requests);
             Assert.Equal("processing", Assert.Single(await queue.ListRecentAsync(owner.Id, agent, 4)).CurationStatus);
             Assert.True(await queue.RetryOrFailBatchAsync(requests, "provider_unavailable", 1));
             Assert.Equal(saved.Id, Assert.Single(await laterRun.SearchAsync(owner.Id, agent, "deterministic-marker", 4)).Id);
-            Assert.NotNull(await laterRun.GetAsync(owner.Id, agent, saved.Id));
             Assert.Equal("failed", Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 4)).CurationStatus);
+            var failedReceipt = await laterRun.GetReceiptAsync(owner.Id, agent, saved.Id);
+            Assert.Equal("failed", failedReceipt!.CurationStatus);
+            Assert.Equal("deterministic-marker", failedReceipt.Content);
             var page = await wiki.UpsertAsync(owner.Id, agent, "newer", "Newer", "curated fact");
             Assert.Equal(page.Id, Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 1)).Id);
             Assert.Equal("curated", Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 1)).CurationStatus);
@@ -56,7 +101,10 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 Assert.Equal(1, await command.ExecuteNonQueryAsync());
             }
             Assert.Empty(await laterRun.SearchAsync(owner.Id, agent, "deterministic-marker", 4));
-            Assert.Null(await laterRun.GetAsync(owner.Id, agent, saved.Id));
+            var suppressedReceipt = await laterRun.GetReceiptAsync(owner.Id, agent, saved.Id);
+            Assert.NotNull(suppressedReceipt);
+            Assert.True(suppressedReceipt.RecallSuppressed);
+            Assert.Null(suppressedReceipt.Content);
             Assert.Equal(page.Id, Assert.Single(await laterRun.ListRecentAsync(owner.Id, agent, 4)).Id);
         }
         finally
@@ -383,7 +431,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
 
             Assert.Equal(2, await CreateWorker(
                 queue, new MemoryWikiStore(connectionString), owner.Id, handler).ProcessAvailableAsync());
-            Assert.Null(await queue.GetAsync(owner.Id, agent, remembered.Id));
+            Assert.Null((await queue.GetReceiptAsync(owner.Id, agent, remembered.Id))!.Content);
             Assert.Empty(await queue.SearchAsync(owner.Id, agent, "Seattle current city", 10));
         }
         finally
@@ -851,7 +899,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 [new(remembered.Id)]));
 
             Assert.Null(await store.GetAsync(owner.Id, agent, page.Path));
-            Assert.Null(await queue.GetAsync(owner.Id, agent, remembered.Id));
+            Assert.Null((await queue.GetReceiptAsync(owner.Id, agent, remembered.Id))!.Content);
             Assert.Empty(await queue.SearchAsync(owner.Id, agent, "Seattle current city", 10));
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();

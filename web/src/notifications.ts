@@ -214,14 +214,14 @@ export async function enablePush(
 }
 
 export async function updatePushPreferences(preferences: PushPreferences): Promise<void> {
-  const registration = await navigator.serviceWorker.ready
-  const subscription = await registration.pushManager.getSubscription()
+  const registration = await navigator.serviceWorker.getRegistration('/')
+  const subscription = await registration?.pushManager.getSubscription()
   if (!subscription) throw new Error('Desktop notifications are not enabled in this browser.')
   await saveSubscription(subscription, preferences)
 }
 
 export async function disablePush(): Promise<void> {
-  const registration = await navigator.serviceWorker.ready
-  const subscription = await registration.pushManager.getSubscription()
+  const registration = await navigator.serviceWorker.getRegistration('/')
+  const subscription = await registration?.pushManager.getSubscription()
   await removeSavedSubscription(subscription)
 }

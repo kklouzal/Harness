@@ -131,6 +131,10 @@ internal sealed record HarnessSubagentActivity(
     string SubagentId,
     HarnessSubagentActivityKind Kind);
 
+// OutputCompletedCallback durably accepts an ordered prefix at a completed
+// assistant item; accepted items are excluded from later OrderedOutput. The
+// aggregate result content still describes the full provider turn. Composition
+// activity is advisory: native providers may announce tool items late.
 internal sealed record HarnessTurnRequest(
     IReadOnlyList<HarnessMessage> Messages,
     string SelectedModel,
@@ -150,7 +154,9 @@ internal sealed record HarnessTurnRequest(
     Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
     HarnessPromptCaching PromptCaching = HarnessPromptCaching.PreferReuse,
     IRunSteeringSource? Steering = null,
-    bool ContextCheckpointResume = false);
+    bool ContextCheckpointResume = false,
+    Func<IReadOnlyList<HarnessOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
+    Func<bool, ValueTask>? ToolCompositionCallback = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

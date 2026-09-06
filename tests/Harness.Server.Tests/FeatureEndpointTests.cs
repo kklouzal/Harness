@@ -283,6 +283,60 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
+    public async Task CreateTurn_RequestId_ReplaysOriginalAfterCanonicalContentChanges()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"turn-original-{Guid.NewGuid():N}", "Original Request User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            const string content = "Continue the café task 😀";
+            const string requestId = "original-content";
+            var created = await CreateTurn(client, conversation.Id, content, requestId);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            foreach (var currentContent in new[] { content + "\nFollow-up steering", "Corrected canonical content" })
+            {
+                await using var update = new NpgsqlCommand(
+                    "UPDATE messages SET content=@content WHERE id=@id", connection);
+                update.Parameters.AddWithValue("content", currentContent);
+                update.Parameters.AddWithValue("id", created.Message.Id);
+                await update.ExecuteNonQueryAsync();
+                var replay = await CreateTurn(client, conversation.Id, content, requestId);
+                Assert.Equal(created.Run.Id, replay.Run.Id);
+                Assert.Equal(created.Message.Id, replay.Message.Id);
+                Assert.Equal(currentContent, replay.Message.Content);
+                using var conflict = await client.PostAsJsonAsync(
+                    $"/api/conversations/{conversation.Id}/turns", new { content = currentContent, requestId });
+                Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
+            }
+            await SetRunStatus(connectionString, created.Run.Id, "succeeded");
+            Assert.Equal(created.Run.Id, (await CreateTurn(client, conversation.Id, content, requestId)).Run.Id);
+            // Pre-upgrade rows have no recoverable original fingerprint: retain the
+            // old exact-current-content comparison rather than guessing a prefix.
+            await using (var legacy = new NpgsqlCommand(
+                "UPDATE runs SET request_content_sha256=NULL WHERE id=@id", connection))
+            {
+                legacy.Parameters.AddWithValue("id", created.Run.Id);
+                await legacy.ExecuteNonQueryAsync();
+            }
+            using (var legacyMismatch = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/turns", new { content, requestId }))
+                Assert.Equal(HttpStatusCode.Conflict, legacyMismatch.StatusCode);
+            Assert.Equal(created.Run.Id, (await CreateTurn(client, conversation.Id,
+                "Corrected canonical content", requestId)).Run.Id);
+            Assert.Single((await client.GetFromJsonAsync<MessageResponse[]>(
+                $"/api/conversations/{conversation.Id}/messages"))!);
+            Assert.Single((await client.GetFromJsonAsync<RunResponse[]>(
+                $"/api/conversations/{conversation.Id}/runs"))!);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task CreateTurn_RequestId_RejectsDifferentContentWithoutWrites()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

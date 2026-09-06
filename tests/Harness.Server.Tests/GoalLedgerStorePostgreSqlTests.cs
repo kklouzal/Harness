@@ -7,6 +7,110 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task TokenFittingShrinksEvidenceWithoutDroppingItOrRepeatingGenerations()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"ledger-fit-{Guid.NewGuid():N}", "Ledger fit test");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
+                .GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactGoalLedgerPlugin(provider.Type) { CountPayloadTokens = true };
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active,
+                new HashSet<Guid>(), new HashSet<Guid>()), new(configuration),
+                new StaticGoalLedgerRegistry(provider), new([plugin]), broadcaster,
+                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
+            var content = new string('x', 11_000);
+            var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, content);
+            Assert.NotNull(await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None));
+            Assert.InRange(plugin.CallCount, 2, GoalLedgerSettings.MaxBatchesPerObservation);
+            Assert.Equal(1, plugin.MetadataCallCount);
+            Assert.Equal(content, string.Concat(plugin.ObservedContents));
+            Assert.All(plugin.Admissions, admission =>
+            {
+                Assert.InRange(admission.Completion, GoalLedgerSettings.MinimumCompletionTokens, GoalLedgerSettings.MaxCompletionTokens);
+                Assert.True((long)admission.Prompt + admission.Completion + 4096 <= 8192);
+            });
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task OutputLimitPersistsUsageAndRetryResumesEvidenceWhileNoOpCostsNoProviderCall()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"ledger-output-{Guid.NewGuid():N}", "Ledger output test");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
+                .GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactGoalLedgerPlugin(provider.Type) { FinishReason = HarnessFinishReason.OutputLimit };
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active,
+                new HashSet<Guid>(), new HashSet<Guid>()), new(configuration),
+                new StaticGoalLedgerRegistry(provider), new([plugin]), broadcaster,
+                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
+            var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, "Preserve this pending goal.");
+            await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => observer.ObserveAsync(
+                owner.Id, conversation, run, false, CancellationToken.None));
+            Assert.Equal(3996, plugin.LastCompletionAllowance);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT status,completion_tokens,error FROM conversation_goal_ledger_updates WHERE run_id=@run;
+                    """, connection);
+                command.Parameters.AddWithValue("run", run);
+                await using var reader = await command.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("failed", reader.GetString(0));
+                Assert.Equal(30, reader.GetInt32(1));
+                Assert.Contains("output limit", reader.GetString(2), StringComparison.Ordinal);
+            }
+            plugin.FinishReason = HarnessFinishReason.Completed;
+            var recovered = await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None);
+            Assert.NotNull(recovered);
+            var unchanged = await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None);
+            Assert.Equal(recovered, unchanged);
+            Assert.Equal(2, plugin.CallCount);
+            Assert.Equal(2, plugin.MetadataCallCount);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task BoundedCatchUpPreservesProgressAndResumesTheRemainingLongEvent()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"ledger-catchup-{Guid.NewGuid():N}", "Ledger catch-up test");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
+                .GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactGoalLedgerPlugin(provider.Type);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active,
+                new HashSet<Guid>(), new HashSet<Guid>()), new(configuration),
+                new StaticGoalLedgerRegistry(provider), new([plugin]), broadcaster,
+                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
+            var content = new string('x', GoalLedgerStore.MaxObservedEventCharacters * 9 + 10);
+            var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, content);
+            await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => observer.ObserveAsync(
+                owner.Id, conversation, run, false, CancellationToken.None));
+            Assert.Equal(GoalLedgerSettings.MaxBatchesPerObservation, plugin.CallCount);
+            Assert.Equal(1, plugin.MetadataCallCount);
+            Assert.NotNull(await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None));
+            Assert.Equal(10, plugin.CallCount);
+            Assert.Equal(content, string.Concat(plugin.ObservedContents));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task SourceEditsPreventStaleReuseAndInFlightCompletion()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -83,7 +187,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                     new HashSet<Guid>(), new HashSet<Guid>()),
                 new GoalLedgerStore(configuration), new StaticGoalLedgerRegistry(provider),
                 new ProviderAdapterCatalog([plugin]), broadcaster,
-                NullLogger<GoalLedgerObserver>.Instance);
+                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
 
             var exception = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() =>
                 observer.ObserveAsync(
@@ -138,14 +242,14 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 new GoalLedgerSettings(GoalLedgerRolloutMode.Shadow,
                     new HashSet<Guid>(), new HashSet<Guid>()),
                 store, registry, adapters, broadcaster,
-                NullLogger<GoalLedgerObserver>.Instance);
+                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
 
             Assert.Null(await shadow.ObserveAsync(
                 owner.Id, shadowConversation, shadowRun, isolated: false,
                 CancellationToken.None));
             Assert.Equal(1, plugin.CallCount);
             Assert.NotNull(plugin.LastOptions?.JsonSchema);
-            Assert.True(plugin.LastOptions!.DisableThinking);
+            Assert.True(plugin.LastOptions!.EnableThinking);
             Assert.Equal(0, plugin.LastTemperature);
             Assert.Equal(HarnessPromptCaching.PreferReuse, plugin.LastPromptCaching);
             Assert.Equal(GoalLedgerSettings.MaxProviderResponseBytes,
@@ -157,7 +261,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 new GoalLedgerSettings(GoalLedgerRolloutMode.Active,
                     new HashSet<Guid>(), new HashSet<Guid>()),
                 store, registry, adapters, broadcaster,
-                NullLogger<GoalLedgerObserver>.Instance);
+                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
 
             var projection = Assert.IsType<GoalLedgerProjection>(await active.ObserveAsync(
                 owner.Id, activeConversation, activeRun, isolated: false,
@@ -442,6 +546,13 @@ public sealed class GoalLedgerStorePostgreSqlTests
         internal HarnessPromptCaching LastPromptCaching { get; private set; }
         internal int LastMaxResponseBytes { get; private set; }
         internal int MetadataCallCount { get; private set; }
+        internal int LastCompletionAllowance { get; private set; }
+        internal HarnessFinishReason FinishReason { get; set; } = HarnessFinishReason.Completed;
+        internal List<string> ObservedContents { get; } = [];
+        internal bool CountPayloadTokens { get; init; }
+        internal List<(int Prompt, int Completion)> Admissions { get; } = [];
+        private int CountTokens(IReadOnlyList<HarnessMessage> messages) => CountPayloadTokens
+            ? (messages.Sum(message => message.Content?.Length ?? 0) + 3) / 4 : 100;
         internal bool BlockMetadata { get; init; }
         internal string CompletionContent { get; set; } =
             """{"focus":"Implement the requested feature","goals":[{"outcome":"Finish the vertical slice","state":"active","details":[]}]}""";
@@ -470,7 +581,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
         public Task<int> CountPlainPromptTokensAsync(
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
-            CancellationToken cancellationToken) => Task.FromResult(100);
+            CancellationToken cancellationToken) => Task.FromResult(CountTokens(messages));
 
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
             ProviderConfig provider,
@@ -493,12 +604,17 @@ public sealed class GoalLedgerStorePostgreSqlTests
             CancellationToken cancellationToken)
         {
             CallCount++;
+            LastCompletionAllowance = maxCompletionTokens;
+            Admissions.Add((CountTokens(messages), maxCompletionTokens));
+            using (var payload = System.Text.Json.JsonDocument.Parse(messages[^1].Content!))
+                foreach (var item in payload.RootElement.GetProperty("events").EnumerateArray())
+                    ObservedContents.Add(item.GetProperty("content").GetString()!);
             LastOptions = options;
             LastTemperature = temperature;
             LastPromptCaching = promptCaching;
             LastMaxResponseBytes = maxResponseBytes;
             return Task.FromResult(new HarnessTextCompletion(
-                CompletionContent, HarnessFinishReason.Completed,
+                CompletionContent, FinishReason,
                 new HarnessTextUsage(100, 30, 130)));
         }
     }

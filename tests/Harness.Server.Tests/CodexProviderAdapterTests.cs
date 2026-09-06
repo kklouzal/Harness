@@ -189,6 +189,8 @@ public sealed class CodexProviderAdapterTests
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
         var toolLifecycle = new List<string>();
+        var composition = new List<bool>();
+        IReadOnlyList<HarnessOutputItem>? completedOutput = null;
         HarnessToolCall? observedCall = null;
         using var cancellation = new CancellationTokenSource();
 
@@ -214,6 +216,17 @@ public sealed class CodexProviderAdapterTests
                 {
                     toolLifecycle.Add($"started:{call.CallId}:{call.Name}");
                     return ValueTask.CompletedTask;
+                },
+                OutputCompletedCallback: (output, token) =>
+                {
+                    Assert.Equal(cancellation.Token, token);
+                    completedOutput = output;
+                    return Task.CompletedTask;
+                },
+                ToolCompositionCallback: active =>
+                {
+                    composition.Add(active);
+                    return ValueTask.CompletedTask;
                 }),
             cancellation.Token);
 
@@ -223,6 +236,10 @@ public sealed class CodexProviderAdapterTests
         Assert.Equal("thread-existing", runtime.Execution!.ThreadId);
         Assert.Equal("gpt-codex", runtime.Execution.Model);
         Assert.Equal("high", runtime.Execution.ReasoningEffort);
+        Assert.Equal(new[] { true, false }, composition);
+        Assert.Collection(completedOutput!,
+            item => { Assert.True(item.Reasoning); Assert.Equal("consider", item.Content); },
+            item => { Assert.False(item.Reasoning); Assert.Equal("answer", item.Content); });
         Assert.Equal("/workspace", runtime.Execution.Cwd);
         var tool = Assert.Single(runtime.Execution.DynamicTools!);
         Assert.Equal("lookup", tool.Name);
@@ -445,6 +462,14 @@ public sealed class CodexProviderAdapterTests
             }
             if (onReasoningDelta is not null) await onReasoningDelta("consider");
             if (onContentDelta is not null) await onContentDelta("answer");
+            if (execution.OutputCompletedCallback is not null)
+                await execution.OutputCompletedCallback(
+                    [new(true, "consider"), new(false, "answer")], cancellationToken);
+            if (execution.ToolCompositionCallback is not null)
+            {
+                await execution.ToolCompositionCallback(true);
+                await execution.ToolCompositionCallback(false);
+            }
             return new(
                 "thread-existing", "turn-native-1", "completed", "answer", "consider", [],
                 Usage: usage,

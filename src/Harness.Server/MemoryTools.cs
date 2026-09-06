@@ -46,7 +46,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
-        "Retrieve one memory by an identifier returned by a memory tool.",
+        "Get memory or receipt by ID; curated does not guarantee retention.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -295,10 +295,11 @@ internal sealed class ToolPairCompactionMaintenance(
                 FROM conversation_goal_ledger_updates
                 WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
                   AND status='succeeded' AND NOT isolated
-                  AND source_content_sha256=(
+                  AND evidence_version=c.goal_ledger_evidence_version
+                  AND (observation_cursor IS NOT NULL OR source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=source_message_id AND owner_user_id=c.owner_user_id
-                        AND conversation_id=c.id)
+                        AND conversation_id=c.id))
                 ORDER BY revision DESC LIMIT 1
             ) gl ON @goal_ledger_active
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
@@ -484,7 +485,24 @@ internal sealed class ToolPairCompactionMaintenance(
               AND provider_pair_summary IS NOT NULL
               AND provider_pair_compacted_at IS NOT NULL
               AND raw_payload_retired_at IS NULL
-              AND @as_of >= provider_pair_compacted_at + interval '120 days';
+              AND @as_of >= provider_pair_compacted_at + interval '120 days'
+              -- Keep a partially consumed tool representation stable until the
+              -- observer finishes it. At most one event per ledger scope is pinned.
+              AND NOT EXISTS (
+                  SELECT 1 FROM conversation_goal_ledger_updates gl
+                  WHERE gl.owner_user_id=@owner_user_id AND gl.conversation_id=@conversation_id
+                    AND gl.status IN ('pending','succeeded')
+                    AND gl.observation_cursor->>'Id'=tool_executions.id::text
+                    AND (gl.observation_cursor->>'Kind')::int=1
+                    AND gl.evidence_version=(SELECT goal_ledger_evidence_version FROM conversations
+                        WHERE id=@conversation_id AND owner_user_id=@owner_user_id)
+                    AND (gl.status='pending' OR NOT EXISTS (SELECT 1 FROM conversation_goal_ledger_updates newer
+                        WHERE newer.owner_user_id=gl.owner_user_id AND newer.conversation_id=gl.conversation_id
+                          AND newer.status='succeeded' AND newer.isolated=gl.isolated
+                          AND (NOT gl.isolated OR newer.run_id=gl.run_id)
+                          AND newer.revision>gl.revision))
+                    AND (gl.observation_cursor->>'Offset')::int
+                        < (gl.observation_cursor->>'TotalCharacters')::int);
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);

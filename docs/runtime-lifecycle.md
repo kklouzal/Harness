@@ -9,6 +9,22 @@ and atomically queues their terminal notices. Loss of the execution-runtime HTTP
 connection is also reported as interrupted, with completion explicitly unknown.
 Inspect the process/logs before explicitly restarting it.
 
+Ordinary commands are supervised until their command exits. The trusted launcher
+adopts orphaned descendants and cleans up its owned children on exit or cancellation;
+it does not scan for arbitrary PID-1 children or terminate another execution's work.
+A successful shell that leaves live descendants now reports failure with a cleanup
+diagnostic rather than implying that an untracked server remains available.
+Use `exec` with `background: true` and keep the server command in the foreground
+inside that job for intentional long-running work. Existing timeout controls and
+status/cancellation tools apply; no second daemon-management interface is needed.
+PTY and browser sessions retain their existing session-owned lifetimes.
+
+Graceful runtime shutdown cancels active executions, and cancellation gives the
+trusted supervisor time to clean up before forced termination. Hard termination
+or lost connectivity cannot guarantee cleanup or completion: restart notices retain
+that uncertainty, and Harness never blindly replays commands. Pre-existing unowned
+processes are not retrospectively claimed or killed by this change.
+
 Newly interrupted conversational runs also atomically queue one recovery wake per
 run, retaining the originating channel and clearing native provider continuation
 state. The existing scheduler admits the continuation when capacity is available.
@@ -76,6 +92,10 @@ PATH. Projects may need newer or additional dependencies; no universal project
 compatibility is promised. Runtime apt is not supported: the execution container
 remains non-root with a read-only system filesystem. System-package changes belong
 in a reviewed image build, not an attempted `apt-get update` during an agent run.
+After installing those dependencies, the execution image removes the apt package
+and its command-line tools so agents do not mistake their presence for supported
+runtime installation. Installed packages and `dpkg` inspection/extraction utilities
+remain intact; this does not enable system-package installation through `dpkg`.
 
 New workspace `.gitignore` files exclude `/.harness/`, `/.tools/`, `/.home/`,
 `/.tmp/`, and `/.playwright*/`. Existing files, directories, and symlinks at that
@@ -107,6 +127,15 @@ available without an additional automatic instruction source.
   and concurrent curation cannot create a gap between separate source reads.
   Immediate eligibility is not guaranteed inclusion in a bounded ranked result:
   use `memory_get` with the acknowledged ID for deterministic verification.
+  Explicit write IDs remain readable as receipts after curation, including for
+  revise/forget. A known receipt returns `found: true`, its action and actual
+  `curation_status`, and `recall_suppressed`; `memory` is null when original text
+  is no longer eligible for recall. `curated` means reconciliation completed,
+  not that the submission was retained verbatim or produced a new memory. Search
+  for current knowledge; a receipt does not resurrect curated or suppressed text.
+  Unknown or out-of-scope IDs still return `found: false`. No receipt promises a
+  completion deadline: the worker waits 15 minutes after finishing a sweep, and
+  maintenance, retries, or provider availability can affect processing time.
 - `file_edit` already supports strict revision matching with
   `require_sha256_match: true`: a stale hash fails without editing. The existing
   default permits safe unique relocation and is unchanged.

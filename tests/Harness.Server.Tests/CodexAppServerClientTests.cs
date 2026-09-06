@@ -1758,10 +1758,147 @@ public sealed class CodexAppServerClientTests
         Assert.True(factory.Process!.Disposed);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimeTracksEveryOutstandingComposingToolItem(bool matchingInvocationIds)
+    {
+        var composition = new List<bool>();
+        var callCount = 0;
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-overlap" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-overlap", status = "inProgress", items = Array.Empty<object>() } });
+            foreach (var ordinal in new[] { 1, 1, 2 })
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "item/started",
+                    @params = new
+                    {
+                        threadId = "thread-overlap",
+                        turnId = "turn-overlap",
+                        item = new { id = ItemId(ordinal), type = "dynamicToolCall" }
+                    }
+                });
+            for (var ordinal = 1; ordinal <= 2; ordinal++)
+            {
+                await process.WriteServerMessageAsync(new
+                {
+                    id = $"request-{ordinal}",
+                    method = "item/tool/call",
+                    @params = new
+                    {
+                        threadId = "thread-overlap",
+                        turnId = "turn-overlap",
+                        callId = $"call-{ordinal}",
+                        tool = "lookup",
+                        arguments = new { }
+                    }
+                });
+                using var response = await process.ReadClientMessageAsync();
+                Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "item/completed",
+                    @params = new
+                    {
+                        threadId = "thread-overlap",
+                        turnId = "turn-overlap",
+                        item = new { id = ItemId(ordinal), type = "dynamicToolCall" }
+                    }
+                });
+            }
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                {
+                    threadId = "thread-overlap",
+                    turnId = "turn-overlap",
+                    item = new { id = "answer", type = "agentMessage", text = "done" }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new { threadId = "thread-overlap", turn = new { id = "turn-overlap", status = "completed", items = Array.Empty<object>() } }
+            });
+            await process.ServerLifetime;
+
+            string ItemId(int ordinal) => matchingInvocationIds ? $"call-{ordinal}" : $"item-{ordinal}";
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello",
+                ToolCompositionCallback: active =>
+                {
+                    composition.Add(active);
+                    return ValueTask.CompletedTask;
+                },
+                OutputCompletedCallback: (_, _) =>
+                {
+                    // Explicit item completion must release unmatched IDs before
+                    // the turn exits; final cleanup cannot make this assertion pass.
+                    Assert.Equal(new[] { true, false }, composition);
+                    return Task.CompletedTask;
+                }),
+            (_, _) =>
+            {
+                callCount++;
+                Assert.Equal(callCount == 2 && matchingInvocationIds
+                    ? new[] { true, false } : new[] { true }, composition);
+                return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true));
+            }, TimeSpan.FromSeconds(5));
+        Assert.Equal(2, callCount);
+        Assert.Equal(new[] { true, false }, composition);
+    }
+
     [Fact]
-    public async Task RuntimePreservesOrderedOutputAcrossSequentialDynamicToolBoundaries()
+    public async Task RuntimeBoundsOutstandingComposingToolItemsAndReleasesOnFailure()
+    {
+        var composition = new List<bool>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-composition-bound" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-composition-bound", status = "inProgress", items = Array.Empty<object>() } });
+            for (var index = 0; index <= CodexAppServerRuntime.MaxComposingToolItems; index++)
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "item/started",
+                    @params = new
+                    {
+                        threadId = "thread-composition-bound",
+                        turnId = "turn-composition-bound",
+                        item = new { id = $"item-{index}", type = "dynamicToolCall" }
+                    }
+                });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+                new CodexAppServerExecution("hello", ToolCompositionCallback: active =>
+                {
+                    composition.Add(active);
+                    return ValueTask.CompletedTask;
+                }), timeout: TimeSpan.FromSeconds(5)));
+        Assert.Contains("outstanding dynamic-tool item limit", failure.Message);
+        Assert.Equal(new[] { true, false }, composition);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimePreservesOrderedOutputAcrossSequentialDynamicToolBoundaries(bool acknowledgeOutput)
     {
         IReadOnlyList<CodexAppServerOutputItem>? precedingOutput = null;
+        var acknowledged = new List<IReadOnlyList<CodexAppServerOutputItem>>();
+        var composition = new List<bool>();
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -1816,6 +1953,16 @@ public sealed class CodexAppServerClientTests
             });
             await process.WriteServerMessageAsync(new
             {
+                method = "item/started",
+                @params = new
+                {
+                    threadId = "thread-ordered",
+                    turnId = "turn-ordered",
+                    item = new { id = "call-ordered", type = "dynamicToolCall" }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
                 id = "request-ordered",
                 method = "item/tool/call",
                 @params = new
@@ -1855,9 +2002,21 @@ public sealed class CodexAppServerClientTests
         var result = await runtime.ExecuteOrderedAsync(
             CodexAppServerLaunchOptions.Default,
             ClientInfo,
-            new CodexAppServerExecution("hello"),
+            new CodexAppServerExecution("hello", OutputCompletedCallback: acknowledgeOutput
+                ? (output, _) =>
+                {
+                    acknowledged.Add(output);
+                    return Task.CompletedTask;
+                }
+        : null,
+                ToolCompositionCallback: active =>
+                {
+                    composition.Add(active);
+                    return ValueTask.CompletedTask;
+                }),
             (call, output, _) =>
             {
+                Assert.Equal(new[] { true, false }, composition);
                 Assert.Equal("call-ordered", call.CallId);
                 precedingOutput = output;
                 return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
@@ -1866,19 +2025,27 @@ public sealed class CodexAppServerClientTests
             TimeSpan.FromSeconds(5));
 
         Assert.Collection(
-            precedingOutput!,
+            acknowledgeOutput ? acknowledged[0] : precedingOutput!,
             item => { Assert.False(item.Reasoning); Assert.Equal("before", item.Text); },
             item => { Assert.True(item.Reasoning); Assert.Equal("think", item.Text); });
-        var terminal = Assert.Single(result.OrderedOutput!);
+        var terminal = Assert.Single(acknowledgeOutput ? acknowledged[1] : result.OrderedOutput!);
         Assert.False(terminal.Reasoning);
         Assert.Equal("after", terminal.Text);
+        if (acknowledgeOutput)
+        {
+            Assert.Empty(precedingOutput!);
+            Assert.Empty(result.OrderedOutput!);
+        }
         Assert.Equal("before\nafter", result.AssistantText);
         Assert.Equal("think", result.ReasoningText);
     }
 
-    [Fact]
-    public async Task RuntimeRetainsEveryCompletedAgentMessageItem()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RuntimeRetainsEveryCompletedAgentMessageItem(bool acknowledgeOutput)
     {
+        var acknowledged = new List<CodexAppServerOutputItem>();
         var factory = RuntimeFactory(async process =>
         {
             using var start = await process.ReadClientMessageAsync();
@@ -1894,10 +2061,51 @@ public sealed class CodexAppServerClientTests
         var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
 
         var result = await runtime.ExecuteAsync(
-            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello"),
+            CodexAppServerLaunchOptions.Default, ClientInfo, new CodexAppServerExecution("hello",
+                OutputCompletedCallback: acknowledgeOutput ? (output, _) =>
+                {
+                    acknowledged.AddRange(output);
+                    return Task.CompletedTask;
+                }
+        : null),
             timeout: TimeSpan.FromSeconds(5));
 
         Assert.Equal("first\nsecond", result.AssistantText);
+        Assert.Equal(acknowledgeOutput ? 0 : 2, result.OrderedOutput!.Count);
+        Assert.Equal(acknowledgeOutput ? new[] { "first", "second" } : [],
+            acknowledged.Select(item => item.Text));
+    }
+
+    [Fact]
+    public async Task RuntimeRetainsCompletedOutputWhenDurableAcknowledgementFails()
+    {
+        var composition = new List<bool>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new { thread = new { id = "thread-output-ack" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new { turn = new { id = "turn-output-ack", status = "inProgress", items = Array.Empty<object>() } });
+            await process.WriteServerMessageAsync(new { method = "item/started", @params = new { threadId = "thread-output-ack", turnId = "turn-output-ack", item = new { id = "call-interrupted", type = "dynamicToolCall" } } });
+            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new { threadId = "thread-output-ack", turnId = "turn-output-ack", item = new { id = "message-1", type = "agentMessage", text = "must survive" } } });
+            await process.ServerLifetime;
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+
+        var failure = await Assert.ThrowsAsync<CodexAppServerPartialFailureException>(() =>
+            runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+                new CodexAppServerExecution("hello", OutputCompletedCallback: (_, _) =>
+                    throw new InvalidOperationException("durable acknowledgement failed"),
+                    ToolCompositionCallback: active =>
+                    {
+                        composition.Add(active);
+                        return ValueTask.CompletedTask;
+                    }),
+                timeout: TimeSpan.FromSeconds(5)));
+
+        Assert.Equal("must survive", failure.PartialTurn.Content);
+        Assert.Equal("durable acknowledgement failed", failure.InnerException!.Message);
+        Assert.Equal(new[] { true, false }, composition);
     }
 
     [Fact]

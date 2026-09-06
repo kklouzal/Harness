@@ -13,7 +13,9 @@ internal sealed record CodexAppServerExecution(
     string? DeveloperInstructions = null,
     IReadOnlyList<JsonElement>? HistoryItems = null,
     Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
-    IRunSteeringSource? Steering = null);
+    IRunSteeringSource? Steering = null,
+    Func<IReadOnlyList<CodexAppServerOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
+    Func<bool, ValueTask>? ToolCompositionCallback = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -111,6 +113,7 @@ internal sealed class CodexAppServerRuntime(
 
     internal static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(5);
     internal const int MaxRetainedEventCount = 10_000;
+    internal const int MaxComposingToolItems = 128;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { MaxDepth = 64 };
     private static readonly IReadOnlyDictionary<string, JsonElement> IsolatedThreadConfig =
         new Dictionary<string, JsonElement>(StringComparer.Ordinal)
@@ -262,6 +265,8 @@ internal sealed class CodexAppServerRuntime(
                     connection, notifications, threadId, turnId, null,
                     orderedDynamicToolHandler, onContentDelta, onReasoningDelta,
                     execution.SubagentActivityCallback,
+                    execution.OutputCompletedCallback,
+                    execution.ToolCompositionCallback,
                     executionTimeout, steeringLifetime.Token,
                     onContextCheckpoint: () => checkpointRequested = true);
             }
@@ -370,6 +375,8 @@ internal sealed class CodexAppServerRuntime(
         Func<string, ValueTask>? onContentDelta,
         Func<string, ValueTask>? onReasoningDelta,
         Func<HarnessSubagentActivity, ValueTask>? onSubagentActivity,
+        Func<IReadOnlyList<CodexAppServerOutputItem>, CancellationToken, Task>? onOutputCompleted,
+        Func<bool, ValueTask>? onToolComposition,
         TimeSpan inactivityTimeout,
         CancellationToken cancellationToken,
         Action onContextCheckpoint)
@@ -390,6 +397,7 @@ internal sealed class CodexAppServerRuntime(
         long terminalSequence = 0;
         HarnessTurnUsage? usage = null;
         var contextCheckpoint = false;
+        var composingTools = new HashSet<string>(StringComparer.Ordinal);
         CodexAppServerRemoteException? checkpointInterruptRejection = null;
 
         TimeoutException CheckpointTimeout() => new(
@@ -498,6 +506,28 @@ internal sealed class CodexAppServerRuntime(
                                     ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
                                     await PublishSubagentActivityAsync(
                                         item.Item, onSubagentActivity);
+                                    // Native versions may emit this only after argument
+                                    // generation. Do not infer composition from reasoning
+                                    // or generic provider activity when it is absent.
+                                    if (item.Item.TryGetProperty("type", out var startedType)
+                                        && startedType.ValueKind == JsonValueKind.String
+                                        && startedType.GetString() == "dynamicToolCall")
+                                    {
+                                        if (!item.Item.TryGetProperty("id", out var startedId)
+                                            || startedId.ValueKind != JsonValueKind.String)
+                                            throw new CodexAppServerProtocolException(
+                                                "Codex app-server started dynamic tool omitted a valid item ID.");
+                                        var itemId = RequireId(startedId.GetString(), "dynamic tool item");
+                                        if (!composingTools.Contains(itemId))
+                                        {
+                                            if (composingTools.Count >= MaxComposingToolItems)
+                                                throw new CodexAppServerProtocolException(
+                                                    "Codex app-server exceeded the outstanding dynamic-tool item limit.");
+                                            composingTools.Add(itemId);
+                                            if (composingTools.Count == 1 && onToolComposition is not null)
+                                                await onToolComposition(true);
+                                        }
+                                    }
                                     break;
                                 }
                             case CodexAppServerProtocol.ItemCompletedMethod:
@@ -510,6 +540,13 @@ internal sealed class CodexAppServerRuntime(
                                     if (!item.Item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String)
                                         throw new CodexAppServerProtocolException("Codex app-server item/completed omitted a valid item ID.");
                                     var itemId = RequireId(idElement.GetString(), "item");
+                                    if (item.Item.TryGetProperty("type", out var completedType)
+                                        && completedType.ValueKind == JsonValueKind.String
+                                        && completedType.GetString() == "dynamicToolCall"
+                                        && composingTools.Remove(itemId)
+                                        && composingTools.Count == 0
+                                        && onToolComposition is not null)
+                                        await onToolComposition(false);
                                     if (item.Item.TryGetProperty("type", out var type) && type.GetString() == "agentMessage")
                                     {
                                         if (!item.Item.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
@@ -536,6 +573,14 @@ internal sealed class CodexAppServerRuntime(
                                                 HarnessProviderLimits.MaxAssistantContentBytes, "assistant");
                                             ReplaceOutput(pendingOutput, itemId, completedText!);
                                             activeAssistantItemId = null;
+                                        }
+                                        if (onOutputCompleted is not null)
+                                        {
+                                            // Ownership transfers only after durable acknowledgement.
+                                            // A failed callback leaves this prefix available to the
+                                            // existing partial-output recovery path.
+                                            await onOutputCompleted(pendingOutput.ToArray(), cancellationToken);
+                                            pendingOutput.Clear();
                                         }
                                     }
                                     RetainEvent(events, new(notification.Method, threadId, turnId, itemId));
@@ -680,6 +725,12 @@ internal sealed class CodexAppServerRuntime(
                     if (activeAssistantItemId is not null)
                         throw new CodexAppServerProtocolException(
                             "Codex app-server requested a dynamic tool before completing its active assistant item.");
+                    // Some protocol versions use different item and invocation IDs.
+                    // Only exact correspondence releases an item at argument receipt;
+                    // otherwise its explicit completion (or turn exit) releases it.
+                    if (composingTools.Remove(toolCall.CallId)
+                        && composingTools.Count == 0 && onToolComposition is not null)
+                        await onToolComposition(false);
                     var precedingOutput = pendingOutput.ToArray();
                     pendingOutput.Clear();
                     var handlerTask = orderedDynamicToolHandler is not null
@@ -749,6 +800,8 @@ internal sealed class CodexAppServerRuntime(
             pendingWaits.Cancel();
             await IgnoreCancellationAsync(notificationWait);
             await IgnoreCancellationAsync(requestWait);
+            if (composingTools.Count > 0 && onToolComposition is not null)
+                await onToolComposition(false);
         }
 
         throw new InvalidOperationException("Codex app-server collection ended without a terminal result.");

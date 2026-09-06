@@ -14,7 +14,8 @@ internal sealed class ChannelMessageMutationService(
     ChannelActivityWakeSignal activityWakeSignal,
     ChannelAttachmentIngressService attachmentIngress,
     ILogger<ChannelMessageMutationService> logger,
-    AssistantDeltaBroadcaster broadcaster)
+    AssistantDeltaBroadcaster broadcaster,
+    GoalLedgerObserver? goalLedgerObserver = null)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -275,6 +276,8 @@ internal sealed class ChannelMessageMutationService(
             disposition, null, source.Id, source.RunId, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
 
+        if (stateChanged && source.ConversationId is { } changedConversation)
+            goalLedgerObserver?.NotifyEvidence(account.OwnerUserId, changedConversation, invalidatesProjection: true);
         if (cancelledRunId is { } cancelledId)
             cancellationCoordinator.Cancel(cancelledId);
         if (steeredRunId is { } steeredId)
