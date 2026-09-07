@@ -64,6 +64,46 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal(42, result.Seed);
     }
 
+    [Theory]
+    [InlineData("prompt")]
+    [InlineData("negative_prompt")]
+    public async Task MismatchedPromptEchoWithholdsImageWithoutExposingPrompts(string field)
+    {
+        var adapter = Adapter((_, _) => Task.FromResult(Json(JsonSerializer.Serialize(new
+        {
+            images = new[] { Convert.ToBase64String(Png) },
+            parameters = new Dictionary<string, string> { [field] = "previous-private-text" }
+        }))));
+        var error = await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.GenerateAsync(
+            Provider(), new("new-private-subject", "new-private-exclusions"), CancellationToken.None));
+        Assert.Contains("Image withheld", error.Message);
+        Assert.DoesNotContain("private", error.Message);
+    }
+
+    [Fact]
+    public async Task SuccessiveRequestsUseTheirOwnPromptsAndResponseBytes()
+    {
+        var counter = 0;
+        var adapter = Adapter(async (request, _) =>
+        {
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var index = ++counter;
+            Assert.Equal($"subject {index}", body.RootElement.GetProperty("prompt").GetString());
+            Assert.Equal($"exclude {index}", body.RootElement.GetProperty("negative_prompt").GetString());
+            return Json(JsonSerializer.Serialize(new
+            {
+                images = new[] { Convert.ToBase64String(Png.Concat(new[] { (byte)index }).ToArray()) },
+                parameters = new { prompt = $"subject {index}", negative_prompt = $"exclude {index}" }
+            }));
+        });
+        for (var index = 1; index <= 2; index++)
+        {
+            var image = await adapter.GenerateAsync(Provider(), new($"subject {index}", $"exclude {index}"), CancellationToken.None);
+            Assert.Equal(Png.Concat(new[] { (byte)index }).ToArray(), image.Content);
+        }
+        Assert.Equal(2, counter);
+    }
+
     [Fact]
     public async Task DefaultsDoNotNeedSamplerDiscovery()
     {

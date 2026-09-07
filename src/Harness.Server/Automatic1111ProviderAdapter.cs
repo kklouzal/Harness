@@ -106,7 +106,25 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             Content = JsonContent.Create(payload)
         };
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
+        ValidatePromptEcho(document.RootElement, input);
         return ParseImage(document.RootElement, 1024, 1024);
+    }
+
+    internal static void ValidatePromptEcho(JsonElement response, ProviderImageGenerationRequest input)
+    {
+        // Check the API request echo, not processed infotext: extensions can
+        // legitimately transform conditioning text. Never expose prompt values
+        // in diagnostics, and retain compatibility with APIs omitting the echo.
+        if (response.ValueKind != JsonValueKind.Object
+            || !response.TryGetProperty("parameters", out var parameters)) return;
+        if (parameters.ValueKind != JsonValueKind.Object)
+            throw new ProviderProtocolException("Image provider returned invalid request metadata.");
+        foreach (var (key, expected) in new[] { ("prompt", input.Prompt), ("negative_prompt", input.NegativePrompt) })
+        {
+            if (!parameters.TryGetProperty(key, out var actual)) continue;
+            if (actual.ValueKind != JsonValueKind.String || actual.GetString() != expected)
+                throw new ProviderProtocolException("Image provider returned a response for different prompts. Image withheld; do not automatically retry.");
+        }
     }
 
     internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input)
