@@ -1,5 +1,6 @@
 using System.Net;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Xunit;
 
@@ -17,7 +18,9 @@ public sealed class ImageGenerationToolTests
         Assert.Contains("unless explicitly requested", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
         var schema = ImageGenerateTool.ToolDefinition.InputSchema;
         Assert.Equal(new[] { "prompt", "negative_prompt" }, schema.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
-        Assert.Equal(new[] { "prompt", "negative_prompt" }, schema.GetProperty("properties").EnumerateObject().Select(value => value.Name));
+        Assert.Equal(new[] { "prompt", "negative_prompt", "mode", "source_image" }, schema.GetProperty("properties").EnumerateObject().Select(value => value.Name));
+        Assert.Equal(new[] { "txt2img", "img2img" }, schema.GetProperty("properties").GetProperty("mode").GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
+        Assert.DoesNotContain("base64", schema.GetRawText(), StringComparison.Ordinal);
         Assert.Contains("negative_prompt", schema.GetRawText(), StringComparison.Ordinal);
         Assert.Contains("Put exclusions in negative_prompt", schema.GetRawText(), StringComparison.Ordinal);
         Assert.Contains("Avoid negations", schema.GetRawText(), StringComparison.Ordinal);
@@ -46,6 +49,13 @@ public sealed class ImageGenerationToolTests
     [InlineData("{\"prompt\":\"image\",\"seed\":4294967296}")]
     [InlineData("{\"prompt\":\"image\",\"seed\":null}")]
     [InlineData("{\"prompt\":\"image\",\"batch_size\":20}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"mode\":\"inpaint\"}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"mode\":\"img2img\"}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"mode\":null}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"source_image\":null}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"source_image\":\"../outside.png\"}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"source_image\":\"/outside.png\"}")]
+    [InlineData("{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"source_image_base64\":\"AAAA\"}")]
     public void RejectsInvalidOrUnboundedArguments(string json)
     {
         Assert.False(ImageGenerateTool.TryParseArguments(json, out var arguments, out var error));
@@ -86,6 +96,61 @@ public sealed class ImageGenerationToolTests
         Assert.False(ImageGenerateTool.TryParseArguments(JsonSerializer.Serialize(new { prompt = text + "x", negative_prompt = text }), out _, out _));
         Assert.False(ImageGenerateTool.TryParseArguments(JsonSerializer.Serialize(new { prompt = text, negative_prompt = text + "x" }), out _, out _));
     }
+
+    [Theory]
+    [InlineData("txt2img")]
+    [InlineData("img2img")]
+    public void ExplicitSourcesAreParsedBeforeWorkspaceResolution(string mode)
+    {
+        Assert.True(ImageGenerateTool.TryParseArguments(JsonSerializer.Serialize(new
+        {
+            prompt = "image",
+            negative_prompt = "blur",
+            mode,
+            source_image = "inputs/source.png"
+        }), out var request, out var error), error);
+        Assert.Equal(mode, request!.Mode);
+        Assert.Equal("inputs/source.png", request.SourceImagePath);
+        Assert.Null(request.SourceImageBase64);
+        Assert.Throws<ArgumentException>(() => ProviderImageGenerationContract.Validate(request));
+        Assert.Equal(request with { SourceImageBase64 = "AAAA" }, ProviderImageGenerationContract.Validate(
+            request with { SourceImageBase64 = "AAAA" }));
+    }
+
+    [Fact]
+    public void SourceTransportIsBounded()
+    {
+        var boundary = new ProviderImageGenerationRequest("image", "blur", "img2img", SourceImageBase64:
+            new string('A', ProviderImageGenerationContract.MaxSourceImageBase64Characters));
+        Assert.Same(boundary, ProviderImageGenerationContract.Validate(boundary));
+        Assert.Throws<ArgumentException>(() => ProviderImageGenerationContract.Validate(boundary with
+        { SourceImageBase64 = boundary.SourceImageBase64 + "A" }));
+        Assert.Throws<ArgumentException>(() => ProviderImageGenerationContract.Validate(boundary with { SourceImageBase64 = "" }));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InvalidWorkspaceSourceFailsBeforeProviderOrPersistence(bool oversized)
+    {
+        var workspace = Path.Combine(Path.GetTempPath(), "harness-image-source-" + Guid.NewGuid().ToString("N"));
+        Directory.CreateDirectory(workspace);
+        try
+        {
+            var path = Path.Combine(workspace, "source.png");
+            await File.WriteAllBytesAsync(path, oversized
+                ? new byte[ProviderImageGenerationContract.MaxSourceImageBytes + 1]
+                : new byte[] { 137, 80, 78, 71 });
+            var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+            { ["ConnectionStrings:Postgres"] = "unused" }).Build();
+            var service = new AssistantAttachmentService(configuration, null!, new ProviderImageGenerationService(null!, null!));
+            var error = await Assert.ThrowsAsync<IOException>(() => service.GenerateImageAsync(null!, Guid.NewGuid(),
+                Guid.NewGuid(), workspace, new("image", "blur", "img2img", "source.png"), CancellationToken.None));
+            Assert.Contains(oversized ? "byte limit" : "PNG", error.Message, StringComparison.Ordinal);
+            Assert.False(Directory.Exists(Path.Combine(workspace, "outbox")));
+        }
+        finally { Directory.Delete(workspace, recursive: true); }
+    }
 }
 
 public sealed partial class RunWorkerPostgreSqlTests
@@ -99,7 +164,10 @@ public sealed partial class RunWorkerPostgreSqlTests
     [PostgreSqlFact]
     public Task ImageGenerationWithInvalidImageDoesNotPersistOrAttach() => VerifyImageGenerationAsync(true, invalidImage: true);
 
-    private static async Task VerifyImageGenerationAsync(bool configured, bool invalidImage = false)
+    [PostgreSqlFact]
+    public Task ImageGenerationResolvesWorkspaceSourceWithoutEchoingItsBytes() => VerifyImageGenerationAsync(true, sourceImage: true);
+
+    private static async Task VerifyImageGenerationAsync(bool configured, bool invalidImage = false, bool sourceImage = false)
     {
         var fixture = await CreateFixture();
         try
@@ -125,7 +193,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     function = new
                     {
                         name = ImageGenerateTool.Name,
-                        arguments = "{\"prompt\":\"A mountain\",\"negative_prompt\":\"blur\"}"
+                        arguments = sourceImage
+                            ? "{\"prompt\":\"A mountain\",\"negative_prompt\":\"blur\",\"mode\":\"img2img\",\"source_image\":\"source.png\"}"
+                            : "{\"prompt\":\"A mountain\",\"negative_prompt\":\"blur\"}"
                     }
                 }
             };
@@ -134,6 +204,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 ++providerCalls == 1 ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
                     : Sse(HttpStatusCode.OK, TextStream("Image result.")))));
             var workspace = Workspace(fixture);
+            if (sourceImage)
+                await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "source.png"), bytes);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             await ExecuteClaimedRunAsync(fixture.ConnectionString,
                 new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
@@ -144,7 +216,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 var generated = Assert.Single(capability.Requests);
                 Assert.Equal(provider.Id, generated.Provider.Id);
-                Assert.Equal(new ProviderImageGenerationRequest("A mountain", "blur"), generated.Request);
+                Assert.Equal(sourceImage
+                    ? new ProviderImageGenerationRequest("A mountain", "blur", "img2img", "source.png", Convert.ToBase64String(bytes))
+                    : new ProviderImageGenerationRequest("A mountain", "blur"), generated.Request);
             }
             else Assert.Empty(capability.Requests);
 

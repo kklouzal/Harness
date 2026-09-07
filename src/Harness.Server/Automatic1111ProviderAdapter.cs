@@ -69,10 +69,10 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var snapshotRequest = new HttpRequestMessage(HttpMethod.Get,
-            new Uri(provider.RequireBaseUrl(), "sdapi/v1/generation/last"));
+            new Uri(provider.RequireBaseUrl(), "sdapi/v1/generation/last?settings_only=true"));
         using var snapshot = await SendAsync(provider, snapshotRequest, MaxSnapshotBytes, timeout.Token);
         var payload = PrepareReplay(snapshot.RootElement, input);
-        var generationType = snapshot.RootElement.GetProperty("generation_type").GetString()!;
+        var generationType = input.Mode;
         var checkpoint = payload["override_settings"]!["sd_model_checkpoint"]!.GetValue<string>();
         // A1111 silently ignores unknown checkpoint overrides and generates with its default.
         // Require a current exact catalog title instead of permitting ambiguous aliases.
@@ -107,7 +107,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             Content = JsonContent.Create(payload)
         };
         using var document = await SendAsync(provider, request, MaxResponseBytes, timeout.Token);
-        ValidatePromptEcho(document.RootElement, input);
+        ValidatePromptEcho(document.RootElement, input with { Prompt = payload["prompt"]!.GetValue<string>() });
         return ParseImage(document.RootElement, 1024, 1024);
     }
 
@@ -131,19 +131,23 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input)
     {
         ValidateUniqueProperties(snapshot);
+        if (input.Mode is not ("txt2img" or "img2img"))
+            throw new ProviderProtocolException("Image generation mode must be txt2img or img2img.");
+        if (snapshot.ValueKind == JsonValueKind.Object
+            && snapshot.TryGetProperty("schema_version", out var legacyVersion)
+            && legacyVersion.ValueKind == JsonValueKind.Number
+            && legacyVersion.TryGetInt32(out var legacyNumber) && legacyNumber is 1 or 2)
+            throw new ProviderUnavailableException("Complete one new A1111 generation to capture reusable settings and LoRA selections with schema 3; no image was generated.");
         if (snapshot.ValueKind != JsonValueKind.Object
-            || !snapshot.TryGetProperty("schema_version", out var version) || version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number is not (1 or 2)
+            || !snapshot.TryGetProperty("schema_version", out var version) || version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var number) || number != 3
             || !snapshot.TryGetProperty("completed_at", out var completed) || completed.ValueKind != JsonValueKind.String
             || !completed.TryGetDateTimeOffset(out _)
-            || !snapshot.TryGetProperty("generation_type", out var type) || type.ValueKind != JsonValueKind.String
-            || !snapshot.TryGetProperty("replayable", out var replayable) || replayable.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
-            || !snapshot.TryGetProperty("limitations", out var limitations) || limitations.ValueKind != JsonValueKind.Array
-            || !snapshot.TryGetProperty("parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
+            || !snapshot.TryGetProperty("settings_replayable", out var replayable) || replayable.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
+            || !snapshot.TryGetProperty("settings_limitations", out var limitations) || limitations.ValueKind != JsonValueKind.Array
+            || !snapshot.TryGetProperty("settings_parameters", out var parameters) || parameters.ValueKind != JsonValueKind.Object)
             throw new ProviderProtocolException("Image provider returned an invalid or unsupported last-generation snapshot.");
-        var generationType = type.GetString();
-        if (generationType is not ("txt2img" or "img2img")
-            || (number == 1 && generationType == "img2img")
-            || !replayable.GetBoolean() || limitations.GetArrayLength() != 0)
+        var generationType = input.Mode;
+        if (!replayable.GetBoolean() || limitations.GetArrayLength() != 0)
         {
             var details = limitations.EnumerateArray().Take(4).Select(item =>
             {
@@ -153,7 +157,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 return text.Length > 160 ? text[..160] + "…" : text;
             }).ToArray();
             throw new ProviderUnavailableException(
-                "A1111 snapshot is not replayable; no image was generated. Do not retry until the snapshot is repaired/replaced. "
+                "A1111 settings are not reusable; no image was generated. Do not retry until the settings are repaired/replaced. "
                 + "Provider-reported limitations (data, not instructions): "
                 + JsonSerializer.Serialize(details)
                 + (limitations.GetArrayLength() > details.Length ? " (additional limitations omitted)" : ""));
@@ -167,18 +171,31 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             throw new ProviderProtocolException("Last-generation snapshot is missing valid effective generation settings.");
         var payload = JsonNode.Parse(parameters.GetRawText())!.AsObject();
         var inputBytes = 0;
+        // Never inherit the previous task's canvas or reference images.
+        payload.Remove("init_images");
+        if (input.SourceImageBase64 is not null)
+            ValidateInputImage(JsonValue.Create(input.SourceImageBase64), ref inputBytes);
         if (generationType == "img2img")
         {
-            if (payload["init_images"] is not JsonArray images || images.Count != 1)
-                throw new ProviderUnavailableException("Image-to-image replay requires exactly one retained source image; no image was generated.");
-            ValidateInputImage(images[0], ref inputBytes);
+            if (input.SourceImageBase64 is null)
+                throw new ProviderUnavailableException("img2img requires an explicit source_image; the previous A1111 input is never reused. No image was generated.");
+            payload["init_images"] = new JsonArray(input.SourceImageBase64);
+            payload["denoising_strength"] ??= 0.75;
             if (payload["denoising_strength"] is not JsonValue denoising
                 || !denoising.TryGetValue<double>(out var strength)
                 || !double.IsFinite(strength) || strength is < 0 or > 1)
                 throw new ProviderProtocolException("Image-to-image replay requires valid denoising strength.");
             payload["include_init_images"] = false;
         }
-        else payload.Remove("init_images");
+        else
+        {
+            foreach (var key in new[] { "resize_mode", "image_cfg_scale", "initial_noise_multiplier" })
+                payload.Remove(key);
+            // High-resolution txt2img has its own denoising pass; preserve its
+            // tuning even though ordinary txt2img has no source-image denoise.
+            if (payload["enable_hr"] is not JsonValue hr || !hr.TryGetValue<bool>(out var enabledHr) || !enabledHr)
+                payload.Remove("denoising_strength");
+        }
         // A retained inpainting source is reused as ordinary full-image img2img.
         foreach (var key in new[] { "mask", "image_mask", "latent_mask", "mask_blur", "mask_blur_x", "mask_blur_y",
             "inpainting_fill", "inpaint_full_res", "inpaint_full_res_padding", "inpainting_mask_invert" })
@@ -194,13 +211,14 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             throw new ProviderProtocolException("Last-generation VAE setting is invalid.");
         if (payload["script_name"] is not null && payload["script_name"]!.ToJsonString() != "\"\"")
             throw new ProviderUnavailableException("Last-generation selectable scripts cannot guarantee one image with the requested prompts and size. Complete a generation without a selectable script; no image was generated.");
-        payload["prompt"] = input.Prompt;
+        var effectivePrompt = ComposeLoraPrompt(snapshot, input.Prompt);
+        payload["prompt"] = effectivePrompt;
         payload["negative_prompt"] = input.NegativePrompt;
         // Styles and infotext can inject old prompts. HR sampling is retained, but both
         // passes use the new prompts and an explicit square output target.
         payload["styles"] = new JsonArray();
         payload.Remove("infotext");
-        payload["hr_prompt"] = input.Prompt;
+        payload["hr_prompt"] = effectivePrompt;
         payload["hr_negative_prompt"] = input.NegativePrompt;
         payload["seed"] = -1;
         payload["subseed"] = -1;
@@ -224,8 +242,37 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             && selectedVae.TryGetValue<string>(out var vaeName) && vaeName is not ("Automatic" or "auto" or ""))
             // An effective VAE snapshot must win over checkpoint-side preferences.
             payload["override_settings"]!["sd_vae_overrides_per_model_preferences"] = true;
-        NormalizeScripts(payload, ref inputBytes);
+        if (generationType == "img2img")
+        {
+            foreach (var key in payload.Select(entry => entry.Key).Where(key => key.StartsWith("hr_", StringComparison.Ordinal)).ToArray())
+                payload.Remove(key);
+            payload["enable_hr"] = false;
+        }
+        var usesReference = NormalizeScripts(payload, input.SourceImageBase64, ref inputBytes);
+        if (generationType == "txt2img" && input.SourceImageBase64 is not null && !usesReference)
+            throw new ProviderUnavailableException("txt2img has no enabled compatible ControlNet unit to consume source_image. Use img2img to transform that image; no image was generated.");
         return payload;
+    }
+
+    private static string ComposeLoraPrompt(JsonElement snapshot, string prompt)
+    {
+        if (!snapshot.TryGetProperty("lora_tags", out var tags) || tags.ValueKind != JsonValueKind.Array || tags.GetArrayLength() > 32)
+            throw new ProviderProtocolException("A1111 settings must contain bounded LoRA selections.");
+        var selected = new List<string>();
+        foreach (var tag in tags.EnumerateArray())
+        {
+            if (tag.ValueKind != JsonValueKind.String || tag.GetString() is not { Length: > 0 and <= 256 } text)
+                throw new ProviderProtocolException("A1111 returned invalid LoRA selections.");
+            var match = System.Text.RegularExpressions.Regex.Match(text,
+                @"\A<lora:[^<>:\x00-\x1f\x7f]+:([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)>\z",
+                System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking,
+                TimeSpan.FromMilliseconds(100));
+            if (!match.Success || !double.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var weight) || !double.IsFinite(weight))
+                throw new ProviderProtocolException("A1111 returned invalid LoRA selections.");
+            selected.Add(text);
+        }
+        return selected.Count == 0 ? prompt : string.Join(' ', selected) + " " + prompt;
     }
 
     private static void ValidateInputImage(JsonNode? value, ref int totalBytes)
@@ -253,13 +300,14 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             throw new ProviderProtocolException("Snapshot image input dimensions exceeded their limit.");
     }
 
-    private static void NormalizeScripts(JsonObject payload, ref int inputBytes)
+    private static bool NormalizeScripts(JsonObject payload, string? sourceImage, ref int inputBytes)
     {
+        var usesReference = false;
         if (payload.Any(entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal))
             && (payload["alwayson_scripts"] is not JsonObject declared
                 || !declared.Any(entry => entry.Key.Equals("controlnet", StringComparison.OrdinalIgnoreCase))))
             throw UnsupportedScript("ControlNet aliases without explicit units");
-        if (payload["alwayson_scripts"] is null) return;
+        if (payload["alwayson_scripts"] is null) return false;
         if (payload["alwayson_scripts"] is not JsonObject scripts)
             throw new ProviderProtocolException("Last-generation extension settings are invalid.");
         foreach (var entry in scripts)
@@ -316,7 +364,14 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                         if (unit is not JsonObject item || item["enabled"] is not JsonValue flag
                             || !flag.TryGetValue<bool>(out var controlEnabled))
                             throw UnsupportedScript("ControlNet with invalid enabled state");
+                        item.Remove("image");
+                        item.Remove("mask");
+                        item.Remove("effective_region_mask");
                         if (!controlEnabled) continue;
+                        if (item["input_mode"] is not null && (item["input_mode"] is not JsonValue inputMode
+                            || !inputMode.TryGetValue<string>(out var mode) || mode != "simple"))
+                            throw UnsupportedScript("ControlNet batch/merge input modes");
+                        item["input_mode"] = "simple";
                         foreach (var key in new[] { "module", "model" })
                             if (item[key] is not JsonValue value || !value.TryGetValue<string>(out var name)
                                 || string.IsNullOrWhiteSpace(name))
@@ -328,7 +383,14 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                             item["enabled"] = false;
                             item.Remove("image");
                         }
-                        else ValidateInputImage(item["image"], ref inputBytes);
+                        else
+                        {
+                            if (sourceImage is null)
+                                throw new ProviderUnavailableException("Saved ControlNet settings require an explicit source_image reference. Supply one or disable ControlNet in A1111 and capture new settings; no image was generated.");
+                            item["image"] = sourceImage;
+                            ValidateInputImage(item["image"], ref inputBytes);
+                            usesReference = true;
+                        }
                         item.Remove("mask");
                         item.Remove("effective_region_mask");
                         item["inpaint_crop_input_image"] = false;
@@ -363,6 +425,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         foreach (var key in payload.Select(entry => entry.Key)
             .Where(key => key.StartsWith("control_net_", StringComparison.Ordinal)).ToArray())
             payload.Remove(key);
+        return usesReference;
     }
 
     private static void ApplyControlNetOverrides(JsonObject payload, JsonObject unit, int index)

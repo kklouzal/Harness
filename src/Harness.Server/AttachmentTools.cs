@@ -175,6 +175,21 @@ internal sealed class AssistantAttachmentService(
         ProviderImageGenerationRequest arguments, CancellationToken cancellationToken)
     {
         if (images is null) throw new InvalidOperationException("Image generation is unavailable for this run.");
+        ProviderImageGenerationContract.Validate(arguments, requireResolvedSource: false);
+        if (arguments.SourceImagePath is { } sourcePath)
+        {
+            var source = await ReadWorkspaceFileAsync(workspace, sourcePath, cancellationToken,
+                ProviderImageGenerationContract.MaxSourceImageBytes);
+            // Identify the PNG container and bound decoded dimensions before sending it to the provider.
+            if (source.Length < 33 || !source.AsSpan(0, 8).SequenceEqual(new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 })
+                || !source.AsSpan(12, 4).SequenceEqual("IHDR"u8))
+                throw new IOException("source_image must be a PNG image.");
+            var width = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(source.AsSpan(16, 4));
+            var height = System.Buffers.Binary.BinaryPrimitives.ReadUInt32BigEndian(source.AsSpan(20, 4));
+            if (width is 0 or > 16384 || height is 0 or > 16384 || (ulong)width * height > 64 * 1024 * 1024)
+                throw new IOException("source_image dimensions exceed 16384 per side or 64 megapixels.");
+            arguments = arguments with { SourceImageBase64 = Convert.ToBase64String(source) };
+        }
         var image = await images.GenerateAsync(claim.OwnerUserId, arguments, cancellationToken);
         var extension = image.MediaType switch
         {
@@ -315,21 +330,22 @@ internal sealed class AssistantAttachmentService(
     }
 
     private static async Task<byte[]> ReadWorkspaceFileAsync(
-        string workspace, string relativePath, CancellationToken cancellationToken)
+        string workspace, string relativePath, CancellationToken cancellationToken,
+        long maximumBytes = AttachmentLimits.MaxFileBytes)
     {
         await using var input = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
         if (!input.CanSeek)
-            throw new IOException("attach_file requires a regular workspace file.");
-        if (input.Length > AttachmentLimits.MaxFileBytes)
-            throw new IOException("Attachments may not exceed 10 MiB.");
+            throw new IOException("A regular workspace file is required.");
+        if (input.Length > maximumBytes)
+            throw new IOException($"Workspace file exceeds the {maximumBytes} byte limit.");
         await using var output = new MemoryStream((int)input.Length);
         var buffer = new byte[64 * 1024];
         while (true)
         {
             var read = await input.ReadAsync(buffer, cancellationToken);
             if (read == 0) break;
-            if (output.Length > AttachmentLimits.MaxFileBytes - read)
-                throw new IOException("Attachments may not exceed 10 MiB.");
+            if (output.Length > maximumBytes - read)
+                throw new IOException($"Workspace file exceeds the {maximumBytes} byte limit.");
             await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
         }
         return output.ToArray();

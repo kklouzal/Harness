@@ -12,11 +12,12 @@ GB10 installation, use `http://192.168.1.50:7860/`. Save the provider and choose
 generation, up to the existing maximum of 600 seconds.
 
 The customized A1111 installation must expose
-`GET /sdapi/v1/generation/last`. Generate a successful **txt2img** image in A1111
+`GET /sdapi/v1/generation/last?settings_only=true`. Generate a successful **txt2img** image in A1111
 with the settings you want Harness to reuse, or use **img2img** with one source
-image. Each tool call fetches a fresh schema-version-2 snapshot (legacy version-1
-txt2img remains supported); there is no cached or default-settings fallback when
-the snapshot is missing, malformed, or non-replayable. A failed preflight does
+image. Each tool call fetches a fresh schema-version-3 snapshot with independent
+reusable settings and LoRA selections. Older snapshots require one new A1111
+generation; discarded LoRA selections cannot be reconstructed. There is no
+cached fallback when settings are missing, malformed, or incomplete. A failed preflight does
 not initiate generation.
 
 Checkpoint and generation settings come from that snapshot, not editable Harness
@@ -42,24 +43,37 @@ An enabled provider must also be selected as the image-generation default.
 ```
 
 Both `prompt` and `negative_prompt` are required, nonblank, and limited to 4,000
-Unicode scalar values each. No other tool arguments are accepted. The positive
+Unicode scalar values each. Optional `mode` is `txt2img` (default) or `img2img`;
+optional `source_image` is a workspace-relative PNG path. The positive
 prompt describes what should appear: subject, composition, setting, style, and
 lighting. The negative prompt lists unwanted elements or defects; it is not a
 second description of the desired scene. Keep both concrete and relevant.
 
-The snapshot selects txt2img or img2img automatically; agents do not supply a mode
-or image data. Img2img reuses the retained source image and denoising strength.
+The requested mode, never the last generation's mode, selects the operation.
+Img2img requires an explicit `source_image`, not the previous A1111 input:
+
+```json
+{"mode":"img2img","source_image":"inputs/source.png","prompt":"Watercolor interpretation of the supplied landscape","negative_prompt":"text, watermark, blur"}
+```
+
+Source files are bounded to 6 MiB (8 MiB base64), remain inside the agent's
+workspace, and never enter model context as base64. Saved model, VAE, LoRA,
+sampler, steps, CFG and compatible extension tuning are reused. Img2img uses the
+saved denoising strength, or 0.75 when unavailable in the prior mode. Txt2img
+retains denoising only for enabled high-resolution fix. Img2img disables the
+txt2img high-resolution pass. Old source images and masks are never borrowed.
+Missing previous-task assets do not invalidate the independent tuning snapshot.
 Snapshot reads are bounded to 40 MiB; each base64 PNG input to 8 MiB encoded and
 all reused inputs to 32 MiB encoded. These are encoded-byte limits: lossless
 1024-square images can exceed the former 2 MiB limit after base64 expansion.
 Images are not resized or lossily recompressed to fit. Input PNG headers/dimensions are validated
 (maximum 16,384 per axis and 64 megapixels); A1111 performs full image decoding.
-Missing, malformed, or multiple img2img source images fail before generation.
+Missing or malformed explicit source images fail before generation.
 
 Harness does **not** replay inpainting. It removes root mask/inpainting fields,
 disables Soft Inpainting, removes masks from enabled ControlNet units, and disables
 ControlNet units whose module/model identifies an inpainting mode. The retained
-source is processed as ordinary full-image img2img, not masked editing. It does
+explicit source is processed as ordinary full-image img2img, not masked editing. It does
 not silently switch the selected checkpoint to a different model.
 
 Harness requests one image with a random seed and fixed **1024×1024 final output**.
@@ -70,12 +84,20 @@ are inherited. Unsupported scripts, extensions, or missing required inputs must
 fail explicitly instead of being silently discarded.
 
 Inherited style names and infotext are removed because they can inject previous
-prompts. High-resolution sampling stays enabled when inherited, with its final
+prompts. Strict weighted LoRA tags captured from effective style-expanded positive
+prompts are applied separately to the new positive prompt; descriptive old text
+is never reused. Ambiguous batch or unsupported LoRA selections fail explicitly.
+High-resolution sampling stays enabled for txt2img when inherited, with its final
 size fixed explicitly. Grid returns are disabled. Supported extension arguments
 are retained, with seed/sampler/refiner arguments aligned to the effective
 request. DemoFusion, Tiled Diffusion region prompts/seeds,
 selectable scripts, and unknown always-on scripts are rejected before generation;
-enabled non-inpainting ControlNet units require retained base64 PNG inputs;
+enabled non-inpainting ControlNet units require an explicit `source_image` reference
+(also accepted with txt2img); all enabled units use that supplied reference.
+Without one, the tool explains that a reference or a new ControlNet-disabled
+settings capture is required. Batch/merge ControlNet modes are unsupported;
+txt2img with a supplied source but no compatible enabled ControlNet unit fails
+instead of ignoring the source (use img2img to transform it).
 disabled ControlNet units are preserved. GB10's flat ControlNet overrides are
 folded into the corresponding units before normalization so they cannot re-enable
 inpainting afterward. Support is specific to the inspected
