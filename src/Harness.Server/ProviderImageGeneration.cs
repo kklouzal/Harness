@@ -128,7 +128,11 @@ internal static class ImageGenerateTool
     {
         arguments = null;
         if (!AttachmentToolJson.TryParseObject(json, Name,
-                ["prompt", "negative_prompt", "mode", "source_image"], out var document, out error)) return false;
+                ["prompt", "negative_prompt", "mode", "source_image"], out var document, out error))
+        {
+            error += " No image was generated. Use exactly prompt and negative_prompt (both required); optional fields: mode, source_image. Correct the arguments before retrying.";
+            return false;
+        }
         using (document)
         {
             var root = document.RootElement;

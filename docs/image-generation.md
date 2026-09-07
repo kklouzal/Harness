@@ -84,9 +84,14 @@ are inherited. Unsupported scripts, extensions, or missing required inputs must
 fail explicitly instead of being silently discarded.
 
 Inherited style names and infotext are removed because they can inject previous
-prompts. Strict weighted LoRA tags captured from effective style-expanded positive
+prompts. Validated native LoRA tags captured from effective style-expanded positive
 prompts are applied separately to the new positive prompt; descriptive old text
-is never reused. Ambiguous batch or unsupported LoRA selections fail explicitly.
+is never reused. Default weights, separate positional TE/UNet weights, and named
+`te`, `unet`, and integer `dyn` parameters are supported without rewriting the tag.
+Weights must remain finite; unknown/ambiguous parameters fail explicitly.
+A snapshot whose old validator discarded its LoRA selection needs a fresh successful
+A1111 generation after updating the snapshot service; the missing selection cannot
+be recovered from that saved settings record.
 High-resolution sampling stays enabled for txt2img when inherited, with its final
 size fixed explicitly. Grid returns are disabled. Supported extension arguments
 are retained, with seed/sampler/refiner arguments aligned to the effective

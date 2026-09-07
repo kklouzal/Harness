@@ -263,16 +263,48 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         {
             if (tag.ValueKind != JsonValueKind.String || tag.GetString() is not { Length: > 0 and <= 256 } text)
                 throw new ProviderProtocolException("A1111 returned invalid LoRA selections.");
-            var match = System.Text.RegularExpressions.Regex.Match(text,
-                @"\A<lora:[^<>:\x00-\x1f\x7f]+:([+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)>\z",
-                System.Text.RegularExpressions.RegexOptions.CultureInvariant | System.Text.RegularExpressions.RegexOptions.NonBacktracking,
-                TimeSpan.FromMilliseconds(100));
-            if (!match.Success || !double.TryParse(match.Groups[1].Value, System.Globalization.NumberStyles.Float,
-                    System.Globalization.CultureInfo.InvariantCulture, out var weight) || !double.IsFinite(weight))
+            if (!IsSupportedLoraTag(text))
                 throw new ProviderProtocolException("A1111 returned invalid LoRA selections.");
             selected.Add(text);
         }
         return selected.Count == 0 ? prompt : string.Join(' ', selected) + " " + prompt;
+    }
+
+    internal static bool IsSupportedLoraTag(string tag)
+    {
+        if (tag.Length is < 8 or > 256 || !tag.StartsWith("<lora:", StringComparison.OrdinalIgnoreCase)
+            || !tag.EndsWith('>')) return false;
+        var fields = tag[6..^1].Split(':');
+        if (string.IsNullOrWhiteSpace(fields[0]) || fields[0].Contains('=')) return false;
+        if (fields.Any(field => field.Any(character => char.IsControl(character) || character is '<' or '>'))) return false;
+        var positional = 0;
+        var named = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var field in fields.Skip(1))
+        {
+            var equals = field.IndexOf('=');
+            var value = field;
+            bool dimension;
+            if (equals >= 0)
+            {
+                var key = field[..equals];
+                if (key is not ("te" or "unet" or "dyn") || !named.Add(key)) return false;
+                dimension = key == "dyn";
+                value = field[(equals + 1)..];
+            }
+            else
+            {
+                if (++positional > 3) return false;
+                dimension = positional == 3;
+            }
+            if (dimension)
+            {
+                if (!System.Numerics.BigInteger.TryParse(value, System.Globalization.NumberStyles.Integer,
+                    System.Globalization.CultureInfo.InvariantCulture, out _)) return false;
+            }
+            else if (!double.TryParse(value, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var weight) || !double.IsFinite(weight)) return false;
+        }
+        return true;
     }
 
     private static void ValidateInputImage(JsonNode? value, ref int totalBytes)

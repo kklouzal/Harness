@@ -813,13 +813,33 @@ public sealed class Automatic1111ProviderAdapterTests
     [InlineData("<lora:model:Infinity>")]
     [InlineData("old descriptive prompt")]
     [InlineData("<lora:model:1> old prompt")]
-    [InlineData("<lora:model:1:2>")]
+    [InlineData("<lora:model:1:2:3:4>")]
+    [InlineData("<lora:model:te=NaN>")]
+    [InlineData("<lora:model:dyn=1.5>")]
+    [InlineData("<lora:model:unknown=1>")]
     public void InvalidLoraSelectionCannotLeakOldPromptText(string tag)
     {
         var snapshot = SnapshotNode();
         snapshot["lora_tags"] = new JsonArray(tag);
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
         Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "exclude")));
+    }
+
+    [Theory]
+    [InlineData("<lora:model>")]
+    [InlineData("<lora:model:1:2>")]
+    [InlineData("<lora:model:0.5:0.75:16>")]
+    [InlineData("<lora:model:te=.5:unet=1e-1:dyn=8>")]
+    [InlineData("<lora:model:0.7:unet=0.4>")]
+    [InlineData("<lora:style adapter:te=0:unet=-.5>")]
+    public void NativeLoraParametersArePreservedWithoutReplacingAgentPrompts(string tag)
+    {
+        var snapshot = SnapshotNode();
+        snapshot["lora_tags"] = new JsonArray(tag);
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var payload = Automatic1111Transport.PrepareReplay(document.RootElement, new("new subject", "new exclusions"));
+        Assert.Equal(tag + " new subject", payload["prompt"]!.GetValue<string>());
+        Assert.Equal("new exclusions", payload["negative_prompt"]!.GetValue<string>());
     }
 
     [Fact]

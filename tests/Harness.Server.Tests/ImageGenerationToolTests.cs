@@ -9,6 +9,19 @@ namespace Harness.Server.Tests;
 public sealed class ImageGenerationToolTests
 {
     [Fact]
+    public void MisspelledNegativePromptIsRejectedWithAnActionableSchemaCorrection()
+    {
+        Assert.False(ImageGenerateTool.TryParseArguments(
+            "{\"prompt\":\"subject\",\"et_negative_prompt\":\"blur\"}", out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains("unsupported property 'et_negative_prompt'", error);
+        Assert.Contains("Use exactly prompt and negative_prompt", error);
+        Assert.Contains("No image was generated", error);
+        Assert.True(ImageGenerateTool.TryParseArguments(
+            "{\"prompt\":\"subject\",\"negative_prompt\":\"blur\"}", out _, out _));
+    }
+
+    [Fact]
     public void SchemaRequiresOnlyTwoPromptsAndExplainsTheirDifferentRoles()
     {
         // Assert the actual request schema independently of argument-parser behavior.
