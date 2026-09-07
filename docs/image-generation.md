@@ -98,6 +98,9 @@ are retained, with seed/sampler/refiner arguments aligned to the effective
 request. DemoFusion, Tiled Diffusion region prompts/seeds,
 selectable scripts, and unknown always-on scripts are rejected before generation;
 txt2img always disables every ControlNet unit, regardless of saved settings.
+It omits the img2img-only Soft Inpainting script entirely: sending even a disabled
+entry to txt2img causes A1111 to reject the request. Parameterless internal Comments
+settings are omitted from API arguments; A1111 runs that script automatically.
 Only img2img accepts `source_image`; its enabled non-inpainting ControlNet units
 all use that explicit reference. Batch/merge ControlNet modes are unsupported.
 txt2img with a supplied source fails instead of ignoring it (use img2img).
@@ -107,6 +110,10 @@ inpainting afterward. Support is specific to the inspected
 GB10 extensions, not a promise that arbitrary future extensions are replay-safe.
 
 ## Image privacy and delivery
+
+HTTP 422 failures include bounded validation field locations when available, never
+the provider's echoed input values or arbitrary error messages. Requests are not
+automatically retried.
 
 A1111 is asked to save the original image on its side (`save_images: true`), using
 its own configured metadata behavior. Harness sanitizes its returned copy

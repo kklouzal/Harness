@@ -40,10 +40,11 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             Assert.Equal(owner.Id, await Scalar<Guid>(cs,
                 "SELECT owner_user_id FROM conversation_wakes WHERE source_id=@id", item.Id));
             var due = await store.PeekDueAsync(DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);
-            Assert.NotNull(due);
-            Assert.Equal(run, due.ActiveRunId);
-            Assert.Equal(2, due.Wakes.Count);
-            Assert.Contains(due.Wakes, wake => wake.Content.Contains(boot.StartedAt.ToString("O"), StringComparison.Ordinal));
+            Assert.Null(due); // Lifecycle notices wait for a natural provider boundary.
+            Assert.Equal(2L, await Scalar<long>(cs,
+                "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id AND delivered_at IS NULL", conversation));
+            Assert.Contains(boot.StartedAt.ToString("O"), await Scalar<string>(cs,
+                "SELECT string_agg(content, E'\\n') FROM conversation_wakes WHERE conversation_id=@id", conversation), StringComparison.Ordinal);
             await store.EnqueueRuntimeEventsAsync([item with { Id = Guid.NewGuid(), AgentId = Guid.NewGuid() }], TestContext.Current.CancellationToken);
             Assert.Equal(2L, await Scalar<long>(cs,
                 "SELECT count(*) FROM conversation_wakes WHERE conversation_id=@id", conversation));
@@ -56,7 +57,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task RestartInterruptionIsDurableAndUrgentEvenWithoutSteerOnComplete()
+    public async Task RestartInterruptionIsDurableAndPassiveWithoutSteerOnComplete()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"runtime-interrupted-{Guid.NewGuid():N}", "Runtime Interrupted");
@@ -90,9 +91,9 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             Assert.Equal("interrupted", await Scalar<string>(cs, "SELECT status FROM exec_jobs WHERE id=@id", job));
             Assert.Equal(1L, await Scalar<long>(cs, "SELECT count(*) FROM conversation_wakes WHERE source_id=@id", job));
             var due = await store.PeekDueAsync(DateTime.UtcNow.AddSeconds(2), TestContext.Current.CancellationToken);
-            Assert.NotNull(due);
-            Assert.Equal(run, due.ActiveRunId);
-            Assert.Contains("interrupted", Assert.Single(due.Wakes).Content, StringComparison.Ordinal);
+            Assert.Null(due);
+            Assert.Contains("interrupted", await Scalar<string>(cs,
+                "SELECT content FROM conversation_wakes WHERE source_id=@id AND delivered_at IS NULL", job), StringComparison.Ordinal);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

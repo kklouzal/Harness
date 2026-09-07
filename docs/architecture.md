@@ -1,5 +1,12 @@
 # Architecture Baseline
 
+Restart lifecycle notices and interrupted background-job records are informational:
+they remain durable and are delivered once at the next natural provider boundary,
+but do not wake idle conversations, steer active calls, or block user/cron admission.
+Genuine job completion, explicit timers, and recovery of an interrupted assistant
+turn still permit autonomous follow-ups. Job interruptions are labeled as interrupted,
+not completed, and do not instruct the agent to resume finished work.
+
 Native context maintenance uses two tools and the existing compaction engine;
 see [Native context tools](context-tools.md). Status reads the run's already-loaded
 projection and admitted-request measurements without model calls. Manual compaction

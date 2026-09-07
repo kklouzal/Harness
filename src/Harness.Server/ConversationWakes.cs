@@ -39,6 +39,18 @@ internal sealed class ConversationWakeStore(
     internal const int MaximumContentCharacters = 2_000;
     internal const int MaximumMessageBytes = 1_048_576;
     internal static readonly TimeSpan ExecCompletionGracePeriod = TimeSpan.FromSeconds(1);
+    // Requires the query's wake alias. Runtime recovery uses the interrupted
+    // run ID as its source; lifecycle notices use independent event identities.
+    // Housekeeping stays durable for boundary delivery, not autonomous work.
+    internal const string AutonomousWakeSql = """
+        (wake.kind = 'timer'
+         OR (wake.kind = 'exec_job' AND NOT EXISTS (
+             SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
+               AND wake_job.status = 'interrupted'))
+         OR (wake.kind = 'runtime' AND EXISTS (
+             SELECT 1 FROM runs wake_run WHERE wake_run.id=wake.source_id
+               AND wake_run.status='failed')))
+        """;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -234,7 +246,7 @@ internal sealed class ConversationWakeStore(
         CancellationToken cancellationToken,
         IReadOnlyCollection<Guid>? excludedConversationIds = null)
     {
-        const string sql = """
+        var sql = $$"""
             WITH active AS (
                 SELECT run.id, run.owner_user_id, run.conversation_id,
                        run.status, run.provider_type,
@@ -263,6 +275,7 @@ internal sealed class ConversationWakeStore(
                    AND active.owner_user_id=wake.owner_user_id
                 WHERE wake.delivered_at IS NULL AND wake.wake_at <= @now
                   AND provider.enabled
+                  AND {{AutonomousWakeSql}}
                   AND NOT (wake.conversation_id=ANY(@excluded_conversation_ids))
                   AND (active.id IS NULL
                        OR wake.channel_origin_event_id
@@ -272,7 +285,7 @@ internal sealed class ConversationWakeStore(
                       WHERE job.id=wake.source_id
                         AND job.owner_user_id=wake.owner_user_id
                         AND job.conversation_id=wake.conversation_id
-                        AND (job.steer_on_complete OR job.status='interrupted')))
+                        AND job.steer_on_complete))
                 GROUP BY wake.conversation_id, wake.channel_origin_event_id
                 ORDER BY MIN(wake.wake_at), wake.conversation_id
                 LIMIT 1
@@ -301,12 +314,12 @@ internal sealed class ConversationWakeStore(
                AND active.owner_user_id=wake.owner_user_id
             LEFT JOIN tool_executions timer_source
                 ON wake.kind='timer' AND timer_source.id=wake.source_id
-            WHERE active.id IS NULL OR wake.kind <> 'exec_job' OR EXISTS (
+            WHERE {{AutonomousWakeSql}} AND (active.id IS NULL OR wake.kind <> 'exec_job' OR EXISTS (
                 SELECT 1 FROM exec_jobs job
                 WHERE job.id=wake.source_id
                   AND job.owner_user_id=wake.owner_user_id
                   AND job.conversation_id=wake.conversation_id
-                  AND (job.steer_on_complete OR job.status='interrupted'))
+                  AND job.steer_on_complete))
             ORDER BY wake.wake_at, wake.created_at, wake.id
             LIMIT @limit;
             """;
@@ -527,13 +540,14 @@ internal sealed class ConversationWakeStore(
         }
 
         var wakes = new List<ConversationWakeRecord>();
-        await using (var due = new NpgsqlCommand("""
-            SELECT id, kind, content, wake_at, channel_origin_event_id
-            FROM conversation_wakes
+        await using (var due = new NpgsqlCommand($$"""
+            SELECT wake.id, wake.kind, wake.content, wake.wake_at, wake.channel_origin_event_id
+            FROM conversation_wakes wake
             WHERE conversation_id=@conversation_id
               AND owner_user_id=@owner_user_id
               AND delivered_at IS NULL AND wake_at <= @now
               AND channel_origin_event_id IS NOT DISTINCT FROM @channel_origin_event_id
+              AND {{AutonomousWakeSql}}
             ORDER BY wake_at, created_at, id
             FOR UPDATE
             LIMIT @limit;
@@ -624,13 +638,14 @@ internal sealed class ConversationWakeStore(
     internal async Task<ConversationWakeBoundaryDelivery?> TryDeliverAtProviderBoundaryAsync(
         RunWorker.RunClaim claim,
         DateTime utcNow,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool passiveOnly = false)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var wakes = new List<ConversationWakeRecord>();
-        await using (var due = new NpgsqlCommand("""
+        await using (var due = new NpgsqlCommand($$"""
             SELECT wake.id, wake.kind, wake.content, wake.wake_at,
                    wake.channel_origin_event_id, timer_source.run_id
             FROM conversation_wakes wake
@@ -639,6 +654,8 @@ internal sealed class ConversationWakeStore(
             WHERE wake.owner_user_id=@owner_user_id
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
+              AND wake.steering_run_id IS NULL
+              AND (NOT @passive_only OR NOT {{AutonomousWakeSql}})
               AND wake.channel_origin_event_id IS NOT DISTINCT FROM (
                   SELECT channel_origin_event_id FROM runs WHERE id=@run_id)
               AND (wake.kind <> 'timer' OR timer_source.run_id IS DISTINCT FROM @run_id)
@@ -648,6 +665,7 @@ internal sealed class ConversationWakeStore(
             """, connection, transaction))
         {
             AddRunIdentity(due, claim);
+            due.Parameters.AddWithValue("passive_only", passiveOnly);
             due.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
             due.Parameters.AddWithValue("limit", MaximumBatchSize);
             await using var reader = await due.ExecuteReaderAsync(cancellationToken);
@@ -716,7 +734,7 @@ internal sealed class ConversationWakeStore(
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($$"""
             SELECT MIN(wake.wake_at)
             FROM conversation_wakes wake
             INNER JOIN conversations conversation
@@ -725,7 +743,8 @@ internal sealed class ConversationWakeStore(
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
                AND provider.owner_user_id=conversation.owner_user_id
-            WHERE wake.delivered_at IS NULL AND provider.enabled;
+            WHERE wake.delivered_at IS NULL AND provider.enabled
+              AND {{AutonomousWakeSql}};
             """, connection);
         var value = await command.ExecuteScalarAsync(cancellationToken);
         if (value is null or DBNull) return maximumDelay;
@@ -771,16 +790,19 @@ internal sealed class ConversationWakeStore(
             ? null
             : string.Join(' ', error.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries));
         if (compactError?.Length > 300) compactError = TextBounds.Truncate(compactError, 299) + "…";
-        return "[Harness background job completed]\n" +
+        var interrupted = status == "interrupted";
+        return (interrupted ? "[Harness background job interrupted]\n" : "[Harness background job completed]\n") +
                $"Job ID: {jobId:D}\n" +
                $"Status: {status}\n" +
                $"Command: {compactCommand}\n" +
-               $"Completed at: {YieldUntilTool.FormatUtc(completedAt)}\n" +
+               $"{(interrupted ? "Interrupted" : "Completed")} at: {YieldUntilTool.FormatUtc(completedAt)}\n" +
                (exitCode is null ? "" : $"Exit code: {exitCode}\n") +
                (compactError is null ? "" : $"Error: {compactError}\n") +
                $"Captured output: stdout {stdoutBytes} bytes; stderr {stderrBytes} bytes\n\n" +
                $"Use exec_status with job_id {jobId:D} only if the output is relevant. " +
-               "Continue the existing task; do not merely acknowledge this event.";
+               (interrupted
+                   ? "Informational notice, not successful completion. Do not resume finished work or restart the job unless the current user task requires it."
+                   : "Continue the existing task; do not merely acknowledge this event.");
     }
 
     private static void EnsureContent(string content)

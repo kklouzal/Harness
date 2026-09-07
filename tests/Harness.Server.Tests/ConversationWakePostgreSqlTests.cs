@@ -7,6 +7,95 @@ namespace Harness.Server.Tests;
 public sealed class ConversationWakePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task RestartInterruptionWaitsForNaturalTurnButGenuineCompletionStillWakes()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"passive-restart-{Guid.NewGuid():N}", "Restart owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        using var signal = new ConversationWakeSignal();
+        using var runSignal = new RunWorkerWakeSignal();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var job = Guid.NewGuid();
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, agent, conversation, run, Guid.NewGuid());
+            await InsertCompletedExecJobAsync(cs, owner.Id, agent, conversation, run, job, false);
+            var store = new ConversationWakeStore(config, signal);
+            var now = DateTime.UtcNow;
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var transaction = await connection.BeginTransactionAsync();
+                await using var update = new NpgsqlCommand("""
+                    UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                    UPDATE exec_jobs SET status='interrupted',exit_code=NULL,error='Server stopped' WHERE id=@job;
+                    INSERT INTO conversation_wakes(id, owner_user_id, conversation_id, kind, source_id, content, wake_at)
+                    SELECT gen_random_uuid(),owner_user_id,conversation_id,'runtime',gen_random_uuid(),
+                           '[Harness execution runtime started]',clock_timestamp()-interval '1 minute'
+                    FROM exec_jobs WHERE id=@job;
+                    """, connection, transaction);
+                update.Parameters.AddWithValue("run", run);
+                update.Parameters.AddWithValue("job", job);
+                await update.ExecuteNonQueryAsync();
+                await store.EnqueueExecCompletionAsync(connection, transaction, job, owner.Id, conversation,
+                    "synthetic job", "interrupted", now.AddMinutes(-1), null, "Server stopped", 0, 0, CancellationToken.None);
+                await transaction.CommitAsync();
+            }
+            Assert.Null(await store.PeekDueAsync(now, CancellationToken.None));
+            Assert.Null(await store.TryQueueDueRunAsync(owner.Id, conversation, "llama.cpp", null, now, CancellationToken.None));
+            Assert.Equal(TimeSpan.FromSeconds(10), await store.NextWakeDelayAsync(now, TimeSpan.FromSeconds(10), CancellationToken.None));
+            var admission = new ConversationTurnAdmissionService(config,
+                new ProviderPluginDescriptorCatalog([new TestChatPlugin()]), runSignal, broadcaster);
+            var admitted = await admission.AdmitAsync(owner.Id, conversation, "New user request", "after-restart", null, CancellationToken.None);
+            Assert.NotEqual(ConversationTurnAdmissionStatus.WakePending, admitted.Status);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var select = new NpgsqlCommand("SELECT id FROM runs WHERE conversation_id=@id AND status='queued'", connection);
+                select.Parameters.AddWithValue("id", conversation);
+                var nextRun = Assert.IsType<Guid>(await select.ExecuteScalarAsync());
+                await using var start = new NpgsqlCommand("UPDATE runs SET status='running',started_at=clock_timestamp() WHERE id=@id", connection);
+                start.Parameters.AddWithValue("id", nextRun);
+                await start.ExecuteNonQueryAsync();
+                var claim = await ClaimAsync(cs, nextRun);
+                var delivered = await store.TryDeliverAtProviderBoundaryAsync(claim, now.AddMinutes(1), CancellationToken.None);
+                Assert.NotNull(delivered);
+                Assert.Equal(2, delivered.Count);
+                Assert.Contains("[Harness background job interrupted]", delivered.Content);
+                Assert.Contains("Do not resume finished work", delivered.Content);
+                Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(claim, now.AddMinutes(1), CancellationToken.None));
+                await using var finish = new NpgsqlCommand("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@id", connection);
+                finish.Parameters.AddWithValue("id", nextRun);
+                await finish.ExecuteNonQueryAsync();
+            }
+            var completedJob = Guid.NewGuid();
+            // Use another conversation fixture to keep unique tool sequences intact.
+            var otherConversation = Guid.NewGuid();
+            var otherRun = Guid.NewGuid();
+            var otherAgent = Guid.NewGuid();
+            await InsertRunningToolAsync(cs, owner.Id, otherAgent, otherConversation, otherRun, Guid.NewGuid());
+            await InsertCompletedExecJobAsync(cs, owner.Id, otherAgent, otherConversation, otherRun, completedJob, false);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var transaction = await connection.BeginTransactionAsync();
+                await using var finish = new NpgsqlCommand("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@id", connection, transaction);
+                finish.Parameters.AddWithValue("id", otherRun);
+                await finish.ExecuteNonQueryAsync();
+                await store.EnqueueExecCompletionAsync(connection, transaction, completedJob, owner.Id, otherConversation,
+                    "synthetic job", "succeeded", now.AddMinutes(-1), 0, null, 0, 0, CancellationToken.None);
+                await transaction.CommitAsync();
+            }
+            Assert.NotNull(await store.TryQueueDueRunAsync(owner.Id, otherConversation, "llama.cpp", null, now, CancellationToken.None));
+            Assert.Null(await store.TryQueueDueRunAsync(owner.Id, otherConversation, "llama.cpp", null, now, CancellationToken.None));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task YieldIsAtomicPrioritizedAndAdmittedAsOneSilentFollowUpTurn()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -313,6 +402,9 @@ public sealed class ConversationWakePostgreSqlTests
                 new YieldUntilTool.Arguments(1, null, "Resume channel work."), now,
                 TestContext.Current.CancellationToken);
             var webWakeId = Guid.NewGuid();
+            var webJobId = Guid.NewGuid();
+            await InsertCompletedExecJobAsync(connectionString, owner.Id, agentId,
+                conversationId, runId, webJobId, false);
             await using (var connection = new NpgsqlConnection(connectionString))
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
@@ -320,7 +412,7 @@ public sealed class ConversationWakePostgreSqlTests
                     INSERT INTO conversation_wakes (
                         id, owner_user_id, conversation_id, kind, source_id,
                         content, wake_at)
-                    VALUES (@id, @owner, @conversation, 'exec_job', gen_random_uuid(),
+                    VALUES (@id, @owner, @conversation, 'exec_job', @job,
                             '[Harness Web-origin event]', @wake_at);
                     UPDATE runs
                     SET status='succeeded', completed_at=clock_timestamp()
@@ -330,6 +422,7 @@ public sealed class ConversationWakePostgreSqlTests
                     WHERE id=@channel_wake;
                     """, connection);
                 command.Parameters.AddWithValue("id", webWakeId);
+                command.Parameters.AddWithValue("job", webJobId);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("conversation", conversationId);
                 command.Parameters.AddWithValue("wake_at", now.AddMinutes(-1));

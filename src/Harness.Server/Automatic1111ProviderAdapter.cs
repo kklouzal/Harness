@@ -341,7 +341,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         if (payload["alwayson_scripts"] is null) return;
         if (payload["alwayson_scripts"] is not JsonObject scripts)
             throw new ProviderProtocolException("Last-generation extension settings are invalid.");
-        foreach (var entry in scripts)
+        foreach (var entry in scripts.ToArray())
         {
             if (entry.Value is not JsonObject script || script["args"] is not JsonArray args)
                 throw new ProviderProtocolException("Last-generation extension arguments are invalid.");
@@ -432,6 +432,13 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                     }
                     break;
                 case "soft inpainting":
+                    if (!allowControlNet)
+                    {
+                        // This script only exists in the img2img runner. Even
+                        // disabled arguments cause txt2img to reject the request.
+                        scripts.Remove(entry.Key);
+                        break;
+                    }
                     if (args.Count != 7 || args[0] is not JsonValue soft || !soft.TryGetValue<bool>(out _))
                         throw UnsupportedScript(entry.Key);
                     args[0] = false;
@@ -447,9 +454,14 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 case "dynamic thresholding (cfg scale fix)":
                 case "incantations":
                 case "teacache":
-                case "comments":
                     // These GB10 scripts affect sampling/decoding, not prompt, seed,
                     // output dimensions or image count. Preserve their full arguments.
+                    break;
+                case "comments":
+                    if (args.Count != 0) throw UnsupportedScript(entry.Key);
+                    // Parameterless always-on scripts run automatically. They
+                    // need no API entry (or UI-assigned API name) to execute.
+                    scripts.Remove(entry.Key);
                     break;
                 default:
                     throw UnsupportedScript(entry.Key);
@@ -535,7 +547,9 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 && request.RequestUri!.AbsolutePath.EndsWith("/generation/last", StringComparison.Ordinal))
                 throw new ProviderUnavailableException("No last-generation snapshot is available. Complete a successful txt2img generation in A1111 first; no image was generated.");
             throw new ProviderUnavailableException(
-                $"Image provider returned HTTP {(int)response.StatusCode}. The request was not retried.");
+                $"Image provider returned HTTP {(int)response.StatusCode}. The request was not retried." +
+                (response.StatusCode == System.Net.HttpStatusCode.UnprocessableEntity
+                    ? await ValidationFailureDetailsAsync(response.Content, timeout.Token) : ""));
         }
         if (response.Content.Headers.ContentLength > maximumBytes)
             throw new ProviderProtocolException("Image provider response exceeded the size limit.");
@@ -550,6 +564,48 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         {
             throw new ProviderProtocolException("Image provider returned invalid JSON.", exception);
         }
+    }
+
+    private static async Task<string> ValidationFailureDetailsAsync(HttpContent content, CancellationToken token)
+    {
+        const int limit = 64 * 1024;
+        if (content.Headers.ContentLength > limit) return " Validation details exceeded the diagnostic limit.";
+        await using var stream = await content.ReadAsStreamAsync(token);
+        await using var bounded = new BoundedReadStream(stream, limit,
+            () => new ProviderProtocolException("Validation details exceeded the diagnostic limit."), leaveOpen: true);
+        try
+        {
+            using var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 16 }, token);
+            if (document.RootElement.ValueKind != JsonValueKind.Object
+                || !document.RootElement.TryGetProperty("detail", out var detail)) return "";
+            if (detail.ValueKind == JsonValueKind.String)
+            {
+                foreach (var script in new[] { "Soft Inpainting", "Comments" })
+                    if (detail.GetString() == $"Script '{script}' not found")
+                        return $" A1111 does not expose the {script} script for this operation.";
+                return ""; // Arbitrary provider text may echo prompts or other input.
+            }
+            if (detail.ValueKind != JsonValueKind.Array) return "";
+            var paths = new List<string>();
+            foreach (var item in detail.EnumerateArray().Take(8))
+            {
+                if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("loc", out var location)
+                    || location.ValueKind != JsonValueKind.Array || location.GetArrayLength() > 8) continue;
+                var parts = new List<string>();
+                foreach (var segment in location.EnumerateArray())
+                {
+                    var value = segment.ValueKind == JsonValueKind.String ? segment.GetString() : null;
+                    if (value is { Length: > 0 and <= 64 } && value.All(c => char.IsAsciiLetterOrDigit(c) || c == '_')) parts.Add(value);
+                    else if (segment.ValueKind == JsonValueKind.Number && segment.TryGetInt32(out var index)
+                        && index is >= 0 and <= 1000) parts.Add(index.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    else { parts.Clear(); break; }
+                }
+                if (parts.Count > 0) paths.Add(string.Join('.', parts));
+            }
+            return paths.Count == 0 ? "" : " Invalid request fields: " + string.Join(", ", paths.Distinct()) + ".";
+        }
+        catch (JsonException) { return " Validation details were not valid JSON."; }
+        catch (ProviderProtocolException) { return " Validation details exceeded the diagnostic limit."; }
     }
 
     internal static ProviderGeneratedImage ParseImage(JsonElement root, int width, int height)

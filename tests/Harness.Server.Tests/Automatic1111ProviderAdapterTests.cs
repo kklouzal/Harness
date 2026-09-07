@@ -8,6 +8,39 @@ namespace Harness.Server.Tests;
 
 public sealed class Automatic1111ProviderAdapterTests
 {
+    [Fact]
+    public void Txt2ImgOmitsImg2ImgOnlyAndParameterlessInternalScripts()
+    {
+        var snapshot = SnapshotNode();
+        snapshot["settings_parameters"]!["alwayson_scripts"]!["Soft Inpainting"] = JsonNode.Parse("""{"args":[true,1,0.5,4,0,0.5,2]}""");
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var payload = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "exclude"));
+        Assert.Null(payload["alwayson_scripts"]!["Soft Inpainting"]);
+        Assert.Null(payload["alwayson_scripts"]!["Comments"]);
+        Assert.NotNull(snapshot["settings_parameters"]!["alwayson_scripts"]!["Soft Inpainting"]);
+        Assert.NotNull(snapshot["settings_parameters"]!["alwayson_scripts"]!["Comments"]);
+    }
+
+    [Fact]
+    public async Task ValidationErrorsExposeFieldLocationsButNeverEchoInputValues()
+    {
+        var posts = 0;
+        var adapter = Adapter((request, _) =>
+        {
+            if (request.Method == HttpMethod.Get) return Task.FromResult(Json(SnapshotNode().ToJsonString()));
+            posts++;
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.UnprocessableEntity)
+            {
+                Content = new StringContent("""{"detail":[{"loc":["body","scheduler"],"type":"string_type","msg":"private prompt","input":"private image data"}]}""")
+            });
+        });
+        var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+            adapter.GenerateAsync(Provider(), new("subject", "exclude"), CancellationToken.None));
+        Assert.Contains("body.scheduler", error.Message);
+        Assert.DoesNotContain("private", error.Message);
+        Assert.Equal(1, posts);
+    }
+
     private static readonly byte[] Png = Convert.FromBase64String(
         "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aZ1sAAAAASUVORK5CYII=");
 

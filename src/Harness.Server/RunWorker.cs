@@ -439,6 +439,16 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
+        // Passive restart notices must reach native as well as deferred providers
+        // on the next natural turn, before ledger observation and context loading.
+        if (!claim.Isolated && conversationWakeStore is not null)
+        {
+            var notice = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(claim,
+                (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
+                cancellationToken, passiveOnly: true);
+            if (notice is not null)
+                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+        }
         await using var ledgerRefresh = goalLedgerObserver is { Enabled: true }
             ? new GoalLedgerRefreshSession(
                 token => goalLedgerObserver.ObserveAsync(claim.OwnerUserId, claim.ConversationId,

@@ -114,7 +114,7 @@ internal sealed class ConversationTurnAdmissionService(
               AND r.request_id = @request_id;
             """;
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
-        const string dueWakeSql = "SELECT EXISTS (SELECT 1 FROM conversation_wakes WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp())";
+        var dueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
         const string runSql = """
             INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, status)
             VALUES (@id, @owner_user_id, @conversation_id, @request_id,

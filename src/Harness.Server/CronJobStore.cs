@@ -490,7 +490,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockScheduleAsync(connection, transaction, cancellationToken);
-        await using var candidate = new NpgsqlCommand("""
+        await using var candidate = new NpgsqlCommand($$"""
             SELECT j.id, j.owner_user_id, j.agent_id, j.conversation_id,
                    j.prompt, j.interval_seconds, j.max_run_duration_seconds,
                    j.isolated, j.one_shot, j.one_shot_run_id,
@@ -518,7 +518,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id
                          AND wake.owner_user_id=j.owner_user_id
-                         AND wake.delivered_at IS NULL))
+                         AND wake.delivered_at IS NULL
+                         AND {{ConversationWakeStore.AutonomousWakeSql}}))
                OR EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -539,7 +540,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        WHERE wake.conversation_id=j.conversation_id
                          AND wake.owner_user_id=j.owner_user_id
                          AND wake.delivered_at IS NULL
-                         AND wake.wake_at <= @now)
+                         AND wake.wake_at <= @now
+                         AND {{ConversationWakeStore.AutonomousWakeSql}})
                    AND NOT EXISTS (
                        SELECT 1
                        FROM cron_job_runs cr
@@ -672,14 +674,15 @@ internal sealed class CronJobStore(IConfiguration configuration)
             }
         }
 
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($$"""
             SELECT EXISTS (
                 SELECT 1
                 FROM conversation_wakes wake
                 WHERE wake.conversation_id=@conversation_id
                   AND wake.owner_user_id=@owner_user_id
                   AND wake.delivered_at IS NULL
-                  AND wake.wake_at <= @now);
+                  AND wake.wake_at <= @now
+                  AND {{ConversationWakeStore.AutonomousWakeSql}});
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -754,7 +757,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
         TimeSpan maximumDelay,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $$"""
             SELECT MIN(wake_at)
             FROM (
                 SELECT j.next_run_at AS wake_at
@@ -769,7 +772,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                            WHERE wake.conversation_id=j.conversation_id
                              AND wake.owner_user_id=j.owner_user_id
                              AND wake.delivered_at IS NULL
-                             AND wake.wake_at <= @now))
+                             AND wake.wake_at <= @now
+                             AND {{ConversationWakeStore.AutonomousWakeSql}}))
                    OR (NOT j.one_shot AND EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -795,7 +799,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                       SELECT 1 FROM conversation_wakes wake
                       WHERE wake.conversation_id=j.conversation_id
                         AND wake.owner_user_id=j.owner_user_id
-                        AND wake.delivered_at IS NULL)
+                        AND wake.delivered_at IS NULL
+                        AND {{ConversationWakeStore.AutonomousWakeSql}})
                 UNION ALL
                 SELECT r.started_at
                     + make_interval(secs => j.max_run_duration_seconds) AS wake_at
