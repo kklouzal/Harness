@@ -220,18 +220,26 @@ public sealed class GeneratedImageSanitizerTests
         header[8] = 8; // Grayscale, non-interlaced, filter zero.
         var chunks = new List<byte[]> { new byte[] { 137, 80, 78, 71, 13, 10, 26, 10 }, PngChunk("IHDR", header) };
         if (metadata) chunks.Add(PngChunk("tEXt", Concat("parameters\0"u8.ToArray(), Secret)));
-        chunks.Add(PngChunk("IDAT", CompressedPngRows()));
+        chunks.Add(PngChunk("IDAT", CompressedPngRows(patterned: true)));
         if (metadata) chunks.Add(PngChunk("iTXt", Secret));
         chunks.Add(PngChunk("IEND", []));
         if (metadata) chunks.Add(Secret);
         return Concat(chunks.ToArray());
     }
 
-    private static byte[] CompressedPngRows()
+    private static byte[] CompressedPngRows(bool patterned = false)
     {
+        var rows = new byte[1025 * 1024];
+        // A nonblank synthetic image makes the attachment integration fixture
+        // detect accidental blanking as well as metadata leakage. Palette tests
+        // still use index zero with their intentionally single-entry palette.
+        if (patterned)
+            for (var y = 0; y < 1024; y++)
+                for (var x = 0; x < 1024; x++)
+                    rows[y * 1025 + x + 1] = (byte)((x / 32 + y / 32) % 2 == 0 ? 32 : 224);
         using var buffer = new MemoryStream();
         using (var compressor = new ZLibStream(buffer, CompressionLevel.SmallestSize, leaveOpen: true))
-            compressor.Write(new byte[1025 * 1024]);
+            compressor.Write(rows);
         return buffer.ToArray();
     }
 
