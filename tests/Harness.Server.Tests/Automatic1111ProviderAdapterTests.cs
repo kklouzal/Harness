@@ -632,10 +632,24 @@ public sealed class Automatic1111ProviderAdapterTests
     }
 
     [Fact]
+    public void Img2ImgAcceptsEncodedSourceAboveFormerTwoMiBLimit()
+    {
+        // Transport validates headers/bounds; A1111 tests cover full PNG decoding.
+        var bytes = new byte[3 * 1024 * 1024];
+        Png.CopyTo(bytes, 0);
+        var encoded = Convert.ToBase64String(bytes);
+        var snapshot = Img2ImgSnapshot();
+        snapshot["parameters"]!["init_images"] = new JsonArray(encoded);
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var replay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        Assert.Equal(encoded, replay["init_images"]![0]!.GetValue<string>());
+    }
+
+    [Fact]
     public void Img2ImgOversizedEncodedSourceIsRejected()
     {
         var snapshot = Img2ImgSnapshot();
-        snapshot["parameters"]!["init_images"] = new JsonArray(new string('A', 2 * 1024 * 1024 + 4));
+        snapshot["parameters"]!["init_images"] = new JsonArray(new string('A', Automatic1111Transport.MaxEncodedInputBytes + 4));
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
         Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
     }
@@ -666,13 +680,13 @@ public sealed class Automatic1111ProviderAdapterTests
     public void AggregateInputImageLimitIncludesInitImageAndControlNetImages()
     {
         var snapshot = Img2ImgSnapshot();
-        // Individually below the encoded 2 MiB bound; together above 6 MiB.
-        var bytes = new byte[1400 * 1024];
+        // Individually below the encoded 8 MiB bound; together above 32 MiB.
+        var bytes = new byte[5500 * 1024];
         Png.CopyTo(bytes, 0);
         var encoded = Convert.ToBase64String(bytes);
         snapshot["parameters"]!["init_images"] = new JsonArray(encoded);
         var units = new JsonArray();
-        for (var i = 0; i < 3; i++)
+        for (var i = 0; i < 4; i++)
             units.Add(new JsonObject { ["enabled"] = true, ["module"] = "canny", ["model"] = "control-canny", ["image"] = encoded });
         snapshot["parameters"]!["alwayson_scripts"]!["ControlNet"]!["args"] = units;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());

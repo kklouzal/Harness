@@ -57,9 +57,10 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     // A1111 may echo the request (including ControlNet assets) alongside the image.
     internal const int MaxResponseBytes = 14 * 1024 * 1024 + 512 * 1024 + MaxSnapshotBytes;
     private const int MaxCatalogBytes = 1024 * 1024;
-    internal const int MaxSnapshotBytes = 8 * 1024 * 1024;
-    private const int MaxEncodedInputBytes = 2 * 1024 * 1024;
-    private const int MaxAggregateEncodedInputBytes = 6 * 1024 * 1024;
+    internal const int MaxSnapshotBytes = 40 * 1024 * 1024;
+    // A noisy 1024-square RGBA PNG can exceed 5 MiB after base64 encoding.
+    internal const int MaxEncodedInputBytes = 8 * 1024 * 1024;
+    private const int MaxAggregateEncodedInputBytes = 32 * 1024 * 1024;
 
     internal async Task<ProviderGeneratedImage> GenerateAsync(ProviderConfig provider,
         ProviderImageGenerationRequest input, CancellationToken cancellationToken)

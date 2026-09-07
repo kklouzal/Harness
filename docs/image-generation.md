@@ -49,8 +49,10 @@ second description of the desired scene. Keep both concrete and relevant.
 
 The snapshot selects txt2img or img2img automatically; agents do not supply a mode
 or image data. Img2img reuses the retained source image and denoising strength.
-Snapshot reads are bounded to 8 MiB; each base64 PNG input to 2 MiB encoded and
-all reused inputs to 6 MiB encoded. Input PNG headers/dimensions are validated
+Snapshot reads are bounded to 40 MiB; each base64 PNG input to 8 MiB encoded and
+all reused inputs to 32 MiB encoded. These are encoded-byte limits: lossless
+1024-square images can exceed the former 2 MiB limit after base64 expansion.
+Images are not resized or lossily recompressed to fit. Input PNG headers/dimensions are validated
 (maximum 16,384 per axis and 64 megapixels); A1111 performs full image decoding.
 Missing, malformed, or multiple img2img source images fail before generation.
 
