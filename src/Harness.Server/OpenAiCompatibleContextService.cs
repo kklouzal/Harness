@@ -397,7 +397,7 @@ internal sealed class OpenAiCompatibleContextService
                 maxResponseBytes,
                 timeout.Token,
                 "vLLM",
-                promptMeasurement: true);
+                promptMeasurement: true, visualInput: images);
             if (!document.RootElement.TryGetProperty("count", out var count)
                 || count.ValueKind != JsonValueKind.Number
                 || !count.TryGetInt32(out var tokenCount)
@@ -746,12 +746,14 @@ internal sealed class OpenAiCompatibleContextService
         int maxBytes,
         CancellationToken cancellationToken,
         string providerLabel = "llama.cpp",
-        bool promptMeasurement = false)
+        bool promptMeasurement = false,
+        bool visualInput = false)
     {
         using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
         {
-            if (promptMeasurement && requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
+            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxVisualRequestBytes : HarnessProviderLimits.MaxProviderRequestBytes;
+            if (promptMeasurement && requestBytes.Length > maximumRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
                     $"{providerLabel} prompt-measurement request exceeded the provider request limit.");
             request.Content = new ByteArrayContent(requestBytes);
@@ -762,6 +764,10 @@ internal sealed class OpenAiCompatibleContextService
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
+            if (visualInput)
+                throw new ProviderContextUnavailableException(
+                    $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
+                    "The live provider validates model support, image count, dimensions and context capacity; its configured limits are not advertised by the standard model API.");
             throw new ProviderContextUnavailableException($"{providerLabel} context capability was unavailable.");
         }
 

@@ -148,9 +148,10 @@ internal static class OpenAiCompatibleRequestBuilder
     private static byte[] SerializeAndBound(object payload, bool images = false)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, images ? ImageJsonOptions : null);
-        if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
+        var maximum = images ? HarnessProviderLimits.MaxVisualRequestBytes : HarnessProviderLimits.MaxProviderRequestBytes;
+        if (bytes.Length > maximum)
         {
-            throw new InvalidOperationException("Provider request exceeded the 4 MiB limit.");
+            throw new InvalidOperationException($"Harness provider request exceeded the {maximum}-byte transport safety limit.");
         }
 
         return bytes;

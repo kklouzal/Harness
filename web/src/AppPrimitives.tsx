@@ -8,6 +8,7 @@ import {
 } from './appState.ts'
 import { MessageBody } from './messageBody.ts'
 import { userQuestionAnswer } from './askUser.ts'
+import { GeneratedToolImage } from './generatedToolImage.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 
@@ -308,7 +309,7 @@ export function WorkspaceSurfaceHeader({
   )
 }
 
-function ToolBubble({ tool }: { tool: ToolExecution }) {
+function ToolBubble({ tool, groupOpen }: { tool: ToolExecution; groupOpen: boolean }) {
   const presentation = toolBubblePresentation(tool)
   const [open, setOpen] = useState(
     presentation.open || isRecentToolCompletion(tool.completedAt, Date.now()),
@@ -327,6 +328,7 @@ function ToolBubble({ tool }: { tool: ToolExecution }) {
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
+        {groupOpen && open && <GeneratedToolImage key={tool.id} tool={tool} expanded={true} />}
         {tool.stdout && <pre><strong>{tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'}</strong>{'\n'}{tool.stdout}</pre>}
         {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
         {tool.error && <p className="tool-error">{tool.error}</p>}
@@ -485,7 +487,7 @@ export function ToolGroupBubble({
           <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
             <summary>{presentation.summary}</summary>
             <div className="tool-group-children">
-              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} />)}
+              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} />)}
             </div>
           </details>
         </article>

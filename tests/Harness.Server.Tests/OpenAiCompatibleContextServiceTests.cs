@@ -34,6 +34,28 @@ public sealed class OpenAiCompatibleContextServiceTests
     }
 
     [Fact]
+    public async Task VisualCountingAllowsLargerPayloadAndUsesProviderRejectionWithoutGeneration()
+    {
+        var reject = false;
+        var image = new HarnessImageInput("data:image/png;base64," + new string('A', 5 * 1024 * 1024));
+        var handler = new RecordingHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/version")
+                return Json("{\"version\":\"0.27.1\"}");
+            Assert.Equal("/prefix/tokenize", request.RequestUri.AbsolutePath);
+            Assert.True((await request.Content!.ReadAsByteArrayAsync()).Length > HarnessProviderLimits.MaxProviderRequestBytes);
+            return reject ? new HttpResponseMessage(HttpStatusCode.BadRequest) : Json("{\"count\":2048}");
+        });
+        var service = CreateService(handler);
+        Assert.Equal(2048, await service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(image), "auto", CancellationToken.None));
+        reject = true;
+        var error = await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
+            service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(image), "auto", CancellationToken.None));
+        Assert.Contains("HTTP 400", error.Message);
+        Assert.Contains("no generation request", error.Message);
+    }
+
+    [Fact]
     public async Task Capability_CorroboratesMatchingMetadata_AndUsesPrefixedPaths()
     {
         var handler = new RecordingHandler(request => request.RequestUri!.AbsolutePath switch

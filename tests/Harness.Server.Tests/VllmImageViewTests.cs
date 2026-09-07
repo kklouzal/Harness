@@ -52,13 +52,14 @@ public sealed class VllmImageViewTests
             Enumerable.Repeat((byte)251, ImageViewTool.MaxBytes).ToArray()));
         var budget = new ImageViewBudget();
         budget.Reserve(image);
+        budget.Reserve(image);
         Assert.Throws<IOException>(() => budget.Reserve(image));
         Assert.True(OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64).Length
-            < HarnessProviderLimits.MaxProviderRequestBytes);
+            < HarnessProviderLimits.MaxVisualRequestBytes);
         var small = new HarnessImageInput("data:image/png;base64,AAAA");
         budget = new ImageViewBudget();
-        for (var count = 0; count < 4; count++) budget.Reserve(small);
-        Assert.Throws<IOException>(() => budget.Reserve(small));
+        for (var count = 0; count < 100; count++) budget.Reserve(small);
+        // Image count belongs to the selected provider, not Harness's transport budget.
     }
 
     [Theory]

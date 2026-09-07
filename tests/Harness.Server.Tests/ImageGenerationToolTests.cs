@@ -297,6 +297,26 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var outbox = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "outbox");
                 Assert.True(!Directory.Exists(outbox) || !Directory.EnumerateFiles(outbox, "*", SearchOption.AllDirectories).Any());
             }
+            await using var toolIdQuery = new NpgsqlCommand(
+                "SELECT id FROM tool_executions WHERE run_id=@run AND provider_tool_name='image_generate'", connection);
+            toolIdQuery.Parameters.AddWithValue("run", fixture.RunId);
+            var toolId = (Guid)(await toolIdQuery.ExecuteScalarAsync())!;
+            var previewContext = new Microsoft.AspNetCore.Http.DefaultHttpContext();
+            var previewConfig = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
+            var preview = await AttachmentEndpoints.PreviewGeneratedImageAsync(toolId, previewContext.Response,
+                previewConfig, new CurrentIdentity(new CurrentUser(fixture.UserId, "Owner")), CancellationToken.None);
+            if (succeeds)
+            {
+                var file = Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.FileContentHttpResult>(preview);
+                Assert.Equal(expectedBytes, file.FileContents.ToArray());
+                Assert.Equal("image/png", file.ContentType);
+                Assert.Equal("nosniff", previewContext.Response.Headers.XContentTypeOptions.ToString());
+            }
+            else Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.NotFound>(preview);
+            var hidden = await AttachmentEndpoints.PreviewGeneratedImageAsync(toolId,
+                new Microsoft.AspNetCore.Http.DefaultHttpContext().Response, previewConfig,
+                new CurrentIdentity(new CurrentUser(Guid.NewGuid(), "Other")), CancellationToken.None);
+            Assert.IsType<Microsoft.AspNetCore.Http.HttpResults.NotFound>(hidden);
         }
         finally
         {

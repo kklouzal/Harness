@@ -102,6 +102,7 @@ internal static class AttachmentEndpoints
         app.MapDelete("/api/conversations/{conversationId:guid}/attachments/{attachmentId:guid}", DeleteStagedAsync);
         app.MapGet("/api/attachments/{attachmentId:guid}/content", DownloadAsync);
         app.MapGet("/api/attachments/{attachmentId:guid}/preview", PreviewAsync);
+        app.MapGet("/api/tool-executions/{toolExecutionId:guid}/image", PreviewGeneratedImageAsync);
     }
 
     private static async Task<IResult> ListStagedAsync(
@@ -306,11 +307,28 @@ internal static class AttachmentEndpoints
             reader.GetString(1), enableRangeProcessing: true);
     }
 
-    private static async Task<IResult> PreviewAsync(
+    private static Task<IResult> PreviewAsync(
         Guid attachmentId, HttpResponse response, IConfiguration configuration,
+        CurrentIdentity identity, CancellationToken cancellationToken) =>
+        ServePreviewAsync(attachmentId, false, response, configuration, identity, cancellationToken);
+
+    internal static Task<IResult> PreviewGeneratedImageAsync(
+        Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
+        CurrentIdentity identity, CancellationToken cancellationToken) =>
+        ServePreviewAsync(toolExecutionId, true, response, configuration, identity, cancellationToken);
+
+    private static async Task<IResult> ServePreviewAsync(
+        Guid id, bool generatedImage, HttpResponse response, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = generatedImage ? """
+            SELECT a.content, a.kind, a.media_type, encode(a.sha256, 'hex')
+            FROM message_attachments a
+            INNER JOIN tool_executions t ON t.id=a.source_tool_execution_id
+              AND t.owner_user_id=a.owner_user_id AND t.conversation_id=a.conversation_id
+            WHERE t.id=@id AND a.owner_user_id=@owner
+              AND t.provider_tool_name='image_generate' AND t.status='succeeded' AND a.kind='image';
+            """ : """
             SELECT content, kind, media_type, encode(sha256, 'hex')
             FROM message_attachments
             WHERE id=@id AND owner_user_id=@owner;
@@ -318,7 +336,7 @@ internal static class AttachmentEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("id", attachmentId);
+        command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();

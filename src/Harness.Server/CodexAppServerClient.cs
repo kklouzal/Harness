@@ -8,7 +8,7 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
     internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     // A bounded 2 MiB image tool result expands to ~2.8 MiB as base64, and
     // app-server may echo it in the completed dynamic-tool notification.
-    internal const int MaxImageMessageBytes = 4_194_304;
+    internal const int MaxImageMessageBytes = HarnessProviderLimits.MaxVisualRequestBytes;
     internal const int MaxMessageBytes = 1_048_576;
     internal const int MaxStderrBytes = 8_192;
     internal const int MaxErrorLength = 1_000;

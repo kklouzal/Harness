@@ -50,6 +50,8 @@ internal static class HarnessProviderLimits
     internal const int MaxAggregateContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
     internal const int MaxProviderRequestBytes = 4_194_304;
+    // Binary visual input has its own transport allowance; text budgets stay unchanged.
+    internal const int MaxVisualRequestBytes = 33_554_432;
     internal const int MaxProviderStreamBytes = 67_108_864;
 }
 

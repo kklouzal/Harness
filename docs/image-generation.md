@@ -10,6 +10,9 @@ and OpenAI-compatible chat adapters expose the same `image_generate` tool.
 returned by `image_generate`. It returns visual input to the conversation model,
 not a caption from another model, and does not attach or publish another image.
 Generation receipts explicitly distinguish producing an image from seeing it.
+Successful `image_generate` calls show their exact stored image when expanded in
+Web Chat. The preview is owner-scoped, uses sanitized attachment bytes, and does
+not regenerate, reattach, or send visual input to the model.
 
 ```json
 {"path":"outbox/<attachment-id>/generated.png"}
@@ -20,15 +23,23 @@ version 0.27.1 or newer: Harness measures the same multimodal message projection
 through `/tokenize` that it sends for generation. Older versions fail closed.
 llama.cpp remains unsupported because its visual accounting path is not verified.
 No separate captioning model is used, and base64 text is never substituted for vision.
-vLLM receives visual evidence after all sibling tool results, limited to four images
-and approximately 2 MiB of aggregate image bytes per tool group. Pixels serve only
+vLLM receives visual evidence after all sibling tool results. Harness does not impose
+a model image-count limit: the live provider's multimodal `/tokenize` validation and
+exact context accounting govern admission. Its standard model API does not advertise
+configured image limits, so Harness does not infer them from a model name. A rejection
+stops generation rather than silently dropping images. Pixels serve only
 the next model step; textual receipts and the model's written observations remain.
 
-Static PNG, JPEG and WebP containers are accepted, bounded to 2 MiB, 8192 pixels
+Static PNG, JPEG and WebP containers are accepted, bounded to 10 MiB, 8192 pixels
 per side and 16 megapixels. Animated/unsupported containers and workspace escapes
 are rejected. Images are not silently resized or re-encoded; larger files need
 an explicitly prepared smaller copy. Container checks are not a full pixel decoder;
 the provider remains responsible for decoding. The original workspace file is unchanged.
+
+These are Harness resource-safety limits, not claims about model capability. Visual
+HTTP requests and native image frames have a separate 32 MiB transport allowance;
+deferred groups reserve 4 MiB for the text envelope, leaving 28 MiB of encoded image
+data. Text-only transport limits are unchanged. Model/context limits can be lower.
 
 Only the textual receipt (path, hash, dimensions and retention guidance) is saved
 to Harness history. Pixels travel in the live tool response and remain subject to
