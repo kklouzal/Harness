@@ -79,6 +79,7 @@ internal static class HarnessToolCatalog
         AttachFileTool.ToolDefinition,
         TextToSpeechTool.ToolDefinition,
         ImageGenerateTool.ToolDefinition,
+        ImageViewTool.ToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
         MemoryTools.ListToolDefinition,
@@ -114,7 +115,8 @@ internal static class HarnessToolCatalog
     }
 }
 
-internal sealed record HarnessToolResult(string Content, bool Success, bool ContextCheckpointRequested = false);
+internal sealed record HarnessToolResult(string Content, bool Success, bool ContextCheckpointRequested = false,
+    [property: System.Text.Json.Serialization.JsonIgnore] HarnessImageInput? Image = null);
 
 internal sealed record HarnessOutputItem(bool Reasoning, string Content);
 

@@ -13,9 +13,9 @@ internal static class GeneratedImageSanitizer
         using var output = new MemoryStream(image.Content.Length);
         switch (image.MediaType)
         {
-            case "image/png": SanitizePng(image.Content, output); break;
-            case "image/jpeg": SanitizeJpeg(image.Content, output); break;
-            case "image/webp": SanitizeWebp(image.Content, output); break;
+            case "image/png": SanitizePng(image.Content, output, Dimensions); break;
+            case "image/jpeg": SanitizeJpeg(image.Content, output, Dimensions); break;
+            case "image/webp": SanitizeWebp(image.Content, output, Dimensions); break;
             default: throw Invalid();
         }
         return image with { Content = output.ToArray(), Width = 1024, Height = 1024 };
@@ -29,7 +29,38 @@ internal static class GeneratedImageSanitizer
         if (width != 1024 || height != 1024) throw Invalid();
     }
 
-    private static void SanitizePng(ReadOnlySpan<byte> source, Stream output)
+    internal static (int Width, int Height) Inspect(byte[] content, string mediaType)
+    {
+        var width = 0;
+        var height = 0;
+        void Check(uint w, uint h)
+        {
+            if (w is 0 or > 8192 || h is 0 or > 8192 || (ulong)w * h > 16_777_216
+                || width != 0 && (width != w || height != h))
+                throw new IOException("Image dimensions must be at most 8192 per side and 16 megapixels, with consistent headers.");
+            width = (int)w;
+            height = (int)h;
+        }
+        try
+        {
+            using var output = new MemoryStream(content.Length);
+            switch (mediaType)
+            {
+                case "image/png": SanitizePng(content, output, Check); break;
+                case "image/jpeg": SanitizeJpeg(content, output, Check); break;
+                case "image/webp": SanitizeWebp(content, output, Check); break;
+                default: throw new IOException("image_view supports static PNG, JPEG and WebP images.");
+            }
+        }
+        catch (ProviderProtocolException)
+        {
+            throw new IOException("Image container is malformed, animated or unsupported; no visual input was supplied.");
+        }
+        if (width == 0) throw new IOException("Image dimensions were unavailable.");
+        return (width, height);
+    }
+
+    private static void SanitizePng(ReadOnlySpan<byte> source, Stream output, Action<uint, uint> dimensions)
     {
         ReadOnlySpan<byte> signature = [137, 80, 78, 71, 13, 10, 26, 10];
         if (!source.StartsWith(signature)) throw Invalid();
@@ -59,7 +90,7 @@ internal static class GeneratedImageSanitizer
             if (type.SequenceEqual("IHDR"u8))
             {
                 if (header || size != 13) throw Invalid();
-                Dimensions(BinaryPrimitives.ReadUInt32BigEndian(data), BinaryPrimitives.ReadUInt32BigEndian(data[4..]));
+                dimensions(BinaryPrimitives.ReadUInt32BigEndian(data), BinaryPrimitives.ReadUInt32BigEndian(data[4..]));
                 depth = data[8]; color = data[9];
                 if (!(color switch
                 {
@@ -113,7 +144,7 @@ internal static class GeneratedImageSanitizer
         throw Invalid();
     }
 
-    private static void SanitizeJpeg(ReadOnlySpan<byte> source, Stream output)
+    private static void SanitizeJpeg(ReadOnlySpan<byte> source, Stream output, Action<uint, uint> dimensions)
     {
         if (!source.StartsWith(new byte[] { 0xff, 0xd8 })) throw Invalid();
         output.Write(source[..2]);
@@ -148,7 +179,7 @@ internal static class GeneratedImageSanitizer
             {
                 if (frame || data.Length < 6 || data[0] != 8 || data[5] is not (1 or 3)
                     || data.Length != 6 + 3 * data[5]) throw Invalid();
-                Dimensions(BinaryPrimitives.ReadUInt16BigEndian(data[3..]), BinaryPrimitives.ReadUInt16BigEndian(data[1..]));
+                dimensions(BinaryPrimitives.ReadUInt16BigEndian(data[3..]), BinaryPrimitives.ReadUInt16BigEndian(data[1..]));
                 frame = true;
             }
             else if (marker == 0xda)
@@ -180,7 +211,7 @@ internal static class GeneratedImageSanitizer
         throw Invalid();
     }
 
-    private static void SanitizeWebp(ReadOnlySpan<byte> source, MemoryStream output)
+    private static void SanitizeWebp(ReadOnlySpan<byte> source, MemoryStream output, Action<uint, uint> dimensions)
     {
         if (source.Length < 20 || !source[..4].SequenceEqual("RIFF"u8)
             || !source.Slice(8, 4).SequenceEqual("WEBP"u8)) throw Invalid();
@@ -209,7 +240,7 @@ internal static class GeneratedImageSanitizer
             {
                 if (offset != 12 || size != 10 || data[1] != 0 || data[2] != 0 || data[3] != 0
                     || (data[0] & 0xc3) != 0) throw Invalid(); // Includes animation and reserved bits.
-                Dimensions(Read24(data[4..]) + 1, Read24(data[7..]) + 1);
+                dimensions(Read24(data[4..]) + 1, Read24(data[7..]) + 1);
                 flags = data[0]; extended = true;
                 output.Write(source.Slice(offset, 8));
                 output.WriteByte((byte)(flags & 0x10)); // Only alpha survives; strip ICC/EXIF/XMP flags.
@@ -228,7 +259,7 @@ internal static class GeneratedImageSanitizer
                 if (pixels || size < 10 || (data[0] & 1) != 0
                     || (data[7] & 0xc0) != 0 || (data[9] & 0xc0) != 0
                     || !data.Slice(3, 3).SequenceEqual(new byte[] { 0x9d, 1, 0x2a })) throw Invalid();
-                Dimensions((uint)(BinaryPrimitives.ReadUInt16LittleEndian(data[6..]) & 0x3fff),
+                dimensions((uint)(BinaryPrimitives.ReadUInt16LittleEndian(data[6..]) & 0x3fff),
                     (uint)(BinaryPrimitives.ReadUInt16LittleEndian(data[8..]) & 0x3fff));
                 pixels = true; imageAlpha = alpha;
             }
@@ -237,7 +268,7 @@ internal static class GeneratedImageSanitizer
                 if (pixels || alpha || size < 5 || data[0] != 0x2f) throw Invalid();
                 var bits = BinaryPrimitives.ReadUInt32LittleEndian(data[1..]);
                 if ((bits >> 29) != 0) throw Invalid();
-                Dimensions((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
+                dimensions((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1);
                 pixels = true; imageAlpha = (bits & (1u << 28)) != 0;
             }
             else

@@ -1063,7 +1063,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools);
+            contextTools, providerTurnExecutor.SupportsImageToolResults);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1246,7 +1246,8 @@ internal sealed class RunWorker(
                     activityTracker?.ProviderProgress(claim.Id);
                     return new HarnessToolResult(
                         toolResult.Content, toolResult.Success,
-                        ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId);
+                        ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
+                        Image: toolResult.Image);
                 }
                 finally
                 {
@@ -1669,6 +1670,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(
                     call, null, null, null, null, null, null,
                     TextToSpeech: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == ImageViewTool.Name)
+        {
+            return ImageViewTool.TryParseArguments(call.ArgumentsJson, out var path, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, ImageViewPath: path)
                 : Malformed(error);
         }
         if (call.Name == ImageGenerateTool.Name)
@@ -2100,6 +2107,18 @@ internal sealed class RunWorker(
                     context.Workspace, call.TextToSpeech, cancellationToken);
                 NotifyChanged();
                 return new(content, Success: true);
+            }
+            else if (call.ImageViewPath is not null)
+            {
+                if (!context.SupportsImageToolResults)
+                    throw new InvalidOperationException("image_view is unavailable for this provider's current visual-input/context-accounting path. " +
+                        "No image was read or sent. Use a supported vision-capable conversation provider; do not substitute file_read/base64 or claim to have seen the image.");
+                var viewed = await ImageViewTool.ReadAsync(call.ImageViewPath, context.Workspace, cancellationToken);
+                EnsureProviderToolResultBound(viewed.Content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, viewed.Content, "succeeded", null, cancellationToken);
+                NotifyChanged();
+                return new(viewed.Content, true, Image: viewed.Image);
             }
             else if (call.ImageGeneration is not null)
             {
@@ -4177,12 +4196,14 @@ internal sealed class RunWorker(
         ProviderImageGenerationRequest? ImageGeneration = null,
         bool ContextStatus = false,
         ContextCompactArguments? ContextCompact = null,
-        MemoryTools.MemoryListArguments? MemoryList = null);
+        MemoryTools.MemoryListArguments? MemoryList = null,
+        string? ImageViewPath = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
         UserQuestion? Question = null,
-        string? TerminalContent = null);
+        string? TerminalContent = null,
+        HarnessImageInput? Image = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
@@ -4205,7 +4226,8 @@ internal sealed class RunWorker(
         TimeProvider TimeProvider,
         ConversationWakeStore? ConversationWakeStore,
         AssistantAttachmentService? AssistantAttachments,
-        ContextToolSession? ContextTools = null);
+        ContextToolSession? ContextTools = null,
+        bool SupportsImageToolResults = false);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

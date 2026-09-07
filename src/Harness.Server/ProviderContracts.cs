@@ -4,6 +4,9 @@ using System.Text;
 internal interface IProviderTurnExecutor
 {
     string ProviderType { get; }
+    // True only when the executor can deliver visual tool output and account for
+    // its context through its native continuation or multimodal admission path.
+    bool SupportsImageToolResults => false;
 
     Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,

@@ -235,7 +235,10 @@ internal sealed class AssistantAttachmentService(
             ["delivery"] = "next_assistant_message"
         };
         if (image is not null)
+        {
             payload["generation"] = new { requested_width = image.Width, requested_height = image.Height, seed = image.Seed };
+            payload["inspection"] = "You have not seen the pixels. To inspect or critique, call image_view with workspace_path as path (requires supported vision input).";
+        }
         var providerContent = JsonSerializer.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
@@ -329,7 +332,7 @@ internal sealed class AssistantAttachmentService(
         return providerContent;
     }
 
-    private static async Task<byte[]> ReadWorkspaceFileAsync(
+    internal static async Task<byte[]> ReadWorkspaceFileAsync(
         string workspace, string relativePath, CancellationToken cancellationToken,
         long maximumBytes = AttachmentLimits.MaxFileBytes)
     {

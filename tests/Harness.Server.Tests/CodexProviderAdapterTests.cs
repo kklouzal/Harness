@@ -132,7 +132,7 @@ public sealed class CodexProviderAdapterTests
             [ExecTool.Name, PlaywrightPageTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              ContextTools.StatusName, ContextTools.CompactName,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
-             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name,
+             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, ImageViewTool.Name,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],
             tools.Select(tool => tool.Name));
@@ -427,6 +427,28 @@ public sealed class CodexProviderAdapterTests
         Assert.Single(runtime.Execution.HistoryItems!);
         Assert.True(result.ContextCheckpoint);
         Assert.Equal(HarnessFinishReason.Completed, result.FinishReason);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task AdapterDeliversVisualResultsForBothCallbackContracts(bool ordered)
+    {
+        var runtime = new RecordingRuntime();
+        var adapter = new CodexProviderAdapter(runtime,
+            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
+            null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
+        var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(GeneratedImageSanitizerTests.CreatePng(false)));
+        var toolResult = new HarnessToolResult("visual receipt", true, Image: image);
+        await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest(
+            [HarnessMessage.User("inspect")], "gpt-codex", Tools: [ImageViewTool.ToolDefinition],
+            ToolCallback: ordered ? null : (_, _) => Task.FromResult(toolResult),
+            OrderedToolCallback: ordered ? (_, _) => Task.FromResult(toolResult) : null), CancellationToken.None);
+        Assert.True(adapter.SupportsImageToolResults);
+        Assert.Collection(runtime.ToolResponse!.ContentItems,
+            item => Assert.Equal("visual receipt", item.Text),
+            item => { Assert.Equal("inputImage", item.Type); Assert.Equal(image.DataUrl, item.ImageUrl); });
     }
 
     private sealed class RecordingRuntime(

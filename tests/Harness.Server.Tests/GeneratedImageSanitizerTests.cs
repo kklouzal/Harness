@@ -13,6 +13,24 @@ public sealed class GeneratedImageSanitizerTests
     private const string LosslessWebp = "UklGRlAAAABXRUJQVlA4TEMAAAAv/8P/AAdQv/rVr/8BgUCyv/kERfQ/4z//+c9//vOf//znP//5z3/+85///Oc///nPf/7zn//85z//+c9//vOf//zfAA==";
     private static readonly byte[] Secret = "private-generation-metadata"u8.ToArray();
 
+    [Theory]
+    [InlineData("image/jpeg")]
+    [InlineData("image/webp")]
+    public async Task ImageViewIdentifiesNonPngContentWithoutRelyingOnFileExtension(string mediaType)
+    {
+        var workspace = Directory.CreateTempSubdirectory("harness-view-format-");
+        try
+        {
+            var bytes = mediaType == "image/jpeg" ? JpegWithoutApp0() : Convert.FromBase64String(LosslessWebp);
+            await File.WriteAllBytesAsync(Path.Combine(workspace.FullName, "fixture.bin"), bytes);
+            var result = await ImageViewTool.ReadAsync("fixture.bin", workspace.FullName, CancellationToken.None);
+            Assert.True(result.Success);
+            Assert.Equal($"data:{mediaType};base64,{Convert.ToBase64String(bytes)}", result.Image!.DataUrl);
+            Assert.Equal((1024, 1024), GeneratedImageSanitizer.Inspect(bytes, mediaType));
+        }
+        finally { workspace.Delete(true); }
+    }
+
     [Fact]
     public void PngDropsEveryNonPixelChunkAndTrailingDataWithoutChangingPixels()
     {

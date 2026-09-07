@@ -240,8 +240,13 @@ internal static class CodexAppServerProtocol
         [property: JsonIgnore] bool ContextCheckpointRequested = false);
     internal sealed record DynamicToolCallOutputContentItem(
         [property: JsonPropertyName("type")] string Type,
-        [property: JsonPropertyName("text")] string Text)
+        [property: JsonPropertyName("text"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Text,
+        [property: JsonPropertyName("imageUrl"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ImageUrl = null)
     {
         internal static DynamicToolCallOutputContentItem FromText(string text) => new("inputText", text);
+        internal static DynamicToolCallOutputContentItem FromImage(HarnessImageInput image) => new("inputImage", null, image.DataUrl);
+
+        internal static IReadOnlyList<DynamicToolCallOutputContentItem> FromResult(HarnessToolResult result) =>
+            result.Image is null ? [FromText(result.Content)] : [FromText(result.Content), FromImage(result.Image)];
     }
 }

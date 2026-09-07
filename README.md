@@ -292,8 +292,10 @@ Keep the identity key unchanged to retain the same user UUID. Changing only the 
 For the current local Kubernetes deployment, see [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md).
 
 For the optional AUTOMATIC1111 provider, image-generation default, and native
-`image_generate` tool, see [Image generation](docs/image-generation.md). Generated
+`image_generate` and `image_view` tools, see [Image generation and viewing](docs/image-generation.md). Generated
 images use the existing durable assistant attachment and channel-delivery paths.
+Viewing currently requires a vision-capable Codex model; other executors return an
+explicit unsupported response until their multimodal context accounting is supported.
 
 ```bash
 docker compose down                 # preserve PostgreSQL data

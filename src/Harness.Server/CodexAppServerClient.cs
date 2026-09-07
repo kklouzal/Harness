@@ -6,6 +6,9 @@ using System.Threading.Channels;
 internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory processFactory)
 {
     internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
+    // A bounded 2 MiB image tool result expands to ~2.8 MiB as base64, and
+    // app-server may echo it in the completed dynamic-tool notification.
+    internal const int MaxImageMessageBytes = 4_194_304;
     internal const int MaxMessageBytes = 1_048_576;
     internal const int MaxStderrBytes = 8_192;
     internal const int MaxErrorLength = 1_000;
@@ -71,6 +74,12 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
         MaxDepth = 64
+    };
+    // JSON-RPC is not embedded in HTML. Avoid expanding '+' in base64 to six
+    // characters, which could otherwise reject a valid image at the frame bound.
+    internal static readonly JsonSerializerOptions ImageJsonOptions = new(JsonOptions)
+    {
+        Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
     private static readonly TimeSpan ShutdownTimeout = TimeSpan.FromSeconds(2);
     private const int ObserverQueueCapacity = 64;
@@ -342,10 +351,14 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         byte[] frame;
         try
         {
-            var payload = JsonSerializer.SerializeToUtf8Bytes(message, JsonOptions);
-            if (payload.Length > CodexAppServerClient.MaxMessageBytes)
+            var imageResponse = message is ServerResultResponse
+            { Result: CodexAppServerProtocol.DynamicToolCallResponse response }
+                && response.ContentItems.Any(item => item.Type == "inputImage");
+            var payload = JsonSerializer.SerializeToUtf8Bytes(message, imageResponse ? ImageJsonOptions : JsonOptions);
+            var maximum = imageResponse ? CodexAppServerClient.MaxImageMessageBytes : CodexAppServerClient.MaxMessageBytes;
+            if (payload.Length > maximum)
                 throw new CodexAppServerProtocolException(
-                    $"Codex app-server request exceeded the {CodexAppServerClient.MaxMessageBytes}-byte limit.");
+                    $"Codex app-server request exceeded the {maximum}-byte limit.");
             frame = new byte[payload.Length + 1];
             payload.CopyTo(frame, 0);
             frame[^1] = (byte)'\n';
@@ -475,6 +488,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     private void Dispatch(byte[] line)
     {
+        line = BoundImageEcho(line);
         JsonDocument document;
         try
         {
@@ -833,6 +847,35 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private sealed record ServerError(long Code, string Message, object? Data);
     private sealed record ServerErrorResponse(JsonElement Id, ServerError Error);
 
+    // Core already owns the tool result. Discard a large echoed payload before
+    // fan-out, preserving the existing per-message queue memory budget.
+    internal static byte[] BoundImageEcho(byte[] line)
+    {
+        if (line.Length <= CodexAppServerClient.MaxMessageBytes) return line;
+        if (line.Length > CodexAppServerClient.MaxImageMessageBytes)
+            throw new CodexAppServerProtocolException("Codex image message exceeded its frame limit.");
+        try
+        {
+            var root = System.Text.Json.Nodes.JsonNode.Parse(line)?.AsObject();
+            var item = root?["params"]?["item"] as System.Text.Json.Nodes.JsonObject;
+            if (root?["method"]?.GetValue<string>() != "item/completed"
+                || root.ContainsKey("id") || item?["type"]?.GetValue<string>() != "dynamicToolCall"
+                || item["contentItems"] is not System.Text.Json.Nodes.JsonArray contents
+                || !contents.Any(content => content?["type"]?.GetValue<string>() == "inputImage"))
+                throw new CodexAppServerProtocolException("Codex non-image message exceeded its size limit.");
+            item.Remove("contentItems");
+            var bounded = JsonSerializer.SerializeToUtf8Bytes(root);
+            if (bounded.Length > CodexAppServerClient.MaxMessageBytes)
+                throw new CodexAppServerProtocolException("Codex image notification metadata exceeded its size limit.");
+            return bounded;
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException
+            && exception is not CodexAppServerProtocolException)
+        {
+            throw new CodexAppServerProtocolException("Codex returned an invalid oversized image notification.", exception);
+        }
+    }
+
     private sealed class BoundedNewlineReader(Stream stream)
     {
         private readonly byte[] _readBuffer = new byte[16 * 1024];
@@ -869,13 +912,13 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
         private void Append(ReadOnlySpan<byte> value)
         {
-            if (_lineLength > CodexAppServerClient.MaxMessageBytes - value.Length)
+            if (_lineLength > CodexAppServerClient.MaxImageMessageBytes - value.Length)
                 throw new CodexAppServerProtocolException(
-                    $"Codex app-server message exceeded the {CodexAppServerClient.MaxMessageBytes}-byte limit.");
+                    $"Codex app-server message exceeded the {CodexAppServerClient.MaxImageMessageBytes}-byte limit.");
             var required = _lineLength + value.Length;
             if (required > _lineBuffer.Length)
                 Array.Resize(ref _lineBuffer, Math.Min(
-                    CodexAppServerClient.MaxMessageBytes,
+                    CodexAppServerClient.MaxImageMessageBytes,
                     Math.Max(required, _lineBuffer.Length * 2)));
             value.CopyTo(_lineBuffer.AsSpan(_lineLength));
             _lineLength = required;

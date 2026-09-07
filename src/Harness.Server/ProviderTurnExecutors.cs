@@ -60,6 +60,7 @@ internal sealed class CodexProviderAdapter(
     public string ProviderType => ProviderTypes.Codex;
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;
     public IProviderTurnExecutor TurnExecutor => this;
+    public bool SupportsImageToolResults => true;
 
     public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
         ProviderConfig provider,
@@ -335,7 +336,7 @@ internal sealed class CodexProviderAdapter(
             if (toolResult is null)
                 throw new InvalidOperationException("Provider tool callback returned no result.");
             return new(
-                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
+                CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromResult(toolResult),
                 toolResult.Success,
                 toolResult.ContextCheckpointRequested);
         }
@@ -357,7 +358,7 @@ internal sealed class CodexProviderAdapter(
             if (toolResult is null)
                 throw new InvalidOperationException("Provider ordered-tool callback returned no result.");
             return new(
-                [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText(toolResult.Content)],
+                CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromResult(toolResult),
                 toolResult.Success,
                 toolResult.ContextCheckpointRequested);
         }

@@ -86,7 +86,7 @@ internal static class ImageGenerateTool
     internal const string Name = "image_generate";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Use image_generate for image requests, not scripts/direct API calls unless explicitly requested. One 1024x1024 image, random seed; reuse A1111 tuning, never its previous prompts/source. Default txt2img creates a new image; img2img requires source_image. No inpainting. Supply BOTH prompts. Auto-attaches to next assistant message; do not attach_file again. Cancellation may leave generation running; do not blindly retry.",
+        "Use for images, not scripts/direct API calls unless explicitly requested. 1024x1024, random seed, A1111 tuning. Auto-attaches; don't attach_file again. Cancellation may leave generation running; don't blindly retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -97,27 +97,27 @@ internal static class ImageGenerateTool
                     type = "string",
                     minLength = 1,
                     maxLength = ProviderImageGenerationContract.MaxPromptCharacters,
-                    description = "Describe desired subject, action, setting, composition, lighting and style with concise visual phrases. Put exclusions in negative_prompt."
+                    description = "Visual subject, action, setting, composition, lighting, style. Put exclusions in negative_prompt."
                 },
                 negative_prompt = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = ProviderImageGenerationContract.MaxPromptCharacters,
-                    description = "List unwanted features or artifacts as concise terms, e.g. blurry, watermark, cropped subject. Avoid negations like 'no blur' and terms that contradict the positive prompt."
+                    description = "Unwanted terms (blur, watermark). Avoid negations and contradictions."
                 },
                 mode = new
                 {
                     type = "string",
                     @enum = new[] { "txt2img", "img2img" },
-                    description = "Default txt2img for a new image. Select img2img to transform an explicit source image."
+                    @default = "txt2img"
                 },
                 source_image = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = FileTools.MaxPathLength,
-                    description = "Workspace-relative PNG file, at most 6 MiB. Only for img2img (required); also supplies its inherited enabled ControlNet units. txt2img always disables ControlNet. Never send image bytes in arguments."
+                    description = "PNG path, at most 6 MiB; img2img only/required, also feeds ControlNet. txt2img disables ControlNet. No inpainting."
                 }
             },
             required = new[] { "prompt", "negative_prompt" },

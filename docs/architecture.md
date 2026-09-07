@@ -1,5 +1,13 @@
 # Architecture Baseline
 
+Native `image_view` returns bounded visual input separately from durable tool text.
+The current supported executor is Codex with an image-capable model; other executors
+explicitly reject viewing until their multimodal context admission is supported.
+The pinned native protocol carries `inputImage` items, while Harness replay, ledger
+observation and summarization retain only a path/hash/dimensions receipt with re-view
+guidance. No second model, image auto-injection, new database schema or attachment
+publication is involved. See [image generation and viewing](image-generation.md).
+
 Restart lifecycle notices and interrupted background-job records are informational:
 they remain durable and are delivered once at the next natural provider boundary,
 but do not wake idle conversations, steer active calls, or block user/cron admission.

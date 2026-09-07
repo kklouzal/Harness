@@ -4,6 +4,48 @@ Image generation is an independent provider capability with an optional,
 owner-scoped default. It does not replace the conversation's chat model. Native
 and OpenAI-compatible chat adapters expose the same `image_generate` tool.
 
+## Viewing and iterative refinement
+
+`image_view` accepts one workspace-relative `path`, including the `workspace_path`
+returned by `image_generate`. It returns visual input to the conversation model,
+not a caption from another model, and does not attach or publish another image.
+Generation receipts explicitly distinguish producing an image from seeing it.
+
+```json
+{"path":"outbox/<attachment-id>/generated.png"}
+```
+
+The supported execution path is currently **Codex with an image-capable model**.
+The shared tool returns an explicit unsupported error on other executors; it
+never substitutes base64 text for vision. Harness's current llama.cpp and vLLM
+text-prompt measurement paths are not certified for multimodal context admission,
+so image input is not enabled there. Merely selecting a multimodal model does not
+change that boundary. No extra vision-provider request or model is used by Codex.
+
+Static PNG, JPEG and WebP containers are accepted, bounded to 2 MiB, 8192 pixels
+per side and 16 megapixels. Animated/unsupported containers and workspace escapes
+are rejected. Images are not silently resized or re-encoded; larger files need
+an explicitly prepared smaller copy. Container checks are not a full pixel decoder;
+the provider remains responsible for decoding. The original workspace file is unchanged.
+
+Only the textual receipt (path, hash, dimensions and retention guidance) is saved
+to Harness history. Pixels travel in the live tool response and remain subject to
+Codex's native context management; Harness does not re-inject them on replay or
+after compaction. Agents should record useful observations immediately and re-view
+when needed. A re-view reads the current file and reports its new hash, not an
+assumed immutable historical image. Ledger and summarization models never receive
+base64 in place of visual evidence. Existing native context usage reporting is
+unchanged; no fabricated exact image-token estimate is added.
+
+For iterative refinement: generate → view → critique → adjust prompts → generate.
+Stop when the user's criteria are met or explain remaining limitations. Existing
+generation delivery is unchanged: intermediate generations still auto-attach to
+the next assistant message. Viewing itself does not create duplicate attachments.
+
+The image response uses the pinned Codex 0.149.0 generated protocol's
+`inputImage`/`imageUrl` content item. See the official
+[dynamic tool lifecycle](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental).
+
 ## AUTOMATIC1111 setup
 
 Add **AUTOMATIC1111 image generation** in Settings → Providers. For the current
