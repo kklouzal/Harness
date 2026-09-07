@@ -1,8 +1,10 @@
 # Architecture Baseline
 
 Native `image_view` returns bounded visual input separately from durable tool text.
-The current supported executor is Codex with an image-capable model; other executors
-explicitly reject viewing until their multimodal context admission is supported.
+Supported executors are Codex and vLLM 0.27.1+ with image-capable models; llama.cpp
+explicitly rejects viewing until its multimodal context admission is supported.
+vLLM uses matching visual chat and tokenization projections and releases pixels
+after the next successful model step, retaining receipts and written observations.
 The pinned native protocol carries `inputImage` items, while Harness replay, ledger
 observation and summarization retain only a path/hash/dimensions receipt with re-view
 guidance. No second model, image auto-injection, new database schema or attachment

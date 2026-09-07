@@ -32,9 +32,11 @@ internal static class OpenAiCompatibleFailureBoundary
 
 internal sealed class OpenAiHttpProviderTurnExecutor(
     string providerType,
-    IOpenAiCompatibleToolChat toolAware) : IProviderTurnExecutor
+    IOpenAiCompatibleToolChat toolAware,
+    bool supportsImageToolResults = false) : IProviderTurnExecutor
 {
     public string ProviderType { get; } = providerType;
+    public bool SupportsImageToolResults => supportsImageToolResults;
 
     public async Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,
@@ -104,7 +106,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     protected abstract OpenAiCompatibleCacheOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching);
     public IProviderTurnExecutor TurnExecutor =>
-        new OpenAiHttpProviderTurnExecutor(ProviderType, this);
+        new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsImageToolResults: IsVllm);
 
     public async Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,

@@ -223,6 +223,8 @@ internal sealed record HarnessMessage
     internal string? Content { get; }
     internal string? ToolCallId { get; }
     internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal HarnessImageInput? Image { get; private init; }
 
     internal static HarnessMessage Instruction(string content) =>
         new(HarnessMessageKind.Instruction, RequireContent(content), null, []);
@@ -245,15 +247,16 @@ internal sealed record HarnessMessage
         return new(HarnessMessageKind.Assistant, content, null, calls);
     }
 
-    internal static HarnessMessage ToolResult(string toolCallId, string content)
+    internal static HarnessMessage ToolResult(string toolCallId, string content, HarnessImageInput? image = null)
     {
         if (string.IsNullOrWhiteSpace(toolCallId))
             throw new ArgumentException("A tool result requires a call ID.", nameof(toolCallId));
-        return new(
+        return new HarnessMessage(
             HarnessMessageKind.ToolResult,
             RequireContent(content),
             toolCallId,
-            []);
+            [])
+        { Image = image };
     }
 
     internal static HarnessMessage FromStoredText(string role, string content) => role switch

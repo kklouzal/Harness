@@ -351,7 +351,8 @@ internal sealed class OpenAiCompatibleContextService
             provider,
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
                 provider.Model, messages, toolChoice),
-            cancellationToken, MaxContextMeasurementResponseBytes);
+            cancellationToken, MaxContextMeasurementResponseBytes,
+            images: messages.Any(message => message.Image is not null));
 
     internal Task<int> CountPlainVllmPromptTokensAsync(
         ProviderConfig provider,
@@ -366,7 +367,8 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         Func<byte[]> serializeRequest,
         CancellationToken cancellationToken,
-        int maxResponseBytes = MaxTemplateResponseBytes)
+        int maxResponseBytes = MaxTemplateResponseBytes,
+        bool images = false)
     {
         var providerSettings = new OpenAiCompatibleEndpoint(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
@@ -374,6 +376,18 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            if (images)
+            {
+                // Older /tokenize implementations returned text placeholders rather
+                // than expanded visual tokens. Keep their text-only support intact.
+                using var version = await SendJsonAsync(providerSettings, HttpMethod.Get, "version", null,
+                    4096, timeout.Token, "vLLM");
+                if (!version.RootElement.TryGetProperty("version", out var value)
+                    || value.ValueKind != JsonValueKind.String
+                    || !SupportsVllmImageCounting(value.GetString()))
+                    throw new ProviderContextUnavailableException(
+                        "image_view requires vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
+            }
             var requestBytes = serializeRequest();
             using var document = await SendJsonAsync(
                 providerSettings,
@@ -405,6 +419,11 @@ internal sealed class OpenAiCompatibleContextService
                 "vLLM exact prompt counting was unavailable.", exception);
         }
     }
+
+    internal static bool SupportsVllmImageCounting(string? version) =>
+        version is { Length: > 0 and <= 100 }
+        && Version.TryParse(version.Split('+', '-')[0], out var parsed)
+        && parsed >= new Version(0, 27, 1);
 
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -443,6 +462,8 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken)
     {
+        if (messages.Any(message => message.Image is not null))
+            throw new ProviderContextUnavailableException("llama.cpp visual token measurement is not supported by this adapter.");
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);

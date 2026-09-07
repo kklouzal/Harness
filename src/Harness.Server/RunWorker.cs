@@ -705,6 +705,9 @@ internal sealed class RunWorker(
                 allowDeferredToolCalls: true,
                 allowNativeIds: false,
                 allowOrderedOutput: false);
+            // Pixels served this continuation. Keep receipts/observations, not a
+            // growing visual transcript that must be reprocessed on every call.
+            ImageViewTool.ReleasePixels(messages);
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, turn.Usage,
                 turn.ProviderMetrics, providerLabel, cancellationToken);
@@ -831,7 +834,7 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools);
+                contextTools, providerTurnExecutor.SupportsImageToolResults, new ImageViewBudget());
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -880,8 +883,8 @@ internal sealed class RunWorker(
                     await RefreshTerminalGoalLedgerAsync(goalLedgerObserver, claim, cancellationToken);
                     return;
                 }
-                messages.Add(ToolResultMessage(
-                    parsedCall.Call.ProviderCallId, result.Content));
+                messages.Add(HarnessMessage.ToolResult(
+                    parsedCall.Call.ProviderCallId, result.Content, result.Image));
             }
 
             // Native steering owns wake delivery for steering-capable providers. Keeping
@@ -920,6 +923,7 @@ internal sealed class RunWorker(
             {
                 context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
+                ImageViewTool.PreservePendingPixels(messages, context.Messages);
                 canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
@@ -2114,6 +2118,7 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException("image_view is unavailable for this provider's current visual-input/context-accounting path. " +
                         "No image was read or sent. Use a supported vision-capable conversation provider; do not substitute file_read/base64 or claim to have seen the image.");
                 var viewed = await ImageViewTool.ReadAsync(call.ImageViewPath, context.Workspace, cancellationToken);
+                context.ImageBudget?.Reserve(viewed.Image!);
                 EnsureProviderToolResultBound(viewed.Content);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                     call.ExecutionId, viewed.Content, "succeeded", null, cancellationToken);
@@ -4227,7 +4232,8 @@ internal sealed class RunWorker(
         ConversationWakeStore? ConversationWakeStore,
         AssistantAttachmentService? AssistantAttachments,
         ContextToolSession? ContextTools = null,
-        bool SupportsImageToolResults = false);
+        bool SupportsImageToolResults = false,
+        ImageViewBudget? ImageBudget = null);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

@@ -7,6 +7,52 @@ namespace Harness.Server.Tests;
 public sealed partial class RunWorkerPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task DeferredImageViewSuppliesNextStepOnlyAndDoesNotPersistPixels()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var workspace = Workspace(fixture);
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "fixture.png"),
+                GeneratedImageSanitizerTests.CreatePng(false));
+            var step = 0;
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                step++;
+                if (step == 1)
+                    return Task.FromResult(new HarnessTurnResult(null, null, null, null,
+                        [new("view", ImageViewTool.Name, "{\"path\":\"fixture.png\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                if (step == 2)
+                {
+                    Assert.Single(request.Messages, message => message.Image is not null);
+                    Assert.Equal("user", JsonSerializer.SerializeToElement(OpenAiChatMessageTranslator.Translate(request.Messages)).EnumerateArray().Last().GetProperty("role").GetString());
+                    return Task.FromResult(new HarnessTurnResult(null, null, "Visual observations.", null,
+                        [new("files", FileTools.ListName, "{}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                }
+                Assert.Equal(3, step);
+                Assert.All(request.Messages, message => Assert.Null(message.Image));
+                Assert.Contains(request.Messages, message => message.Content == "Visual observations.");
+                return Task.FromResult(new HarnessTurnResult(null, null, "Finished inspecting.", null, [],
+                    new(null, null, null), HarnessFinishReason.Completed));
+            }, supportsImageToolResults: true);
+            var metrics = new RuntimeStatusPromptMetrics();
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, claim,
+                providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                providerPromptMetrics: metrics, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+            Assert.Equal(3, step);
+            Assert.Equal(1, metrics.ImageCountCalls);
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("SELECT provider_result_content FROM tool_executions WHERE run_id=@run AND provider_tool_name='image_view'", connection);
+            command.Parameters.AddWithValue("run", fixture.RunId);
+            Assert.DoesNotContain("base64", Assert.IsType<string>(await command.ExecuteScalarAsync()));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
     public async Task ImageViewUnsupportedExecutorFailsBeforeReadingFile()
     {
         var fixture = await CreateFixture();

@@ -15,12 +15,14 @@ Generation receipts explicitly distinguish producing an image from seeing it.
 {"path":"outbox/<attachment-id>/generated.png"}
 ```
 
-The supported execution path is currently **Codex with an image-capable model**.
-The shared tool returns an explicit unsupported error on other executors; it
-never substitutes base64 text for vision. Harness's current llama.cpp and vLLM
-text-prompt measurement paths are not certified for multimodal context admission,
-so image input is not enabled there. Merely selecting a multimodal model does not
-change that boundary. No extra vision-provider request or model is used by Codex.
+Supported paths are **Codex and vLLM with an image-capable model**. vLLM requires
+version 0.27.1 or newer: Harness measures the same multimodal message projection
+through `/tokenize` that it sends for generation. Older versions fail closed.
+llama.cpp remains unsupported because its visual accounting path is not verified.
+No separate captioning model is used, and base64 text is never substituted for vision.
+vLLM receives visual evidence after all sibling tool results, limited to four images
+and approximately 2 MiB of aggregate image bytes per tool group. Pixels serve only
+the next model step; textual receipts and the model's written observations remain.
 
 Static PNG, JPEG and WebP containers are accepted, bounded to 2 MiB, 8192 pixels
 per side and 16 megapixels. Animated/unsupported containers and workspace escapes
@@ -30,7 +32,7 @@ the provider remains responsible for decoding. The original workspace file is un
 
 Only the textual receipt (path, hash, dimensions and retention guidance) is saved
 to Harness history. Pixels travel in the live tool response and remain subject to
-Codex's native context management; Harness does not re-inject them on replay or
+the provider's live context management; Harness does not re-inject them on replay or
 after compaction. Agents should record useful observations immediately and re-view
 when needed. A re-view reads the current file and reports its new hash, not an
 assumed immutable historical image. Ledger and summarization models never receive

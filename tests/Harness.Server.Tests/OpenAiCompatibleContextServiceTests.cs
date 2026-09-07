@@ -8,6 +8,31 @@ namespace Harness.Server.Tests;
 
 public sealed class OpenAiCompatibleContextServiceTests
 {
+    [Theory]
+    [InlineData("0.27.1+custom", true)]
+    [InlineData("0.10.0", false)]
+    public async Task ImageCountingChecksVersionAndUsesVisualTokenizePayload(string version, bool supported)
+    {
+        var tokenized = false;
+        var handler = new RecordingHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/version")
+                return Json(JsonSerializer.Serialize(new { version }));
+            Assert.Equal("/prefix/tokenize", request.RequestUri.AbsolutePath);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal("image_url", body.RootElement.GetProperty("messages")[4].GetProperty("content")[1].GetProperty("type").GetString());
+            tokenized = true;
+            return Json("{\"count\":1123}");
+        });
+        var service = CreateService(handler);
+        if (supported)
+            Assert.Equal(1123, await service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(), "auto", CancellationToken.None));
+        else
+            await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => service.CountVllmPromptTokensAsync(
+                Provider(), VllmImageViewTests.Messages(), "auto", CancellationToken.None));
+        Assert.Equal(supported, tokenized);
+    }
+
     [Fact]
     public async Task Capability_CorroboratesMatchingMetadata_AndUsesPrefixedPaths()
     {
@@ -256,6 +281,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             AttachFileTool.Name,
             TextToSpeechTool.Name,
             ImageGenerateTool.Name,
+            ImageViewTool.Name,
             MemoryTools.SearchName,
             MemoryTools.GetName,
             MemoryTools.ListName,

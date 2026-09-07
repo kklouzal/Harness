@@ -1,0 +1,73 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class VllmImageViewTests
+{
+    internal static List<HarnessMessage> Messages(HarnessImageInput? image = null) =>
+    [
+        HarnessMessage.User("Inspect the image."),
+        HarnessMessage.Assistant(null, [new("view", "image_view", "{\"path\":\"fixture.png\"}"), new("other", "file_list", "{}")]),
+        HarnessMessage.ToolResult("view", "visual receipt", image ?? new("data:image/png;base64," + Convert.ToBase64String(GeneratedImageSanitizerTests.CreatePng(false)))),
+        HarnessMessage.ToolResult("other", "file list")
+    ];
+
+    [Fact]
+    public void VisualEvidenceFollowsAllSiblingResultsAndCountingMatchesChatProjection()
+    {
+        var messages = Messages();
+        using var chat = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", messages, true, 64));
+        using var count = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("qwen", messages, "auto"));
+        var projected = chat.RootElement.GetProperty("messages");
+        Assert.Equal(projected.GetRawText(), count.RootElement.GetProperty("messages").GetRawText());
+        Assert.Equal(5, projected.GetArrayLength());
+        Assert.Equal("tool", projected[2].GetProperty("role").GetString());
+        Assert.Equal("tool", projected[3].GetProperty("role").GetString());
+        Assert.Equal("user", projected[4].GetProperty("role").GetString());
+        Assert.Equal(messages[2].Image!.DataUrl,
+            projected[4].GetProperty("content")[1].GetProperty("image_url").GetProperty("url").GetString());
+    }
+
+    [Fact]
+    public void PixelsSurvivePromptRefreshAndCheckpointUntilConsumedThenLeaveReceipts()
+    {
+        var source = Messages();
+        Assert.True(TransientPromptEnvelope.TryProject(source, ["ledger"], false, out var projected));
+        Assert.Same(source[2].Image, projected[2].Image);
+        var restored = source.Select(message => message.Image is null ? message : HarnessMessage.ToolResult(message.ToolCallId!, message.Content!)).ToList();
+        ImageViewTool.PreservePendingPixels(source, restored);
+        Assert.Same(source[2].Image, restored[2].Image);
+        ImageViewTool.ReleasePixels(restored);
+        Assert.All(restored, message => Assert.Null(message.Image));
+        Assert.Equal("visual receipt", restored[2].Content);
+        Assert.Equal(4, OpenAiChatMessageTranslator.Translate(restored).Length);
+        Assert.Throws<ProviderProtocolException>(() => ImageViewTool.PreservePendingPixels(source, []));
+    }
+
+    [Fact]
+    public void GroupAndWireBudgetsBoundImagesWithoutEscapingBase64Expansion()
+    {
+        var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
+            Enumerable.Repeat((byte)251, ImageViewTool.MaxBytes).ToArray()));
+        var budget = new ImageViewBudget();
+        budget.Reserve(image);
+        Assert.Throws<IOException>(() => budget.Reserve(image));
+        Assert.True(OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64).Length
+            < HarnessProviderLimits.MaxProviderRequestBytes);
+        var small = new HarnessImageInput("data:image/png;base64,AAAA");
+        budget = new ImageViewBudget();
+        for (var count = 0; count < 4; count++) budget.Reserve(small);
+        Assert.Throws<IOException>(() => budget.Reserve(small));
+    }
+
+    [Theory]
+    [InlineData("0.27.1", true)]
+    [InlineData("0.27.1+aeon.sm121a.dspark", true)]
+    [InlineData("0.28.0", true)]
+    [InlineData("0.10.0", false)]
+    [InlineData("unknown", false)]
+    [InlineData(null, false)]
+    public void OldOrUnknownTokenizersAreNotAssumedMultimodal(string? version, bool expected) =>
+        Assert.Equal(expected, OpenAiCompatibleContextService.SupportsVllmImageCounting(version));
+}

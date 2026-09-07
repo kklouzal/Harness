@@ -5,6 +5,22 @@ using System.Text.Json;
 // must never receive base64 in place of visual evidence.
 internal sealed record HarnessImageInput(string DataUrl);
 
+// One deferred tool group feeds one model continuation. Bound aggregate encoded
+// data as well as file size; no cross-run cache or persistent pixel history.
+internal sealed class ImageViewBudget
+{
+    private int _images;
+    private int _characters;
+    internal void Reserve(HarnessImageInput image)
+    {
+        const int maximumCharacters = 4 * ((ImageViewTool.MaxBytes + 2) / 3) + 128;
+        if (_images >= 4 || image.DataUrl.Length > maximumCharacters - _characters)
+            throw new IOException("image_view group budget exceeded (at most 4 images and 2 MiB total). View images in separate model steps.");
+        _images++;
+        _characters += image.DataUrl.Length;
+    }
+}
+
 internal static class ImageViewTool
 {
     internal const string Name = "image_view";
@@ -29,6 +45,25 @@ internal static class ImageViewTool
         using (document)
             return AttachmentToolJson.TryRequiredString(document.RootElement, Name, "path",
                 FileTools.MaxPathLength, false, out path, out error);
+    }
+
+    internal static void ReleasePixels(List<HarnessMessage> messages)
+    {
+        for (var index = 0; index < messages.Count; index++)
+            if (messages[index] is { Image: not null } message)
+                messages[index] = HarnessMessage.ToolResult(message.ToolCallId!, message.Content!);
+    }
+
+    internal static void PreservePendingPixels(IReadOnlyList<HarnessMessage> source, List<HarnessMessage> target)
+    {
+        foreach (var message in source.Where(message => message.Image is not null))
+        {
+            var index = target.FindIndex(candidate => candidate.Kind == HarnessMessageKind.ToolResult
+                && candidate.ToolCallId == message.ToolCallId && candidate.Content == message.Content);
+            if (index < 0)
+                throw new ProviderProtocolException("Context maintenance lost an unconsumed image_view result.");
+            target[index] = message;
+        }
     }
 
     internal static async Task<HarnessToolResult> ReadAsync(string path, string workspace, CancellationToken token)

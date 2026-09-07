@@ -5950,6 +5950,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class RuntimeStatusPromptMetrics : IProviderPromptMetricsCapability
     {
         public int CountCalls { get; private set; }
+        public int ImageCountCalls { get; private set; }
 
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider,
@@ -5969,6 +5970,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken)
         {
             CountCalls++;
+            if (messages.Any(message => message.Image is not null)) ImageCountCalls++;
             return Task.FromResult(messages.Any(message =>
                 message.Kind == HarnessMessageKind.RuntimeInstruction) ? 120 : 100);
         }

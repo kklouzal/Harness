@@ -294,8 +294,8 @@ For the current local Kubernetes deployment, see [`deploy/kubernetes/README.md`]
 For the optional AUTOMATIC1111 provider, image-generation default, and native
 `image_generate` and `image_view` tools, see [Image generation and viewing](docs/image-generation.md). Generated
 images use the existing durable assistant attachment and channel-delivery paths.
-Viewing currently requires a vision-capable Codex model; other executors return an
-explicit unsupported response until their multimodal context accounting is supported.
+Viewing requires a vision-capable Codex or vLLM (0.27.1+) model; llama.cpp returns an
+explicit unsupported response until its multimodal context accounting is supported.
 
 ```bash
 docker compose down                 # preserve PostgreSQL data
