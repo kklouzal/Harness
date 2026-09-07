@@ -349,6 +349,7 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal(9, replay["hr_second_pass_steps"]!.GetValue<int>());
         Assert.Equal(0.4, replay["denoising_strength"]!.GetValue<double>());
         Assert.True(replay["override_settings"]!["enable_pnginfo"]!.GetValue<bool>());
+        Assert.True(replay["override_settings"]!["control_net_no_detectmap"]!.GetValue<bool>());
         Assert.Equal("vae.safetensors", replay["override_settings"]!["sd_vae"]!.GetValue<string>());
         var replayScripts = replay["alwayson_scripts"]!;
         Assert.Equal(-1, replayScripts["Seed"]!["args"]![0]!.GetValue<int>());
@@ -360,6 +361,17 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.True(JsonNode.DeepEquals(scripts["Detail Daemon"], replayScripts["Detail Daemon"]));
         Assert.True(JsonNode.DeepEquals(scripts["ControlNet"], replayScripts["ControlNet"]));
         Assert.Equal("old", snapshot["parameters"]!["prompt"]!.GetValue<string>());
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(2)]
+    public void UnexpectedImageCountReportsCountAndAvoidsBlindRetry(int count)
+    {
+        using var document = JsonDocument.Parse(JsonSerializer.Serialize(new { images = Enumerable.Repeat("", count).ToArray() }));
+        var error = Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.ParseImage(document.RootElement, 1024, 1024));
+        Assert.Contains($"returned {count}", error.Message);
+        Assert.Contains("do not automatically retry", error.Message);
     }
 
     [Theory]

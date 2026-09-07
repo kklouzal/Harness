@@ -284,6 +284,10 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                         throw UnsupportedScript(entry.Key);
                     break;
                 case "controlnet":
+                    // Detection previews are ancillary images, not additional generated
+                    // samples. Suppress their API return without disabling ControlNet
+                    // or changing the provider's separate autosave preference.
+                    payload["override_settings"]!["control_net_no_detectmap"] = true;
                     if (args.Count == 0 && payload.Any(entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal)))
                         throw UnsupportedScript("ControlNet aliases without explicit units");
                     for (var index = 0; index < args.Count; index++)
@@ -436,9 +440,12 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     {
         if (root.ValueKind != JsonValueKind.Object
             || !root.TryGetProperty("images", out var images)
-            || images.ValueKind != JsonValueKind.Array || images.GetArrayLength() != 1
-            || images[0].ValueKind != JsonValueKind.String)
-            throw new ProviderProtocolException("Image provider must return exactly one image.");
+            || images.ValueKind != JsonValueKind.Array)
+            throw new ProviderProtocolException("Image provider returned an invalid images array.");
+        if (images.GetArrayLength() != 1)
+            throw new ProviderProtocolException($"Image provider must return exactly one image; returned {images.GetArrayLength()}. Generation may have completed remotely; do not automatically retry.");
+        if (images[0].ValueKind != JsonValueKind.String)
+            throw new ProviderProtocolException("Image provider returned invalid image data.");
         var encoded = images[0].GetString()!;
         if (encoded.Length > ((ProviderImageGenerationContract.MaxImageBytes + 2) / 3) * 4)
             throw new ProviderProtocolException("Generated image exceeded the size limit.");
