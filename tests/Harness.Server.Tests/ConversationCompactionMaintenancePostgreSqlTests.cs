@@ -8,6 +8,77 @@ namespace Harness.Server.Tests;
 
 public sealed class ConversationCompactionMaintenancePostgreSqlTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OversizedSingleMessageIsFullyCoveredAndCancellationStopsChunkExecution(bool cancel)
+    {
+        var owner = new CurrentUser(Guid.NewGuid(), "Chunk owner");
+        var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Compactor", ProviderTypes.Vllm,
+            new Uri("https://unused.invalid"), "model", TimeSpan.FromSeconds(10), true, 0);
+        var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 300);
+        var service = new ProviderCompactionService(new CompactionPolicySettings(30, 10, 16),
+            new ChunkRegistry(provider), new CurrentIdentity(owner), new ProviderAdapterCatalog([plugin]));
+        var evidence = string.Concat(Enumerable.Repeat("material fact 😀 ", 2000));
+        var source = new RecentConversationSummarySource("reference identity", null, [HarnessMessage.User(evidence)]);
+        var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
+        var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission, 512,
+            CancellationToken.None, "Preserve identifiers");
+        Assert.NotNull(prepared);
+        Assert.NotNull(prepared.Chunks);
+        Assert.InRange(prepared.Chunks.Count, 2, 64);
+        var reconstructed = new StringBuilder();
+        foreach (var chunk in prepared.Chunks)
+        {
+            Assert.True(chunk.PromptTokens + chunk.RequestedCompletionTokens <= admission.ContextMaximum);
+            var text = chunk.Messages.Last().Content!;
+            Assert.Contains("reference identity", text);
+            Assert.Contains("Preserve identifiers", text);
+            var start = text.IndexOf("FRAGMENT OFFSET", StringComparison.Ordinal);
+            start = text.IndexOf('\n', start) + 1;
+            reconstructed.Append(text[start..text.LastIndexOf(ProviderCompactionService.ConversationSourceCloseDelimiter, StringComparison.Ordinal)]);
+        }
+        Assert.Equal("NEW VERBATIM CONTEXT TO SUMMARIZE:\nUSER:\n" + evidence + "\n", reconstructed.ToString());
+        using var cancellation = new CancellationTokenSource();
+        if (cancel)
+        {
+            plugin.BeforeCompletion = () => { cancellation.Cancel(); return Task.CompletedTask; };
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token));
+            Assert.Single(plugin.CompletionSources);
+        }
+        else
+        {
+            var result = await service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token);
+            Assert.Equal(ExactCompactionPlugin.Summary, result.Content);
+            Assert.Equal(plugin.CompletionSources.Count * 6, result.CompletionTokens);
+            Assert.Contains("CHRONOLOGICAL PART", plugin.LastCompletionSource);
+            var before = plugin.CompletionSources.Count;
+            await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+                service.SummarizePreparedConversationAsync(provider, prepared with { ReductionDepth = 8 }, CancellationToken.None));
+            Assert.Equal(before, plugin.CompletionSources.Count);
+
+            // A provider that expands every fragment must fail explicitly, not
+            // recursively spend calls on an equally large or larger merge tree.
+            plugin.SummaryContent = new string('x', 2_000);
+            var expanding = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission,
+                4096, CancellationToken.None);
+            Assert.NotNull(expanding);
+            await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+                service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
+        }
+        var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
+            new ConversationSummaryAdmission(20, 16), 512, CancellationToken.None);
+        Assert.Null(impossible);
+    }
+
+    private sealed class ChunkRegistry(ProviderConfig provider) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+    }
+
     [PostgreSqlFact]
     public Task ManualCompactionBypassesThresholdAndPassesHintToAdmittedSummary()
         => VerifyManualCompactionAsync(changeSource: false);
@@ -260,18 +331,22 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public Task MaintenanceSelectsTheLargestWholePrefixTheCompactionProviderCanAdmit()
+    public Task MaintenanceChunksTheWholeEligiblePrefixWhenItExceedsProviderCapacity()
         => VerifyAdmissiblePrefixAsync(insufficientSavings: false);
 
     [PostgreSqlFact]
-    public Task MeasurementOverflowUsesTheExistingWholePrefixSearch()
+    public Task MeasurementOverflowUsesBoundedFragmentsWithoutLeavingHistoryBehind()
         => VerifyAdmissiblePrefixAsync(insufficientSavings: false, measurementOverflow: true);
 
     [PostgreSqlFact]
     public Task MaintenanceRetainsProjectionWhenReceiptOverheadEliminatesSavings()
         => VerifyAdmissiblePrefixAsync(insufficientSavings: true);
 
-    private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings, bool measurementOverflow = false)
+    [PostgreSqlFact]
+    public Task TinyFirstGroupCannotBlockAnOversizedCompletedRun()
+        => VerifyAdmissiblePrefixAsync(insufficientSavings: false, oversizedRun: true);
+
+    private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings, bool measurementOverflow = false, bool oversizedRun = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -325,6 +400,34 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 NullLogger<ConversationCompactionMaintenance>.Instance);
             var (conversationId, runId) = await InsertConversationHistoryAsync(
                 connectionString, owner.Id, new string('s', 1_600), historyRepetitions: insufficientSavings ? 1 : 3);
+            if (oversizedRun)
+            {
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var enlarge = new NpgsqlCommand("""
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                    VALUES (@run, @owner, @conversation, 'succeeded', clock_timestamp() - interval '4 seconds', clock_timestamp() - interval '3 seconds');
+                    UPDATE messages SET content=CASE WHEN role='user' THEN 'one' ELSE 'answer one' END
+                    WHERE conversation_id=@conversation AND content LIKE '%one';
+                    UPDATE messages SET run_id=@run, run_sequence=CASE WHEN role='user' THEN 0 ELSE 1 END,
+                        content=content || repeat(' material detail', 500)
+                    WHERE conversation_id=@conversation AND content LIKE '%two';
+                    """, connection);
+                enlarge.Parameters.AddWithValue("run", Guid.NewGuid());
+                enlarge.Parameters.AddWithValue("owner", owner.Id);
+                enlarge.Parameters.AddWithValue("conversation", conversationId);
+                await enlarge.ExecuteNonQueryAsync();
+            }
+            if (insufficientSavings)
+            {
+                // Leave one tiny eligible group plus protected history, so even
+                // full-prefix processing cannot amortize the receipt.
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var remove = new NpgsqlCommand("DELETE FROM messages WHERE conversation_id=@id AND content LIKE '%two'", connection);
+                remove.Parameters.AddWithValue("id", conversationId);
+                await remove.ExecuteNonQueryAsync();
+            }
 
             await maintenance.TryMaintainConversationAsync(
                 owner.Id, conversationId, runId, contextProvider, CancellationToken.None);
@@ -352,7 +455,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 return;
             }
             Assert.Equal("succeeded", reader.GetString(0));
-            Assert.Equal(1, reader.GetInt64(1));
+            Assert.Equal(2, reader.GetInt64(1));
             Assert.Equal(compactionProviderId, reader.GetGuid(2));
             var sourceUsage = reader.GetInt64(3);
             var outputUsage = reader.GetInt64(4);
@@ -361,18 +464,15 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             Assert.True(outputUsage * 10 <= sourceUsage * 9);
             Assert.True(beforeUsage > 0);
             Assert.InRange(afterUsage, 0, beforeUsage - 1);
-            Assert.Contains("answer one", plugin.LastCompletionSource, StringComparison.Ordinal);
-            Assert.DoesNotContain("answer two", plugin.LastCompletionSource, StringComparison.Ordinal);
+            Assert.Contains(plugin.CompletionSources, source => source.Contains("answer one", StringComparison.Ordinal));
+            Assert.Contains(plugin.CompletionSources, source => source.Contains("answer two", StringComparison.Ordinal));
+            Assert.Contains("CHRONOLOGICAL PART", plugin.LastCompletionSource, StringComparison.Ordinal);
             if (measurementOverflow)
             {
                 await reader.DisposeAsync();
                 var next = await maintenance.CompactAsync(
                     owner.Id, conversationId, runId, contextProvider, null, CancellationToken.None);
-                Assert.Equal("compacted", next.Status);
-                Assert.Equal(3, plugin.CompletionSources.Count);
-                Assert.Contains(ExactCompactionPlugin.Summary, plugin.CompletionSources[1], StringComparison.Ordinal);
-                Assert.Contains("answer two", plugin.CompletionSources[2], StringComparison.Ordinal);
-                Assert.DoesNotContain("answer one", plugin.CompletionSources[2], StringComparison.Ordinal);
+                Assert.Equal("no_eligible_history", next.Status);
             }
         }
         finally
@@ -794,6 +894,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         internal string? LastCompletionSource { get; private set; }
         internal IReadOnlyList<HarnessMessage>? LastCountedMessages { get; private set; }
         internal List<string> CompletionSources { get; } = [];
+        internal string SummaryContent { get; set; } = Summary;
         internal Func<Task>? BeforeCompletion { get; set; }
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
@@ -853,7 +954,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             if (BeforeCompletion is not null) await BeforeCompletion();
             const int completion = 6;
             return new HarnessTextCompletion(
-                Summary,
+                SummaryContent,
                 HarnessFinishReason.Completed,
                 new HarnessTextUsage(prompt, completion, prompt + completion));
         }

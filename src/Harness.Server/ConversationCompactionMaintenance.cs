@@ -165,14 +165,14 @@ internal sealed class ConversationCompactionMaintenance(
                 .GetConversationSummaryAdmissionAsync(
                     compactionProvider, cancellationToken);
             var currentRuntimeSettings = await runtimeSettings.GetAsync(cancellationToken);
-            var preparedPrefix = await PrepareLargestPrefixAsync(
+            var preparedPrefix = await PreparePrefixAsync(
                 loaded.ActiveCompaction,
                 compactableGroups,
                 compactionProvider,
                 compactionAdmission,
                 currentRuntimeSettings.RecentSummaryTargetCharacters,
                 cancellationToken, hint);
-            if (preparedPrefix is null) return new("no_eligible_history", "No complete historical group fits the summarizer input budget.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+            if (preparedPrefix is null) return new("no_eligible_history", "The selected historical prefix could not be admitted within the summarizer budget and bounded chunk limits; no summary was generated.", UsageBefore: currentUsage, UsageUnit: usageUnit);
             PreparedConversationSummary? preparedArchive = null;
             var preservedArchive = loaded.ActiveCompaction?.ArchiveContent ?? "";
             if (loaded.ActiveCompaction is { } active
@@ -653,7 +653,7 @@ internal sealed class ConversationCompactionMaintenance(
         }
     }
 
-    private async Task<PreparedPrefix?> PrepareLargestPrefixAsync(
+    private async Task<PreparedPrefix?> PreparePrefixAsync(
         ActiveConversationCompaction? active,
         IReadOnlyList<ConversationHistoryGroup> groups,
         ProviderConfig provider,
@@ -664,43 +664,19 @@ internal sealed class ConversationCompactionMaintenance(
     {
         if (groups.Count == 0) return null;
 
-        async Task<PreparedConversationSummary?> TryPrepareAsync(int groupCount)
-        {
-            var selected = groups.Take(groupCount).ToArray();
-            var transcript = HarnessTranscript.Create(
-                "",
-                selected.SelectMany(group => group.Messages).ToArray(),
-                selected.SelectMany(group => group.Tools).ToArray());
-            return await compactionService.TryPrepareRecentConversationAsync(
-                provider,
-                new RecentConversationSummarySource(
-                    active?.ArchiveContent, active?.RecentContent, transcript),
-                admission,
-                targetCharacters,
-                cancellationToken, hint);
-        }
-
-        var full = await TryPrepareAsync(groups.Count);
+        var source = new RecentConversationSummarySource(active?.ArchiveContent, active?.RecentContent,
+            HarnessTranscript.Create("", groups.SelectMany(group => group.Messages).ToArray(),
+                groups.SelectMany(group => group.Tools).ToArray()));
+        var full = await compactionService.TryPrepareRecentConversationAsync(
+            provider, source, admission, targetCharacters, cancellationToken, hint);
         if (full is not null) return new PreparedPrefix(groups.Count, full);
 
-        var lower = 1;
-        var upper = groups.Count - 1;
-        PreparedPrefix? best = null;
-        while (lower <= upper)
-        {
-            var candidateCount = lower + (upper - lower) / 2;
-            var candidate = await TryPrepareAsync(candidateCount);
-            if (candidate is null)
-            {
-                upper = candidateCount - 1;
-            }
-            else
-            {
-                best = new PreparedPrefix(candidateCount, candidate);
-                lower = candidateCount + 1;
-            }
-        }
-        return best;
+        var chunked = await compactionService.TryPrepareChunkedRecentConversationAsync(provider,
+            source,
+            admission, targetCharacters, cancellationToken, hint);
+        // Do not fall back to the same tiny prefix before an oversized run:
+        // its receipt can consume all savings on every subsequent maintenance pass.
+        return chunked is null ? null : new PreparedPrefix(groups.Count, chunked);
     }
 
     private static int SumUsage(IEnumerable<ContextUnit> units)
