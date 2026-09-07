@@ -29,6 +29,8 @@ internal static class ProviderImageGenerationContract
             throw new ArgumentException("Image generation requires both positive and negative prompts, each 1–4000 Unicode characters.");
         if (request.Mode is not ("txt2img" or "img2img"))
             throw new ArgumentException("Image generation mode must be txt2img or img2img.");
+        if (request.Mode == "txt2img" && (request.SourceImagePath is not null || request.SourceImageBase64 is not null))
+            throw new ArgumentException("txt2img does not accept source_image or use ControlNet. Use img2img to transform an image.");
         if (request.SourceImagePath is { } path && (string.IsNullOrWhiteSpace(path)
             || path.Length > FileTools.MaxPathLength || Path.IsPathRooted(path)
             || path.Split('/', '\\').Any(part => part == "..") || path.Any(char.IsControl)))
@@ -115,7 +117,7 @@ internal static class ImageGenerateTool
                     type = "string",
                     minLength = 1,
                     maxLength = FileTools.MaxPathLength,
-                    description = "Workspace-relative PNG file, at most 6 MiB. Required for img2img; also supplies an explicit reference for inherited enabled ControlNet units. Never send image bytes in arguments."
+                    description = "Workspace-relative PNG file, at most 6 MiB. Only for img2img (required); also supplies its inherited enabled ControlNet units. txt2img always disables ControlNet. Never send image bytes in arguments."
                 }
             },
             required = new[] { "prompt", "negative_prompt" },

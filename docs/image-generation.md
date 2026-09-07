@@ -92,13 +92,11 @@ size fixed explicitly. Grid returns are disabled. Supported extension arguments
 are retained, with seed/sampler/refiner arguments aligned to the effective
 request. DemoFusion, Tiled Diffusion region prompts/seeds,
 selectable scripts, and unknown always-on scripts are rejected before generation;
-enabled non-inpainting ControlNet units require an explicit `source_image` reference
-(also accepted with txt2img); all enabled units use that supplied reference.
-Without one, the tool explains that a reference or a new ControlNet-disabled
-settings capture is required. Batch/merge ControlNet modes are unsupported;
-txt2img with a supplied source but no compatible enabled ControlNet unit fails
-instead of ignoring the source (use img2img to transform it).
-disabled ControlNet units are preserved. GB10's flat ControlNet overrides are
+txt2img always disables every ControlNet unit, regardless of saved settings.
+Only img2img accepts `source_image`; its enabled non-inpainting ControlNet units
+all use that explicit reference. Batch/merge ControlNet modes are unsupported.
+txt2img with a supplied source fails instead of ignoring it (use img2img).
+Disabled ControlNet units are preserved. GB10's flat ControlNet overrides are
 folded into the corresponding units before normalization so they cannot re-enable
 inpainting afterward. Support is specific to the inspected
 GB10 extensions, not a promise that arbitrary future extensions are replay-safe.

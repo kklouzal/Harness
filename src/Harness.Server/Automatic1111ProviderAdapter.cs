@@ -248,9 +248,9 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                 payload.Remove(key);
             payload["enable_hr"] = false;
         }
-        var usesReference = NormalizeScripts(payload, input.SourceImageBase64, ref inputBytes);
-        if (generationType == "txt2img" && input.SourceImageBase64 is not null && !usesReference)
-            throw new ProviderUnavailableException("txt2img has no enabled compatible ControlNet unit to consume source_image. Use img2img to transform that image; no image was generated.");
+        if (generationType == "txt2img" && input.SourceImageBase64 is not null)
+            throw new ProviderUnavailableException("txt2img does not accept source_image or use ControlNet. Use img2img to transform that image; no image was generated.");
+        NormalizeScripts(payload, input.SourceImageBase64, generationType == "img2img", ref inputBytes);
         return payload;
     }
 
@@ -300,14 +300,13 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             throw new ProviderProtocolException("Snapshot image input dimensions exceeded their limit.");
     }
 
-    private static bool NormalizeScripts(JsonObject payload, string? sourceImage, ref int inputBytes)
+    private static void NormalizeScripts(JsonObject payload, string? sourceImage, bool allowControlNet, ref int inputBytes)
     {
-        var usesReference = false;
         if (payload.Any(entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal))
             && (payload["alwayson_scripts"] is not JsonObject declared
                 || !declared.Any(entry => entry.Key.Equals("controlnet", StringComparison.OrdinalIgnoreCase))))
             throw UnsupportedScript("ControlNet aliases without explicit units");
-        if (payload["alwayson_scripts"] is null) return false;
+        if (payload["alwayson_scripts"] is null) return;
         if (payload["alwayson_scripts"] is not JsonObject scripts)
             throw new ProviderProtocolException("Last-generation extension settings are invalid.");
         foreach (var entry in scripts)
@@ -367,6 +366,11 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                         item.Remove("image");
                         item.Remove("mask");
                         item.Remove("effective_region_mask");
+                        if (!allowControlNet)
+                        {
+                            item["enabled"] = false;
+                            continue;
+                        }
                         if (!controlEnabled) continue;
                         if (item["input_mode"] is not null && (item["input_mode"] is not JsonValue inputMode
                             || !inputMode.TryGetValue<string>(out var mode) || mode != "simple"))
@@ -389,7 +393,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
                                 throw new ProviderUnavailableException("Saved ControlNet settings require an explicit source_image reference. Supply one or disable ControlNet in A1111 and capture new settings; no image was generated.");
                             item["image"] = sourceImage;
                             ValidateInputImage(item["image"], ref inputBytes);
-                            usesReference = true;
                         }
                         item.Remove("mask");
                         item.Remove("effective_region_mask");
@@ -425,7 +428,6 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         foreach (var key in payload.Select(entry => entry.Key)
             .Where(key => key.StartsWith("control_net_", StringComparison.Ordinal)).ToArray())
             payload.Remove(key);
-        return usesReference;
     }
 
     private static void ApplyControlNetOverrides(JsonObject payload, JsonObject unit, int index)

@@ -671,10 +671,11 @@ public sealed class Automatic1111ProviderAdapterTests
         snapshot["settings_parameters"]!["alwayson_scripts"]!["ControlNet"]!["args"] = new JsonArray(
             new JsonObject { ["enabled"] = true, ["module"] = "canny", ["model"] = "control-canny", ["image"] = JsonNode.Parse(image) });
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
-        var error = Assert.Throws<ProviderUnavailableException>(() => Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid")));
-        Assert.Contains("source_image", error.Message);
+        var textReplay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        Assert.False(textReplay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!["enabled"]!.GetValue<bool>());
+        Assert.Null(textReplay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!["image"]);
         var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", SourceImageBase64: Convert.ToBase64String(Png)));
+            new("subject", "avoid", "img2img", SourceImageBase64: Convert.ToBase64String(Png)));
         Assert.Equal(Convert.ToBase64String(Png), replay["alwayson_scripts"]!["ControlNet"]!["args"]![0]!["image"]!.GetValue<string>());
     }
 
@@ -835,8 +836,15 @@ public sealed class Automatic1111ProviderAdapterTests
         parameters["control_net_image2"] = Convert.ToBase64String(Png);
         parameters["control_net_weight2"] = 0.42;
         using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var textReplay = Automatic1111Transport.PrepareReplay(document.RootElement, new("subject", "avoid"));
+        Assert.DoesNotContain(textReplay, entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal));
+        foreach (var unit in textReplay["alwayson_scripts"]!["ControlNet"]!["args"]!.AsArray())
+        {
+            Assert.False(unit!["enabled"]!.GetValue<bool>());
+            Assert.Null(unit["image"]);
+        }
         var replay = Automatic1111Transport.PrepareReplay(document.RootElement,
-            new("subject", "avoid", SourceImageBase64: Convert.ToBase64String(Png)));
+            new("subject", "avoid", "img2img", SourceImageBase64: Convert.ToBase64String(Png)));
         Assert.DoesNotContain(replay, entry => entry.Key.StartsWith("control_net_", StringComparison.Ordinal));
         var units = replay["alwayson_scripts"]!["ControlNet"]!["args"]!.AsArray();
         Assert.False(units[0]!["enabled"]!.GetValue<bool>());

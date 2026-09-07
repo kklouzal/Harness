@@ -98,7 +98,6 @@ public sealed class ImageGenerationToolTests
     }
 
     [Theory]
-    [InlineData("txt2img")]
     [InlineData("img2img")]
     public void ExplicitSourcesAreParsedBeforeWorkspaceResolution(string mode)
     {
@@ -115,6 +114,15 @@ public sealed class ImageGenerationToolTests
         Assert.Throws<ArgumentException>(() => ProviderImageGenerationContract.Validate(request));
         Assert.Equal(request with { SourceImageBase64 = "AAAA" }, ProviderImageGenerationContract.Validate(
             request with { SourceImageBase64 = "AAAA" }));
+    }
+
+    [Fact]
+    public void Txt2ImgRejectsSourceInsteadOfSilentlyIgnoringIt()
+    {
+        Assert.False(ImageGenerateTool.TryParseArguments(
+            "{\"prompt\":\"image\",\"negative_prompt\":\"blur\",\"mode\":\"txt2img\",\"source_image\":\"inputs/source.png\"}",
+            out _, out var error));
+        Assert.Contains("Use img2img", error);
     }
 
     [Fact]
