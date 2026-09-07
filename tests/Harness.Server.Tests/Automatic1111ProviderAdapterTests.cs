@@ -628,6 +628,25 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Contains("aggregate", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
+    [Fact]
+    public void ReplayFailureReportsBoundedActionableLimitationsWithoutPromptOrAssets()
+    {
+        var snapshot = SnapshotNode();
+        snapshot["replayable"] = false;
+        snapshot["limitations"] = new JsonArray("ControlNet input image missing", "token_merging_ratio_img2img incorrectly filtered",
+            new string('x', 5000), "fourth limitation", "fifth limitation");
+        using var document = JsonDocument.Parse(snapshot.ToJsonString());
+        var error = Assert.Throws<ProviderUnavailableException>(() =>
+            Automatic1111Transport.PrepareReplay(document.RootElement, new("private prompt", "private exclusions")));
+        Assert.Contains("ControlNet input image missing", error.Message);
+        Assert.Contains("token_merging_ratio_img2img", error.Message);
+        Assert.Contains("Do not retry", error.Message);
+        Assert.Contains("additional limitations omitted", error.Message);
+        Assert.DoesNotContain("private prompt", error.Message);
+        Assert.DoesNotContain("fifth limitation", error.Message);
+        Assert.InRange(error.Message.Length, 1, 1000);
+    }
+
     private static JsonObject Img2ImgSnapshot()
     {
         var snapshot = SnapshotNode();
