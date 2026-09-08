@@ -3,6 +3,27 @@ import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { transcriptNodes } from './transcriptView.ts'
+import { hasTerminalRunError } from './transcript.ts'
+
+test('shows terminal cleanup errors without treating healthy or active runs as failures', () => {
+  const runs = [
+    { id: 'cancelled', status: 'cancelled', error: 'Cleanup unconfirmed; restart required.' },
+    { id: 'succeeded', status: 'succeeded', error: 'Cleanup unconfirmed; restart required.' },
+    { id: 'failed', status: 'failed', error: null },
+    { id: 'healthy', status: 'succeeded', error: null },
+    { id: 'stopped', status: 'cancelled', error: null },
+    { id: 'active', status: 'running', error: 'Not a terminal diagnostic.' },
+  ].map((run) => ({ ...run, createdAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:02Z' }))
+  assert.deepEqual(runs.filter(hasTerminalRunError).map((run) => run.id), ['cancelled', 'succeeded', 'failed'])
+  const html = renderToStaticMarkup(transcriptNodes(
+    [], [], () => null, () => null, [], () => null,
+    runs.filter(hasTerminalRunError),
+    (run) => createElement('article', { 'data-run': run.id, role: 'alert' }, run.error),
+  ))
+  assert.match(html, /data-run="cancelled"/)
+  assert.match(html, /data-run="succeeded"/)
+  assert.doesNotMatch(html, /data-run="healthy"|data-run="active"/)
+})
 
 test('renders tool bubbles inside chat history at their durable run-sequence position', () => {
   const messages = [

@@ -82,8 +82,7 @@ internal static class ProviderDeletion
                     UPDATE channel_bindings SET revision=revision+1, updated_at=clock_timestamp()
                     WHERE owner_user_id=@owner AND conversation_id=ANY(@conversations);
                     UPDATE conversations
-                    SET provider_id=@replacement, selected_model=@model, reasoning_effort=NULL,
-                        provider_continuation_id=NULL, provider_continuation_fingerprint=NULL
+                    SET provider_id=@replacement, selected_model=@model, reasoning_effort=NULL
                     WHERE owner_user_id=@owner AND id=ANY(@conversations);
                     """;
                 await using var migrate = Command(migrateSql, connection, transaction, identity.User.Id, providerId);

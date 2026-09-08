@@ -337,11 +337,21 @@ export type ConversationCompaction = {
 }
 
 export type GoalLedgerDetail = {
+  supportPending?: boolean
+  detailRef?: string
+  relatedGoalRef?: string
+  id?: string
   kind: 'constraint' | 'acceptance' | 'progress' | 'blocker' | 'question' | 'dependency'
   text: string
 }
 
 export type GoalLedgerGoal = {
+  goalRef?: string
+  parentRef?: string
+  constraintRefs?: string[]
+  id?: string
+  parentId?: string | null
+  supportPending?: boolean
   outcome: string
   state: 'active' | 'paused' | 'satisfied' | 'cancelled'
   details: GoalLedgerDetail[]
@@ -362,7 +372,15 @@ export type ConversationGoalLedger = {
   revision: number | null
   processedThroughMessageId: string | null
   processedThroughCreatedAt: string | null
-  ledger: { focus: string; goals: GoalLedgerGoal[] } | null
+  ledger: {
+    version?: number
+    scopeId?: string
+    primaryGoalId?: string | null
+    omittedGoalCount?: number
+    historyAvailable?: boolean
+    focus: string
+    goals: GoalLedgerGoal[]
+  } | null
 }
 
 export type GoalLedgerDeploymentStatus = {

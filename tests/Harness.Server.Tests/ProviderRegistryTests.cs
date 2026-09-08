@@ -1193,7 +1193,7 @@ public sealed class ProviderRegistryTests
             async Task SetThreadAsync(string threadId)
             {
                 await using var command = new NpgsqlCommand(
-                    "UPDATE conversations SET provider_continuation_id=@thread, provider_continuation_fingerprint=repeat('a', 64) WHERE id=@conversation AND owner_user_id=@owner",
+                    "UPDATE execution_scopes SET provider_continuation_id=@thread, provider_continuation_fingerprint=repeat('a', 64) WHERE conversation_id=@conversation AND owner_user_id=@owner",
                     connection);
                 command.Parameters.AddWithValue("thread", threadId);
                 command.Parameters.AddWithValue("conversation", conversation.Id);
@@ -1204,7 +1204,7 @@ public sealed class ProviderRegistryTests
             async Task<string?> ReadThreadAsync()
             {
                 await using var command = new NpgsqlCommand(
-                    "SELECT provider_continuation_id FROM conversations WHERE id=@conversation AND owner_user_id=@owner",
+                    "SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@conversation AND owner_user_id=@owner",
                     connection);
                 command.Parameters.AddWithValue("conversation", conversation.Id);
                 command.Parameters.AddWithValue("owner", owner.Id);
@@ -1300,7 +1300,7 @@ public sealed class ProviderRegistryTests
 
             await using var connection = await OpenAsync(connectionString);
             await using (var setThread = new NpgsqlCommand(
-                "UPDATE conversations SET provider_continuation_id='thread-a', provider_continuation_fingerprint=repeat('a', 64) WHERE id=@conversation", connection))
+                "UPDATE execution_scopes SET provider_continuation_id='thread-a', provider_continuation_fingerprint=repeat('a', 64) WHERE conversation_id=@conversation", connection))
             {
                 setThread.Parameters.AddWithValue("conversation", conversation.Id);
                 Assert.Equal(1, await setThread.ExecuteNonQueryAsync());
@@ -1309,13 +1309,13 @@ public sealed class ProviderRegistryTests
                 $"/api/conversations/{conversation.Id}/provider-selection",
                 new { providerId = codex.Id, model = "codex-a", reasoningEffort = "high" }));
             Assert.Equal("thread-a", await ScalarStringAsync(connection,
-                "SELECT provider_continuation_id FROM conversations WHERE id=@id", conversation.Id));
+                "SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@id", conversation.Id));
 
             await AssertStatusAsync(HttpStatusCode.OK, client.PutAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/provider-selection",
                 new { providerId = codex.Id, model = "codex-b", reasoningEffort = "low" }));
             Assert.Null(await ScalarStringAsync(connection,
-                "SELECT provider_continuation_id FROM conversations WHERE id=@id", conversation.Id));
+                "SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id=@id", conversation.Id));
 
             var listed = Assert.Single((await client.GetFromJsonAsync<ProviderConversationResponse[]>(
                 $"/api/agents/{agent.Id}/conversations"))!);

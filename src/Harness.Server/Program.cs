@@ -22,6 +22,7 @@ builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(optio
 builder.Services.AddApiErrors();
 builder.Services.AddSingleton<CurrentIdentity>();
 builder.Services.AddSingleton<DatabaseInitializationReadiness>();
+builder.Services.AddSingleton<RuntimeRecoveryReadiness>();
 builder.Services.AddHostedService<DatabaseInitializer>();
 builder.Services.AddSingleton(sp => RuntimeSettingsDefaults.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton(sp => WorkspaceSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
@@ -151,6 +152,7 @@ builder.Services.AddSingleton<RunSteeringCoordinator>();
 builder.Services.AddSingleton<RunSteeringService>();
 builder.Services.AddSingleton<CronJobStore>();
 builder.Services.AddHostedService<RunWorker>();
+builder.Services.AddHostedService<GoalLedgerPendingWorker>();
 builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<UserNotificationWorker>();
@@ -382,6 +384,7 @@ app.MapPut("/api/settings", async (
 
 app.MapHarnessFeatures();
 app.MapGoalLedger();
+app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();
 app.MapMemoryWiki();

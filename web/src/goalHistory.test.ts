@@ -1,0 +1,28 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { goalHistoryPath, loadGoalHistoryPage } from './goalHistory.ts'
+
+const scopeId = '10000000-0000-0000-0000-000000000001'
+const goalId = '10000000-0000-0000-0000-000000000002'
+const page = { scopeId, goals: [{ id: goalId, outcome: 'Keep evidence', state: 'satisfied', details: [] }], nextCursor: null }
+
+test('goal pages retain run scope selectors and encode opaque cursor data', () => {
+  const url = new URL(goalHistoryPath('conversation', 'run', '+cursor=/'), 'http://harness.test')
+  assert.equal(url.searchParams.get('runId'), 'run')
+  assert.equal(url.searchParams.get('after'), '+cursor=/')
+  assert.equal(url.searchParams.get('limit'), '25')
+})
+
+test('goal page loading validates scope and rejects a stale response after cancellation', async () => {
+  const controller = new AbortController()
+  assert.deepEqual(await loadGoalHistoryPage('/goals', scopeId, controller.signal, async () => page), page)
+  await assert.rejects(loadGoalHistoryPage('/goals', 'another-scope', controller.signal, async () => page), /changed scope/)
+  await assert.rejects(loadGoalHistoryPage('/goals', scopeId, controller.signal,
+    async () => ({ ...page, goals: [page.goals[0], page.goals[0]] })), /invalid page/)
+  let resolve!: (value: unknown) => void
+  const pending = loadGoalHistoryPage('/goals', scopeId, controller.signal,
+    () => new Promise((done) => { resolve = done }))
+  controller.abort()
+  resolve(page)
+  await assert.rejects(pending, { name: 'AbortError' })
+})

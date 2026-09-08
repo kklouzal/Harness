@@ -14,7 +14,8 @@ internal enum ConversationTurnAdmissionStatus
     RequestConflict,
     SourceRemoved,
     SourceChanged,
-    StaleQuestion
+    StaleQuestion,
+    ScopeSelectionRequired
 }
 
 internal sealed record ConversationTurnAdmissionOutcome(
@@ -40,7 +41,9 @@ internal sealed class ConversationTurnAdmissionService(
         string content,
         string? requestId,
         IReadOnlyList<Guid>? attachmentIds,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? expectedQuestionId = null,
+        Guid? resumeRunId = null)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -50,7 +53,7 @@ internal sealed class ConversationTurnAdmissionService(
         {
             outcome = await AdmitInTransactionAsync(
                 connection, transaction, ownerUserId, conversationId,
-                content, requestId, attachmentIds, cancellationToken);
+                content, requestId, attachmentIds, cancellationToken, expectedQuestionId, resumeRunId);
         }
         catch (PostgresException exception) when (
             exception.SqlState == PostgresErrorCodes.UniqueViolation
@@ -83,8 +86,11 @@ internal sealed class ConversationTurnAdmissionService(
         string? requestId,
         IReadOnlyList<Guid>? attachmentIds,
         CancellationToken cancellationToken,
-        Guid? expectedQuestionId = null)
+        Guid? expectedQuestionId = null,
+        Guid? resumeRunId = null)
     {
+        if (expectedQuestionId is not null && resumeRunId is not null)
+            return new(ConversationTurnAdmissionStatus.RequestConflict);
         var attachments = attachmentIds?.ToArray() ?? [];
         if (attachments.Length > AttachmentLimits.MaxFilesPerTurn
             || attachments.Any(id => id == Guid.Empty)
@@ -102,7 +108,8 @@ internal sealed class ConversationTurnAdmissionService(
             SELECT m.id,
                 CASE WHEN r.request_content_sha256 IS NULL THEN m.content=@content
                      ELSE r.request_content_sha256=sha256(convert_to(@content, 'UTF8')) END,
-                r.id
+                r.id, r.request_answer_to_question_id IS NOT DISTINCT FROM @question_id
+                    AND r.request_resume_run_id IS NOT DISTINCT FROM @resume_run_id
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -116,10 +123,10 @@ internal sealed class ConversationTurnAdmissionService(
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
         var dueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
         const string runSql = """
-            INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, status)
+            INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, request_answer_to_question_id, request_resume_run_id, execution_scope_id, status)
             VALUES (@id, @owner_user_id, @conversation_id, @request_id,
                 CASE WHEN @request_id IS NULL THEN NULL ELSE sha256(convert_to(@content, 'UTF8')) END,
-                'queued');
+                @question_id, @resume_run_id, @scope_id, 'queued');
             """;
         const string messageSql = "INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content) VALUES (@id, @owner_user_id, @conversation_id, @run_id, 0, 'user', @content)";
 
@@ -146,11 +153,15 @@ internal sealed class ConversationTurnAdmissionService(
                 replay.Parameters.AddWithValue("conversation_id", conversationId);
                 replay.Parameters.AddWithValue("request_id", requestId);
                 replay.Parameters.AddWithValue("content", content);
+                replay.Parameters.Add("question_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)expectedQuestionId ?? DBNull.Value;
+                replay.Parameters.Add("resume_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
                 await using var replayReader = await replay.ExecuteReaderAsync(cancellationToken);
                 if (await replayReader.ReadAsync(cancellationToken))
                 {
                     if (!replayReader.GetBoolean(1))
                         return new(ConversationTurnAdmissionStatus.ContentConflict);
+                    if (!replayReader.GetBoolean(3))
+                        return new(ConversationTurnAdmissionStatus.RequestConflict);
                     var replayMessageId = replayReader.GetGuid(0);
                     var replayRunId = replayReader.GetGuid(2);
                     await replayReader.DisposeAsync();
@@ -185,6 +196,34 @@ internal sealed class ConversationTurnAdmissionService(
             question.Parameters.AddWithValue("question", questionId);
             if (await question.ExecuteScalarAsync(cancellationToken) is null)
                 return new(ConversationTurnAdmissionStatus.StaleQuestion);
+        }
+        Guid executionScopeId;
+        await using (var scope = new NpgsqlCommand("""
+            SELECT scope.id, scope.kind,
+                EXISTS (SELECT 1 FROM runs latest JOIN execution_scopes ls ON ls.id=latest.execution_scope_id
+                    WHERE latest.id=(SELECT id FROM runs WHERE conversation_id=@conversation
+                        ORDER BY created_at DESC,id DESC LIMIT 1) AND ls.kind<>'ordinary')
+            FROM execution_scopes scope
+            WHERE scope.owner_user_id=@owner AND scope.conversation_id=@conversation
+                AND scope.kind<>'legacy_unknown'
+                AND CASE WHEN @question IS NOT NULL THEN scope.id=(
+                    SELECT r.execution_scope_id FROM pending_user_questions q JOIN runs r ON r.id=q.run_id
+                    WHERE q.tool_execution_id=@question AND q.conversation_id=@conversation)
+                WHEN @resume IS NOT NULL THEN scope.id=(
+                    SELECT execution_scope_id FROM runs WHERE id=@resume AND conversation_id=@conversation)
+                ELSE scope.kind='ordinary' END
+            FOR UPDATE OF scope;
+            """, connection, transaction))
+        {
+            scope.Parameters.AddWithValue("owner", ownerUserId);
+            scope.Parameters.AddWithValue("conversation", conversationId);
+            scope.Parameters.Add("question", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)expectedQuestionId ?? DBNull.Value;
+            scope.Parameters.Add("resume", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
+            await using var reader = await scope.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)
+                || (expectedQuestionId is null && resumeRunId is null && reader.GetBoolean(2)))
+                return new(ConversationTurnAdmissionStatus.ScopeSelectionRequired);
+            executionScopeId = reader.GetGuid(0);
         }
         await using (var active = new NpgsqlCommand(activeSql, connection, transaction))
         {
@@ -234,7 +273,7 @@ internal sealed class ConversationTurnAdmissionService(
         var runId = Guid.NewGuid();
         var messageId = Guid.NewGuid();
         _ = await PendingUserQuestionStore.ClearAsync(
-            connection, transaction, ownerUserId, conversationId, null, cancellationToken);
+            connection, transaction, ownerUserId, conversationId, null, cancellationToken, executionScopeId);
         await using (var run = new NpgsqlCommand(runSql, connection, transaction))
         {
             run.Parameters.AddWithValue("id", runId);
@@ -242,6 +281,9 @@ internal sealed class ConversationTurnAdmissionService(
             run.Parameters.AddWithValue("conversation_id", conversationId);
             run.Parameters.Add("request_id", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)requestId ?? DBNull.Value;
             run.Parameters.AddWithValue("content", content);
+            run.Parameters.Add("question_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)expectedQuestionId ?? DBNull.Value;
+            run.Parameters.Add("resume_run_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)resumeRunId ?? DBNull.Value;
+            run.Parameters.AddWithValue("scope_id", executionScopeId);
             await run.ExecuteNonQueryAsync(cancellationToken);
         }
         await using (var message = new NpgsqlCommand(messageSql, connection, transaction))

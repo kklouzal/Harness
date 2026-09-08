@@ -1,0 +1,538 @@
+using System.Globalization;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+internal sealed record PersistentGoal(Guid Id, long Alias, Guid? ParentId, string Outcome,
+    string State, long Revision, IReadOnlyList<PersistentGoalDetail> Details, IReadOnlyList<Guid> ConstraintRefs)
+{
+    public string Origin { get; init; } = "user_explicit";
+    public IReadOnlyList<string> EvidenceRefs { get; init; } = [];
+    public IReadOnlyList<string> IntentEvidenceRefs { get; init; } = [];
+    public bool SupportPending { get; init; }
+}
+
+internal sealed record PersistentGoalDetail(Guid Id, long Alias, string Kind, string Text,
+    Guid? RelatedGoalId, bool Retracted, long Revision)
+{
+    public IReadOnlyList<string> EvidenceRefs { get; init; } = [];
+    public bool SupportPending { get; init; }
+}
+
+internal sealed record PersistentGoalState(long Revision, long NextAlias, Guid? FocusGoalId,
+    string Focus, IReadOnlyList<PersistentGoal> Goals)
+{
+    public bool Complete { get; init; } = true;
+}
+
+internal sealed class PersistentGoalContextRequestException(
+    IReadOnlyList<string> refs, string? query) : Exception("The goal observer requested more context.")
+{
+    internal IReadOnlyList<string> Refs { get; } = refs;
+    internal string? Query { get; } = query;
+}
+
+// Pure validation/application. Persistence owns the evidence frontier, source proof,
+// revision CAS and the audit record; a rejected proposal never mutates its input.
+internal static class PersistentGoalLedgerContract
+{
+    internal const int MaximumEntities = 1024;
+    internal const int MaximumOperations = 64;
+    internal const int MaximumDepth = 12;
+    private static readonly HashSet<string> States = ["active", "paused", "satisfied", "cancelled"];
+    private static readonly HashSet<string> Kinds = ["constraint", "acceptance", "progress", "blocker", "question", "dependency"];
+    private static readonly Dictionary<string, string[]> Fields = new(StringComparer.Ordinal)
+    {
+        ["add_goal"] = ["newRef", "parentRef", "outcome", "state", "origin"],
+        ["revise_goal"] = ["goalRef", "outcome"],
+        ["set_state"] = ["goalRef", "state"],
+        ["move_goal"] = ["goalRef", "parentRef"],
+        ["add_detail"] = ["newRef", "goalRef", "kind", "text", "relatedGoalRef?"],
+        ["revise_detail"] = ["detailRef", "text", "relatedGoalRef?"],
+        ["retract_detail"] = ["detailRef"],
+        ["bind_constraint"] = ["goalRef", "detailRef"],
+        ["release_constraint"] = ["goalRef", "detailRef"],
+        ["set_focus"] = ["goalRef", "explanation"]
+    };
+    internal static readonly HarnessJsonSchema JsonSchema = new("harness_goal_delta", BuildSchema());
+
+    internal static PersistentGoalState Apply(string json, PersistentGoalState state,
+        IReadOnlySet<string> suppliedEvidenceRefs)
+    {
+        try
+        {
+            if (Encoding.UTF8.GetByteCount(json) > GoalLedgerSettings.MaxProviderResponseBytes)
+                throw Invalid("Goal delta exceeds the response bound.");
+            using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 16 });
+            CheckDuplicateKeys(document.RootElement);
+            var root = document.RootElement;
+            var decision = Text(root, "decision");
+            if (decision == "capacity_exceeded")
+            {
+                Shape(root, ["decision", "reason"]);
+                throw Invalid("Goal observer capacity exceeded: " + Text(root, "reason"));
+            }
+            if (decision == "need_context")
+            {
+                Shape(root, ["decision", "requests"]);
+                var requests = root.GetProperty("requests");
+                Shape(requests, [], ["goalRefs", "detailRefs", "evidenceRefs", "query"]);
+                var requestedRefs = new List<string>();
+                foreach (var field in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
+                    if (requests.TryGetProperty(field, out var values))
+                    {
+                        var requestedValues = Strings(values, 32);
+                        if (field != "evidenceRefs" && requestedValues.Any(value =>
+                            !Regex.IsMatch(value, field == "goalRefs" ? @"^g[1-9][0-9]*\z" : @"^d[1-9][0-9]*\z", RegexOptions.CultureInvariant)))
+                            throw Invalid("Incorrectly typed context reference.");
+                        requestedRefs.AddRange(requestedValues);
+                    }
+                var query = requests.TryGetProperty("query", out _) ? Text(requests, "query", 1024) : null;
+                if (requestedRefs.Count == 0 && query is null) throw Invalid("Empty context request.");
+                throw new PersistentGoalContextRequestException(requestedRefs.AsReadOnly(), query);
+            }
+            if (decision != "apply") throw Invalid("Unknown goal delta decision.");
+            Shape(root, ["decision", "operations"]);
+            var array = root.GetProperty("operations");
+            if (array.ValueKind != JsonValueKind.Array || array.GetArrayLength() > MaximumOperations)
+                throw Invalid("Goal delta operation bound exceeded.");
+            var operations = array.EnumerateArray().ToArray();
+            if (operations.Length == 0) return state;
+            if (state.Goals.Count + state.Goals.Sum(g => g.Details.Count + g.ConstraintRefs.Count) > MaximumEntities)
+                throw Invalid("Goal validation capacity exceeded.");
+            if (state.NextAlias < 1) throw Invalid("Invalid stored alias frontier.");
+            var goals = state.Goals.ToDictionary(g => g.Id);
+            var details = state.Goals.SelectMany(g => g.Details).ToDictionary(d => d.Id);
+            var owners = state.Goals.SelectMany(g => g.Details.Select(d => (d.Id, g.Id)))
+                .ToDictionary(x => x.Item1, x => x.Item2);
+            var refs = new Dictionary<string, Guid>(StringComparer.Ordinal);
+            foreach (var goal in state.Goals)
+            {
+                refs.Add("g" + goal.Alias.ToString(CultureInfo.InvariantCulture), goal.Id);
+                foreach (var detail in goal.Details)
+                    refs.Add("d" + detail.Alias.ToString(CultureInfo.InvariantCulture), detail.Id);
+            }
+            var newKinds = new Dictionary<Guid, string>();
+            var nextAlias = state.NextAlias;
+            var newAliases = new Dictionary<Guid, long>();
+            // Allocate local aliases before interpreting relationships, permitting forward references.
+            foreach (var op in operations)
+            {
+                var name = Text(op, "op");
+                if (!Fields.TryGetValue(name, out var fields)) throw Invalid("Unknown goal operation.");
+                Shape(op, fields.Where(f => !f.EndsWith('?')).Concat(["op", "reason", "evidenceRefs"]).ToArray(),
+                    fields.Where(f => f.EndsWith('?')).Select(f => f[..^1]).ToArray());
+                _ = Text(op, "reason");
+                var evidence = Strings(op.GetProperty("evidenceRefs"), 32);
+                if (evidence.Count == 0 || evidence.Any(e => !suppliedEvidenceRefs.Contains(e)))
+                    throw Invalid("Goal change cites unavailable evidence.");
+                if (name is not ("add_goal" or "add_detail")) continue;
+                var local = Text(op, "newRef", 64);
+                if (!Regex.IsMatch(local, @"^new:[a-z][a-z0-9_-]{0,39}\z", RegexOptions.CultureInvariant)
+                    || refs.ContainsKey(local)) throw Invalid("New goal/detail reference is invalid or duplicated.");
+                var id = Guid.NewGuid();
+                refs.Add(local, id);
+                newKinds.Add(id, name == "add_goal" ? "goal" : "detail");
+                newAliases.Add(id, nextAlias);
+                nextAlias = checked(nextAlias + 1);
+            }
+            Guid Resolve(JsonElement op, string field, string kind)
+            {
+                var value = Text(op, field, 64);
+                if (!refs.TryGetValue(value, out var id)
+                    || (kind == "goal" ? !goals.ContainsKey(id) : !details.ContainsKey(id))
+                    && (!newKinds.TryGetValue(id, out var newKind) || newKind != kind))
+                    throw Invalid("Unknown or incorrectly typed " + field + ".");
+                return id;
+            }
+            Guid? NullableRef(JsonElement op, string field, string kind) =>
+                op.GetProperty(field).ValueKind == JsonValueKind.Null ? null : Resolve(op, field, kind);
+            var placements = new Dictionary<Guid, Guid?>();
+            var explicitStates = new HashSet<Guid>();
+            var changedFields = new HashSet<(Guid, string)>();
+            var released = new HashSet<(Guid, Guid)>();
+            var focusId = state.FocusGoalId;
+            var focus = state.Focus;
+            void Field(Guid id, string field)
+            {
+                if (!changedFields.Add((id, field))) throw Invalid("Conflicting changes to one goal/detail field.");
+            }
+            for (var index = 0; index < operations.Length; index++)
+            {
+                var op = operations[index];
+                var name = Text(op, "op");
+                var evidence = Strings(op.GetProperty("evidenceRefs"), 32);
+                if (name == "add_goal")
+                {
+                    var id = refs[Text(op, "newRef", 64)];
+                    var parent = NullableRef(op, "parentRef", "goal");
+                    var origin = Text(op, "origin");
+                    if (origin is not ("user_explicit" or "inferred_subgoal")) throw Invalid("Invalid goal origin.");
+                    goals.Add(id, new(id, newAliases[id], parent, Text(op, "outcome"), State(op), 1, [], [])
+                    { Origin = origin, EvidenceRefs = evidence, IntentEvidenceRefs = evidence });
+                    placements.Add(id, parent);
+                    explicitStates.Add(id);
+                    foreach (var field in new[] { "outcome", "state", "placement" }) Field(id, field);
+                }
+            }
+            foreach (var op in operations.Where(o => Text(o, "op") == "add_detail"))
+            {
+                var id = refs[Text(op, "newRef", 64)];
+                var owner = Resolve(op, "goalRef", "goal");
+                var kind = Text(op, "kind");
+                if (!Kinds.Contains(kind)) throw Invalid("Invalid detail kind.");
+                var related = op.TryGetProperty("relatedGoalRef", out _) ? NullableRef(op, "relatedGoalRef", "goal") : null;
+                if (kind != "dependency" && op.TryGetProperty("relatedGoalRef", out _))
+                    throw Invalid("Only dependency details accept relatedGoalRef.");
+                details.Add(id, new(id, newAliases[id], kind, Text(op, "text"), related, false, 1)
+                { EvidenceRefs = Strings(op.GetProperty("evidenceRefs"), 32) });
+                owners.Add(id, owner);
+                Field(id, "text"); Field(id, "retracted");
+            }
+            for (var index = 0; index < operations.Length; index++)
+            {
+                var op = operations[index];
+                var name = Text(op, "op");
+                if (name is "add_goal" or "add_detail") continue;
+                var evidence = Strings(op.GetProperty("evidenceRefs"), 32);
+                if (name == "set_focus")
+                {
+                    Field(Guid.Empty, "focus");
+                    focusId = NullableRef(op, "goalRef", "goal"); focus = Text(op, "explanation");
+                    continue;
+                }
+                if (name is "revise_detail" or "retract_detail")
+                {
+                    var id = Resolve(op, "detailRef", "detail");
+                    if (newKinds.ContainsKey(id)) throw Invalid("A new detail must contain its final fields.");
+                    var detail = details[id];
+                    if (name == "retract_detail") { Field(id, "retracted"); detail = detail with { Retracted = true }; }
+                    else
+                    {
+                        Field(id, "text");
+                        var related = detail.RelatedGoalId;
+                        if (op.TryGetProperty("relatedGoalRef", out _))
+                        {
+                            if (detail.Kind != "dependency") throw Invalid("Only dependencies accept relatedGoalRef.");
+                            related = NullableRef(op, "relatedGoalRef", "goal");
+                        }
+                        detail = detail with { Text = Text(op, "text"), RelatedGoalId = related };
+                    }
+                    if (detail != details[id] || detail.SupportPending) detail = detail with { EvidenceRefs = evidence, SupportPending = false };
+                    details[id] = detail;
+                    continue;
+                }
+                var goalId = Resolve(op, "goalRef", "goal");
+                var goal = goals[goalId];
+                switch (name)
+                {
+                    case "revise_goal":
+                        Field(goalId, "outcome");
+                        var outcome = Text(op, "outcome");
+                        if (outcome != goal.Outcome || goal.SupportPending)
+                        {
+                            var intent = goal.IntentEvidenceRefs.Concat(evidence).Distinct(StringComparer.Ordinal).ToArray();
+                            if (intent.Length > 32) throw Invalid("Goal intent evidence exceeds its capacity; support cannot be silently discarded.");
+                            goal = goal with { Outcome = outcome, IntentEvidenceRefs = intent };
+                        }
+                        break;
+                    case "set_state":
+                        Field(goalId, "state"); explicitStates.Add(goalId); goal = goal with { State = State(op) }; break;
+                    case "move_goal":
+                        Field(goalId, "placement");
+                        var parent = NullableRef(op, "parentRef", "goal");
+                        placements.Add(goalId, parent);
+                        goal = goal with { ParentId = parent }; break;
+                    case "bind_constraint":
+                    case "release_constraint":
+                        var detailId = Resolve(op, "detailRef", "detail");
+                        var constraint = details[detailId];
+                        if (constraint.Kind != "constraint" || name == "bind_constraint" && constraint.Retracted)
+                            throw Invalid("Binding requires an active constraint; release requires a constraint.");
+                        Field(goalId, "binding:" + detailId);
+                        var bindings = goal.ConstraintRefs.ToHashSet();
+                        if (name == "bind_constraint") bindings.Add(detailId);
+                        else { bindings.Remove(detailId); released.Add((goalId, detailId)); }
+                        goal = goal with { ConstraintRefs = bindings.Order().ToArray() }; break;
+                }
+                var reassertsOutcome = name is "revise_goal" or "set_state";
+                if (!SameGoal(goal, goals[goalId]) || goal.SupportPending && reassertsOutcome)
+                    goal = goal with
+                    {
+                        EvidenceRefs = name == "set_state" ? evidence : goal.EvidenceRefs,
+                        SupportPending = goal.SupportPending
+                    };
+                goals[goalId] = goal;
+            }
+            if (goals.Count + details.Count + goals.Values.Sum(g => g.ConstraintRefs.Count) > MaximumEntities) throw Invalid("Goal validation capacity exceeded.");
+            var oldGoals = state.Goals.ToDictionary(g => g.Id);
+            List<Guid> Ancestors(Guid id, IReadOnlyDictionary<Guid, PersistentGoal> source)
+            {
+                var chain = new List<Guid>();
+                var seen = new HashSet<Guid> { id };
+                var current = source[id].ParentId;
+                while (current is Guid parent)
+                {
+                    if (!source.TryGetValue(parent, out var ancestor) || !seen.Add(parent)) throw Invalid("Invalid or cyclic goal ancestry.");
+                    chain.Add(parent);
+                    if (chain.Count >= MaximumDepth) throw Invalid("Goal tree depth exceeded.");
+                    current = ancestor.ParentId;
+                }
+                return chain;
+            }
+            HashSet<Guid> Constraints(Guid id, IReadOnlyDictionary<Guid, PersistentGoal> source,
+                IReadOnlyDictionary<Guid, PersistentGoalDetail> detailSource)
+            {
+                var set = new HashSet<Guid>();
+                foreach (var node in Ancestors(id, source).Prepend(id))
+                {
+                    foreach (var detail in source[node].Details)
+                        if (detail.Kind == "constraint" && !detail.Retracted) set.Add(detail.Id);
+                    foreach (var binding in source[node].ConstraintRefs)
+                        if (detailSource.TryGetValue(binding, out var detail) && !detail.Retracted) set.Add(binding);
+                }
+                return set;
+            }
+            // Attach changed details before graph validation; do not mutate caller arrays.
+            foreach (var id in goals.Keys.ToArray())
+                goals[id] = goals[id] with { Details = details.Values.Where(d => owners[d.Id] == id).OrderBy(d => d.Alias).ToArray() };
+            var ancestorChains = goals.Keys.ToDictionary(id => id, id => Ancestors(id, goals));
+            foreach (var id in goals.Keys.OrderBy(id => ancestorChains[id].Count).ToArray())
+            {
+                var goal = goals[id];
+                var ancestors = ancestorChains[id];
+                var cancelled = ancestors.Any(a => goals[a].State == "cancelled");
+                var paused = ancestors.Any(a => goals[a].State == "paused");
+                if ((cancelled || paused) && goal.State == "active" && explicitStates.Contains(id))
+                    throw Invalid("An explicitly active goal cannot have a paused or cancelled ancestor.");
+                if (cancelled && goal.State is "active" or "paused") goal = goal with { State = "cancelled" };
+                else if (paused && goal.State == "active") goal = goal with { State = "paused" };
+                goals[id] = goal;
+            }
+            if (goals.Values.Any(g => g.State is "active" or "paused"
+                && ancestorChains[g.Id].Any(a => goals[a].State == "satisfied")))
+                throw Invalid("A satisfied parent cannot contain unfinished descendants.");
+            var oldDetails = state.Goals.SelectMany(g => g.Details).ToDictionary(d => d.Id);
+            foreach (var id in placements.Keys.Where(oldGoals.ContainsKey))
+            {
+                var lost = Constraints(id, oldGoals, oldDetails);
+                lost.ExceptWith(Constraints(id, goals, details));
+                lost.RemoveWhere(d => !details.TryGetValue(d, out var detail) || detail.Retracted || released.Contains((id, d)));
+                if (lost.Count > 0)
+                {
+                    var carried = goals[id].ConstraintRefs.Concat(lost).Distinct().Order().ToArray();
+                    if (goals.Count + details.Count + goals.Values.Sum(g => g.ConstraintRefs.Count)
+                        + carried.Length - goals[id].ConstraintRefs.Count > MaximumEntities)
+                        throw Invalid("Carried goal constraints exceed validation capacity.");
+                    goals[id] = goals[id] with { ConstraintRefs = carried };
+                }
+            }
+            foreach (var detail in details.Values.Where(d => !d.Retracted && d.RelatedGoalId is not null))
+                if (detail.Kind != "dependency" || detail.RelatedGoalId == owners[detail.Id]
+                    || !goals.ContainsKey(detail.RelatedGoalId!.Value))
+                    throw Invalid("Invalid dependency target.");
+            // Source corrections can invalidate authorization and lifecycle proof independently.
+            // Preserve uncertainty until both assertions are explicitly reviewed together.
+            foreach (var id in goals.Keys.ToArray())
+                if (changedFields.Contains((id, "outcome")) && changedFields.Contains((id, "state")))
+                    goals[id] = goals[id] with { SupportPending = false };
+            // Reasserting an outcome cannot certify an independently changed detail.
+            foreach (var id in goals.Keys.ToArray())
+                if (goals[id].Details.Any(detail => !detail.Retracted && detail.SupportPending))
+                    goals[id] = goals[id] with { SupportPending = true };
+            var pendingSupport = goals.ToDictionary(pair => pair.Key,
+                pair => HasPendingSupport(pair.Value, goals, details));
+            foreach (var id in explicitStates.Where(id => goals[id].State == "satisfied"))
+                if (goals[id].Details.Any(detail => !detail.Retracted && detail.Kind == "dependency"
+                    && detail.RelatedGoalId is Guid predecessor
+                    && (goals[predecessor].State != "satisfied" || pendingSupport[predecessor])))
+                    throw Invalid("A goal cannot be satisfied before its explicit prerequisites are supported and satisfied.");
+            var edges = goals.Keys.ToDictionary(id => id, _ => new HashSet<Guid>());
+            // Newly asserted completion must not use another assertion in this delta
+            // as circular proof. Already supported historical completion remains resolved.
+            bool RequiresCompletionCheck(PersistentGoal goal) => goal.State is "active" or "paused"
+                || goal.State == "satisfied" && explicitStates.Contains(goal.Id);
+            foreach (var goal in goals.Values.Where(RequiresCompletionCheck))
+            {
+                foreach (var child in goals.Values.Where(g => g.ParentId == goal.Id && RequiresCompletionCheck(g)))
+                    edges[goal.Id].Add(child.Id);
+                foreach (var dependency in goal.Details.Where(d => !d.Retracted && d.Kind == "dependency" && d.RelatedGoalId is not null))
+                {
+                    var target = dependency.RelatedGoalId!.Value;
+                    if (target == goal.Id || !goals.ContainsKey(target)) throw Invalid("Invalid dependency target.");
+                    if (goals[target].State != "satisfied" || pendingSupport[target] || explicitStates.Contains(target))
+                        edges[goal.Id].Add(target);
+                }
+            }
+            var visiting = new HashSet<Guid>(); var visited = new HashSet<Guid>();
+            void Visit(Guid id)
+            {
+                if (visited.Contains(id)) return;
+                if (!visiting.Add(id)) throw Invalid("Goal completion prerequisites form a cycle.");
+                foreach (var target in edges[id]) Visit(target);
+                visiting.Remove(id); visited.Add(id);
+            }
+            foreach (var id in goals.Keys) Visit(id);
+            if (focusId is Guid selected && (goals[selected].State != "active" || pendingSupport[selected]
+                || goals[selected].Details.Any(d => !d.Retracted && d.Kind == "dependency"
+                    && d.RelatedGoalId is Guid predecessor && (goals[predecessor].State != "satisfied" || pendingSupport[predecessor]))))
+                throw Invalid("Primary focus must be active and have resolved explicit prerequisites.");
+            // Presentation uses stable creation aliases within each parent. Moving
+            // an outcome never renumbers omitted historical siblings.
+            var result = goals.Values.OrderBy(g => g.ParentId).ThenBy(g => g.Alias).ToArray();
+            for (var i = 0; i < result.Length; i++)
+            {
+                var goal = result[i];
+                var revisedDetails = goal.Details.Select(d => oldDetails.TryGetValue(d.Id, out var old)
+                    ? d with { Revision = SameDetail(d, old) ? old.Revision : checked(old.Revision + 1) } : d).ToArray();
+                goal = goal with { Details = revisedDetails };
+                if (oldGoals.TryGetValue(goal.Id, out var oldGoal))
+                    goal = goal with { Revision = SameGoal(goal, oldGoal) ? oldGoal.Revision : checked(oldGoal.Revision + 1) };
+                result[i] = goal;
+            }
+            var changed = focusId != state.FocusGoalId || focus != state.Focus || result.Length != state.Goals.Count
+                || result.Where((g, i) => i >= state.Goals.Count || g.Id != state.Goals[i].Id || !SameGoal(g, state.Goals[i])).Any();
+            return changed ? new(checked(state.Revision + 1), nextAlias, focusId, focus, result) { Complete = state.Complete } : state;
+        }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException or OverflowException)
+        {
+            throw Invalid("Invalid goal delta: " + exception.Message, exception);
+        }
+    }
+
+    // Inherited/bound support is derived, so reviewing an ancestor does not require
+    // rewriting every descendant's stored lifecycle or evidence assertions.
+    internal static bool HasPendingSupport(PersistentGoal goal,
+        IReadOnlyDictionary<Guid, PersistentGoal> goals,
+        IReadOnlyDictionary<Guid, PersistentGoalDetail> details)
+    {
+        if (goal.SupportPending || goal.Details.Any(detail => !detail.Retracted && detail.SupportPending)) return true;
+        var seen = new HashSet<Guid>();
+        var node = goal;
+        while (true)
+        {
+            if (!seen.Add(node.Id)) throw Invalid("Invalid goal ancestry during support validation.");
+            if (node.Details.Any(detail => !detail.Retracted && detail.Kind == "constraint" && detail.SupportPending)) return true;
+            foreach (var id in node.ConstraintRefs)
+            {
+                if (!details.TryGetValue(id, out var detail)) throw Invalid("Required bound constraint is missing.");
+                if (!detail.Retracted && detail.SupportPending) return true;
+            }
+            if (node.ParentId is not Guid parent) return false;
+            if (!goals.TryGetValue(parent, out node!)) throw Invalid("Required ancestor is missing.");
+        }
+    }
+
+    private static bool SameDetail(PersistentGoalDetail a, PersistentGoalDetail b) =>
+        a.Id == b.Id && a.Alias == b.Alias && a.Kind == b.Kind && a.Text == b.Text && a.RelatedGoalId == b.RelatedGoalId
+        && a.Retracted == b.Retracted && a.SupportPending == b.SupportPending && a.EvidenceRefs.SequenceEqual(b.EvidenceRefs);
+    private static bool SameGoal(PersistentGoal a, PersistentGoal b) =>
+        a.Id == b.Id && a.Alias == b.Alias && a.ParentId == b.ParentId && a.Outcome == b.Outcome && a.State == b.State
+        && a.Origin == b.Origin && a.IntentEvidenceRefs.SequenceEqual(b.IntentEvidenceRefs) && a.SupportPending == b.SupportPending && a.EvidenceRefs.SequenceEqual(b.EvidenceRefs)
+        && a.ConstraintRefs.ToHashSet().SetEquals(b.ConstraintRefs) && a.Details.Count == b.Details.Count
+        && a.Details.Zip(b.Details).All(pair => SameDetail(pair.First, pair.Second));
+    private static string State(JsonElement op)
+    {
+        var state = Text(op, "state");
+        return States.Contains(state) ? state : throw Invalid("Invalid goal state.");
+    }
+    private static string Text(JsonElement element, string field, int maximum = 500)
+    {
+        if (!element.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String)
+            throw Invalid("Missing or invalid " + field + ".");
+        var text = value.GetString()!;
+        if (string.IsNullOrWhiteSpace(text) || !string.Equals(text, text.Trim(), StringComparison.Ordinal)
+            || text.EnumerateRunes().Count() > maximum)
+            throw Invalid("Missing or invalid " + field + ".");
+        return text;
+    }
+    private static IReadOnlyList<string> Strings(JsonElement element, int maximum)
+    {
+        if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() > maximum) throw Invalid("Invalid reference list.");
+        var values = element.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString()! : "").ToArray();
+        if (values.Any(v => string.IsNullOrWhiteSpace(v) || v != v.Trim() || v.EnumerateRunes().Count() > 128) || values.Distinct(StringComparer.Ordinal).Count() != values.Length)
+            throw Invalid("Invalid or duplicate reference.");
+        return values;
+    }
+    private static void Shape(JsonElement element, string[] required, string[]? optional = null)
+    {
+        if (element.ValueKind != JsonValueKind.Object) throw Invalid("Expected an object.");
+        var allowed = required.Concat(optional ?? []).ToHashSet(StringComparer.Ordinal);
+        if (required.Any(p => !element.TryGetProperty(p, out _)) || element.EnumerateObject().Any(p => !allowed.Contains(p.Name)))
+            throw Invalid("Missing or unknown goal delta property.");
+    }
+    private static void CheckDuplicateKeys(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var property in element.EnumerateObject())
+            {
+                if (!seen.Add(property.Name)) throw Invalid("Duplicate JSON property.");
+                CheckDuplicateKeys(property.Value);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+            foreach (var child in element.EnumerateArray()) CheckDuplicateKeys(child);
+    }
+    private static GoalLedgerUnavailableException Invalid(string message, Exception? inner = null) => new(message, inner);
+    private static JsonElement BuildSchema()
+    {
+        object TextSchema(int max = 500) => new { type = "string", minLength = 1, maxLength = max };
+        object RefSchema(bool nullable = false) => nullable
+            ? new { anyOf = new object[] { TextSchema(64), new { type = "null" } } } : TextSchema(64);
+        var variants = new List<object>();
+        foreach (var (name, fields) in Fields)
+        {
+            var properties = new Dictionary<string, object>
+            {
+                ["op"] = new { @const = name },
+                ["reason"] = TextSchema(),
+                ["evidenceRefs"] = new { type = "array", minItems = 1, maxItems = 32, uniqueItems = true, items = TextSchema(128) }
+            };
+            foreach (var field in fields)
+            {
+                var key = field.TrimEnd('?');
+                properties[key] = key switch
+                {
+                    "state" => new { type = "string", @enum = States.ToArray() },
+                    "kind" => new { type = "string", @enum = Kinds.ToArray() },
+                    "origin" => new { type = "string", @enum = new[] { "user_explicit", "inferred_subgoal" } },
+                    "parentRef" or "relatedGoalRef" => RefSchema(true),
+                    "goalRef" when name == "set_focus" => RefSchema(true),
+                    _ when key.EndsWith("Ref", StringComparison.Ordinal) => RefSchema(),
+                    _ => TextSchema()
+                };
+            }
+            variants.Add(new
+            {
+                type = "object",
+                additionalProperties = false,
+                properties,
+                required = fields.Where(f => !f.EndsWith('?')).Concat(["op", "reason", "evidenceRefs"]).ToArray()
+            });
+        }
+        var requests = new Dictionary<string, object>();
+        foreach (var key in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
+            requests[key] = new { type = "array", minItems = 0, maxItems = 32, uniqueItems = true, items = TextSchema(128) };
+        requests["query"] = TextSchema(1024);
+        return JsonSerializer.SerializeToElement(new
+        {
+            anyOf = new object[]
+        {
+            new { type = "object", additionalProperties = false, required = new[] { "decision", "operations" }, properties = new
+            {
+                decision = new { @const = "apply" }, operations = new { type = "array", minItems = 0, maxItems = MaximumOperations, items = new { anyOf = variants } }
+            } },
+            new { type = "object", additionalProperties = false, required = new[] { "decision", "requests" }, properties = new
+            {
+                decision = new { @const = "need_context" }, requests = new { type = "object", additionalProperties = false, properties = requests }
+            } },
+            new { type = "object", additionalProperties = false, required = new[] { "decision", "reason" }, properties = new
+            {
+                decision = new { @const = "capacity_exceeded" }, reason = TextSchema()
+            } }
+        }
+        });
+    }
+}

@@ -1,11 +1,11 @@
 import { createElement, Fragment, type ReactNode } from 'react'
-import { insertCompactionBoundaries, orderedTranscriptItemsWithReasoning, type SequencedCompaction, type SequencedFailedRun, type SequencedMessage, type SequencedReasoning, type SequencedTool } from './transcript.ts'
+import { insertCompactionBoundaries, orderedTranscriptItemsWithReasoning, type SequencedCompaction, type SequencedRunError, type SequencedMessage, type SequencedReasoning, type SequencedTool } from './transcript.ts'
 
 export function transcriptNodes<
   Message extends SequencedMessage & { id: string },
   Tool extends SequencedTool & { id: string },
   Reasoning extends SequencedReasoning & { id: string },
-  FailedRun extends SequencedFailedRun = SequencedFailedRun,
+  FailedRun extends SequencedRunError = SequencedRunError,
   Compaction extends SequencedCompaction = SequencedCompaction,
 >(
   messages: Message[],

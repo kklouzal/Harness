@@ -492,6 +492,11 @@ internal sealed class ChannelInboxWorker(
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_active_run", cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.ScopeSelectionRequired:
+                await FailWithResponseAsync(receipt, "scope_selection_required",
+                    "Choose the scheduled occurrence to continue in Harness, or reply to its pending question.",
+                    cancellationToken);
+                break;
             case ConversationTurnAdmissionStatus.StaleQuestion:
                 await store.FinishWithResponseAsync(receipt, "ignored", "stale_question",
                     "That Harness question is no longer pending. Please use the current conversation instead.", cancellationToken);

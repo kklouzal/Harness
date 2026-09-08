@@ -613,6 +613,12 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .goal-state { flex: none; padding: 0.08rem 0.3rem; border: 1px solid var(--color-border-strong); border-radius: 999px; color: #93c5fd; font-size: 0.6rem; font-weight: 800; text-transform: uppercase; }
 .goal-state.satisfied { color: #99f6e4; }
 .goal-state.paused, .goal-state.cancelled { color: var(--color-muted); }
+.goal-ledger-inspector-body li > details > summary { cursor: pointer; }
+.goal-ledger-inspector-body li > details > summary > * { margin-right: 0.45rem; }
+.goal-ledger-inspector-body li > details > ol { margin-top: 0.7rem; }
+.goal-support-review { margin: 0.35rem 0; color: #fcd34d; font-size: 0.74rem; }
+.goal-history > summary { cursor: pointer; }
+.goal-history-controls { display: flex; gap: 0.5rem; margin-top: 0.7rem; }
 .messages article.compaction-bubble.compaction-pending { border-style: dashed; }
 .messages article.compaction-bubble.compaction-failed { border-color: #be123c; background: #32121c; box-shadow: inset 0.22rem 0 #fb7185; }
 .messages article.compaction-bubble.compaction-complete { border-radius: 0.35rem; }

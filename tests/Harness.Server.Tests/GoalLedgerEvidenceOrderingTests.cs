@@ -131,9 +131,9 @@ public sealed class GoalLedgerEvidenceOrderingTests
         internal Task<GoalLedgerObservationSource> BeginAsync() => Store.BeginAsync(
             Owner, Conversation, Run, false, null, TestContext.Current.CancellationToken);
 
-        internal Task CompleteAsync(GoalLedgerObservationSource source) => Store.CompleteAsync(
-            source.AttemptId, Owner, Conversation,
-            new("Continue", [new("Finish", "active", [])]), null, TestContext.Current.CancellationToken);
+        internal Task CompleteAsync(GoalLedgerObservationSource source) => Store.ApplyAsync(
+            source, Owner, Conversation,
+            GoalLedgerTestDelta.ForLedger(source, new("Continue", [new("Finish", "active", [])])), null, TestContext.Current.CancellationToken);
 
         internal async Task SqlAsync(string sql, NpgsqlConnection? connection = null, NpgsqlTransaction? transaction = null)
         {

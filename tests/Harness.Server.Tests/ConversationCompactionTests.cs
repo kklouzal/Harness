@@ -517,10 +517,10 @@ public sealed class ConversationCompactionPostgreSqlTests
             var tool = Guid.NewGuid();
             var compactedAt = new DateTime(2026, 8, 28, 12, 0, 0, DateTimeKind.Utc);
             await using (var setup = new NpgsqlCommand("""
-                UPDATE conversations
+                UPDATE execution_scopes
                 SET provider_continuation_id = 'thread-before-compaction',
                     provider_continuation_fingerprint = repeat('a', 64)
-                WHERE id = @conversation;
+                WHERE conversation_id = @conversation AND kind='ordinary';
 
                 INSERT INTO tool_executions (
                     id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence,
@@ -554,9 +554,9 @@ public sealed class ConversationCompactionPostgreSqlTests
             await using var check = new NpgsqlCommand("""
                 SELECT c.provider_continuation_id, c.provider_continuation_fingerprint,
                        te.provider_pair_summary, te.provider_pair_compacted_at
-                FROM conversations c
-                INNER JOIN tool_executions te ON te.conversation_id = c.id
-                WHERE c.id = @conversation AND te.id = @tool;
+                FROM execution_scopes c
+                INNER JOIN tool_executions te ON te.conversation_id = c.conversation_id
+                WHERE c.conversation_id = @conversation AND c.kind='ordinary' AND te.id = @tool;
                 """, connection);
             check.Parameters.AddWithValue("conversation", conversation);
             check.Parameters.AddWithValue("tool", tool);
@@ -736,7 +736,7 @@ public sealed class ConversationCompactionPostgreSqlTests
             await transaction.RollbackAsync("before_immutable_delete");
 
             var active = await Scalar<Guid>(connection,
-                "SELECT active_compaction_id FROM conversations WHERE id = @id", conversation);
+                "SELECT active_compaction_id FROM execution_scopes WHERE conversation_id = @id AND kind='ordinary'", conversation);
             Assert.Equal(second, active);
             await transaction.RollbackAsync();
         }
@@ -767,7 +767,7 @@ public sealed class ConversationCompactionPostgreSqlTests
 
             var pendingPointer = await Assert.ThrowsAsync<PostgresException>(() =>
                 Execute(connection,
-                    "UPDATE conversations SET active_compaction_id = @value WHERE id = @id",
+                    "UPDATE execution_scopes SET active_compaction_id = @value WHERE conversation_id = @id AND kind='ordinary'",
                     ownerConversation,
                     first));
             Assert.Equal(PostgresErrorCodes.CheckViolation, pendingPointer.SqlState);
@@ -894,9 +894,9 @@ public sealed class ConversationCompactionPostgreSqlTests
         int expectedRows)
     {
         const string sql = """
-            UPDATE conversations
+            UPDATE execution_scopes
             SET active_compaction_id = @replacement
-            WHERE id = @id
+            WHERE conversation_id = @id AND kind='ordinary'
               AND active_compaction_id IS NOT DISTINCT FROM @expected
             """;
         await using var command = new NpgsqlCommand(sql, connection);

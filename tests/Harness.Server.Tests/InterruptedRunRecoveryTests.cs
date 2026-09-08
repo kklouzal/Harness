@@ -118,7 +118,7 @@ public sealed class InterruptedRunRecoveryTests
         {
             foreach (var startup in new[] { false, true })
             {
-                var fixture = await CreateFixtureAsync();
+                var fixture = await CreateFixtureAsync(isolated: true);
                 try
                 {
                     await using var connection = new NpgsqlConnection(fixture.ConnectionString);
@@ -171,7 +171,7 @@ public sealed class InterruptedRunRecoveryTests
                    c.provider_continuation_id, c.provider_continuation_fingerprint,
                    w.owner_user_id, w.conversation_id, w.channel_origin_event_id,
                    w.content, w.delivered_at
-            FROM runs r JOIN conversations c ON c.id=r.conversation_id
+            FROM runs r JOIN execution_scopes c ON c.id=r.execution_scope_id
             JOIN conversation_wakes w ON w.source_id=r.id AND w.kind='runtime'
             WHERE r.id=@run;
             """, connection);
@@ -194,7 +194,7 @@ public sealed class InterruptedRunRecoveryTests
         Assert.False(await reader.ReadAsync());
     }
 
-    private static async Task<Fixture> CreateFixtureAsync()
+    private static async Task<Fixture> CreateFixtureAsync(bool isolated = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"run-recovery-{Guid.NewGuid():N}", "Recovery Test");
@@ -207,12 +207,16 @@ public sealed class InterruptedRunRecoveryTests
             await using var command = new NpgsqlCommand("""
                 INSERT INTO agents(id,owner_user_id,name,system_prompt)
                 VALUES(@agent,@owner,'Recovery agent','Work carefully.');
-                INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model,
-                    provider_continuation_id,provider_continuation_fingerprint)
-                SELECT @conversation,@owner,@agent,'Recovery test',id,model,'old-continuation',repeat('a',64)
+                INSERT INTO conversations(id,owner_user_id,agent_id,title,provider_id,selected_model)
+                SELECT @conversation,@owner,@agent,'Recovery test',id,model
                 FROM providers WHERE owner_user_id=@owner AND type='llama.cpp' ORDER BY display_order,id LIMIT 1;
-                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at)
-                VALUES(@run,@owner,@conversation,'running',clock_timestamp());
+                UPDATE execution_scopes SET provider_continuation_id='old-continuation',
+                    provider_continuation_fingerprint=repeat('a',64)
+                WHERE conversation_id=@conversation AND kind='ordinary';
+                INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                SELECT @run,@owner,@conversation,'isolated',@run WHERE @isolated;
+                INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at,execution_scope_id)
+                VALUES(@run,@owner,@conversation,'running',clock_timestamp(),CASE WHEN @isolated THEN @run ELSE NULL END);
                 INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
                 VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Continue the implementation.');
                 INSERT INTO channel_accounts(id,owner_user_id,name,type,configuration,authentication_state,enabled)
@@ -229,6 +233,7 @@ public sealed class InterruptedRunRecoveryTests
             command.Parameters.AddWithValue("agent", Guid.NewGuid());
             command.Parameters.AddWithValue("conversation", fixture.Conversation);
             command.Parameters.AddWithValue("run", fixture.Run);
+            command.Parameters.AddWithValue("isolated", isolated);
             command.Parameters.AddWithValue("account", Guid.NewGuid());
             command.Parameters.AddWithValue("origin", fixture.Origin);
             await command.ExecuteNonQueryAsync();

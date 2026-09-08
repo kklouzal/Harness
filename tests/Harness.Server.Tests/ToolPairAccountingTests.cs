@@ -100,8 +100,8 @@ public sealed class ToolPairAccountingTests
             {
                 var store = new GoalLedgerStore(configuration);
                 var attempt = await store.BeginAsync(owner.Id, conversation, activeRun, false, null, CancellationToken.None);
-                await store.CompleteAsync(attempt.AttemptId, owner.Id, conversation,
-                    new GoalLedger(marker, [new(marker, "active", [])]), null, CancellationToken.None);
+                await store.ApplyAsync(attempt, owner.Id, conversation,
+                    GoalLedgerTestDelta.ForLedger(attempt, new GoalLedger(marker, [new(marker, "active", [])])), null, CancellationToken.None);
             }
 
             await maintenance.MaintainConversationAsync(owner.Id, conversation,

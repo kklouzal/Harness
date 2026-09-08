@@ -208,7 +208,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
         Guid agentId;
         Guid conversationId;
         int oldInterval;
-        bool oldIsolated;
         DateTime oldNextRunAt;
         long revision;
         bool active;
@@ -219,7 +218,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
             agentId = reader.GetGuid(0);
             conversationId = reader.GetGuid(1);
             oldInterval = reader.GetInt32(2);
-            oldIsolated = reader.GetBoolean(3);
             oldNextRunAt = reader.GetDateTime(4);
             revision = reader.GetInt64(5);
             active = reader.GetBoolean(6);
@@ -237,19 +235,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
             : utcNow.AddSeconds(input.IntervalSeconds);
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations
-            SET provider_continuation_id = CASE
-                    WHEN @isolation_changed
-                      OR provider_id IS DISTINCT FROM @provider_id
-                      OR selected_model IS DISTINCT FROM @model THEN NULL
-                    ELSE provider_continuation_id
-                END,
-                provider_continuation_fingerprint = CASE
-                    WHEN @isolation_changed
-                      OR provider_id IS DISTINCT FROM @provider_id
-                      OR selected_model IS DISTINCT FROM @model THEN NULL
-                    ELSE provider_continuation_fingerprint
-                END,
-                provider_id=@provider_id,
+            SET provider_id=@provider_id,
                 selected_model=@model,
                 reasoning_effort=@reasoning_effort
             WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
@@ -270,7 +256,6 @@ internal sealed class CronJobStore(IConfiguration configuration)
         {
             AddDefinitionParameters(command, ownerUserId, agentId, conversationId, input);
             command.Parameters.AddWithValue("id", jobId);
-            command.Parameters.AddWithValue("isolation_changed", oldIsolated != input.Isolated);
             command.Parameters.AddWithValue("next_run_at", NpgsqlDbType.TimestampTz, nextRunAt);
             await command.ExecuteNonQueryAsync(cancellationToken);
         }
@@ -465,10 +450,12 @@ internal sealed class CronJobStore(IConfiguration configuration)
             WHERE id=@run_id AND owner_user_id=@owner_user_id
               AND status='queued';
 
-            UPDATE conversations
+            UPDATE execution_scopes
             SET provider_continuation_id=NULL,
-                provider_continuation_fingerprint=NULL
-            WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
+                provider_continuation_fingerprint=NULL,
+                autonomous_epoch=autonomous_epoch+1
+            WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
+                AND conversation_id=@conversation_id AND owner_user_id=@owner_user_id;
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("job_id", jobId);
@@ -519,7 +506,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        WHERE wake.conversation_id=j.conversation_id
                          AND wake.owner_user_id=j.owner_user_id
                          AND wake.delivered_at IS NULL
-                         AND {{ConversationWakeStore.AutonomousWakeSql}}))
+                         AND {{ConversationWakeStore.HoldsOneShotHistorySql}}))
                OR EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -706,16 +693,15 @@ internal sealed class CronJobStore(IConfiguration configuration)
                 one_shot_run_id=CASE WHEN @one_shot THEN @run_id ELSE NULL END
             WHERE id=@job_id;
 
-            UPDATE conversations
-            SET provider_continuation_id=NULL,
-                provider_continuation_fingerprint=NULL
-            WHERE id=@conversation_id AND owner_user_id=@owner_user_id
-              AND @isolated;
+            INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+            SELECT @run_id,@owner_user_id,@conversation_id,'isolated',@run_id WHERE @isolated;
 
             INSERT INTO runs (
-                id, owner_user_id, conversation_id, request_id, status)
+                id, owner_user_id, conversation_id, request_id, execution_scope_id, status)
             VALUES (
-                @run_id, @owner_user_id, @conversation_id, @request_id, 'queued');
+                @run_id, @owner_user_id, @conversation_id, @request_id,
+                CASE WHEN @isolated THEN @run_id ELSE (SELECT id FROM execution_scopes
+                    WHERE conversation_id=@conversation_id AND kind='ordinary') END, 'queued');
 
             INSERT INTO messages (
                 id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
@@ -800,7 +786,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
                       WHERE wake.conversation_id=j.conversation_id
                         AND wake.owner_user_id=j.owner_user_id
                         AND wake.delivered_at IS NULL
-                        AND {{ConversationWakeStore.AutonomousWakeSql}})
+                        AND {{ConversationWakeStore.HoldsOneShotHistorySql}})
                 UNION ALL
                 SELECT r.started_at
                     + make_interval(secs => j.max_run_duration_seconds) AS wake_at
@@ -980,10 +966,12 @@ internal sealed class CronJobStore(IConfiguration configuration)
             WHERE run_id=@run_id AND owner_user_id=@owner_user_id
               AND status IN ('pending','running');
 
-            UPDATE conversations
+            UPDATE execution_scopes
             SET provider_continuation_id=NULL,
-                provider_continuation_fingerprint=NULL
-            WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
+                provider_continuation_fingerprint=NULL,
+                autonomous_epoch=autonomous_epoch+1
+            WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
+                AND conversation_id=@conversation_id AND owner_user_id=@owner_user_id;
             """, connection, transaction);
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);

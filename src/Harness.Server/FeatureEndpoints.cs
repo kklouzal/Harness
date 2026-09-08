@@ -25,6 +25,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
+        app.MapExecutionScopeEndpoints();
         app.MapPost("/api/conversations/{conversationId:guid}/turns", CreateTurnAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/events", ConversationEvents.StreamAsync);
         app.MapGet(
@@ -657,15 +658,7 @@ internal static class FeatureEndpoints
         }
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations
-            SET provider_continuation_id = CASE
-                    WHEN provider_id IS DISTINCT FROM @provider THEN NULL
-                    ELSE provider_continuation_id
-                END,
-                provider_continuation_fingerprint = CASE
-                    WHEN provider_id IS DISTINCT FROM @provider THEN NULL
-                    ELSE provider_continuation_fingerprint
-                END,
-                selected_model = CASE
+            SET selected_model = CASE
                     WHEN provider_id IS DISTINCT FROM @provider THEN @model
                     ELSE selected_model
                 END,
@@ -791,17 +784,7 @@ internal static class FeatureEndpoints
         ConversationResponse response;
         await using (var command = new NpgsqlCommand("""
             UPDATE conversations c
-            SET provider_continuation_id = CASE
-                    WHEN c.provider_id IS DISTINCT FROM @provider
-                      OR c.selected_model IS DISTINCT FROM @model THEN NULL
-                    ELSE c.provider_continuation_id
-                END,
-                provider_continuation_fingerprint = CASE
-                    WHEN c.provider_id IS DISTINCT FROM @provider
-                      OR c.selected_model IS DISTINCT FROM @model THEN NULL
-                    ELSE c.provider_continuation_fingerprint
-                END,
-                provider_id = @provider,
+            SET provider_id = @provider,
                 selected_model = @model,
                 reasoning_effort = @reasoning_effort
             FROM providers p
@@ -968,10 +951,11 @@ internal static class FeatureEndpoints
                 WHERE id = @id AND owner_user_id = @owner_user_id
                 RETURNING id, owner_user_id, name, system_prompt
             ), reset_continuations AS (
-                UPDATE conversations c
+                UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
                     provider_continuation_fingerprint = NULL
-                WHERE c.agent_id = @id AND c.owner_user_id = @owner_user_id
+                WHERE c.conversation_id IN (SELECT id FROM conversations WHERE agent_id=@id)
+                  AND c.owner_user_id = @owner_user_id
                   AND EXISTS (SELECT 1 FROM updated)
                   AND c.provider_continuation_id IS NOT NULL
             )
@@ -1281,7 +1265,7 @@ internal static class FeatureEndpoints
                    cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
                    cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
                    cc.provider_name, cc.provider_model,
-                   COALESCE(cc.id = c.active_compaction_id, false)
+                   EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=cc.id)
             FROM (
                 SELECT candidate.*
                 FROM conversation_compactions candidate
@@ -1290,7 +1274,7 @@ internal static class FeatureEndpoints
                    AND selected.owner_user_id = candidate.owner_user_id
                 WHERE candidate.conversation_id = @conversation_id
                   AND candidate.owner_user_id = @owner_user_id
-                ORDER BY (candidate.id = selected.active_compaction_id) DESC,
+                ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id) DESC,
                          candidate.created_at DESC, candidate.id DESC
                 LIMIT 50
             ) cc
@@ -1335,7 +1319,7 @@ internal static class FeatureEndpoints
                 conversationId,
                 currentIdentity.User.Id,
                 request.CandidateMessage,
-                cancellationToken);
+                cancellationToken, request.ResumeRunId);
             return estimate is null ? Results.NotFound() : Results.Ok(estimate);
         }
         catch (Exception exception) when (
@@ -1622,7 +1606,7 @@ internal static class FeatureEndpoints
         var outcome = await turnAdmission.AdmitAsync(
             currentIdentity.User.Id, conversationId, content!, request.RequestId,
             attachmentIds,
-            cancellationToken);
+            cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
         switch (outcome.Status)
         {
             case ConversationTurnAdmissionStatus.NotFound:
@@ -1647,13 +1631,26 @@ internal static class FeatureEndpoints
             case ConversationTurnAdmissionStatus.Busy:
                 return Results.Conflict(new
                 {
-                    error = "This conversation already has a queued or running run."
+                    error = "This conversation already has a queued or running run.",
+                    code = "conversation_busy"
                 });
             case ConversationTurnAdmissionStatus.WakePending:
                 return Results.Conflict(new
                 {
                     error = "A ready internal conversation event has priority over this queued turn.",
                     code = "conversation_wake_pending"
+                });
+            case ConversationTurnAdmissionStatus.ScopeSelectionRequired:
+                return Results.Conflict(new
+                {
+                    error = "Choose the ordinary conversation or a known scheduled occurrence to resume. If historical isolation is unknown, start a new occurrence.",
+                    code = "scope_selection_required"
+                });
+            case ConversationTurnAdmissionStatus.StaleQuestion:
+                return Results.Conflict(new
+                {
+                    error = "This question is no longer pending. Review the queued answer before sending a new turn.",
+                    code = "stale_question"
                 });
             case ConversationTurnAdmissionStatus.RequestConflict:
                 return Results.Conflict(new
@@ -1892,7 +1889,8 @@ internal static class FeatureEndpoints
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
-            connection, transaction, currentIdentity.User.Id, runId, cancellationToken);
+            connection, transaction, currentIdentity.User.Id, runId, cancellationToken,
+            suppressAutonomousWakes: true);
 
         if (mutation is null)
         {
@@ -1940,6 +1938,9 @@ internal static class FeatureEndpoints
             || request.RequestId != request.RequestId.Trim())
             return Invalid(
                 $"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
+
+        if (request.AnswerToQuestionId is not null || request.ResumeRunId is not null)
+            return Invalid("Question answers and occurrence follow-ups must be submitted as bound turns, not steering instructions.");
 
         var outcome = await steeringService.ApplyAsync(
             currentIdentity.User.Id, runId, request.RequestId, request.Content,
@@ -2139,10 +2140,10 @@ internal static class FeatureEndpoints
     private sealed record CreateConversationRequest(string? Title);
     private sealed record CreateMessageRequest(string? Content);
     private sealed record CreateTurnRequest(
-        string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds);
-    private sealed record SteerRunRequest(string? Content, string? RequestId);
+        string? Content, string? RequestId, IReadOnlyList<Guid>? AttachmentIds, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
+    private sealed record SteerRunRequest(string? Content, string? RequestId, Guid? AnswerToQuestionId = null, Guid? ResumeRunId = null);
     private sealed record ConversationProviderSelectionRequest(Guid ProviderId, string? Model, string? ReasoningEffort);
-    private sealed record ContextEstimateRequest(string? CandidateMessage);
+    private sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
     private sealed record ProviderMutationRequest(
         string? Name, string? Type, string? BaseUrl, string? Model,
         int RequestTimeoutSeconds, bool Enabled, int DisplayOrder,

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 // Isolated relay ordering check: child exit is observed one poll before EOF.
 // Only the relay is exercised; no commands, signals, or sandbox operations run.
+// Unavailable process inspection must report unconfirmed cleanup, not success.
 #include <dirent.h>
 #include <poll.h>
 #include <sys/types.h>
@@ -47,7 +48,20 @@ int main(void)
 {
     int descriptors[2];
     if (pipe(descriptors) != 0) return 1;
+    FILE *diagnostics = tmpfile();
+    if (diagnostics == NULL) return 1;
+    int saved_stderr = dup(STDERR_FILENO);
+    if (saved_stderr < 0 || dup2(fileno(diagnostics), STDERR_FILENO) < 0) return 1;
     int result = relay_interactive(42, descriptors[0]);
+    fflush(stderr);
+    if (dup2(saved_stderr, STDERR_FILENO) < 0) return 1;
+    close(saved_stderr);
     close(descriptors[1]);
-    return result == 0 && wait_calls == 1 && poll_calls == 2 ? 0 : 1;
+    rewind(diagnostics);
+    char output[4096];
+    size_t size = fread(output, 1, sizeof(output) - 1, diagnostics);
+    output[size] = '\0';
+    fclose(diagnostics);
+    return result == 125 && wait_calls == 2 && poll_calls == 2
+        && strstr(output, "\n" INTERACTIVE_CLEANUP_UNCONFIRMED "\n") != NULL ? 0 : 1;
 }

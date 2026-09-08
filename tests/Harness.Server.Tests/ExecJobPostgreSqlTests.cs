@@ -74,6 +74,50 @@ public sealed class ExecJobPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task SchedulerFailureCancelsAndJoinsActiveJobsBeforeFaulting()
+    {
+        var fixture = await CreateFixture();
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        using var cancellations = new ExecJobCancellationCoordinator();
+        ExecJobWorker? worker = null;
+        try
+        {
+            var workspace = Workspace(fixture);
+            var readiness = new DatabaseInitializationReadiness();
+            readiness.MarkReady();
+            var configuration = PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused");
+            var wakeStore = new ConversationWakeStore(configuration, new ConversationWakeSignal());
+            var failure = new InvalidOperationException("Injected lifecycle poll failure.");
+            var polls = 0;
+            worker = new ExecJobWorker(configuration, workspace, new ExecJobWakeSignal(),
+                cancellations, readiness, broadcaster,
+                new TestExecRuntime(workspace, () => ++polls == 1
+                    ? Task.FromResult<RuntimeLifecycleSnapshot?>(null)
+                    : Task.FromException<RuntimeLifecycleSnapshot?>(failure)),
+                NullLogger<ExecJobWorker>.Instance, wakeStore);
+            var jobId = await InsertJob(fixture, "while true; do sleep 1; done");
+
+            await worker.StartAsync(CancellationToken.None);
+            await WaitForStatus(fixture.ConnectionString, jobId, "running");
+            var observed = await Assert.ThrowsAsync<InvalidOperationException>(async () =>
+                await worker.ExecuteTask!.WaitAsync(TimeSpan.FromSeconds(15)));
+
+            Assert.Same(failure, observed);
+            Assert.Equal("interrupted", (await ReadJob(fixture.ConnectionString, jobId)).Status);
+        }
+        finally
+        {
+            if (worker is not null)
+            {
+                await worker.StopAsync(CancellationToken.None);
+                worker.Dispose();
+            }
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task StopAsyncWaitsForActiveJobTerminalPersistence()
     {
         var fixture = await CreateFixture();
@@ -700,8 +744,13 @@ public sealed class ExecJobPostgreSqlTests
         return new WorkspaceSettings(root);
     }
 
-    private sealed class TestExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
+    private sealed class TestExecRuntime(
+        WorkspaceSettings workspaces,
+        Func<Task<RuntimeLifecycleSnapshot?>>? lifecycle = null) : IExecRuntime
     {
+        public Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
+            lifecycle?.Invoke() ?? Task.FromResult<RuntimeLifecycleSnapshot?>(null);
+
         public Task<ExecTool.ExecResult> ExecuteAsync(
             Guid agentId,
             string command,

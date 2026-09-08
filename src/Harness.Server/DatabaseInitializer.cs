@@ -1018,6 +1018,7 @@ internal sealed class DatabaseInitializer(
         -- Keep request identity independent of that mutable transcript. Legacy rows
         -- stay null because their original content cannot be safely reconstructed.
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_content_sha256 bytea;
+        ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_answer_to_question_id uuid;
         DO $$ BEGIN
             ALTER TABLE runs ADD CONSTRAINT runs_request_content_sha256_check
                 CHECK (request_content_sha256 IS NULL
@@ -2907,6 +2908,7 @@ internal sealed class DatabaseInitializer(
             UNIQUE (conversation_id, revision)
         );
 
+        ALTER TABLE conversation_goal_ledger_updates ALTER COLUMN run_id DROP NOT NULL;
         ALTER TABLE conversation_goal_ledger_updates
             ADD COLUMN IF NOT EXISTS source_content_sha256 bytea;
         ALTER TABLE conversation_goal_ledger_updates
@@ -2916,7 +2918,10 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE conversation_goal_ledger_updates
             ADD COLUMN IF NOT EXISTS observation_cursor jsonb,
             ADD COLUMN IF NOT EXISTS base_revision bigint NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS evidence_version bigint NOT NULL DEFAULT 0;
+            ADD COLUMN IF NOT EXISTS evidence_version bigint NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS execution_scope_id uuid,
+            ADD COLUMN IF NOT EXISTS base_progress_revision bigint NOT NULL DEFAULT 0,
+            ADD COLUMN IF NOT EXISTS operations jsonb;
         ALTER TABLE conversations
             ADD COLUMN IF NOT EXISTS goal_ledger_evidence_version bigint NOT NULL DEFAULT 0;
         ALTER TABLE messages
@@ -2928,6 +2933,10 @@ internal sealed class DatabaseInitializer(
             WHERE role IN ('user','assistant');
         DROP INDEX IF EXISTS tool_executions_goal_ledger_observation_idx;
 
+        ALTER TABLE conversations ADD COLUMN IF NOT EXISTS goal_evidence_fence timestamptz;
+        UPDATE conversations c SET goal_evidence_fence=(SELECT max((gl.observation_cursor->>'At')::timestamptz)
+            FROM conversation_goal_ledger_updates gl WHERE gl.conversation_id=c.id)
+            WHERE goal_evidence_fence IS NULL;
         CREATE OR REPLACE FUNCTION goal_ledger_evidence_timestamp(
             owner_id uuid, target_conversation_id uuid, candidate timestamp with time zone)
         RETURNS timestamp with time zone LANGUAGE plpgsql AS $$
@@ -2939,11 +2948,8 @@ internal sealed class DatabaseInitializer(
             -- conversation UPDATE, avoiding a tool-row/conversation lock inversion.
             PERFORM 1 FROM conversations
             WHERE id=target_conversation_id AND owner_user_id=owner_id FOR KEY SHARE;
-            SELECT (ledger.observation_cursor->>'At')::timestamp with time zone
-            INTO observed_through
-            FROM conversation_goal_ledger_updates ledger
-            WHERE ledger.owner_user_id=owner_id AND ledger.conversation_id=target_conversation_id
-            ORDER BY ledger.revision DESC LIMIT 1;
+            SELECT goal_evidence_fence INTO observed_through FROM conversations
+            WHERE id=target_conversation_id AND owner_user_id=owner_id;
             -- Include pending snapshots: evidence arriving during generation must
             -- remain after that snapshot even when supplied timestamps are older.
             RETURN GREATEST(candidate, observed_through + interval '1 microsecond');
@@ -2981,17 +2987,67 @@ internal sealed class DatabaseInitializer(
             ON tool_executions (conversation_id, (COALESCE(goal_ledger_changed_at,completed_at)), id)
             WHERE completed_at IS NOT NULL;
 
+        CREATE TABLE IF NOT EXISTS conversation_input_appends (
+            id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+            message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            origin text NOT NULL CHECK (origin IN ('user_steering','internal_wake')),
+            receipt text NOT NULL CHECK (length(receipt) BETWEEN 1 AND 4096),
+            start_offset integer NOT NULL CHECK(start_offset>=0),
+            end_offset integer NOT NULL CHECK(end_offset>start_offset),
+            content_sha256 bytea NOT NULL CHECK(octet_length(content_sha256)=32),
+            UNIQUE(message_id,start_offset)
+        );
         CREATE OR REPLACE FUNCTION invalidate_edited_goal_ledger_evidence()
         RETURNS trigger LANGUAGE plpgsql AS $$
+        DECLARE
+            origin text := current_setting('harness.input_origin',true);
+            receipt text := current_setting('harness.input_receipt',true);
+            changed_count integer;
         BEGIN
             NEW.goal_ledger_changed_at=goal_ledger_evidence_timestamp(
                 NEW.owner_user_id,NEW.conversation_id,clock_timestamp());
-            -- Steering and completion notices append to the canonical user message.
-            -- They are new evidence, not corrections to already observed history.
-            IF NOT starts_with(NEW.content,OLD.content) THEN
-                UPDATE conversations
-                SET goal_ledger_evidence_version=goal_ledger_evidence_version+1
-                WHERE id=NEW.conversation_id AND owner_user_id=NEW.owner_user_id;
+            PERFORM set_config('harness.input_origin','',true);
+            PERFORM set_config('harness.input_receipt','',true);
+            IF origin IN ('user_steering','internal_wake') AND length(receipt)>0
+                AND starts_with(NEW.content,OLD.content) AND length(NEW.content)>length(OLD.content) THEN
+                INSERT INTO conversation_input_appends(message_id,origin,receipt,start_offset,end_offset,content_sha256)
+                VALUES(NEW.id,origin,receipt,char_length(OLD.content),char_length(NEW.content),
+                    sha256(convert_to(substring(NEW.content FROM char_length(OLD.content)+1),'UTF8')));
+            ELSE
+                DELETE FROM conversation_input_appends WHERE message_id=NEW.id;
+                UPDATE execution_scopes
+                SET evidence_epoch=evidence_epoch+1,provider_continuation_id=NULL,
+                    provider_continuation_fingerprint=NULL,active_compaction_id=NULL
+                WHERE id=NEW.execution_scope_id AND owner_user_id=NEW.owner_user_id;
+                WITH affected AS (
+                    SELECT scope_id,id,jsonb_set(jsonb_set(payload,'{supportPending}','true'::jsonb),'{details}',
+                        COALESCE((SELECT jsonb_agg(CASE
+                            WHEN NOT COALESCE((detail->>'retracted')::boolean,FALSE)
+                                AND NOT COALESCE((detail->>'supportPending')::boolean,FALSE)
+                                AND detail @> jsonb_build_object('evidenceRefs',jsonb_build_array(NEW.id::text))
+                            THEN jsonb_set(jsonb_set(detail,'{supportPending}','true'::jsonb),
+                                '{revision}',to_jsonb((detail->>'revision')::bigint+1))
+                            ELSE detail END ORDER BY ordinal)
+                            FROM jsonb_array_elements(payload->'details') WITH ORDINALITY AS d(detail,ordinal)),
+                            '[]'::jsonb)) AS corrected
+                    FROM goal_nodes WHERE scope_id=NEW.execution_scope_id
+                        AND (payload->>'origin'='imported'
+                            OR payload @> jsonb_build_object('evidenceRefs',jsonb_build_array(NEW.id::text))
+                            OR payload @> jsonb_build_object('intentEvidenceRefs',jsonb_build_array(NEW.id::text))
+                            OR payload @> jsonb_build_object('details',jsonb_build_array(
+                                jsonb_build_object('retracted',FALSE,'evidenceRefs',jsonb_build_array(NEW.id::text)))))
+                ), changed AS (
+                    UPDATE goal_nodes node SET payload=jsonb_set(affected.corrected,
+                        '{revision}',to_jsonb((node.payload->>'revision')::bigint+1))
+                    FROM affected WHERE node.scope_id=affected.scope_id AND node.id=affected.id
+                        AND node.payload IS DISTINCT FROM affected.corrected
+                    RETURNING node.scope_id,node.id,node.payload
+                ) INSERT INTO goal_history(scope_id,goal_id,revision,payload)
+                    SELECT scope_id,id,(payload->>'revision')::bigint,payload FROM changed;
+                GET DIAGNOSTICS changed_count=ROW_COUNT;
+                IF changed_count>0 THEN
+                    UPDATE goal_ledgers SET semantic_revision=semantic_revision+1 WHERE scope_id=NEW.execution_scope_id;
+                END IF;
             END IF;
             RETURN NEW;
         END;
@@ -5620,6 +5676,9 @@ internal sealed class DatabaseInitializer(
 
         var user = new CurrentUser(reader.GetGuid(0), reader.GetString(1));
         await reader.DisposeAsync();
+        await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
+        await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
+            await goals.ExecuteNonQueryAsync(cancellationToken);
         await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return user;

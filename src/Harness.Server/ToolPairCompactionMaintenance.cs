@@ -20,7 +20,8 @@ internal sealed class ToolPairCompactionMaintenance(
         Guid conversationId,
         ProviderConfig contextProvider,
         DateTime asOf,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? triggerRunId = null)
     {
         if (asOf.Kind != DateTimeKind.Utc)
             throw new ArgumentException("The maintenance timestamp must be UTC.", nameof(asOf));
@@ -33,7 +34,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await RetireExpiredRawPayloadsAsync(
             _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
         var loaded = await LoadAsync(
-            ownerUserId, conversationId, contextProvider, cancellationToken);
+            ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId);
         if (loaded is null) return;
         if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                      && tool.Status is not ("pending" or "running")))
@@ -246,12 +247,13 @@ internal sealed class ToolPairCompactionMaintenance(
         Guid conversationId,
         ProviderConfig contextProvider,
         DateTime asOf,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? triggerRunId = null)
     {
         try
         {
             await MaintainConversationAsync(
-                ownerUserId, conversationId, contextProvider, asOf, cancellationToken);
+                ownerUserId, conversationId, contextProvider, asOf, cancellationToken, triggerRunId);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -271,12 +273,14 @@ internal sealed class ToolPairCompactionMaintenance(
         Guid ownerUserId,
         Guid conversationId,
         ProviderConfig contextProvider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? triggerRunId)
     {
-        const string sql = """
+        var sql = $"""
             SELECT a.system_prompt,
                    (SELECT id FROM runs
                     WHERE conversation_id = c.id AND owner_user_id = c.owner_user_id
+                      AND execution_scope_id=scope.id
                       AND status = 'running'
                     ORDER BY started_at, id LIMIT 1),
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
@@ -284,9 +288,12 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit, gl.revision, gl.ledger::text
             FROM conversations c
+            INNER JOIN execution_scopes scope
+                ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
+               AND scope.owner_user_id=c.owner_user_id AND scope.conversation_id=c.id
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             LEFT JOIN conversation_compactions cc
-                ON cc.id = c.active_compaction_id
+                ON cc.id = scope.active_compaction_id
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
@@ -294,8 +301,8 @@ internal sealed class ToolPairCompactionMaintenance(
                 SELECT revision, ledger
                 FROM conversation_goal_ledger_updates
                 WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
-                  AND status='succeeded' AND NOT isolated
-                  AND evidence_version=c.goal_ledger_evidence_version
+                  AND status='succeeded' AND execution_scope_id=scope.id
+                  AND evidence_version=scope.evidence_epoch
                   AND (observation_cursor IS NOT NULL OR source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=source_message_id AND owner_user_id=c.owner_user_id
@@ -322,6 +329,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    m.created_at
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
+              AND m.execution_scope_id={ExecutionScopes.ContextSelectionSql}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
@@ -329,7 +337,9 @@ internal sealed class ToolPairCompactionMaintenance(
                    provider_turn_id, assistant_message_id, requested_at, status,
                    raw_payload_retired_at
             FROM tool_executions
-            WHERE conversation_id = @conversation_id
+            WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
+                  AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
+              AND conversation_id = @conversation_id
               AND owner_user_id = @owner_user_id
               AND provider_tool_name IS NOT NULL
               AND provider_turn_id IS NOT NULL
@@ -342,6 +352,7 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue(
@@ -449,13 +460,14 @@ internal sealed class ToolPairCompactionMaintenance(
                   AND provider_pair_summary IS NULL
                   AND provider_pair_summarized_at IS NULL
                   AND provider_pair_compacted_at IS NULL
-                RETURNING 1
+                RETURNING run_id
             )
-            UPDATE conversations
+            UPDATE execution_scopes
             SET provider_continuation_id = NULL,
                 provider_continuation_fingerprint = NULL
-            WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-              AND EXISTS (SELECT 1 FROM compacted);
+            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+              AND id IN (SELECT r.execution_scope_id FROM runs r
+                  INNER JOIN compacted ON compacted.run_id=r.id);
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -491,18 +503,22 @@ internal sealed class ToolPairCompactionMaintenance(
               AND NOT EXISTS (
                   SELECT 1 FROM conversation_goal_ledger_updates gl
                   WHERE gl.owner_user_id=@owner_user_id AND gl.conversation_id=@conversation_id
-                    AND gl.status IN ('pending','succeeded')
+                    AND gl.status='pending'
                     AND gl.observation_cursor->>'Id'=tool_executions.id::text
                     AND (gl.observation_cursor->>'Kind')::int=1
-                    AND gl.evidence_version=(SELECT goal_ledger_evidence_version FROM conversations
-                        WHERE id=@conversation_id AND owner_user_id=@owner_user_id)
-                    AND (gl.status='pending' OR NOT EXISTS (SELECT 1 FROM conversation_goal_ledger_updates newer
-                        WHERE newer.owner_user_id=gl.owner_user_id AND newer.conversation_id=gl.conversation_id
-                          AND newer.status='succeeded' AND newer.isolated=gl.isolated
-                          AND (NOT gl.isolated OR newer.run_id=gl.run_id)
-                          AND newer.revision>gl.revision))
+                    AND gl.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=tool_executions.run_id)
+                    AND gl.evidence_version=(SELECT evidence_epoch FROM execution_scopes
+                        WHERE id=gl.execution_scope_id AND owner_user_id=@owner_user_id)
                     AND (gl.observation_cursor->>'Offset')::int
-                        < (gl.observation_cursor->>'TotalCharacters')::int);
+                        < (gl.observation_cursor->>'TotalCharacters')::int)
+              AND NOT EXISTS (
+                  SELECT 1 FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
+                  WHERE scope.id=(SELECT execution_scope_id FROM runs WHERE id=tool_executions.run_id)
+                    AND scope.owner_user_id=@owner_user_id AND ledger.accepted_epoch=scope.evidence_epoch
+                    AND ledger.observation_cursor->>'Id'=tool_executions.id::text
+                    AND (ledger.observation_cursor->>'Kind')::int=1
+                    AND (ledger.observation_cursor->>'Offset')::int
+                        < (ledger.observation_cursor->>'TotalCharacters')::int);
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);

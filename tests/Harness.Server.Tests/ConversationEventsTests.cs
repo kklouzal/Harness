@@ -278,6 +278,61 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
+    public async Task StreamGoalLedgerStaysWithSelectedOccurrenceAfterAnotherScopeObservation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(connectionString,
+            $"sse-scoped-goal-{Guid.NewGuid():N}", "Scoped Goal User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var ordinaryRun = Guid.NewGuid();
+            var isolatedRun = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,created_at)
+                    VALUES(@ordinary,@owner,@conversation,'succeeded',clock_timestamp()-interval '1 minute');
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    VALUES(gen_random_uuid(),@owner,@conversation,@ordinary,0,'user','Ordinary task');
+                    INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                    VALUES(@isolated,@owner,@conversation,'isolated',@isolated);
+                    INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status,started_at)
+                    VALUES(@isolated,@owner,@conversation,@isolated,'running',clock_timestamp());
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    VALUES(gen_random_uuid(),@owner,@conversation,@isolated,0,'user','Private occurrence task');
+                    """, connection);
+                insert.Parameters.AddWithValue("ordinary", ordinaryRun);
+                insert.Parameters.AddWithValue("isolated", isolatedRun);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversation.Id);
+                await insert.ExecuteNonQueryAsync();
+            }
+            var store = new GoalLedgerStore(configuration);
+            var selected = await store.BeginAsync(owner.Id, conversation.Id, isolatedRun, true, null,
+                TestContext.Current.CancellationToken);
+            await store.FailAsync(selected.AttemptId, owner.Id, conversation.Id, "Selected occurrence observation",
+                TestContext.Current.CancellationToken);
+            var later = await store.BeginAsync(owner.Id, conversation.Id, ordinaryRun, false, null,
+                TestContext.Current.CancellationToken);
+            await store.FailAsync(later.AttemptId, owner.Id, conversation.Id, "Other scope observation",
+                TestContext.Current.CancellationToken);
+            Assert.True(later.Revision > selected.Revision);
+            using var stream = await OpenStream(client, conversation.Id, null);
+            using var reader = new StreamReader(stream.Stream);
+            var snapshot = await ReadNamedFrame(reader, "conversation-state", stream.Cancellation.Token);
+            var ledger = snapshot.Data.GetProperty("goalLedger");
+            Assert.Equal(selected.AttemptId, ledger.GetProperty("updateId").GetGuid());
+            Assert.True(ledger.GetProperty("isolated").GetBoolean());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task RestAndStreamAlwaysIncludeTheActiveCompactionWithinTheBoundedLifecycle()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -320,7 +375,7 @@ public sealed class ConversationEventsTests
             {
                 await connection.OpenAsync();
                 await using var clearActive = new NpgsqlCommand(
-                    "UPDATE conversations SET active_compaction_id = NULL WHERE id = @conversation", connection);
+                    "UPDATE execution_scopes SET active_compaction_id = NULL WHERE conversation_id = @conversation AND kind='ordinary'", connection);
                 clearActive.Parameters.AddWithValue("conversation", conversation.Id);
                 Assert.Equal(1, await clearActive.ExecuteNonQueryAsync());
             }
@@ -870,9 +925,9 @@ public sealed class ConversationEventsTests
                     'summary-model', 'Durable active summary.', '',
                     clock_timestamp() - interval '1 hour',
                     clock_timestamp() - interval '1 hour');
-            UPDATE conversations
+            UPDATE execution_scopes
             SET active_compaction_id = @active
-            WHERE id = @conversation AND owner_user_id = @owner;
+            WHERE conversation_id = @conversation AND owner_user_id = @owner AND kind='ordinary';
 
             INSERT INTO conversation_compactions (
                 id, owner_user_id, conversation_id, status,

@@ -45,7 +45,7 @@ public sealed class GoalLedgerThinkingTests
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Ledger", type,
             new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0);
-        var options = new HarnessTextCompletionOptions(thinking, GoalLedgerContract.JsonSchema);
+        var options = new HarnessTextCompletionOptions(thinking, PersistentGoalLedgerContract.JsonSchema);
         HarnessMessage[] messages = [HarnessMessage.Instruction("Maintain goals"), HarnessMessage.User("Continue")];
         await catalog.ResolveCapability<IProviderPromptMetricsCapability>(type)
             .CountPlainPromptTokensAsync(provider, messages, options, CancellationToken.None);

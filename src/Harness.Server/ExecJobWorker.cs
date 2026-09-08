@@ -11,7 +11,8 @@ internal sealed class ExecJobWorker(
     IExecRuntime execRuntime,
     ILogger<ExecJobWorker> logger,
     ConversationWakeStore? conversationWakeStore = null,
-    ConversationWakeSignal? conversationWakeSignal = null) : BackgroundService
+    ConversationWakeSignal? conversationWakeSignal = null,
+    RuntimeRecoveryReadiness? runtimeRecoveryReadiness = null) : BackgroundService
 {
     internal const int MaxConcurrency = 2;
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
@@ -24,10 +25,12 @@ internal sealed class ExecJobWorker(
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var active = new HashSet<Task>();
+        using var jobsLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         try
         {
             await readiness.WaitAsync(stoppingToken);
             await InterruptRunningAsync(stoppingToken);
+            runtimeRecoveryReadiness?.MarkJobsRecovered();
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
@@ -36,15 +39,23 @@ internal sealed class ExecJobWorker(
                 {
                     var claim = await ClaimAsync(stoppingToken);
                     if (claim is null) break;
-                    active.Add(RunObservedAsync(claim, stoppingToken));
+                    active.Add(RunObservedAsync(claim, jobsLifetime.Token));
                 }
                 if (active.Count == 0) await wakeSignal.WaitAsync(PollInterval, stoppingToken);
                 else await Task.WhenAny(active.Append(Task.Delay(PollInterval, stoppingToken)));
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        catch (Exception exception)
+        {
+            runtimeRecoveryReadiness?.MarkFailed(exception);
+            throw;
+        }
         finally
         {
+            // A polling or claim failure must stop owned jobs before this service
+            // can finish faulting; the host token is not cancelled until it sees that fault.
+            await jobsLifetime.CancelAsync();
             await Task.WhenAll(active);
         }
     }

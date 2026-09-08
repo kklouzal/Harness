@@ -112,7 +112,8 @@ internal static class RunCancellationPersistence
         Npgsql.NpgsqlTransaction transaction,
         Guid ownerUserId,
         Guid runId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool suppressAutonomousWakes = false)
     {
         const string cancelRunSql = """
             WITH cancelled AS (
@@ -123,13 +124,14 @@ internal static class RunCancellationPersistence
                     error = NULL
                 WHERE id = @id AND owner_user_id = @owner_user_id
                   AND status IN ('queued', 'running')
-                RETURNING id, owner_user_id, conversation_id, started_at
+                RETURNING id, owner_user_id, conversation_id, started_at, execution_scope_id
             ), reset_continuation AS (
-                UPDATE conversations c
+                UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
-                    provider_continuation_fingerprint = NULL
+                    provider_continuation_fingerprint = NULL,
+                    autonomous_epoch = c.autonomous_epoch + CASE WHEN @suppress_wakes THEN 1 ELSE 0 END
                 FROM cancelled
-                WHERE c.id = cancelled.conversation_id
+                WHERE c.id = cancelled.execution_scope_id
                   AND c.owner_user_id = cancelled.owner_user_id
             )
             SELECT id, owner_user_id, conversation_id, started_at FROM cancelled;
@@ -159,6 +161,7 @@ internal static class RunCancellationPersistence
             cancelRunSql, connection, transaction))
         {
             cancelRun.Parameters.AddWithValue("id", runId);
+            cancelRun.Parameters.AddWithValue("suppress_wakes", suppressAutonomousWakes);
             cancelRun.Parameters.AddWithValue("owner_user_id", ownerUserId);
             await using var reader = await cancelRun.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))

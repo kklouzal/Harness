@@ -214,3 +214,23 @@ test('metadata normalization deterministically retains only conversations with g
   })
   assert.deepEqual(JSON.parse(encodeComposerSession(normalized)).conversations, normalized.conversations)
 })
+
+test('question answer identity survives recovery and dispatch', () => {
+  const encoded = encodeComposerSession({
+    drafts: {}, conversations: { c: { agentId: 'a', title: 'Question' } },
+    queues: { c: [{ id: 'answer', content: 'Yes', answerToQuestionId: 'question', phase: 'pending' }] },
+  })
+  assert.deepEqual(createTurnRequest(decodeComposerSession(encoded).queues.c[0]), {
+    content: 'Yes', requestId: 'answer', answerToQuestionId: 'question',
+  })
+})
+
+test('occurrence follow-up preserves its explicit run selection across recovery and dispatch', () => {
+  const encoded = encodeComposerSession({
+    drafts: {}, conversations: { c: { agentId: 'a', title: 'Schedule' } },
+    queues: { c: [{ id: 'follow-up', content: 'Continue', resumeRunId: 'occurrence-run', phase: 'pending' }] },
+  })
+  assert.deepEqual(createTurnRequest(decodeComposerSession(encoded).queues.c[0]), {
+    content: 'Continue', requestId: 'follow-up', resumeRunId: 'occurrence-run',
+  })
+})

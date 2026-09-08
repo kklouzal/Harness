@@ -19,6 +19,7 @@ internal sealed class RunWorker(
     ConversationWakeSignal conversationWakeSignal,
     AssistantAttachmentService assistantAttachments,
     DatabaseInitializationReadiness readiness,
+    RuntimeRecoveryReadiness runtimeRecoveryReadiness,
     MemoryStore memoryStore,
     MemoryWikiStore memoryWikiStore,
     MemoryEditQueue memoryEditQueue,
@@ -67,6 +68,7 @@ internal sealed class RunWorker(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly int _maxConcurrency = ReadMaxConcurrency(configuration);
+    private readonly RunExecutionSettlement _settlement = new();
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -76,6 +78,7 @@ internal sealed class RunWorker(
             await execRuntime.CloseAllInteractiveSessionsAsync(stoppingToken);
             await FailInterruptedRunsAsync(
                 _connectionString, stoppingToken, deltaBroadcaster);
+            runtimeRecoveryReadiness.MarkRunsRecovered();
             conversationWakeSignal.Signal();
             using var workersLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var workers = Enumerable.Range(0, _maxConcurrency)
@@ -100,18 +103,24 @@ internal sealed class RunWorker(
         {
             // Normal host shutdown while waiting for work or accessing PostgreSQL.
         }
+        catch (Exception exception)
+        {
+            runtimeRecoveryReadiness.MarkFailed(exception);
+            throw;
+        }
     }
 
     private async Task RunLoopAsync(CancellationToken stoppingToken)
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            var claim = await ClaimAsync(_connectionString, stoppingToken);
-            if (claim is null)
+            using var execution = await _settlement.ClaimAsync(_connectionString, wakeSignal.Signal, stoppingToken);
+            if (execution is null)
             {
                 await wakeSignal.WaitAsync(IdlePollInterval, stoppingToken);
                 continue;
             }
+            var claim = execution.Claim;
 
             // A single admission signal may represent several queued conversations.
             wakeSignal.Signal();
@@ -212,12 +221,45 @@ internal sealed class RunWorker(
                 }
                 catch (Exception exception)
                 {
-                    logger.LogWarning(
+                    execution.RetainAfterCleanupFailure();
+                    logger.LogError(
                         exception,
-                        "Could not close interactive sessions for completed run {RunId}; runtime expiry remains the fallback",
+                        "Could not confirm interactive session cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
                         claim.Id);
+                    using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+                    if (await TryRecordCleanupFailureAsync(_connectionString, claim.Id, logger, diagnostic.Token))
+                        deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                 }
             }
+        }
+    }
+
+    internal static async Task<bool> TryRecordCleanupFailureAsync(
+        string connectionString, Guid runId, ILogger logger, CancellationToken cancellationToken = default)
+    {
+        try
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var command = new NpgsqlCommand("""
+                UPDATE runs
+                SET error = LEFT(@error || COALESCE(E'\n' || error, ''), 1000)
+                WHERE id = @id;
+                """, connection);
+            command.Parameters.AddWithValue("id", runId);
+            command.Parameters.AddWithValue("error",
+                "Harness could not confirm foreground session cleanup. This conversation is blocked " +
+                "until the server restarts and confirms execution-runtime recovery; queued work remains queued.");
+            await command.ExecuteNonQueryAsync(cancellationToken);
+            return true;
+        }
+        catch (Exception exception) when (exception is NpgsqlException { IsTransient: true }
+            or TimeoutException || exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
+        {
+            // Quarantine is already authoritative in memory. A failed diagnostic
+            // must not interrupt unrelated executions or release this conversation.
+            logger.LogError(exception, "Could not persist foreground cleanup failure for run {RunId}; conversation remains quarantined", runId);
+            return false;
         }
     }
 
@@ -281,17 +323,17 @@ internal sealed class RunWorker(
                     @recovery_notice || id::text, clock_timestamp(), channel_origin_event_id
                 FROM interrupted_runs
                 WHERE status='failed'
-                  -- Cron scheduling owns its recovery; isolated runs cannot inherit the interrupted context.
+                  -- The scheduler owns recovery of its directly admitted invocation.
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=interrupted_runs.id)
                 ON CONFLICT (kind, source_id) DO NOTHING
             ), cleared_continuations AS (
-                UPDATE conversations c
+                UPDATE execution_scopes c
                 SET provider_continuation_id = NULL,
                     provider_continuation_fingerprint = NULL
                 FROM interrupted_runs interrupted
-                WHERE c.id = interrupted.conversation_id
+                WHERE c.id = (SELECT execution_scope_id FROM runs WHERE id=interrupted.id)
                   AND c.owner_user_id = interrupted.owner_user_id
-                RETURNING c.owner_user_id, c.id AS conversation_id
+                RETURNING c.owner_user_id, c.conversation_id
             ), interrupted_compactions AS (
                 UPDATE conversation_compactions
                 SET status = 'failed', completed_at = clock_timestamp(),
@@ -326,19 +368,19 @@ internal sealed class RunWorker(
 
     internal static async Task<RunClaim?> ClaimAsync(
         string connectionString,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Guid[]? unsettledConversations = null)
     {
         const string sql = """
             WITH candidate AS (
-                SELECT r.id, c.agent_id, COALESCE(j.isolated, false) AS isolated
+                SELECT r.id, c.agent_id, scope.kind='isolated' AS isolated
                 FROM runs r
                 INNER JOIN conversations c
                     ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
-                LEFT JOIN cron_job_runs cr
-                    ON cr.run_id = r.id AND cr.owner_user_id = r.owner_user_id
-                LEFT JOIN cron_jobs j
-                    ON j.id = cr.cron_job_id AND j.owner_user_id = cr.owner_user_id
+                INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
+                    AND scope.kind<>'legacy_unknown'
                 WHERE r.status = 'queued'
+                  AND NOT (r.conversation_id = ANY(@unsettled_conversations))
                 ORDER BY r.created_at, r.id
                 FOR UPDATE OF r SKIP LOCKED
                 LIMIT 1
@@ -357,6 +399,8 @@ internal sealed class RunWorker(
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("unsettled_conversations",
+            NpgsqlDbType.Array | NpgsqlDbType.Uuid, unsettledConversations ?? []);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new RunClaim(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
@@ -441,7 +485,7 @@ internal sealed class RunWorker(
             ConfigurationJson: claim.ProviderConfigurationJson);
         // Passive restart notices must reach native as well as deferred providers
         // on the next natural turn, before ledger observation and context loading.
-        if (!claim.Isolated && conversationWakeStore is not null)
+        if (conversationWakeStore is not null)
         {
             var notice = await conversationWakeStore.TryDeliverAtProviderBoundaryAsync(claim,
                 (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime,
@@ -476,16 +520,16 @@ internal sealed class RunWorker(
                 "Conversation input changed while preparing its initial goal ledger.");
         // Observe before maintenance can replace raw evidence with summaries;
         // load the main-model context after maintenance.
-        if (!claim.Isolated && toolPairCompactionMaintenance is not null)
+        if (toolPairCompactionMaintenance is not null)
         {
             await toolPairCompactionMaintenance.TryMaintainConversationAsync(
                 claim.OwnerUserId,
                 claim.ConversationId,
                 provider,
                 maintenanceAsOf ?? DateTime.UtcNow,
-                cancellationToken);
+                cancellationToken, claim.Id);
         }
-        if (!claim.Isolated && conversationCompactionMaintenance is not null)
+        if (conversationCompactionMaintenance is not null)
         {
             await conversationCompactionMaintenance.TryMaintainConversationAsync(
                 claim.OwnerUserId,
@@ -577,7 +621,7 @@ internal sealed class RunWorker(
         async Task<PreparedPrompt?> MaintainRequestAsync(
             IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
         {
-            if (claim.Isolated || conversationCompactionMaintenance is null || toolSequence == 0 || requireToolOnNextTurn
+            if (conversationCompactionMaintenance is null || toolSequence == 0 || requireToolOnNextTurn
                 || lastAutomaticAttemptSequence == toolSequence) return null;
             if (!conversationCompactionMaintenance.IsUnderPressure(measurement.PromptUsage,
                     measurement.MaximumUsage, measurement.ReservedResponseTokens ?? 0)) return null;
@@ -1848,11 +1892,6 @@ internal sealed class RunWorker(
                         session.Context.DurableTools, session.Measurement, session.NativeContinuation,
                         context.Provider));
                 }
-                else if (context.Claim.Isolated)
-                {
-                    content = JsonSerializer.Serialize(new ConversationCompactionOutcome(
-                        "no_eligible_history", "This isolated run does not contain conversation history."), ContextTools.JsonOptions);
-                }
                 else if (!session.MaintenanceAvailable)
                 {
                     throw new InvalidOperationException("Conversation compaction is unavailable.");
@@ -2691,10 +2730,11 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken)
     {
         const string sql = """
-            UPDATE conversations
+            UPDATE execution_scopes
             SET provider_continuation_id = NULL,
                 provider_continuation_fingerprint = NULL
-            WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
+              AND conversation_id = @conversation_id AND owner_user_id = @owner_user_id
               AND provider_continuation_id = @expected_continuation_id
               AND EXISTS (
                   SELECT 1 FROM runs
@@ -2731,15 +2771,16 @@ internal sealed class RunWorker(
         if (continuationId is not null)
         {
             await using var command = new NpgsqlCommand("""
-            SELECT c.provider_continuation_id, a.system_prompt
+            SELECT scope.provider_continuation_id, a.system_prompt
             FROM runs r
             INNER JOIN conversations c
               ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
             INNER JOIN agents a
               ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
+            INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
-            FOR UPDATE OF r, c, a;
+            FOR UPDATE OF r, c, a, scope;
             """, connection, transaction);
             AddActiveRunParameters(command, claim);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
@@ -2747,8 +2788,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException(
                     "Provider run was no longer active while saving its native IDs.");
             var existingThreadId = reader.IsDBNull(0) ? null : reader.GetString(0);
-            if (!claim.Isolated
-                && existingThreadId is not null
+            if (existingThreadId is not null
                 && !string.Equals(existingThreadId, continuationId, StringComparison.Ordinal))
                 throw new InvalidOperationException(
                     "Provider continuation ID did not match the conversation's durable state.");
@@ -2763,14 +2803,14 @@ internal sealed class RunWorker(
         if (continuationId is not null && nativeTurnId is not null)
         {
             await using var command = new NpgsqlCommand("""
-            UPDATE conversations c
+            UPDATE execution_scopes c
             SET provider_continuation_id = @thread_id,
                 provider_continuation_fingerprint = @continuation_fingerprint
             FROM runs r
             WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
               AND r.conversation_id = @conversation_id AND r.status = 'running'
-              AND c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
-              AND (@isolated OR c.provider_continuation_id IS NULL
+              AND c.id = r.execution_scope_id AND c.owner_user_id = r.owner_user_id
+              AND (c.provider_continuation_id IS NULL
                    OR c.provider_continuation_id = @thread_id);
 
             UPDATE runs
@@ -2783,7 +2823,6 @@ internal sealed class RunWorker(
             AddActiveRunParameters(command, claim);
             command.Parameters.AddWithValue("thread_id", continuationId);
             command.Parameters.AddWithValue("turn_id", nativeTurnId);
-            command.Parameters.AddWithValue("isolated", claim.Isolated);
             command.Parameters.AddWithValue("continuation_fingerprint",
                 continuationFingerprint ?? throw new InvalidOperationException(
                     "Native continuation fingerprint was unavailable."));
@@ -3097,15 +3136,14 @@ internal sealed class RunWorker(
                     @recovery_notice || id::text, clock_timestamp(), channel_origin_event_id
                 FROM failed
                 WHERE @resume AND status='failed'
-                  -- Do not turn a scheduler-owned invocation into a conversational continuation.
                   AND NOT EXISTS (SELECT 1 FROM cron_job_runs cr WHERE cr.run_id=failed.id)
                 ON CONFLICT (kind, source_id) DO NOTHING
             )
-            UPDATE conversations c
+            UPDATE execution_scopes c
             SET provider_continuation_id = NULL,
                 provider_continuation_fingerprint = NULL
             FROM failed
-            WHERE c.id = failed.conversation_id
+            WHERE c.id = (SELECT execution_scope_id FROM runs WHERE id=failed.id)
               AND c.owner_user_id = failed.owner_user_id
             RETURNING failed.owner_user_id, failed.conversation_id;
             """;
@@ -3170,8 +3208,8 @@ internal sealed class RunWorker(
         bool completedGroupsOnly = false)
     {
         const string sql = """
-            SELECT a.id, a.system_prompt, c.provider_continuation_id,
-                   c.provider_continuation_fingerprint,
+            SELECT a.id, a.system_prompt, scope.provider_continuation_id,
+                   scope.provider_continuation_fingerprint,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
@@ -3181,8 +3219,9 @@ internal sealed class RunWorker(
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
+            INNER JOIN execution_scopes scope ON scope.id=r.execution_scope_id
             LEFT JOIN conversation_compactions cc
-                ON cc.id = c.active_compaction_id
+                ON cc.id = scope.active_compaction_id
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
@@ -3212,7 +3251,10 @@ internal sealed class RunWorker(
             WHERE r.id = @run_id
               AND r.owner_user_id = @owner_user_id
               AND r.status = 'running'
-              AND (NOT @isolated OR m.run_id = @run_id)
+              AND ((m.run_id IS NULL AND EXISTS (SELECT 1 FROM execution_scopes scope
+                  WHERE scope.id=r.execution_scope_id AND scope.kind='ordinary'))
+                  OR EXISTS (SELECT 1 FROM runs source WHERE source.id=m.run_id
+                      AND source.execution_scope_id=r.execution_scope_id))
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -3225,7 +3267,8 @@ internal sealed class RunWorker(
             WHERE active_run.id = @run_id
               AND active_run.owner_user_id = @owner_user_id
               AND active_run.status = 'running'
-              AND (NOT @isolated OR te.run_id = @run_id)
+              AND EXISTS (SELECT 1 FROM runs source WHERE source.id=te.run_id
+                  AND source.execution_scope_id=active_run.execution_scope_id)
               AND te.status NOT IN ('pending', 'running')
               AND (NOT @completed_groups_only OR NOT EXISTS (
                   SELECT 1 FROM tool_executions sibling
@@ -3244,7 +3287,6 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
-        command.Parameters.AddWithValue("isolated", claim.Isolated);
         command.Parameters.AddWithValue("completed_groups_only", completedGroupsOnly);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
@@ -3254,13 +3296,13 @@ internal sealed class RunWorker(
 
         var agentId = reader.GetGuid(0);
         var systemPrompt = reader.GetString(1);
-        var providerContinuationId = claim.Isolated || reader.IsDBNull(2)
+        var providerContinuationId = reader.IsDBNull(2)
             ? null
             : reader.GetString(2);
-        var providerContinuationFingerprint = claim.Isolated || reader.IsDBNull(3)
+        var providerContinuationFingerprint = reader.IsDBNull(3)
             ? null
             : reader.GetString(3);
-        var compaction = claim.Isolated ? null : ActiveConversationCompaction.Read(reader, 4);
+        var compaction = ActiveConversationCompaction.Read(reader, 4);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))

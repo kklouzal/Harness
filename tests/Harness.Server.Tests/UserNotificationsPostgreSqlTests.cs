@@ -500,16 +500,129 @@ public sealed class UserNotificationsPostgreSqlTests
         return (Guid?)await command.ExecuteScalarAsync(TestContext.Current.CancellationToken);
     }
 
+    private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
+
+    [PostgreSqlFact]
+    public async Task QuestionBoundTurnRejectsStaleAnswersAndReplaysImmutableIdentity()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"question-turn-{Guid.NewGuid():N}", "Question Turn User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var questionId = await InsertPendingQuestionAsync(connectionString, owner.Id, conversation);
+            var endpoint = $"/api/conversations/{conversation.Id}/turns";
+            using (var stale = await client.PostAsJsonAsync(endpoint, new
+            {
+                content = "Yes",
+                requestId = "answer",
+                answerToQuestionId = Guid.NewGuid()
+            }))
+            {
+                Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
+                Assert.Contains("stale_question", await stale.Content.ReadAsStringAsync());
+            }
+            Assert.Equal(questionId, await ReadPendingId(connectionString, conversation.Id));
+            var answer = new { content = "Yes", requestId = "answer", answerToQuestionId = questionId };
+            using var admitted = await client.PostAsJsonAsync(endpoint, answer);
+            Assert.Equal(HttpStatusCode.Accepted, admitted.StatusCode);
+            var turn = await admitted.Content.ReadFromJsonAsync<TurnResponse>();
+            Assert.NotNull(turn);
+            Assert.Null(await ReadPendingId(connectionString, conversation.Id));
+            using var replay = await client.PostAsJsonAsync(endpoint, answer);
+            Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+            Assert.Equal(turn.Run.Id, (await replay.Content.ReadFromJsonAsync<TurnResponse>())!.Run.Id);
+            using var missingIdentity = await client.PostAsJsonAsync(endpoint,
+                new { content = "Yes", requestId = "answer" });
+            Assert.Equal(HttpStatusCode.Conflict, missingIdentity.StatusCode);
+            using var changedIdentity = await client.PostAsJsonAsync(endpoint,
+                new { content = "Yes", requestId = "answer", answerToQuestionId = Guid.NewGuid() });
+            Assert.Equal(HttpStatusCode.Conflict, changedIdentity.StatusCode);
+            using var staleRetry = await client.PostAsJsonAsync(endpoint,
+                new { content = "Yes", requestId = "new-answer", answerToQuestionId = questionId });
+            Assert.Equal(HttpStatusCode.Conflict, staleRetry.StatusCode);
+            Assert.Contains("stale_question", await staleRetry.Content.ReadAsStringAsync());
+            using var steer = await client.PostAsJsonAsync($"/api/runs/{turn.Run.Id}/steer", answer);
+            Assert.Equal(HttpStatusCode.BadRequest, steer.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task IsolatedQuestionAndExplicitFollowUpStayWithinTheirOccurrence()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"scope-answer-{Guid.NewGuid():N}", "Scope Answer User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var question = await InsertPendingQuestionAsync(connectionString, owner.Id, conversation, isolated: true);
+            var endpoint = $"/api/conversations/{conversation.Id}/turns";
+            using var unscoped = await client.PostAsJsonAsync(endpoint, new { content = "Unbound answer", requestId = "unscoped" });
+            Assert.Equal(HttpStatusCode.Conflict, unscoped.StatusCode);
+            Assert.Contains("scope_selection_required", await unscoped.Content.ReadAsStringAsync());
+            using var admitted = await client.PostAsJsonAsync(endpoint,
+                new { content = "Yes", requestId = "scoped-answer", answerToQuestionId = question });
+            Assert.Equal(HttpStatusCode.Accepted, admitted.StatusCode);
+            var turn = (await admitted.Content.ReadFromJsonAsync<TurnResponse>())!;
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using (var check = new NpgsqlCommand("""
+                SELECT r.execution_scope_id=origin.execution_scope_id, m.execution_scope_id=r.execution_scope_id
+                FROM runs r JOIN messages m ON m.run_id=r.id
+                JOIN tool_executions question ON question.id=@question
+                JOIN runs origin ON origin.id=question.run_id WHERE r.id=@run;
+                """, connection))
+            {
+                check.Parameters.AddWithValue("question", question);
+                check.Parameters.AddWithValue("run", turn.Run.Id);
+                await using var reader = await check.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.GetBoolean(0));
+                Assert.True(reader.GetBoolean(1));
+            }
+            await using (var finish = new NpgsqlCommand("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@id", connection))
+            {
+                finish.Parameters.AddWithValue("id", turn.Run.Id);
+                await finish.ExecuteNonQueryAsync();
+            }
+            var followUp = new { content = "Now test the result", requestId = "scoped-follow-up", resumeRunId = turn.Run.Id };
+            using var resumed = await client.PostAsJsonAsync(endpoint, followUp);
+            Assert.Equal(HttpStatusCode.Accepted, resumed.StatusCode);
+            using var replay = await client.PostAsJsonAsync(endpoint, followUp);
+            Assert.Equal(HttpStatusCode.Accepted, replay.StatusCode);
+            using var changed = await client.PostAsJsonAsync(endpoint,
+                new { content = followUp.content, requestId = followUp.requestId, resumeRunId = Guid.NewGuid() });
+            Assert.Equal(HttpStatusCode.Conflict, changed.StatusCode);
+            using var scopeList = await client.GetAsync($"/api/conversations/{conversation.Id}/execution-scopes");
+            Assert.Equal(HttpStatusCode.OK, scopeList.StatusCode);
+            var scopes = JsonDocument.Parse(await scopeList.Content.ReadAsStringAsync());
+            Assert.True(scopes.RootElement.GetProperty("selectionRequired").GetBoolean());
+            Assert.Single(scopes.RootElement.GetProperty("scopes").EnumerateArray());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     private static async Task<Guid> InsertPendingQuestionAsync(
-        string connectionString, Guid ownerId, ConversationResponse conversation)
+        string connectionString, Guid ownerId, ConversationResponse conversation, bool isolated = false)
     {
         var runId = Guid.NewGuid();
         var executionId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(TestContext.Current.CancellationToken);
         await using var insert = new NpgsqlCommand("""
-            INSERT INTO runs (id, owner_user_id, conversation_id, status)
-            VALUES (@run, @owner, @conversation, 'succeeded');
+            INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+            SELECT @run,@owner,@conversation,'isolated',@run WHERE @isolated;
+            INSERT INTO runs (id, owner_user_id, conversation_id, execution_scope_id, status)
+            VALUES (@run, @owner, @conversation,
+                CASE WHEN @isolated THEN @run ELSE (SELECT id FROM execution_scopes
+                    WHERE conversation_id=@conversation AND kind='ordinary') END, 'succeeded');
             INSERT INTO tool_executions (
                 id, owner_user_id, agent_id, conversation_id, run_id,
                 sequence, run_sequence, provider_call_id, provider_turn_id,
@@ -526,6 +639,7 @@ public sealed class UserNotificationsPostgreSqlTests
                 conversation_id, owner_user_id, run_id, tool_execution_id)
             VALUES (@conversation, @owner, @run, @execution);
             """, connection);
+        insert.Parameters.AddWithValue("isolated", isolated);
         insert.Parameters.AddWithValue("run", runId);
         insert.Parameters.AddWithValue("owner", ownerId);
         insert.Parameters.AddWithValue("agent", conversation.AgentId);

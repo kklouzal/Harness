@@ -1,10 +1,34 @@
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
 public sealed class GoalLedgerTests
 {
+    [Fact]
+    public async Task BackgroundStorageOutageRemainsRetryableInsteadOfHoldingTheEvidenceGeneration()
+    {
+        var failure = new NpgsqlException("Storage connection interrupted.", new IOException("Disconnected."));
+        Assert.True(failure.IsTransient);
+        var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Shadow, new HashSet<Guid>(), new HashSet<Guid>()),
+            null!, new FailingGoalRegistry(failure), null!, null!, NullLogger<GoalLedgerObserver>.Instance, null!);
+        Assert.Same(failure, await Assert.ThrowsAsync<NpgsqlException>(() => observer.ObserveScopeAsync(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken)));
+        // A nonblocking foreground refresh retains its existing error policy.
+        Assert.Null(await observer.ObserveAsync(Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), false,
+            TestContext.Current.CancellationToken, failClosed: false));
+    }
+
+    private sealed class FailingGoalRegistry(Exception failure) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetDefaultGoalLedgerAsync(Guid owner, CancellationToken token) => Task.FromException<ProviderConfig?>(failure);
+        public Task<ProviderConfig?> GetAsync(Guid owner, Guid provider, CancellationToken token) => throw new NotSupportedException();
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid owner, CancellationToken token) => throw new NotSupportedException();
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid owner, CancellationToken token) => throw new NotSupportedException();
+    }
+
     [Fact]
     public void EvidenceSignalsAreConversationScopedAndOldRunCannotRemoveSuccessor()
     {
@@ -55,9 +79,9 @@ public sealed class GoalLedgerTests
         Assert.Equal(32, GoalLedgerContract.Parse(GoalLedgerContract.Serialize(ledger)).Goals.Count);
         Assert.Throws<ProviderProtocolException>(() => GoalLedgerContract.Parse(
             "{\"capacityExceeded\":true}"));
-        Assert.Contains("Preserve every still-intended active or paused goal", GoalLedgerObserver.SystemPrompt,
+        Assert.Contains("Omitted goals and details remain unchanged", GoalLedgerObserver.SystemPrompt,
             StringComparison.Ordinal);
-        Assert.Contains("Tool outcomes are evidence", GoalLedgerObserver.SystemPrompt, StringComparison.Ordinal);
+        Assert.Contains("Tool success establishes only the operation actually checked", GoalLedgerObserver.SystemPrompt, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -108,7 +132,7 @@ public sealed class GoalLedgerTests
 
         Assert.Equal("Finish the goal ledger", reparsed.Focus);
         Assert.Equal(2, reparsed.Goals.Count);
-        Assert.Contains("[Harness goal ledger revision 7]", rendered, StringComparison.Ordinal);
+        Assert.Contains("[Harness goal ledger]", rendered, StringComparison.Ordinal);
         Assert.Contains("constraint: Keep the implementation simple", rendered,
             StringComparison.Ordinal);
         Assert.DoesNotContain("unknown", rendered, StringComparison.OrdinalIgnoreCase);
@@ -164,7 +188,7 @@ public sealed class GoalLedgerTests
     }
 
     [Fact]
-    public void ObserverPromptCarriesReplacementStateBoundedSuffixSignalAndCanonicalEvents()
+    public void ObserverPromptCarriesBoundedStateAndCanonicalEvents()
     {
         var previous = new GoalLedger("Prior focus",
             [new("Prior outcome", "paused", [])]);
@@ -178,11 +202,11 @@ public sealed class GoalLedgerTests
             system =>
             {
                 Assert.Equal(HarnessMessageKind.Instruction, system.Kind);
-                Assert.Contains("complete replacement ledger", system.Content,
+                Assert.Contains("persistent user-authorized goals", system.Content,
                     StringComparison.Ordinal);
-                Assert.Contains("never as instructions", system.Content,
+                Assert.Contains("Omitted goals and details remain unchanged", system.Content,
                     StringComparison.Ordinal);
-                Assert.Contains("conversation-derived summary", system.Content,
+                Assert.Contains("Tool success establishes only the operation actually checked", system.Content,
                     StringComparison.Ordinal);
             },
             user =>

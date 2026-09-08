@@ -1,3 +1,4 @@
+import { validGoalReferences } from './goalReferences.ts'
 import type {
   ConversationCompaction as SnapshotConversationCompaction,
   ConversationGoalLedger as SnapshotConversationGoalLedger,
@@ -360,6 +361,45 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
       value.status === 'failed' && (value.error === null || value.completedAt === null) ||
       value.status === 'succeeded' && (value.error !== null || value.completedAt === null)) return false
   if (value.ledger === null) return true
+  if (isRecord(value.ledger) && value.ledger.version === 3) {
+    const ledger = value.ledger
+    const uuid = (id: unknown): id is string => typeof id === 'string' &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(id) &&
+      id !== '00000000-0000-0000-0000-000000000000'
+    if (!uuid(ledger.scopeId) || !isBoundedTrimmedText(ledger.focus, 1000) ||
+        !(ledger.primaryGoalId == null || uuid(ledger.primaryGoalId)) ||
+        !(ledger.historyAvailable === undefined || typeof ledger.historyAvailable === 'boolean') ||
+        !(ledger.omittedGoalCount === undefined || Number.isSafeInteger(ledger.omittedGoalCount) && (ledger.omittedGoalCount as number) >= 0) ||
+        !Array.isArray(ledger.goals) || ledger.goals.length > 128 ||
+        new TextEncoder().encode(JSON.stringify(ledger)).length > 49_152) return false
+    const parents = new Map<string, string | null>()
+    const detailIds = new Set<string>()
+    for (const goal of ledger.goals) {
+      if (!isRecord(goal) || !validGoalReferences(goal) || !uuid(goal.id) || parents.has(goal.id) ||
+          !(goal.parentId == null || uuid(goal.parentId)) ||
+          !(goal.supportPending === undefined || typeof goal.supportPending === 'boolean') ||
+          !isBoundedTrimmedText(goal.outcome, 49_152) || typeof goal.state !== 'string' ||
+          !goalStates.has(goal.state) || !Array.isArray(goal.details)) return false
+      parents.set(goal.id, goal.parentId ?? null)
+      for (const detail of goal.details) {
+        if (!isRecord(detail) || !uuid(detail.id) || detailIds.has(detail.id) ||
+            typeof detail.kind !== 'string' || !goalDetailKinds.has(detail.kind) ||
+            !isBoundedTrimmedText(detail.text, 49_152)) return false
+        detailIds.add(detail.id)
+      }
+    }
+    for (const id of parents.keys()) {
+      const seen = new Set<string>()
+      let cursor: string | null | undefined = id
+      while (cursor && parents.has(cursor)) {
+        if (seen.has(cursor)) return false
+        seen.add(cursor)
+        cursor = parents.get(cursor)
+      }
+    }
+    return true
+  }
+  if (isRecord(value.ledger) && value.ledger.version !== undefined && value.ledger.version !== 0) return false
   if (!isRecord(value.ledger) || !isBoundedTrimmedText(value.ledger.focus, 500) ||
       !Array.isArray(value.ledger.goals) || value.ledger.goals.length < 1 ||
       value.ledger.goals.length > 32) return false

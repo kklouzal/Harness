@@ -20,7 +20,8 @@ internal sealed record ConversationWakeCandidate(
     string? ActiveRunStatus,
     long? ActiveUserMessageBytes,
     Guid? ChannelOriginEventId,
-    IReadOnlyList<ConversationWakeRecord> Wakes);
+    IReadOnlyList<ConversationWakeRecord> Wakes,
+    Guid ExecutionScopeId);
 
 internal sealed record ConversationWakeQueuedRun(
     Guid RunId,
@@ -42,14 +43,43 @@ internal sealed class ConversationWakeStore(
     // Requires the query's wake alias. Runtime recovery uses the interrupted
     // run ID as its source; lifecycle notices use independent event identities.
     // Housekeeping stays durable for boundary delivery, not autonomous work.
-    internal const string AutonomousWakeSql = """
+    // Source authority survives completion and late job notification creation. A
+    // stop advances the scope epoch; a later user turn cannot revive old wakes.
+    // Independent runtime housekeeping has no source run and remains passive.
+    internal const string UnsuppressedWakeSql = """
+        EXISTS (
+            SELECT 1 FROM execution_scopes wake_scope
+            WHERE wake_scope.id=wake.execution_scope_id
+              AND wake_scope.owner_user_id=wake.owner_user_id
+              AND wake_scope.conversation_id=wake.conversation_id
+              AND wake_scope.kind <> 'legacy_unknown'
+              AND (EXISTS (
+                  SELECT 1 FROM runs wake_origin
+                  WHERE wake_origin.execution_scope_id=wake_scope.id
+                    AND wake_origin.autonomous_epoch=wake_scope.autonomous_epoch
+                    AND wake_origin.id = CASE wake.kind
+                        WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
+                        WHEN 'exec_job' THEN (SELECT originating_run_id FROM exec_jobs WHERE id=wake.source_id)
+                        WHEN 'runtime' THEN wake.source_id
+                    END)
+                  OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
+                      AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))))
+        """;
+    internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
         (wake.kind = 'timer'
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
                AND wake_job.status = 'interrupted'))
          OR (wake.kind = 'runtime' AND EXISTS (
              SELECT 1 FROM runs wake_run WHERE wake_run.id=wake.source_id
-               AND wake_run.status='failed')))
+               AND wake_run.status='failed'))))
+        """;
+    // Ambiguous historical work is held for review, whereas a known revoked
+    // authority must not prevent normal one-shot cleanup forever.
+    internal const string HoldsOneShotHistorySql = "(" + AutonomousWakeSql + """
+         OR wake.execution_scope_id IS NULL
+         OR EXISTS (SELECT 1 FROM execution_scopes held_scope
+                    WHERE held_scope.id=wake.execution_scope_id AND held_scope.kind='legacy_unknown'))
         """;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -249,7 +279,7 @@ internal sealed class ConversationWakeStore(
         var sql = $$"""
             WITH active AS (
                 SELECT run.id, run.owner_user_id, run.conversation_id,
-                       run.status, run.provider_type,
+                       run.status, run.provider_type, run.execution_scope_id,
                        run.channel_origin_event_id,
                        message.user_message_bytes
                 FROM runs run
@@ -261,7 +291,7 @@ internal sealed class ConversationWakeStore(
                 ) message ON TRUE
                 WHERE run.status IN ('queued','running')
             ), candidate AS (
-                SELECT wake.conversation_id, wake.channel_origin_event_id,
+                SELECT wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id,
                        MIN(wake.wake_at) AS first_wake_at
                 FROM conversation_wakes wake
                 INNER JOIN conversations conversation
@@ -277,6 +307,7 @@ internal sealed class ConversationWakeStore(
                   AND provider.enabled
                   AND {{AutonomousWakeSql}}
                   AND NOT (wake.conversation_id=ANY(@excluded_conversation_ids))
+                  AND (active.id IS NULL OR active.execution_scope_id=wake.execution_scope_id)
                   AND (active.id IS NULL
                        OR wake.channel_origin_event_id
                           IS NOT DISTINCT FROM active.channel_origin_event_id)
@@ -286,7 +317,7 @@ internal sealed class ConversationWakeStore(
                         AND job.owner_user_id=wake.owner_user_id
                         AND job.conversation_id=wake.conversation_id
                         AND job.steer_on_complete))
-                GROUP BY wake.conversation_id, wake.channel_origin_event_id
+                GROUP BY wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id
                 ORDER BY MIN(wake.wake_at), wake.conversation_id
                 LIMIT 1
             )
@@ -295,10 +326,11 @@ internal sealed class ConversationWakeStore(
                    active.id, active.status,
                    wake.kind, wake.content, wake.wake_at,
                    timer_source.run_id, active.user_message_bytes,
-                   wake.channel_origin_event_id
+                   wake.channel_origin_event_id, wake.execution_scope_id
             FROM candidate
             INNER JOIN conversation_wakes wake
                 ON wake.conversation_id=candidate.conversation_id
+               AND wake.execution_scope_id=candidate.execution_scope_id
                AND wake.channel_origin_event_id
                    IS NOT DISTINCT FROM candidate.channel_origin_event_id
                AND wake.delivered_at IS NULL AND wake.wake_at <= @now
@@ -334,6 +366,7 @@ internal sealed class ConversationWakeStore(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         Guid ownerUserId = default;
         Guid conversationId = default;
+        Guid executionScopeId = default;
         string? providerType = null;
         Guid? activeRunId = null;
         string? activeStatus = null;
@@ -345,6 +378,7 @@ internal sealed class ConversationWakeStore(
             {
                 ownerUserId = reader.GetGuid(1);
                 conversationId = reader.GetGuid(2);
+                executionScopeId = reader.GetGuid(12);
                 providerType = reader.GetString(3);
                 activeRunId = reader.IsDBNull(4) ? null : reader.GetGuid(4);
                 activeStatus = reader.IsDBNull(5) ? null : reader.GetString(5);
@@ -360,7 +394,7 @@ internal sealed class ConversationWakeStore(
             ? null
             : new(ownerUserId, conversationId, providerType!, activeRunId,
                 activeStatus, activeUserMessageBytes,
-                wakes[0].ChannelOriginEventId, wakes.AsReadOnly());
+                wakes[0].ChannelOriginEventId, wakes.AsReadOnly(), executionScopeId);
     }
 
     // A timed-out steering waiter does not retract an already queued provider offer.
@@ -371,12 +405,14 @@ internal sealed class ConversationWakeStore(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
-        await using (var run = new NpgsqlCommand("""
+        await using (var run = new NpgsqlCommand($$"""
             SELECT run.id FROM runs run
             JOIN conversation_wakes wake ON wake.id=@wake
               AND wake.owner_user_id=run.owner_user_id AND wake.conversation_id=run.conversation_id
               AND wake.channel_origin_event_id IS NOT DISTINCT FROM run.channel_origin_event_id
+              AND wake.execution_scope_id=run.execution_scope_id
             WHERE run.id=@run AND run.status='running' AND wake.delivered_at IS NULL
+              AND {{UnsuppressedWakeSql}}
             FOR UPDATE OF run;
             """, connection, transaction))
         {
@@ -385,8 +421,9 @@ internal sealed class ConversationWakeStore(
             if (await run.ExecuteScalarAsync(token) is null) return null;
         }
         string content;
-        await using (var wake = new NpgsqlCommand("""
-            SELECT content FROM conversation_wakes WHERE id=@wake AND delivered_at IS NULL FOR UPDATE;
+        await using (var wake = new NpgsqlCommand($$"""
+            SELECT content FROM conversation_wakes wake WHERE id=@wake AND delivered_at IS NULL
+              AND {{UnsuppressedWakeSql}} FOR UPDATE;
             """, connection, transaction))
         {
             wake.Parameters.AddWithValue("wake", wakeId);
@@ -449,6 +486,7 @@ internal sealed class ConversationWakeStore(
               AND run.id=@run_id
               AND wake.owner_user_id=run.owner_user_id
               AND wake.conversation_id=run.conversation_id
+              AND wake.execution_scope_id=run.execution_scope_id
               AND wake.channel_origin_event_id
                   IS NOT DISTINCT FROM run.channel_origin_event_id
             RETURNING wake.content;
@@ -463,6 +501,8 @@ internal sealed class ConversationWakeStore(
             await transaction.CommitAsync(cancellationToken);
             return;
         }
+        await ConversationInputMutation.MarkAppendAsync(
+            connection, transaction, "internal_wake", wakeId.ToString(), cancellationToken);
         await using (var append = new NpgsqlCommand("""
             UPDATE messages
             SET content=content || @addition
@@ -484,7 +524,8 @@ internal sealed class ConversationWakeStore(
         string expectedProviderType,
         Guid? channelOriginEventId,
         DateTime utcNow,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? executionScopeId = null)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -539,6 +580,36 @@ internal sealed class ConversationWakeStore(
                 return null;
         }
 
+        if (executionScopeId is null)
+        {
+            await using var scope = new NpgsqlCommand($$"""
+                SELECT wake.execution_scope_id FROM conversation_wakes wake
+                WHERE wake.owner_user_id=@owner AND wake.conversation_id=@conversation
+                  AND wake.delivered_at IS NULL AND wake.wake_at <= @now
+                  AND wake.channel_origin_event_id IS NOT DISTINCT FROM @origin
+                  AND {{AutonomousWakeSql}}
+                ORDER BY wake.wake_at,wake.created_at,wake.id LIMIT 1;
+                """, connection, transaction);
+            scope.Parameters.AddWithValue("owner", ownerUserId);
+            scope.Parameters.AddWithValue("conversation", conversationId);
+            scope.Parameters.AddWithValue("now", utcNow);
+            scope.Parameters.Add("origin", NpgsqlDbType.Uuid).Value = (object?)channelOriginEventId ?? DBNull.Value;
+            executionScopeId = await scope.ExecuteScalarAsync(cancellationToken) as Guid?;
+            if (executionScopeId is null) return null;
+        }
+
+        await using (var scopeLock = new NpgsqlCommand("""
+            SELECT id FROM execution_scopes
+            WHERE id=@scope AND owner_user_id=@owner AND conversation_id=@conversation
+            FOR UPDATE;
+            """, connection, transaction))
+        {
+            scopeLock.Parameters.AddWithValue("scope", executionScopeId.Value);
+            scopeLock.Parameters.AddWithValue("owner", ownerUserId);
+            scopeLock.Parameters.AddWithValue("conversation", conversationId);
+            if (await scopeLock.ExecuteScalarAsync(cancellationToken) is null) return null;
+        }
+
         var wakes = new List<ConversationWakeRecord>();
         await using (var due = new NpgsqlCommand($$"""
             SELECT wake.id, wake.kind, wake.content, wake.wake_at, wake.channel_origin_event_id
@@ -547,6 +618,7 @@ internal sealed class ConversationWakeStore(
               AND owner_user_id=@owner_user_id
               AND delivered_at IS NULL AND wake_at <= @now
               AND channel_origin_event_id IS NOT DISTINCT FROM @channel_origin_event_id
+              AND wake.execution_scope_id=@scope
               AND {{AutonomousWakeSql}}
             ORDER BY wake_at, created_at, id
             FOR UPDATE
@@ -554,6 +626,7 @@ internal sealed class ConversationWakeStore(
             """, connection, transaction))
         {
             due.Parameters.AddWithValue("conversation_id", conversationId);
+            due.Parameters.AddWithValue("scope", executionScopeId.Value);
             due.Parameters.AddWithValue("owner_user_id", ownerUserId);
             due.Parameters.AddWithValue("now", NpgsqlDbType.TimestampTz, utcNow);
             due.Parameters.AddWithValue("limit", MaximumBatchSize);
@@ -575,9 +648,9 @@ internal sealed class ConversationWakeStore(
         await using (var queue = new NpgsqlCommand("""
             INSERT INTO runs (
                 id, owner_user_id, conversation_id, request_id, status,
-                channel_origin_event_id)
+                channel_origin_event_id, execution_scope_id)
             SELECT @run_id, conversation.owner_user_id, conversation.id,
-                   @request_id, 'queued', @channel_origin_event_id
+                   @request_id, 'queued', @channel_origin_event_id, @scope
             FROM conversations conversation
             INNER JOIN providers provider
                 ON provider.id=conversation.provider_id
@@ -615,6 +688,7 @@ internal sealed class ConversationWakeStore(
             """, connection, transaction))
         {
             queue.Parameters.AddWithValue("run_id", runId);
+            queue.Parameters.AddWithValue("scope", executionScopeId.Value);
             queue.Parameters.AddWithValue("message_id", Guid.NewGuid());
             queue.Parameters.AddWithValue("owner_user_id", ownerUserId);
             queue.Parameters.AddWithValue("conversation_id", conversationId);
@@ -655,6 +729,8 @@ internal sealed class ConversationWakeStore(
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
               AND wake.steering_run_id IS NULL
+              AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
+              AND {{UnsuppressedWakeSql}}
               AND (NOT @passive_only OR NOT {{AutonomousWakeSql}})
               AND wake.channel_origin_event_id IS NOT DISTINCT FROM (
                   SELECT channel_origin_event_id FROM runs WHERE id=@run_id)
@@ -686,6 +762,8 @@ internal sealed class ConversationWakeStore(
 
         var content = BatchContent(wakes);
         var addition = BoundaryAddition(content);
+        await ConversationInputMutation.MarkAppendAsync(
+            connection, transaction, "internal_wake", string.Join(',', wakes.Select(wake => wake.Id)), cancellationToken);
         await using (var append = new NpgsqlCommand("""
             UPDATE messages message
             SET content=message.content || @addition
@@ -827,6 +905,7 @@ internal sealed class ConversationWakeWorker(
     ProviderPluginDescriptorCatalog providerPlugins,
     AssistantDeltaBroadcaster deltaBroadcaster,
     DatabaseInitializationReadiness readiness,
+    RuntimeRecoveryReadiness runtimeReadiness,
     TimeProvider timeProvider,
     ILogger<ConversationWakeWorker> logger,
     GoalLedgerObserver? goalLedgerObserver = null) : BackgroundService
@@ -841,6 +920,7 @@ internal sealed class ConversationWakeWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
+            await runtimeReadiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 var progressed = false;
@@ -932,7 +1012,7 @@ internal sealed class ConversationWakeWorker(
                         candidate.ProviderType,
                         candidate.ChannelOriginEventId,
                         timeProvider.GetUtcNow().UtcDateTime,
-                        stoppingToken);
+                        stoppingToken, candidate.ExecutionScopeId);
                     if (queued is null)
                     {
                         blockedConversations.Add(candidate.ConversationId);

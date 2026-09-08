@@ -10,9 +10,10 @@ internal sealed class ConversationContextService(
         Guid conversationId,
         Guid ownerUserId,
         string? candidateUserMessage,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? resumeRunId = null)
     {
-        var loaded = await LoadAsync(conversationId, ownerUserId, cancellationToken);
+        var loaded = await LoadAsync(conversationId, ownerUserId, cancellationToken, resumeRunId);
         if (loaded is null)
         {
             return null;
@@ -72,7 +73,8 @@ internal sealed class ConversationContextService(
     private async Task<LoadedConversation?> LoadAsync(
         Guid conversationId,
         Guid ownerUserId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? resumeRunId)
     {
         const string sql = """
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
@@ -84,11 +86,14 @@ internal sealed class ConversationContextService(
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text
             FROM conversations c
+            INNER JOIN execution_scopes scope
+                ON scope.id=@scope_id AND scope.kind<>'legacy_unknown'
+               AND scope.owner_user_id=c.owner_user_id AND scope.conversation_id=c.id
             INNER JOIN agents a
                 ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             INNER JOIN providers p ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
             LEFT JOIN conversation_compactions cc
-                ON cc.id = c.active_compaction_id
+                ON cc.id = scope.active_compaction_id
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
@@ -96,8 +101,8 @@ internal sealed class ConversationContextService(
                 SELECT revision, ledger
                 FROM conversation_goal_ledger_updates
                 WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
-                  AND status='succeeded' AND NOT isolated
-                  AND evidence_version=c.goal_ledger_evidence_version
+                  AND status='succeeded' AND execution_scope_id=scope.id
+                  AND evidence_version=scope.evidence_epoch
                   AND (observation_cursor IS NOT NULL OR source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=source_message_id AND owner_user_id=c.owner_user_id
@@ -126,6 +131,7 @@ internal sealed class ConversationContextService(
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
+              AND m.execution_scope_id=@scope_id
             ORDER BY m.created_at, m.id;
 
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
@@ -136,6 +142,8 @@ internal sealed class ConversationContextService(
             INNER JOIN conversations c ON c.id = te.conversation_id
             WHERE te.conversation_id = @conversation_id
               AND c.owner_user_id = @owner_user_id
+              AND EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=te.run_id
+                  AND source_run.execution_scope_id=@scope_id)
               AND te.status NOT IN ('pending', 'running')
               AND te.provider_tool_name IS NOT NULL
               AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
@@ -146,7 +154,16 @@ internal sealed class ConversationContextService(
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
+        // Resolve once: separate result sets must not switch occurrences if a
+        // run starts or finishes while the context estimate is being loaded.
+        await using var selectScope = new NpgsqlCommand($"SELECT {ExecutionScopes.ContextSelectionSql}", connection);
+        selectScope.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)resumeRunId ?? DBNull.Value);
+        selectScope.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        selectScope.Parameters.AddWithValue("conversation_id", conversationId);
+        if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
+            return null;
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue(

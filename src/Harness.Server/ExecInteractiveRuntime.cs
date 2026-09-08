@@ -85,11 +85,12 @@ internal sealed class InteractiveSessionManager(
             sessions = _sessions.Values
                 .Where(session => session.AgentId == agentId && session.RunId == runId)
                 .ToArray();
-            foreach (var session in sessions)
-                _sessions.Remove(session.SessionId);
         }
         await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask())
             .Append(startCompletion));
+        lock (_gate)
+            foreach (var session in sessions)
+                _sessions.Remove(session.SessionId);
         return sessions.Length;
     }
 
@@ -101,9 +102,11 @@ internal sealed class InteractiveSessionManager(
         {
             starts = _startingRuns.Values.Select(start => start.Close()).ToArray();
             sessions = _sessions.Values.ToArray();
-            _sessions.Clear();
         }
         await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask()).Concat(starts));
+        lock (_gate)
+            foreach (var session in sessions)
+                _sessions.Remove(session.SessionId);
         return sessions.Length;
     }
 
@@ -121,13 +124,12 @@ internal sealed class InteractiveSessionManager(
         string? admissionError = null;
         var runKey = (agentId, runId);
         PendingStart? start = null;
+        Exception? startFailure = null;
         lock (_gate)
         {
             retired = _sessions.Values.Where(session =>
                     session.AgentId == agentId && session.RunId == runId && session.IsTerminal)
                 .ToArray();
-            foreach (var retiredSession in retired)
-                _sessions.Remove(retiredSession.SessionId);
             var active = _sessions.Values.Count(session =>
                 session.AgentId == agentId && session.RunId == runId && !session.IsStopping);
             if (_startingRuns.ContainsKey(runKey))
@@ -135,7 +137,7 @@ internal sealed class InteractiveSessionManager(
             else if (active >= activeSessionLimit)
                 admissionError = $"This run already has {active} active interactive sessions; " +
                                  $"close one before starting another (limit {activeSessionLimit}).";
-            else if (_sessions.Count + _startingRuns.Count >= ExecInteractiveTool.MaxTotalSessions)
+            else if (_sessions.Count - retired.Length + _startingRuns.Count >= ExecInteractiveTool.MaxTotalSessions)
                 admissionError = "The interactive session capacity is currently in use; close a session and retry.";
             else
                 _startingRuns.Add(runKey, start = new PendingStart());
@@ -143,6 +145,9 @@ internal sealed class InteractiveSessionManager(
         try
         {
             await Task.WhenAll(retired.Select(session => session.DisposeAsync().AsTask()));
+            lock (_gate)
+                foreach (var retiredSession in retired)
+                    _sessions.Remove(retiredSession.SessionId);
             if (admissionError is not null)
                 return Error(null, admissionError);
             cancellationToken.ThrowIfCancellationRequested();
@@ -197,9 +202,11 @@ internal sealed class InteractiveSessionManager(
                           $"close one before starting another (limit {activeSessionLimit})."
                         : "The interactive session capacity is currently in use; close a session and retry.";
                 }
-                else
+                // Keep even a rejected start owned until its cleanup succeeds.
+                // Recovery must also join cleanup that outlives its original caller.
+                _sessions.Add(sessionId, session);
+                if (admissionError is null)
                 {
-                    _sessions.Add(sessionId, session);
                     _startingRuns.Remove(runKey);
                     start.Completion.TrySetResult();
                 }
@@ -207,10 +214,17 @@ internal sealed class InteractiveSessionManager(
             if (admissionError is not null)
             {
                 await session.DisposeAsync();
+                lock (_gate)
+                    _sessions.Remove(sessionId);
                 return Error(null, admissionError);
             }
 
             return await session.ReadForModelAsync(arguments.WaitSeconds, cancellationToken);
+        }
+        catch (Exception exception)
+        {
+            startFailure = exception;
+            throw;
         }
         finally
         {
@@ -221,7 +235,10 @@ internal sealed class InteractiveSessionManager(
                     if (_startingRuns.TryGetValue(runKey, out var current)
                         && ReferenceEquals(current, start))
                         _startingRuns.Remove(runKey);
-                    start.Completion.TrySetResult();
+                    if (startFailure is not null && start.Closing)
+                        start.Completion.TrySetException(startFailure);
+                    else
+                        start.Completion.TrySetResult();
                 }
             }
         }
@@ -317,6 +334,11 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private Task? _terminationFallback;
     private int _terminationFrameSent;
     private int _disposed;
+    private int _forcedTermination;
+    internal const string CleanupConfirmedMarker = "Harness interactive cleanup confirmed all owned descendants stopped.";
+    private int _cleanupMarkerOffset;
+    private bool _cleanupConfirmed;
+    private Task? _disposal;
     private string _status = "running";
     private string? _terminationStatus;
     private string? _terminationError;
@@ -576,15 +598,23 @@ internal sealed class InteractiveSession : IAsyncDisposable
         }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0)
-            return;
+        lock (_stateGate)
+            return new(_disposal ??= DisposeCoreAsync());
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        Interlocked.Exchange(ref _disposed, 1);
         _lifetimeCancellation.Cancel();
         await RequestTerminationAsync("terminated", null);
         await EnsureTerminationStarted();
         if (_expiry is not null)
             await _expiry;
+        if (Volatile.Read(ref _forcedTermination) != 0 || !_cleanupConfirmed)
+            throw new InvalidOperationException(
+                "Interactive helper cleanup could not confirm all owned descendants stopped; execution-runtime recovery is required.");
         await _operationGate.WaitAsync();
         try
         {
@@ -672,6 +702,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
                 _lifetimeCancellation.Cancel();
                 PulseLocked();
             }
+            // Visible terminal state is diagnostic, not confirmation that the
+            // process and both readers settled. Disposal must retain this failure.
+            throw;
         }
     }
 
@@ -711,15 +744,52 @@ internal sealed class InteractiveSession : IAsyncDisposable
         while (true)
         {
             var count = await _process.StandardError.ReadAsync(buffer);
-            if (count == 0)
-                return;
             lock (_stateGate)
             {
-                var remaining = ExecTool.MaxErrorLength - _diagnostics.Length;
-                if (remaining > 0)
-                    _diagnostics.Append(buffer, 0, Math.Min(remaining, count));
+                if (count == 0)
+                {
+                    if (_cleanupMarkerOffset > 0)
+                        AppendDiagnostic(CleanupConfirmedMarker.AsSpan(0, _cleanupMarkerOffset));
+                    return;
+                }
+                // Delay only a possible trusted marker prefix. Exact control lines
+                // acknowledge cleanup without becoming user-visible error text.
+                for (var index = 0; index < count; index++)
+                {
+                    var character = buffer[index];
+                    if (character == '\n')
+                    {
+                        if (_cleanupMarkerOffset == CleanupConfirmedMarker.Length)
+                            _cleanupConfirmed = true;
+                        else
+                        {
+                            if (_cleanupMarkerOffset > 0)
+                                AppendDiagnostic(CleanupConfirmedMarker.AsSpan(0, _cleanupMarkerOffset));
+                            AppendDiagnostic("\n");
+                        }
+                        _cleanupMarkerOffset = 0;
+                    }
+                    else if (_cleanupMarkerOffset >= 0 && _cleanupMarkerOffset < CleanupConfirmedMarker.Length
+                        && character == CleanupConfirmedMarker[_cleanupMarkerOffset])
+                        _cleanupMarkerOffset++;
+                    else
+                    {
+                        if (_cleanupMarkerOffset > 0)
+                            AppendDiagnostic(CleanupConfirmedMarker.AsSpan(0, _cleanupMarkerOffset));
+                        if (_diagnostics.Length < ExecTool.MaxErrorLength)
+                            _diagnostics.Append(character);
+                        _cleanupMarkerOffset = -1;
+                    }
+                }
             }
         }
+    }
+
+    private void AppendDiagnostic(ReadOnlySpan<char> text)
+    {
+        var remaining = ExecTool.MaxErrorLength - _diagnostics.Length;
+        if (remaining > 0)
+            _diagnostics.Append(text[..Math.Min(text.Length, remaining)]);
     }
 
     private async Task ExpireAsync()
@@ -783,7 +853,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
     private async Task EnsureTerminationAsync()
     {
         if (_monitor is null)
-            return;
+            throw new InvalidOperationException("Interactive session monitoring was not started; cleanup cannot be confirmed.");
         try
         {
             await _monitor.WaitAsync(_terminationGracePeriod);
@@ -791,14 +861,9 @@ internal sealed class InteractiveSession : IAsyncDisposable
         catch (TimeoutException)
         {
             RetireHelper();
-            try
-            {
-                await _monitor.WaitAsync(TimeSpan.FromSeconds(2));
-            }
-            catch
-            {
-                // The runtime container remains the final process-lifetime boundary.
-            }
+            // Requesting a kill is not proof of settlement. Timeout or reader
+            // failure remains a cleanup failure, retaining ownership for recovery.
+            await _monitor.WaitAsync(TimeSpan.FromSeconds(2));
         }
     }
 
@@ -1001,11 +1066,15 @@ internal sealed class InteractiveSession : IAsyncDisposable
         try
         {
             if (!_process.HasExited)
+            {
+                Interlocked.Exchange(ref _forcedTermination, 1);
                 _process.Kill(entireProcessTree: true);
+            }
         }
         catch
         {
-            // Process exit races with cleanup.
+            // Failure to inspect or kill cannot establish descendant settlement.
+            Interlocked.Exchange(ref _forcedTermination, 1);
         }
     }
 

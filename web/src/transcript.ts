@@ -12,12 +12,18 @@ export type SequencedTool = {
   startedAt?: string | null
 }
 export type SequencedReasoning = { runId: string; runSequence: number; createdAt: string }
-export type SequencedFailedRun = {
+export type SequencedRunError = {
   id: string
-  status: 'failed'
+  status: 'failed' | 'succeeded' | 'cancelled'
   createdAt: string
   completedAt: string | null
   error: string | null
+}
+export function hasTerminalRunError<T extends { status: string; error: string | null }>(
+  run: T,
+): run is T & { status: SequencedRunError['status'] } {
+  return run.status === 'failed' ||
+    ((run.status === 'succeeded' || run.status === 'cancelled') && run.error !== null)
 }
 export type SequencedCompaction = {
   id: string
@@ -56,7 +62,7 @@ export function orderedTranscriptItemsWithReasoning<
   Message extends SequencedMessage,
   Tool extends SequencedTool,
   Reasoning extends SequencedReasoning,
-  FailedRun extends SequencedFailedRun = SequencedFailedRun,
+  FailedRun extends SequencedRunError = SequencedRunError,
 >(messages: Message[], tools: Tool[], reasoning: Reasoning[], failedRuns: FailedRun[] = []) {
   const items: Array<
     TranscriptItem<Message, Tool>
@@ -89,7 +95,7 @@ export function insertCompactionBoundaries<
   Message extends SequencedMessage & { id: string },
   Tool extends SequencedTool & { id: string },
   Reasoning extends SequencedReasoning & { id: string },
-  FailedRun extends SequencedFailedRun,
+  FailedRun extends SequencedRunError,
   Compaction extends SequencedCompaction,
 >(
   items: Array<

@@ -111,3 +111,15 @@ test('draft token label appears only for an accepted estimate of the current non
   assert.equal(candidateMessageLabel(false, true, estimate), 'New user message')
   assert.equal(candidateMessageLabel(true, true, null), 'New user message')
 })
+
+test('scope selection invalidates pending and displayed estimates without changing the conversation', () => {
+  const identity: ContextEstimateIdentity = {
+    sequence: 4, conversationId: 'conversation-a', candidateMessage: 'hello',
+    durableRevision: 'unchanged', resumeRunId: 'ordinary-run',
+  }
+  assert.equal(contextEstimateIdentityMatches(identity, { ...identity, resumeRunId: 'isolated-run' }), false)
+  assert.equal(contextEstimateSubjectMatches(identity, 'conversation-a', 'hello', 'unchanged', 'isolated-run'), false)
+  assert.equal(contextEstimateDurableSubjectMatches(identity, 'conversation-a', 'unchanged', 'isolated-run'), false)
+  assert.equal(contextEstimateDurableSubjectMatches(identity, 'conversation-a', 'unchanged', 'ordinary-run'), true)
+  assert.equal(contextEstimateDurableSubjectMatches(identity, 'conversation-a', 'unchanged'), false)
+})

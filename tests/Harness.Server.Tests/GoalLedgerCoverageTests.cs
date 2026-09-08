@@ -129,7 +129,8 @@ public sealed class GoalLedgerCoverageTests
         await fixture.CompleteAsync(next);
         await fixture.SqlAsync("UPDATE messages SET content='Corrected intent' WHERE run_id=@run AND role='user'");
         var corrected = await fixture.BeginAsync();
-        Assert.Null(corrected.PreviousLedger);
+        Assert.NotNull(corrected.PreviousLedger);
+        Assert.All(corrected.PersistentState!.Goals, goal => Assert.True(goal.SupportPending));
         Assert.Contains(corrected.Events, item => item.Content == "Corrected intent");
         await fixture.CompleteAsync(corrected);
         await fixture.SqlAsync("""
@@ -140,7 +141,11 @@ public sealed class GoalLedgerCoverageTests
         await fixture.SqlAsync("UPDATE messages SET content='Earlier evidence was corrected' WHERE run_id=@run AND run_sequence=1");
         await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.CompleteAsync(pending));
         var replay = await fixture.BeginAsync();
-        Assert.Null(replay.PreviousLedger);
+        Assert.NotNull(replay.PreviousLedger);
+        // The earlier assistant observation was a semantic no-op, so it never
+        // became support for the goal. Its edit fences stale observation progress
+        // without invalidating the still-grounded user intent.
+        Assert.All(replay.PersistentState!.Goals, goal => Assert.False(goal.SupportPending));
         Assert.Contains(replay.Events, item => item.Content == "Earlier evidence was corrected");
     }
 
@@ -241,8 +246,8 @@ public sealed class GoalLedgerCoverageTests
         internal Task<GoalLedgerObservationSource> BeginAsync() => Store.BeginAsync(
             Owner, Conversation, Run, false, null, CancellationToken.None);
 
-        internal Task CompleteAsync(GoalLedgerObservationSource source) => Store.CompleteAsync(
-            source.AttemptId, Owner, Conversation, Ledger, null, CancellationToken.None);
+        internal Task CompleteAsync(GoalLedgerObservationSource source) => Store.ApplyAsync(
+            source, Owner, Conversation, GoalLedgerTestDelta.ForLedger(source, Ledger), null, CancellationToken.None);
 
         internal async Task SqlAsync(string sql, string? content = null)
         {

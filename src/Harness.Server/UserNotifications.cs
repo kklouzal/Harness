@@ -26,13 +26,16 @@ internal static class PendingUserQuestionStore
         Guid ownerUserId,
         Guid conversationId,
         Guid? executionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? executionScopeId = null)
     {
         const string sql = """
             WITH cleared AS (
                 DELETE FROM pending_user_questions
                 WHERE owner_user_id=@owner AND conversation_id=@conversation
                   AND (NOT @require_execution OR tool_execution_id=@execution)
+                  AND (NOT @require_scope OR EXISTS (SELECT 1 FROM runs r
+                      WHERE r.id=pending_user_questions.run_id AND r.execution_scope_id=@scope))
                 RETURNING tool_execution_id
             ), discarded_notifications AS (
                 DELETE FROM user_notification_events event USING cleared
@@ -45,6 +48,8 @@ internal static class PendingUserQuestionStore
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("require_execution", executionId is not null);
+        command.Parameters.AddWithValue("require_scope", executionScopeId is not null);
+        command.Parameters.AddWithValue("scope", executionScopeId ?? Guid.Empty);
         command.Parameters.AddWithValue("execution", executionId ?? Guid.Empty);
         return await command.ExecuteScalarAsync(cancellationToken) is true;
     }

@@ -254,6 +254,8 @@ internal sealed class RunSteeringService(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await ConversationInputMutation.MarkAppendAsync(connection, transaction,
+            "user_steering", requestId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("run", runId);
         command.Parameters.AddWithValue("request_id", requestId);

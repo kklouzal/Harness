@@ -317,11 +317,8 @@ public sealed class GoalLedgerCadenceTests
                 FirstCompletionStarted.TrySetResult();
                 await ReleaseFirstCompletion!.Task.WaitAsync(cancellationToken);
             }
-            var ledger = JsonSerializer.Serialize(new
-            {
-                focus = $"CADENCE_LEDGER_{call}",
-                goals = new[] { new { outcome = "Inspect context", state = "active", details = Array.Empty<object>() } }
-            });
+            var ledger = GoalLedgerTestDelta.FromPrompt(messages[^1].Content!,
+                $"CADENCE_LEDGER_{call}", "Inspect context");
             return new HarnessTextCompletion(failFinal && MainCalls == 5 ? "invalid JSON" : ledger,
                 HarnessFinishReason.Completed, new HarnessTextUsage(100, 30, 130));
         }

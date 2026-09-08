@@ -181,11 +181,12 @@ internal sealed class ExecJobStore(
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($$"""
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id,
                    steer_on_complete,
-                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind, 'pending'),
+                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind,
+                               CASE WHEN {{ConversationWakeStore.UnsuppressedWakeSql}} THEN 'pending' ELSE 'suppressed' END),
                                'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
                     FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id
@@ -245,11 +246,12 @@ internal sealed class ExecJobStore(
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand("""
+        await using var command = new NpgsqlCommand($$"""
             SELECT id, status, created_at, started_at, completed_at, exit_code,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path,
                    steer_on_complete, error,
-                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind, 'pending'),
+                   (SELECT jsonb_build_object('kind', COALESCE(wake.delivery_kind,
+                               CASE WHEN {{ConversationWakeStore.UnsuppressedWakeSql}} THEN 'pending' ELSE 'suppressed' END),
                                'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
                     FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id

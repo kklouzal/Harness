@@ -87,7 +87,7 @@ public sealed class CronJobStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task IsolatedQueueClearsProviderContinuationAndSnapshotsFreshContextMode()
+    public async Task IsolatedQueueOwnsFreshContinuationAndSnapshotsImmutableContextMode()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -116,11 +116,11 @@ public sealed class CronJobStorePostgreSqlTests
             {
                 await connection.OpenAsync(TestContext.Current.CancellationToken);
                 await using var command = new NpgsqlCommand("""
-                    UPDATE conversations c
-                    SET provider_continuation_id='stale-thread',
+                    UPDATE execution_scopes c
+                    SET provider_continuation_id='ordinary-thread',
                         provider_continuation_fingerprint=repeat('0', 64)
                     FROM cron_jobs j
-                    WHERE j.id=@job_id AND c.id=j.conversation_id;
+                    WHERE j.id=@job_id AND c.conversation_id=j.conversation_id AND c.kind='ordinary';
                     UPDATE cron_jobs SET next_run_at=@due WHERE id=@job_id;
                     """, connection);
                 command.Parameters.AddWithValue("job_id", created.Job.Id);
@@ -130,6 +130,13 @@ public sealed class CronJobStorePostgreSqlTests
 
             var queued = await store.ProcessOneAsync(now, TestContext.Current.CancellationToken);
             Assert.NotNull(queued.QueuedRunId);
+            await using (var editConnection = new NpgsqlConnection(connectionString))
+            {
+                await editConnection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var edit = new NpgsqlCommand("UPDATE cron_jobs SET isolated=false WHERE id=@id", editConnection);
+                edit.Parameters.AddWithValue("id", created.Job.Id);
+                await edit.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+            }
             var claim = await RunWorker.ClaimAsync(
                 connectionString, TestContext.Current.CancellationToken);
             Assert.NotNull(claim);
@@ -139,10 +146,12 @@ public sealed class CronJobStorePostgreSqlTests
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync(TestContext.Current.CancellationToken);
             await using var query = new NpgsqlCommand("""
-                SELECT c.provider_continuation_id, c.provider_continuation_fingerprint
-                FROM conversations c
-                INNER JOIN cron_jobs j ON j.conversation_id=c.id
-                WHERE j.id=@job_id;
+                SELECT c.provider_continuation_id, c.provider_continuation_fingerprint,
+                    (SELECT provider_continuation_id FROM execution_scopes ordinary
+                        WHERE ordinary.conversation_id=c.conversation_id AND ordinary.kind='ordinary')
+                FROM execution_scopes c
+                INNER JOIN cron_job_runs cr ON cr.run_id=c.root_run_id
+                WHERE cr.cron_job_id=@job_id;
                 """, verify);
             query.Parameters.AddWithValue("job_id", created.Job.Id);
             await using var reader = await query.ExecuteReaderAsync(
@@ -150,6 +159,7 @@ public sealed class CronJobStorePostgreSqlTests
             Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
             Assert.True(reader.IsDBNull(0));
             Assert.True(reader.IsDBNull(1));
+            Assert.Equal("ordinary-thread", reader.GetString(2));
         }
         finally
         {
@@ -210,8 +220,8 @@ public sealed class CronJobStorePostgreSqlTests
                     INSERT INTO conversation_wakes (
                         id, owner_user_id, conversation_id, kind, source_id,
                         content, wake_at)
-                    SELECT @wake_id, owner_user_id, conversation_id, 'exec_job',
-                           gen_random_uuid(), '[Harness scheduled continuation]', @wake_at
+                    SELECT @wake_id, owner_user_id, conversation_id, 'runtime',
+                           @run_id, '[Harness scheduled continuation]', @wake_at
                     FROM cron_jobs WHERE id=@job_id;
                     """, connection);
                 command.Parameters.AddWithValue("job_id", oneShot.Job.Id);

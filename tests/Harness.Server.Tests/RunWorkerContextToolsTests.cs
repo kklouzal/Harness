@@ -321,7 +321,7 @@ public sealed class RunWorkerContextToolsTests
     }
 
     [PostgreSqlFact]
-    public async Task IsolatedNativeRunDeclinesCompactionWithoutCheckpointOrHistoryLeak()
+    public async Task IsolatedNativeRunReportsUnavailableMaintenanceWithoutCheckpointOrHistoryLeak()
     {
         await using var fixture = await Fixture.CreateAsync(native: true, isolated: true);
         var calls = 0;
@@ -332,8 +332,8 @@ public sealed class RunWorkerContextToolsTests
             var response = await request.OrderedToolCallback!(
                 new(new("isolated-compact", ContextTools.CompactName, "{}"), []), CancellationToken.None);
             Assert.False(response.ContextCheckpointRequested);
-            Assert.Contains("no_eligible_history", response.Content);
-            Assert.Equal(("succeeded", "no_eligible_history"), await fixture.ToolStateAsync("isolated-compact"));
+            Assert.Contains("Conversation compaction is unavailable.", response.Content);
+            Assert.Equal(("execution_failed", "execution_failed"), await fixture.ToolStateAsync("isolated-compact"));
             return Done(native: true);
         });
 
@@ -786,8 +786,10 @@ public sealed class RunWorkerContextToolsTests
                     VALUES (@agent, @owner, 'Context tools agent', 'Complete the requested work.');
                     INSERT INTO conversations (id, owner_user_id, agent_id, title)
                     VALUES (@conversation, @owner, @agent, 'Context tools');
-                    INSERT INTO runs (id, owner_user_id, conversation_id, status)
-                    VALUES (@run, @owner, @conversation, 'queued');
+                    INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                    SELECT @run,@owner,@conversation,'isolated',@run WHERE @isolated;
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status,execution_scope_id)
+                    VALUES (@run, @owner, @conversation, 'queued',CASE WHEN @isolated THEN @run ELSE NULL END);
                     INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
                     VALUES (gen_random_uuid(), @owner, @conversation, 'user', 'Prior requirement.', '2026-01-01T00:00:00Z');
                     INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
@@ -797,6 +799,7 @@ public sealed class RunWorkerContextToolsTests
                 seed.Parameters.AddWithValue("owner", user.Id);
                 seed.Parameters.AddWithValue("conversation", conversation);
                 seed.Parameters.AddWithValue("run", run);
+                seed.Parameters.AddWithValue("isolated", isolated);
                 await seed.ExecuteNonQueryAsync();
                 if (noPriorHistory)
                 {
@@ -822,7 +825,7 @@ public sealed class RunWorkerContextToolsTests
                 var defaultProviderType = claim.ProviderType;
                 // Snapshot-only overrides keep the fake native provider entirely local.
                 if (native) claim = claim with { ProviderType = ProviderTypes.Codex, ProviderBaseUrl = null };
-                if (isolated) claim = claim with { Isolated = true };
+                Assert.Equal(isolated, claim.Isolated);
                 var root = Directory.CreateTempSubdirectory("harness-context-tools-").FullName;
                 return new()
                 {

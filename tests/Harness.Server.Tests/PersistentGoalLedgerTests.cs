@@ -1,0 +1,391 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class PersistentGoalLedgerTests
+{
+    private static readonly IReadOnlySet<string> Evidence = new HashSet<string> { "e1" };
+    private static PersistentGoalState Empty => new(0, 1, null, "No work selected.", []);
+    private static Dictionary<string, object?> Op(string name, params (string Key, object? Value)[] fields)
+    {
+        var result = new Dictionary<string, object?> { ["op"] = name, ["reason"] = "Observed user intent.", ["evidenceRefs"] = new[] { "e1" } };
+        foreach (var (key, value) in fields) result.Add(key, value);
+        return result;
+    }
+    private static Dictionary<string, object?> Add(string name, string outcome, string state = "active", string? parent = null) =>
+        Op("add_goal", ("newRef", "new:" + name), ("outcome", outcome), ("state", state),
+            ("parentRef", parent), ("origin", "user_explicit"));
+    private static PersistentGoalState Apply(PersistentGoalState state, params Dictionary<string, object?>[] ops) =>
+        PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
+
+    [Fact]
+    public void ForwardReferencesAllocateStableIdentitiesAndOmissionPreservesOtherGoals()
+    {
+        var state = Apply(Empty, Add("child", "Implement", parent: "new:parent"), Add("parent", "Ship"),
+            Op("set_focus", ("goalRef", "new:child"), ("explanation", "Implement first.")));
+        Assert.Equal(2, state.Goals.Count);
+        var child = Assert.Single(state.Goals, g => g.Outcome == "Implement");
+        var parent = Assert.Single(state.Goals, g => g.Outcome == "Ship");
+        Assert.Equal(parent.Id, child.ParentId);
+        Assert.Equal(child.Id, state.FocusGoalId);
+        var updated = Apply(state, Op("revise_goal", ("goalRef", "g1"), ("outcome", "Implement and verify")));
+        Assert.Equal(child.Id, Assert.Single(updated.Goals, g => g.Alias == 1).Id);
+        Assert.Equal(parent, Assert.Single(updated.Goals, g => g.Alias == 2));
+        Assert.Equal("Implement", child.Outcome);
+        Assert.Equal(2, updated.Revision);
+    }
+
+    [Fact]
+    public void EmptyAndSemanticNoOpPreserveExactStateAndRevision()
+    {
+        var state = Apply(Empty, Add("a", "Keep 001.20 and /Path/Case"));
+        Assert.Same(state, Apply(state));
+        Assert.Same(state, Apply(state, Op("revise_goal", ("goalRef", "g1"), ("outcome", "Keep 001.20 and /Path/Case"))));
+        Assert.Same(state, Apply(state, Op("set_state", ("goalRef", "g1"), ("state", "active"))));
+    }
+
+    [Fact]
+    public void ParentPauseCascadesButExplicitContradictionRejectsAtomically()
+    {
+        var state = Apply(Empty, Add("p", "Parent"), Add("c", "Child", parent: "new:p"));
+        var paused = Apply(state, Op("set_state", ("goalRef", "g1"), ("state", "paused")));
+        Assert.All(paused.Goals, g => Assert.Equal("paused", g.State));
+        Assert.All(state.Goals, g => Assert.Equal("active", g.State));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("set_state", ("goalRef", "g1"), ("state", "paused")),
+            Op("set_state", ("goalRef", "g2"), ("state", "active"))));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("set_state", ("goalRef", "g1"), ("state", "satisfied"))));
+        var complete = Apply(state,
+            Op("set_state", ("goalRef", "g1"), ("state", "satisfied")),
+            Op("set_state", ("goalRef", "g2"), ("state", "satisfied")));
+        Assert.All(complete.Goals, g => Assert.Equal("satisfied", g.State));
+    }
+
+    [Fact]
+    public void MovingChildOutBeforeParentCancellationPreservesItAndInheritedConstraintIdentity()
+    {
+        var state = Apply(Empty, Add("p", "Parent"), Add("c", "Child", parent: "new:p"),
+            Op("add_detail", ("newRef", "new:restriction"), ("goalRef", "new:p"), ("kind", "constraint"), ("text", "No deployment.")));
+        var restriction = Assert.Single(Assert.Single(state.Goals, g => g.Alias == 1).Details);
+        var moved = Apply(state,
+            Op("set_state", ("goalRef", "g1"), ("state", "cancelled")),
+            Op("move_goal", ("goalRef", "g2"), ("parentRef", null)));
+        var child = Assert.Single(moved.Goals, g => g.Alias == 2);
+        Assert.Null(child.ParentId);
+        Assert.Equal("active", child.State);
+        Assert.Equal(restriction.Id, Assert.Single(child.ConstraintRefs));
+        var revised = Apply(moved, Op("revise_detail", ("detailRef", "d3"), ("text", "Deployment allowed after approval.")));
+        Assert.Equal(restriction.Id, Assert.Single(Assert.Single(revised.Goals, g => g.Alias == 2).ConstraintRefs));
+    }
+
+    [Fact]
+    public void CombinedHierarchyDependencyCycleIsRejected()
+    {
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Add("p", "Parent"), Add("c", "Child", parent: "new:p"), Add("r", "Other root"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:c"), ("kind", "dependency"),
+                ("text", "Wait for root."), ("relatedGoalRef", "new:r")),
+            Op("add_detail", ("newRef", "new:loop"), ("goalRef", "new:r"), ("kind", "dependency"),
+                ("text", "Wait for parent."), ("relatedGoalRef", "new:p"))));
+    }
+
+    [Fact]
+    public void CancelledPredecessorDoesNotSatisfyFocusPrerequisite()
+    {
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Add("a", "First", "cancelled"), Add("b", "Second"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:b"), ("kind", "dependency"),
+                ("text", "First must finish."), ("relatedGoalRef", "new:a")),
+            Op("set_focus", ("goalRef", "new:b"), ("explanation", "Work now."))));
+    }
+
+    [Theory]
+    [InlineData("active", false)]
+    [InlineData("cancelled", false)]
+    [InlineData("satisfied", true)]
+    public void ExplicitSatisfactionRequiresSupportedSatisfiedDependencies(string predecessorState, bool pending)
+    {
+        var state = Apply(Empty, Add("a", "First", predecessorState), Add("b", "Second"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:b"), ("kind", "dependency"),
+                ("text", "First must finish."), ("relatedGoalRef", "new:a")));
+        state = state with { Goals = state.Goals.Select(goal => goal.Alias == 1 ? goal with { SupportPending = pending } : goal).ToArray() };
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("set_state", ("goalRef", "g2"), ("state", "satisfied"))));
+        var completed = Apply(state,
+            Op("revise_goal", ("goalRef", "g1"), ("outcome", "First")),
+            Op("set_state", ("goalRef", "g1"), ("state", "satisfied")),
+            Op("set_state", ("goalRef", "g2"), ("state", "satisfied")));
+        Assert.All(completed.Goals, goal => Assert.Equal("satisfied", goal.State));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Add("a", "First", "active"), Add("b", "Second", "satisfied"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:b"), ("kind", "dependency"),
+                ("text", "First must finish."), ("relatedGoalRef", "new:a"))));
+    }
+
+    [Fact]
+    public void SimultaneousSatisfactionCannotUseCircularPrerequisiteProof()
+    {
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Add("a", "First", "satisfied"), Add("b", "Second", "satisfied"),
+            Op("add_detail", ("newRef", "new:ab"), ("goalRef", "new:a"), ("kind", "dependency"),
+                ("text", "Second must finish first."), ("relatedGoalRef", "new:b")),
+            Op("add_detail", ("newRef", "new:ba"), ("goalRef", "new:b"), ("kind", "dependency"),
+                ("text", "First must finish first."), ("relatedGoalRef", "new:a"))));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Add("parent", "Parent", "satisfied"), Add("child", "Child", "satisfied", "new:parent"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:child"), ("kind", "dependency"),
+                ("text", "Parent must finish first."), ("relatedGoalRef", "new:parent"))));
+
+        var completed = Apply(Empty,
+            Add("a", "First", "satisfied"), Add("b", "Second", "satisfied"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:b"), ("kind", "dependency"),
+                ("text", "First must finish first."), ("relatedGoalRef", "new:a")));
+        Assert.All(completed.Goals, goal => Assert.Equal("satisfied", goal.State));
+    }
+
+    [Fact]
+    public void SiblingsRetainStableAliasOrderAndUnsupportedReorderingIsRejected()
+    {
+        var result = Apply(Empty, Add("a", "A"), Add("b", "B"));
+        Assert.Equal(new[] { "A", "B" }, result.Goals.Select(g => g.Outcome));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(result,
+            Op("move_goal", ("goalRef", "g1"), ("parentRef", null), ("afterRef", "g2"))));
+    }
+
+    [Fact]
+    public void ConstraintBindingUsesIdentityAndCannotChangeKind()
+    {
+        var state = Apply(Empty, Add("a", "A"), Add("b", "B"),
+            Op("add_detail", ("newRef", "new:c"), ("goalRef", "new:a"), ("kind", "constraint"), ("text", "Read only.")),
+            Op("bind_constraint", ("goalRef", "new:b"), ("detailRef", "new:c")));
+        Assert.Single(Assert.Single(state.Goals, g => g.Alias == 2).ConstraintRefs);
+        var released = Apply(state, Op("release_constraint", ("goalRef", "g2"), ("detailRef", "d3")));
+        Assert.Empty(Assert.Single(released.Goals, g => g.Alias == 2).ConstraintRefs);
+        Assert.Single(Assert.Single(released.Goals, g => g.Alias == 1).Details);
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("revise_detail", ("detailRef", "d3"), ("text", "Optional."), ("kind", "progress"))));
+    }
+
+    [Fact]
+    public void RetractedConstraintBindingsCanBeReleasedButCannotBeAdded()
+    {
+        var initial = Apply(Empty, Add("a", "A"), Add("b", "B"),
+            Op("add_detail", ("newRef", "new:c"), ("goalRef", "new:a"), ("kind", "constraint"),
+                ("text", "Read only.")),
+            Op("bind_constraint", ("goalRef", "new:b"), ("detailRef", "new:c")));
+        var retracted = Apply(initial, Op("retract_detail", ("detailRef", "d3")));
+        var released = Apply(retracted, Op("release_constraint", ("goalRef", "g2"), ("detailRef", "d3")));
+        Assert.Empty(Assert.Single(released.Goals, goal => goal.Alias == 2).ConstraintRefs);
+        Assert.True(Assert.Single(Assert.Single(released.Goals, goal => goal.Alias == 1).Details).Retracted);
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(released,
+            Op("bind_constraint", ("goalRef", "g2"), ("detailRef", "d3"))));
+        var together = Apply(initial,
+            Op("retract_detail", ("detailRef", "d3")),
+            Op("release_constraint", ("goalRef", "g2"), ("detailRef", "d3")));
+        Assert.Empty(Assert.Single(together.Goals, goal => goal.Alias == 2).ConstraintRefs);
+    }
+
+    [Fact]
+    public void RetractedDependencyDoesNotRequireItsHistoricalTargetInTheWorkingView()
+    {
+        var initial = Apply(Empty, Add("a", "Current work"));
+        var oldTarget = Guid.NewGuid();
+        var node = Assert.Single(initial.Goals);
+        var historical = new PersistentGoalDetail(Guid.NewGuid(), 2, "dependency",
+            "Obsolete prerequisite.", oldTarget, true, 1);
+        var bounded = initial with
+        {
+            NextAlias = 3,
+            Complete = false,
+            Goals = [node with { Details = [historical] }]
+        };
+        var revised = Apply(bounded,
+            Op("revise_goal", ("goalRef", "g1"), ("outcome", "Current work and verification")));
+        Assert.Same(historical, Assert.Single(Assert.Single(bounded.Goals).Details));
+        Assert.Equal(oldTarget, Assert.Single(Assert.Single(revised.Goals).Details).RelatedGoalId);
+        Assert.Empty(Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), revised, 1).Goals).Details);
+    }
+
+    [Fact]
+    public void GroundedReassertionClearsPendingSupportWithoutInventingLifecycleChange()
+    {
+        var state = Apply(Empty, Add("a", "Finished", "satisfied"));
+        var pending = state with { Goals = state.Goals.Select(g => g with { SupportPending = true }).ToArray() };
+        var supported = Apply(pending,
+            Op("revise_goal", ("goalRef", "g1"), ("outcome", "Finished")),
+            Op("set_state", ("goalRef", "g1"), ("state", "satisfied")));
+        Assert.False(Assert.Single(supported.Goals).SupportPending);
+        Assert.Equal("satisfied", Assert.Single(supported.Goals).State);
+        Assert.Equal(state.Revision + 1, supported.Revision);
+        Assert.Same(supported, Apply(supported, Op("set_state", ("goalRef", "g1"), ("state", "satisfied"))));
+    }
+
+    [Fact]
+    public void ReassertingGoalCannotClearAnUnreviewedDetailAndNoOpDoesNotAdvanceRevision()
+    {
+        var state = Apply(Empty, Add("a", "Verify change"),
+            Op("add_detail", ("newRef", "new:restriction"), ("goalRef", "new:a"),
+                ("kind", "constraint"), ("text", "Approval required.")));
+        var node = Assert.Single(state.Goals);
+        var pending = state with
+        {
+            Goals = [node with { SupportPending = true,
+            Details = [node.Details[0] with { SupportPending = true }] }]
+        };
+        Assert.Same(pending, Apply(pending));
+        Assert.Same(pending, Apply(pending, Op("set_state", ("goalRef", "g1"), ("state", "active"))));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(pending,
+            Op("set_focus", ("goalRef", "g1"), ("explanation", "Proceed"))));
+        var reviewed = Apply(pending,
+            Op("revise_goal", ("goalRef", "g1"), ("outcome", "Verify change")),
+            Op("set_state", ("goalRef", "g1"), ("state", "active")),
+            Op("revise_detail", ("detailRef", "d2"), ("text", "Approval required.")));
+        Assert.False(Assert.Single(reviewed.Goals).SupportPending);
+        Assert.False(Assert.Single(Assert.Single(reviewed.Goals).Details).SupportPending);
+        Assert.Equal("active", Assert.Single(reviewed.Goals).State);
+    }
+
+    [Fact]
+    public void PendingInheritedAndBoundConstraintsAreDerivedWithoutRewritingDescendants()
+    {
+        var parentId = Guid.NewGuid();
+        var childId = Guid.NewGuid();
+        var detail = new PersistentGoalDetail(Guid.NewGuid(), 3, "constraint", "Approval required.", null, false, 1)
+        { SupportPending = true };
+        var parent = new PersistentGoal(parentId, 1, null, "Parent", "active", 1, [detail], [])
+        { SupportPending = true };
+        var child = new PersistentGoal(childId, 2, parentId, "Child", "active", 1, [], []);
+        var state = new PersistentGoalState(1, 4, null, "Await review", [parent, child]);
+        foreach (var candidate in new[] { state, state with { Goals = [parent, child with { ParentId = null, ConstraintRefs = [detail.Id] }] } })
+        {
+            Assert.Throws<GoalLedgerUnavailableException>(() => Apply(candidate,
+                Op("set_focus", ("goalRef", "g2"), ("explanation", "Proceed"))));
+            var projection = PersistentGoalProjection.Create(Guid.NewGuid(), candidate, 0);
+            Assert.True(Assert.Single(projection.Goals, goal => goal.Id == childId).SupportPending);
+            Assert.True(Assert.Single(Assert.Single(projection.Goals, goal => goal.Id == parentId).Details).SupportPending);
+            Assert.False(Assert.Single(candidate.Goals, goal => goal.Id == childId).SupportPending);
+            var reviewed = Apply(candidate,
+                Op("revise_goal", ("goalRef", "g1"), ("outcome", "Parent")),
+                Op("revise_detail", ("detailRef", "d3"), ("text", "Approval required.")),
+                Op("set_state", ("goalRef", "g1"), ("state", "active")),
+                Op("set_focus", ("goalRef", "g2"), ("explanation", "Proceed")));
+            Assert.False(Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), reviewed, 0).Goals,
+                goal => goal.Id == childId).SupportPending);
+        }
+    }
+
+    [Fact]
+    public void DepthBoundAndDependencySelfReferenceRejectWithoutPartialState()
+    {
+        var deep = Enumerable.Range(1, 13).Select(i => Add("node" + i, "Node " + i,
+            parent: i == 1 ? null : "new:node" + (i - 1))).ToArray();
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, deep));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, Add("a", "Done", "satisfied"),
+            Op("add_detail", ("newRef", "new:self"), ("goalRef", "new:a"), ("kind", "dependency"),
+                ("text", "Self prerequisite."), ("relatedGoalRef", "new:a"))));
+    }
+
+    [Fact]
+    public void CompletionEvidenceDoesNotEraseOriginalAuthorization()
+    {
+        var initial = Apply(Empty, Add("a", "Authorized outcome"));
+        var operation = Op("set_state", ("goalRef", "g1"), ("state", "satisfied"));
+        operation["evidenceRefs"] = new[] { "e2" };
+        var result = PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "apply", operations = new[] { operation } }),
+            initial, new HashSet<string> { "e2" });
+        var goal = Assert.Single(result.Goals);
+        Assert.Equal("e1", Assert.Single(goal.IntentEvidenceRefs));
+        Assert.Equal("e2", Assert.Single(goal.EvidenceRefs));
+    }
+
+    [Fact]
+    public void ReviewingOneAssertionCannotCertifyIndependentPendingSupport()
+    {
+        var initial = Apply(Empty, Add("a", "Authorized outcome", "satisfied"));
+        var pending = initial with { Goals = [initial.Goals[0] with { SupportPending = true }] };
+        var revise = Op("revise_goal", ("goalRef", "g1"), ("outcome", "Authorized outcome"));
+        revise["evidenceRefs"] = new[] { "intent-review" };
+        var state = Op("set_state", ("goalRef", "g1"), ("state", "satisfied"));
+        state["evidenceRefs"] = new[] { "completion-review" };
+        PersistentGoalState Review(params Dictionary<string, object?>[] operations) =>
+            PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations }),
+                pending, new HashSet<string> { "intent-review", "completion-review" });
+        Assert.True(Assert.Single(Review(revise).Goals).SupportPending);
+        Assert.True(Assert.Single(Review(state).Goals).SupportPending);
+        var reviewed = Assert.Single(Review(revise, state).Goals);
+        Assert.False(reviewed.SupportPending);
+        Assert.Contains("intent-review", reviewed.IntentEvidenceRefs);
+        Assert.Equal("completion-review", Assert.Single(reviewed.EvidenceRefs));
+    }
+
+    [Fact]
+    public void ConstraintBindingsConsumeTheValidationBudget()
+    {
+        var details = Enumerable.Range(2, 512).Select(alias =>
+            new PersistentGoalDetail(Guid.NewGuid(), alias, "constraint", "Keep restriction " + alias, null, false, 1)).ToArray();
+        var goal = new PersistentGoal(Guid.NewGuid(), 1, null, "Bounded task", "active", 1, details,
+            details.Select(detail => detail.Id).ToArray());
+        var state = new PersistentGoalState(1, 514, null, "Bounded task", [goal]);
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("revise_goal", ("goalRef", "g1"), ("outcome", "Bounded task"))));
+    }
+
+    [Fact]
+    public void TextBoundsCountUnicodeScalarsAndRejectTransportWhitespace()
+    {
+        var text = string.Concat(Enumerable.Repeat("🚀", 500));
+        var state = Apply(Empty, Add("a", text));
+        Assert.Equal(text, Assert.Single(state.Goals).Outcome);
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, Add("a", text + "🚀")));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, Add("a", " leading space")));
+    }
+
+    [Fact]
+    public void MovingAndRefiningGoalPreserveItsIndependentStateProof()
+    {
+        var initial = Apply(Empty, Add("a", "Authorized outcome", "satisfied"));
+        var revise = Op("revise_goal", ("goalRef", "g1"), ("outcome", "Refined authorized outcome"));
+        revise["evidenceRefs"] = new[] { "e2" };
+        var result = PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "apply", operations = new[] { revise } }),
+            initial, new HashSet<string> { "e2" });
+        var goal = Assert.Single(result.Goals);
+        Assert.Equal(new[] { "e1", "e2" }, goal.IntentEvidenceRefs);
+        Assert.Equal("e1", Assert.Single(goal.EvidenceRefs));
+    }
+
+    [Theory]
+    [InlineData("{\"decision\":\"apply\",\"decision\":\"apply\",\"operations\":[]}")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"unexpected\":true}")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":null}")]
+    public void MalformedObjectsAreRejected(string json) =>
+        Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(json, Empty, Evidence));
+
+    [Fact]
+    public void UnknownEvidenceWrongRefKindsAndDuplicateFieldChangesAreRejected()
+    {
+        var add = Add("a", "A"); add["evidenceRefs"] = new[] { "unseen" };
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, add));
+        var state = Apply(Empty, Add("a", "A"));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("revise_detail", ("detailRef", "g1"), ("text", "Wrong kind"))));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("set_state", ("goalRef", "g1"), ("state", "paused")),
+            Op("set_state", ("goalRef", "g1"), ("state", "cancelled"))));
+    }
+
+    [Fact]
+    public void CapacityAndContextResponsesNeverProduceReplacementState()
+    {
+        Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            "{\"decision\":\"capacity_exceeded\",\"reason\":\"Too much relevant work.\"}", Empty, Evidence));
+        var request = Assert.Throws<PersistentGoalContextRequestException>(() => PersistentGoalLedgerContract.Apply(
+            "{\"decision\":\"need_context\",\"requests\":{\"goalRefs\":[\"g99\"]}}", Empty, Evidence));
+        Assert.Equal("g99", Assert.Single(request.Refs));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Enumerable.Range(0, 65).Select(i => Add("a" + i, "Goal " + i)).ToArray()));
+    }
+}

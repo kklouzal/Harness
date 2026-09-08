@@ -44,7 +44,7 @@ public sealed class ExecInteractiveToolTests
         };
         helper.StartInfo.ArgumentList.Add("-u");
         helper.StartInfo.ArgumentList.Add("-c");
-        helper.StartInfo.ArgumentList.Add("import sys; sys.stdin.buffer.read(5)");
+        helper.StartInfo.ArgumentList.Add("import sys; sys.stdin.buffer.read(5); print(\"Harness interactive cleanup confirmed all owned descendants stopped.\", file=sys.stderr)");
         Assert.True(helper.Start());
         await using var session = new InteractiveSession(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
@@ -85,7 +85,7 @@ public sealed class ExecInteractiveToolTests
             };
             info.ArgumentList.Add("-u");
             info.ArgumentList.Add("-c");
-            info.ArgumentList.Add("import sys; sys.stdin.buffer.read(5)");
+            info.ArgumentList.Add("import sys; sys.stdin.buffer.read(5); print(\"Harness interactive cleanup confirmed all owned descendants stopped.\", file=sys.stderr)");
             return info;
         });
         var start = Task.Run(() => manager.ExecuteAsync(
@@ -110,6 +110,189 @@ public sealed class ExecInteractiveToolTests
         Assert.Empty(manager.List(agentId, runId));
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TrustedCleanupConfirmationIsRequiredEvenForOrdinaryExit125(bool confirmed)
+    {
+        using var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("import sys; sys.stderr.write('x' * 2000 + '\\n' + sys.argv[1] + '\\n'); sys.exit(125)");
+        helper.StartInfo.ArgumentList.Add(confirmed ? InteractiveSession.CleanupConfirmedMarker : "prefix " + InteractiveSession.CleanupConfirmedMarker);
+        Assert.True(helper.Start());
+        var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        await helper.WaitForExitAsync(TestContext.Current.CancellationToken);
+        if (!confirmed)
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+            Assert.Contains("descendants", failure.Message, StringComparison.Ordinal);
+        }
+        else
+        {
+            await session.DisposeAsync();
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task HelperExitWithoutCleanupAcknowledgmentRetainsFailure(bool killed)
+    {
+        using var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add(killed ? "import os,signal; os.kill(os.getpid(),signal.SIGKILL)" : "pass");
+        Assert.True(helper.Start());
+        var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        await helper.WaitForExitAsync(TestContext.Current.CancellationToken);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask()));
+    }
+
+    [Theory]
+    [InlineData(0, "succeeded")]
+    [InlineData(125, "failed")]
+    public async Task CleanupAcknowledgmentDoesNotBecomeACommandDiagnostic(int exitCode, string expectedStatus)
+    {
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("import sys; print(sys.argv[1], file=sys.stderr); sys.exit(int(sys.argv[2]))");
+        helper.StartInfo.ArgumentList.Add(InteractiveSession.CleanupConfirmedMarker);
+        helper.StartInfo.ArgumentList.Add(exitCode.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        Assert.True(helper.Start());
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        var result = await session.ReadForModelAsync(5, TestContext.Current.CancellationToken);
+        Assert.Equal(expectedStatus, result.Status);
+        Assert.Equal(exitCode, result.ExitCode);
+        Assert.Null(result.Error);
+    }
+
+    [Fact]
+    public async Task MonitoringFailureRemainsARepeatedCleanupFailure()
+    {
+        using var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                // Deliberately invalidate one required reader to fail monitoring.
+                RedirectStandardOutput = false,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add("import sys; sys.stdin.buffer.read(5); print(\"Harness interactive cleanup confirmed all owned descendants stopped.\", file=sys.stderr)");
+        Assert.True(helper.Start());
+        var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
+        session.Start();
+        try
+        {
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(
+                () => session.DisposeAsync().AsTask());
+            Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(
+                () => session.DisposeAsync().AsTask()));
+        }
+        finally
+        {
+            if (!helper.HasExited) helper.Kill(entireProcessTree: true);
+            await helper.WaitForExitAsync(TestContext.Current.CancellationToken);
+        }
+    }
+
+    [Fact]
+    public async Task RecoveryCloseJoinsCleanupAlreadyStartedByAnotherCaller()
+    {
+        var directory = Directory.CreateTempSubdirectory("harness-close-");
+        var releasePath = Path.Combine(directory.FullName, "release");
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        {
+            var info = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            info.ArgumentList.Add("-u");
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add("import os,sys,time; sys.stdin.buffer.read(5); " +
+                "exec('while not os.path.exists(sys.argv[1]): time.sleep(0.01)'); " +
+                "print(\"Harness interactive cleanup confirmed all owned descendants stopped.\", file=sys.stderr)");
+            info.ArgumentList.Add(releasePath);
+            return info;
+        });
+        try
+        {
+            var started = await manager.ExecuteAsync(agent, run, directory.FullName,
+                new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
+                1, TestContext.Current.CancellationToken);
+            Assert.Equal("running", started.Status);
+            var originalClose = manager.CloseRunAsync(agent, run);
+            var recoveryClose = manager.CloseAllAsync();
+            try
+            {
+                Assert.False(originalClose.IsCompleted);
+                Assert.False(recoveryClose.IsCompleted);
+                Assert.Single(manager.List(agent, run));
+            }
+            finally
+            {
+                await File.WriteAllTextAsync(releasePath, "release", TestContext.Current.CancellationToken);
+            }
+            var closedCounts = await Task.WhenAll(originalClose, recoveryClose)
+                .WaitAsync(TestContext.Current.CancellationToken);
+            Assert.Equal([1, 1], closedCounts);
+            Assert.Empty(manager.List(agent, run));
+        }
+        finally
+        {
+            // Release the helper even if an assertion before close failed.
+            await File.WriteAllTextAsync(releasePath, "release");
+            await manager.CloseAllAsync();
+            directory.Delete(true);
+        }
+    }
+
     [Fact]
     public async Task RepeatedCallsKeepSessionAliveButAnotherRunCannotAdoptIt()
     {
@@ -124,7 +307,7 @@ public sealed class ExecInteractiveToolTests
             };
             info.ArgumentList.Add("-u");
             info.ArgumentList.Add("-c");
-            info.ArgumentList.Add("import sys; sys.stdin.buffer.read()");
+            info.ArgumentList.Add("import sys; sys.stdin.buffer.read(5); print(\"Harness interactive cleanup confirmed all owned descendants stopped.\", file=sys.stderr)");
             return info;
         });
         var agent = Guid.NewGuid();
@@ -370,6 +553,7 @@ public sealed class ExecInteractiveToolTests
                     sys.stdout.buffer.flush()
                 elif header[0] == 3:
                     break
+            print("Harness interactive cleanup confirmed all owned descendants stopped.", file=sys.stderr)
             """);
         Assert.True(helper.Start());
 
@@ -408,6 +592,7 @@ public sealed class ExecInteractiveToolTests
             payload = sys.stdin.buffer.read(size)
             sys.stdout.buffer.write(payload.hex().encode())
             sys.stdout.buffer.flush()
+            print("Harness interactive cleanup confirmed all owned descendants stopped.", file=sys.stderr)
             """);
         Assert.True(helper.Start());
 
@@ -446,6 +631,7 @@ public sealed class ExecInteractiveToolTests
             payload = sys.stdin.buffer.read(size)
             sys.stdout.buffer.write(payload.hex().encode())
             sys.stdout.buffer.flush()
+            print("Harness interactive cleanup confirmed all owned descendants stopped.", file=sys.stderr)
             """);
         Assert.True(helper.Start());
 
@@ -505,7 +691,7 @@ public sealed class ExecInteractiveToolTests
         helper.StartInfo.ArgumentList.Add("import time; time.sleep(30)");
         Assert.True(helper.Start());
 
-        await using var session = new InteractiveSession(
+        var session = new InteractiveSession(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper);
         session.Start();
         helper.StandardInput.Close();
@@ -518,6 +704,8 @@ public sealed class ExecInteractiveToolTests
         await helper.WaitForExitAsync(TestContext.Current.CancellationToken)
             .WaitAsync(TimeSpan.FromSeconds(5));
         Assert.True(helper.HasExited);
+        await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+        helper.Dispose();
     }
 
     [Fact]
@@ -588,7 +776,7 @@ public sealed class ExecInteractiveToolTests
         Assert.True(helper.Start());
 
         await using var destination = new BlockingWriteStream();
-        await using var session = new InteractiveSession(
+        var session = new InteractiveSession(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "helper", 24, 80, helper,
             destination,
             frameWriteTimeout: TimeSpan.FromSeconds(30),
@@ -603,6 +791,10 @@ public sealed class ExecInteractiveToolTests
         Assert.True(destination.Aborted);
         Assert.True(destination.PendingWriteObservedAbort);
         Assert.True(helper.HasExited);
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask());
+        Assert.Contains("descendants", failure.Message, StringComparison.Ordinal);
+        Assert.Same(failure, await Assert.ThrowsAsync<InvalidOperationException>(() => session.DisposeAsync().AsTask()));
+        helper.Dispose();
     }
 
     [Fact]
@@ -638,6 +830,7 @@ public sealed class ExecInteractiveToolTests
                     sys.stdout.buffer.write(b"tail")
                     sys.stdout.buffer.flush()
                     break
+            print("Harness interactive cleanup confirmed all owned descendants stopped.", file=sys.stderr)
             """);
         Assert.True(helper.Start());
 

@@ -354,7 +354,7 @@ internal static class ConversationEvents
         CancellationToken cancellationToken,
         IReadOnlyList<InteractiveSessionSummary>? interactiveFallback = null)
     {
-        const string sql = """
+        var sql = $$"""
             SELECT agent_id FROM conversations
             WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
@@ -451,7 +451,7 @@ internal static class ConversationEvents
                    cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
                    cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
                    cc.provider_name, cc.provider_model,
-                   COALESCE(cc.id = c.active_compaction_id, false)
+                   EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=cc.id)
             FROM (
                 SELECT candidate.*
                 FROM conversation_compactions candidate
@@ -460,7 +460,7 @@ internal static class ConversationEvents
                    AND selected.owner_user_id = candidate.owner_user_id
                 WHERE candidate.conversation_id = @conversation_id
                   AND candidate.owner_user_id = @owner_user_id
-                ORDER BY (candidate.id = selected.active_compaction_id) DESC,
+                ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id) DESC,
                          candidate.created_at DESC, candidate.id DESC
                 LIMIT 50
             ) cc
@@ -471,6 +471,8 @@ internal static class ConversationEvents
             WITH latest AS (
                 SELECT * FROM conversation_goal_ledger_updates
                 WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                  AND execution_scope_id={{ExecutionScopes.ContextSelectionSql}}
+                  AND EXISTS(SELECT 1 FROM execution_scopes scope WHERE scope.id=execution_scope_id AND scope.kind<>'legacy_unknown')
                 ORDER BY revision DESC LIMIT 1
             )
             SELECT latest.id, latest.revision, latest.status, latest.isolated,
@@ -487,14 +489,13 @@ internal static class ConversationEvents
                   AND candidate.conversation_id=@conversation_id
                   AND candidate.status='succeeded'
                   AND candidate.evidence_version=(
-                      SELECT goal_ledger_evidence_version FROM conversations
-                      WHERE id=@conversation_id AND owner_user_id=@owner_user_id)
+                      SELECT evidence_epoch FROM execution_scopes
+                      WHERE id=candidate.execution_scope_id AND owner_user_id=@owner_user_id)
                   AND (candidate.observation_cursor IS NOT NULL OR candidate.source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=candidate.source_message_id AND owner_user_id=@owner_user_id
                         AND conversation_id=@conversation_id))
-                  AND ((NOT latest.isolated AND NOT candidate.isolated)
-                       OR (latest.isolated AND candidate.run_id=latest.run_id))
+                  AND candidate.execution_scope_id=latest.execution_scope_id
                 ORDER BY candidate.revision DESC LIMIT 1
             ) successful ON TRUE;
             """;
@@ -511,6 +512,7 @@ internal static class ConversationEvents
         await using var transaction = await connection.BeginTransactionAsync(
             IsolationLevel.RepeatableRead, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.Add("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid).Value = DBNull.Value;
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);

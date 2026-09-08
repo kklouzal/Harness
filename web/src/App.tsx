@@ -41,6 +41,9 @@ import {
   questionTerminalMessageIds,
 } from './askUser.ts'
 import { transcriptNodes } from './transcriptView.ts'
+import { hasTerminalRunError } from './transcript.ts'
+import { GoalLedgerTree } from './GoalLedgerTree.ts'
+import { GoalHistory } from './GoalHistoryPanel.ts'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -436,6 +439,8 @@ export function App() {
     }
     return null
   })
+  const [executionScopes, setExecutionScopes] = useState<{ conversationId: string; selectionRequired: boolean; scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[] } | null>(null)
+  const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
   const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
   const [composerConversations, setComposerConversations] = useState(
     () => composerRecovery.session.conversations,
@@ -690,17 +695,20 @@ export function App() {
     () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}|${goalLedger?.updateId ?? ''}:${goalLedger?.status ?? ''}`,
     [compactions, goalLedger, messages, runs],
   )
+  const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
   const contextEstimateIsCurrent = contextEstimateSubjectMatches(
     contextEstimateIdentity,
     selectedConversationId,
     normalizedCandidateMessage,
     durableContextRevision,
+    contextResumeRunId,
   )
   const contextEstimateDurableIsCurrent = contextEstimateDurableSubjectMatches(
     contextEstimateIdentity,
     selectedConversationId,
     durableContextRevision,
+    contextResumeRunId,
   )
   const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 && contextEstimateIsCurrent
   const messageLabel = candidateMessageLabel(
@@ -718,6 +726,7 @@ export function App() {
     contextEstimateStatusIdentity
       && contextEstimateStatusIdentity.conversationId === selectedConversationId
       && contextEstimateStatusIdentity.durableRevision === durableContextRevision
+      && contextEstimateStatusIdentity.resumeRunId === contextResumeRunId
       ? contextEstimateStatus
       : 'pending',
     queuedTurns.length,
@@ -1842,6 +1851,7 @@ export function App() {
       conversationId,
       candidateMessage,
       durableRevision: durableContextRevision,
+      ...(contextResumeRunId ? { resumeRunId: contextResumeRunId } : {}),
     } : null
     contextEstimateIdentityRef.current = identity
 
@@ -1860,7 +1870,7 @@ export function App() {
       setContextEstimateStatusIdentity(identity)
       api<ContextEstimate>(
         `/api/conversations/${encodeURIComponent(identity.conversationId)}/context-estimate`,
-        { ...jsonRequest({ candidateMessage }), signal: controller.signal },
+        { ...jsonRequest({ candidateMessage, resumeRunId: contextResumeRunId }), signal: controller.signal },
       ).then((estimate) => {
         const current = contextEstimateIdentityRef.current
         if (current && contextEstimateIdentityMatches(identity, current)) {
@@ -1882,7 +1892,7 @@ export function App() {
       window.clearTimeout(timer)
       controller.abort()
     }
-  }, [selectedConversationId, messageContent, durableContextRevision, queuedTurns.length])
+  }, [selectedConversationId, messageContent, durableContextRevision, queuedTurns.length, contextResumeRunId])
 
   const reloadConversation = () => {
     if (!selectedConversationId || conversationReloadingRef.current) return
@@ -2239,6 +2249,19 @@ export function App() {
     }
   }
 
+  useEffect(() => {
+    if (!selectedConversationId) return
+    const controller = new AbortController()
+    void api<{ selectionRequired: boolean; scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[] }>(
+      `/api/conversations/${encodeURIComponent(selectedConversationId)}/execution-scopes`,
+      { signal: controller.signal },
+    ).then((result) => setExecutionScopes({ conversationId: selectedConversationId, ...result }))
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not load scheduled occurrences.')
+      })
+    return () => controller.abort()
+  }, [selectedConversationId, latestRun?.id])
+
   function enqueueTurn(
     conversationId: string,
     content: string,
@@ -2250,7 +2273,7 @@ export function App() {
       id: `queued-turn-${createQueueItemId()}`,
       content,
       ...(attachmentIds.length ? { attachmentIds } : {}),
-      ...(answerToQuestionId ? { answerToQuestionId } : {}),
+      ...(answerToQuestionId ? { answerToQuestionId } : resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}),
       phase: 'pending',
     }
     setQueuedTurnsByConversation((current) => ({
@@ -2279,7 +2302,7 @@ export function App() {
         [conversationId]: updateQueuedTurn(
           current[conversationId] ?? [],
           editedQueuedTurn.id,
-          (turn) => transitionQueuedTurn({ ...turn, content }, 'pending'),
+          (turn) => transitionQueuedTurn({ ...turn, content, ...(!turn.answerToQuestionId && !turn.resumeRunId && resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}) }, 'pending'),
         ),
       }))
       setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
@@ -2290,6 +2313,10 @@ export function App() {
     if (!selectedConversationId || uploadingAttachments
         || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
+    if (executionScopes?.conversationId === conversationId && executionScopes.selectionRequired && !resumeRuns[conversationId]) {
+      setChannelError('mutation', 'Choose the conversation or scheduled occurrence to continue.')
+      return
+    }
     enqueueTurn(
       conversationId,
       content,
@@ -2340,6 +2367,7 @@ export function App() {
       }
     }).catch((reason: unknown) => {
       const conflict = reason instanceof ApiError && reason.status === 409
+        && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending')
       if (conflict) {
         const wakePending = reason.code === 'conversation_wake_pending'
         const conflictedRunId = latestRun?.id ?? null
@@ -2427,7 +2455,7 @@ export function App() {
       [conversationId]: updateQueuedTurn(
         current[conversationId] ?? [],
         failedQueuedTurn.id,
-        (turn) => transitionQueuedTurn(turn, 'pending'),
+        (turn) => transitionQueuedTurn({ ...turn, ...(!turn.answerToQuestionId && !turn.resumeRunId && resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}) }, 'pending'),
       ),
     }))
     setChannelError('mutation', null)
@@ -2527,7 +2555,7 @@ export function App() {
     const run = activeRun
     if (!conversationId || !run || run.status !== 'running' || !turn
         || turn.phase === 'dispatching' || turn.phase === 'editing'
-        || turn.steerRunId || (turn.attachmentIds?.length ?? 0) > 0
+        || turn.steerRunId || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0
         || steeringQueuedTurnId) return
     void steerQueuedTurn(turn, run.id)
   }
@@ -2536,7 +2564,7 @@ export function App() {
     const conversationId = selectedConversationId
     if (!conversationId || queuedTurns[0]?.id !== turn.id
         || turn.phase === 'dispatching' || turn.phase === 'editing'
-        || (turn.attachmentIds?.length ?? 0) > 0 || steeringQueuedTurnId) return
+        || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0 || steeringQueuedTurnId) return
     setSteeringQueuedTurnId(turn.id)
     setQueuedTurnsByConversation((current) => ({
       ...current,
@@ -4212,13 +4240,9 @@ export function App() {
               </div>
               {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
               {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh before it can guide a new response.</p>}
-              {goalLedger.ledger && <>
-                <p><strong>Current focus</strong>{goalLedger.ledger.focus}</p>
-                <ol>{goalLedger.ledger.goals.map((goal, index) => <li key={`${goal.outcome}-${index}`}>
-                    <div><span className={`goal-state ${goal.state}`}>{goal.state}</span><strong>{goal.outcome}</strong></div>
-                    {goal.details.length > 0 && <ul>{goal.details.map((detail, detailIndex) => <li key={`${detail.kind}-${detailIndex}`}><span>{detail.kind}</span>{detail.text}</li>)}</ul>}
-                  </li>)}</ol>
-              </>}
+              {goalLedger.ledger && <GoalLedgerTree ledger={goalLedger.ledger} />}
+              {goalLedger.ledger?.scopeId && <GoalHistory key={goalLedger.ledger.scopeId}
+                conversationId={selectedConversation.id} scopeId={goalLedger.ledger.scopeId} runId={latestRun?.id} />}
             </div>
           </details>}
           {selectedConversation && conciseLatestRunStatus && (
@@ -4321,11 +4345,11 @@ export function App() {
                     </details>
                   </article>
                 ),
-                runs.filter((run): run is Run & { status: 'failed' } => run.status === 'failed'),
+                runs.filter(hasTerminalRunError),
                 (run) => (
                   <article className="run-failure" role="alert">
                     <div className="message-header">
-                      <strong>Run failed</strong>
+                      <strong>{run.status === 'failed' ? 'Run failed' : 'Run cleanup issue'}</strong>
                       {run.completedAt && <time dateTime={run.completedAt}>{new Date(run.completedAt).toLocaleString()}</time>}
                     </div>
                     <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
@@ -4377,6 +4401,18 @@ export function App() {
           {selectedConversation && (
             <form className="message-form" onSubmit={postMessage}>
               <label htmlFor="message">{messageLabel}</label>
+              {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
+                <label>
+                  Context to continue
+                  <select value={resumeRuns[selectedConversationId!] ?? (executionScopes.selectionRequired ? '' : executionScopes.scopes.find((scope) => scope.kind === 'ordinary')?.resumeRunId ?? '')}
+                    onChange={(event) => setResumeRuns((current) => ({ ...current, [selectedConversationId!]: event.target.value }))}>
+                    {executionScopes.selectionRequired && <option value="">Choose a context</option>}
+                    {executionScopes.scopes.map((scope) => <option key={scope.resumeRunId} value={scope.resumeRunId}>
+                      {scope.kind === 'ordinary' ? 'Ordinary conversation' : `${new Date(scope.createdAt).toLocaleString()} · ${scope.resumeRunId.slice(0, 8)}`}
+                    </option>)}
+                  </select>
+                </label>
+              )}
               {editedQueuedTurn && (
                 <div className="queue-edit-banner" role="status">
                   Editing queued message {queuedTurns.findIndex((turn) =>
@@ -4495,7 +4531,7 @@ export function App() {
                       {turn.phase !== 'dispatching' && (
                         <span className="queued-turn-actions">
                           {index === 0 && activeRun?.status === 'running'
-                            && turn.phase !== 'editing' && !turn.steerRunId && (
+                            && turn.phase !== 'editing' && !turn.steerRunId && !turn.answerToQuestionId && !turn.resumeRunId && (
                               <button
                                 aria-label="Steer active run with first queued turn"
                                 className="queue-steer"

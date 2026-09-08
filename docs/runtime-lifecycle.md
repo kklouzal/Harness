@@ -8,6 +8,8 @@ performed side effects. Server recovery marks supervised running jobs interrupte
 and atomically queues their terminal notices. Loss of the execution-runtime HTTP
 connection is also reported as interrupted, with completion explicitly unknown.
 Inspect the process/logs before explicitly restarting it.
+The detached-job worker cancels and joins its owned executions when its scheduler
+fails as well as during host shutdown, before reporting the service failure.
 
 Ordinary commands are supervised until their command exits. The trusted launcher
 adopts orphaned descendants and cleans up its owned children on exit or cancellation;
@@ -18,6 +20,29 @@ Use `exec` with `background: true` and keep the server command in the foreground
 inside that job for intentional long-running work. Existing timeout controls and
 status/cancellation tools apply; no second daemon-management interface is needed.
 PTY and browser sessions retain their existing session-owned lifetimes.
+
+A terminal run row does not mean its foreground execution has settled. The single
+server worker excludes that conversation from new claims until provider callbacks
+and run-owned session cleanup finish; other conversations remain claimable.
+The execution runtime retains sessions until disposal completes; concurrent close
+and restart-recovery requests join the same cleanup, including its failure.
+Autonomous wake delivery waits for both run and detached-job startup recovery,
+so stale running rows cannot receive steering before recovery settles them.
+Detached background jobs retain their independent lifetime. If session cleanup
+cannot be confirmed, the conversation remains blocked without holding a worker
+slot, and the terminal run records a visible cleanup error. Restart Harness after
+restoring runtime connectivity: startup must successfully close all interactive
+sessions before any queued runs can start. A recorded runtime cleanup failure is
+retained by that runtime instance; recovering it requires restoring or restarting
+the execution runtime too. No timeout silently releases this block. Helper-process
+exit and drained pipes confirm those tracked resources. The launcher separately
+checks remaining session and adopted processes and acknowledges confirmed cleanup
+on its own stderr; this control line is omitted from command diagnostics. Missing
+acknowledgment, unconfirmed cleanup, or forced helper termination retains the
+runtime fault. Process inspection errors are unknown, not evidence of absence.
+Helper disappearance alone never establishes descendant cleanup. Known supervisor
+setup failures before child creation also acknowledge that no owned work remains;
+child-side setup failures cannot acknowledge supervisor cleanup.
 
 Graceful runtime shutdown cancels active executions, and cancellation gives the
 trusted supervisor time to clean up before forced termination. Hard termination
@@ -33,9 +58,10 @@ tools may already have had side effects, and cancelled or superseded work must n
 be repeated. Completed, cancelled, historically failed and cron-owned runs are not
 revived by this path; cron recovery remains scheduler-owned.
 
-Interrupted-job notices may steer an active run even when `steer_on_complete` was
-false. Other completion notices retain that preference. Non-steerable providers
-receive due notices at a provider-call boundary or a later admitted run.
+Interrupted-job notices are passive: they can be included at a provider-call
+boundary but do not independently steer or start a run. Other completion notices
+respect `steer_on_complete` for active-run steering; non-steerable providers receive
+due notices at a provider-call boundary or a later admitted run.
 `exec_history` is conversation-scoped, newest-first, defaults to 20 records, and
 honors its explicit filters; an absent listing is not proof that a row was deleted.
 

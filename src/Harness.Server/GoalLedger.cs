@@ -1,5 +1,6 @@
 using System.Text;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 
 internal enum GoalLedgerRolloutMode
 {
@@ -120,14 +121,50 @@ internal sealed record GoalLedgerProviderBootstrapSettings(
 
 internal sealed record GoalLedger(
     string Focus,
-    IReadOnlyList<GoalLedgerGoal> Goals);
+    IReadOnlyList<GoalLedgerGoal> Goals)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int Version { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ScopeId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? PrimaryGoalId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public int OmittedGoalCount { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool HistoryAvailable { get; init; }
+}
 
 internal sealed record GoalLedgerGoal(
     string Outcome,
     string State,
-    IReadOnlyList<GoalLedgerDetail> Details);
+    IReadOnlyList<GoalLedgerDetail> Details)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? Id { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? ParentId { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? GoalRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? ParentRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public IReadOnlyList<string>? ConstraintRefs { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportPending { get; init; }
+}
 
-internal sealed record GoalLedgerDetail(string Kind, string Text);
+internal sealed record GoalLedgerDetail(string Kind, string Text)
+{
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)]
+    public bool SupportPending { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? DetailRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? RelatedGoalRef { get; init; }
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public Guid? Id { get; init; }
+}
 
 internal static class GoalLedgerContract
 {
@@ -200,6 +237,9 @@ internal static class GoalLedgerContract
 
     internal static GoalLedger ParseStored(string json)
     {
+        using var document = JsonDocument.Parse(json);
+        if (document.RootElement.TryGetProperty("version", out var version) && version.GetInt32() == 3)
+            return PersistentGoalProjection.Parse(json);
         // jsonb adds formatting whitespace on read. Bound that representation
         // separately, then enforce the original compact storage contract.
         var ledger = Parse(json, GoalLedgerSettings.MaxProviderResponseBytes);
@@ -269,6 +309,7 @@ internal static class GoalLedgerContract
 
     internal static string Serialize(GoalLedger ledger)
     {
+        if (ledger.Version == 3) return PersistentGoalProjection.Serialize(ledger);
         Validate(ledger);
         var json = JsonSerializer.Serialize(ledger, JsonOptions);
         if (Encoding.UTF8.GetByteCount(json) > GoalLedgerSettings.MaxLedgerBytes)
@@ -278,15 +319,32 @@ internal static class GoalLedgerContract
 
     internal static string Render(GoalLedger ledger, long revision)
     {
-        Validate(ledger);
+        if (ledger.Version == 3) PersistentGoalProjection.Validate(ledger); else Validate(ledger);
         var builder = new StringBuilder();
-        builder.Append("[Harness goal ledger revision ").Append(revision).Append("]\n")
+        builder.Append("[Harness goal ledger]\n")
             .Append("Current focus: ").Append(ledger.Focus).Append('\n');
+        if (ledger.Version == 3)
+            builder.Append("Children inherit ancestor constraints; bound constraint references also apply.\n");
         foreach (var goal in ledger.Goals)
         {
-            builder.Append("- [").Append(goal.State).Append("] ").Append(goal.Outcome).Append('\n');
+            builder.Append("- ");
+            if (goal.GoalRef is not null) builder.Append(goal.GoalRef).Append(' ');
+            builder.Append('[').Append(goal.State).Append("] ").Append(goal.Outcome);
+            if (goal.ParentRef is not null) builder.Append(" (parent: ").Append(goal.ParentRef).Append(')');
+            builder.Append('\n');
+            if (goal.SupportPending) builder.Append("  Supporting evidence needs review.\n");
+            if (goal.ConstraintRefs is { Count: > 0 })
+                builder.Append("  Bound constraints: ").AppendJoin(", ", goal.ConstraintRefs).Append('\n');
             foreach (var detail in goal.Details)
-                builder.Append("  - ").Append(detail.Kind).Append(": ").Append(detail.Text).Append('\n');
+            {
+                builder.Append("  - ");
+                if (detail.DetailRef is not null) builder.Append(detail.DetailRef).Append(' ');
+                builder.Append(detail.Kind).Append(": ").Append(detail.Text);
+                if (detail.SupportPending) builder.Append(" [support needs review]");
+                if (detail.RelatedGoalRef is not null)
+                    builder.Append(" (related goal: ").Append(detail.RelatedGoalRef).Append(')');
+                builder.Append('\n');
+            }
         }
         builder.Append(
             "Use this transient Harness-maintained state to stay aligned with the user's current intent. " +

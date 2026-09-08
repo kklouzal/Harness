@@ -22,7 +22,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 new HashSet<Guid>(), new HashSet<Guid>()), new(configuration),
                 new StaticGoalLedgerRegistry(provider), new([plugin]), broadcaster,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
-            var content = new string('x', 11_000);
+            var content = new string('x', 14_500);
             var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, content);
             Assert.NotNull(await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None));
             Assert.InRange(plugin.CallCount, 2, GoalLedgerSettings.MaxBatchesPerObservation);
@@ -125,7 +125,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             var ledger = new GoalLedger("Original request", [new("Original result", "active", [])]);
             var first = await store.BeginAsync(owner.Id, conversation, run, false, null,
                 CancellationToken.None);
-            await store.CompleteAsync(first.AttemptId, owner.Id, conversation, ledger, null,
+            await store.ApplyAsync(first, owner.Id, conversation, GoalLedgerTestDelta.ForLedger(first, ledger), null,
                 CancellationToken.None);
 
             async Task EditAsync(Guid editedRun)
@@ -147,13 +147,14 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 run, nextRun, Guid.NewGuid(), "Acknowledged", "Continue");
             var next = await store.BeginAsync(owner.Id, conversation, nextRun, false, null,
                 CancellationToken.None);
-            Assert.Null(next.PreviousLedger);
+            Assert.NotNull(next.PreviousLedger);
+            Assert.All(next.PersistentState!.Goals, goal => Assert.True(goal.SupportPending));
             Assert.Contains(next.Events, item => item.Content == "Corrected request");
             Assert.DoesNotContain(next.Events, item => item.Content == "Original request");
 
             await EditAsync(nextRun);
-            await Assert.ThrowsAsync<InvalidOperationException>(() => store.CompleteAsync(
-                next.AttemptId, owner.Id, conversation, ledger, null, CancellationToken.None));
+            await Assert.ThrowsAsync<InvalidOperationException>(() => store.ApplyAsync(
+                next, owner.Id, conversation, GoalLedgerTestDelta.ForLedger(next, ledger), null, CancellationToken.None));
             await store.FailAsync(next.AttemptId, owner.Id, conversation,
                 "Source changed during observation", CancellationToken.None);
         }
@@ -316,7 +317,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task StorePersistsReplacementRevisionsUsesOnlyTheUnprocessedSuffixAndIsolatesCron()
+    public async Task StorePersistsIncrementalRevisionsUsesOnlyTheUnprocessedSuffixAndIsolatesCron()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -355,7 +356,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 owner.Id, conversationId, firstRun, isolated: false, provider: null,
                 CancellationToken.None);
             Assert.Equal(1, first.Revision);
-            Assert.Null(first.PreviousLedger);
+            Assert.Empty(first.PersistentState!.Goals);
             Assert.False(first.EarlierEventsOmitted);
             Assert.Collection(first.Events, item =>
             {
@@ -363,10 +364,10 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 Assert.Equal("Start the work.", item.Content);
             });
             var initialLedger = new GoalLedger(new string('f', 400),
-                Enumerable.Range(0, 8).Select(_ =>
-                    new GoalLedgerGoal(new string('g', 410), "active", [])).ToArray());
-            await store.CompleteAsync(first.AttemptId, owner.Id, conversationId,
-                initialLedger, new HarnessTextUsage(10, 4, 14), CancellationToken.None);
+                Enumerable.Range(0, 8).Select(index =>
+                    new GoalLedgerGoal(new string('g', 400) + index, "active", [])).ToArray());
+            await store.ApplyAsync(first, owner.Id, conversationId,
+                GoalLedgerTestDelta.ForLedger(first, initialLedger), new HarnessTextUsage(10, 4, 14), CancellationToken.None);
 
             var secondRun = Guid.NewGuid();
             var secondUser = Guid.NewGuid();
@@ -384,22 +385,22 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.Equal(["assistant", "user"], second.Events.Select(item => item.Role));
             Assert.Equal("Work is halfway done.", second.Events[0].Content);
             Assert.Equal("Finish and polish it.", second.Events[1].Content);
-            await store.CompleteAsync(second.AttemptId, owner.Id, conversationId,
-                new GoalLedger("Finish", [new("Complete the work", "active",
-                    [new("progress", "Halfway done")])]),
+            await store.ApplyAsync(second, owner.Id, conversationId,
+                GoalLedgerTestDelta.ForLedger(second, new GoalLedger("Finish", [new("Complete the work", "active",
+                    [new("progress", "Halfway done")])])),
                 usage: null, CancellationToken.None);
 
             var isolatedRun = Guid.NewGuid();
             var isolatedUser = Guid.NewGuid();
             await FinishAndStartNextAsync(
                 connectionString, owner.Id, conversationId, secondRun, isolatedRun, isolatedUser,
-                "Ordinary turn complete.", "Run this occurrence alone.");
+                "Ordinary turn complete.", "Run this occurrence alone.", isolated: true);
             var isolated = await store.BeginAsync(
                 owner.Id, conversationId, isolatedRun, isolated: true, provider: null,
                 CancellationToken.None);
 
             Assert.Equal(3, isolated.Revision);
-            Assert.Null(isolated.PreviousLedger);
+            Assert.Empty(isolated.PersistentState!.Goals);
             Assert.Collection(isolated.Events, item =>
             {
                 Assert.Equal("user", item.Role);
@@ -450,7 +451,8 @@ public sealed class GoalLedgerStorePostgreSqlTests
         Guid nextRunId,
         Guid nextUserId,
         string assistantContent,
-        string userContent)
+        string userContent,
+        bool isolated = false)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -461,8 +463,10 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
             VALUES (gen_random_uuid(), @owner, @conversation, @completed_run, 1,
                     'assistant', @assistant);
-            INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
-            VALUES (@next_run, @owner, @conversation, 'running', clock_timestamp());
+            INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+            SELECT @scope,@owner,@conversation,'isolated',@next_run WHERE @isolated;
+            INSERT INTO runs (id, owner_user_id, conversation_id, execution_scope_id, status, started_at)
+            VALUES (@next_run, @owner, @conversation, CASE WHEN @isolated THEN @scope ELSE NULL END, 'running', clock_timestamp());
             INSERT INTO messages (
                 id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
             VALUES (@next_user, @owner, @conversation, @next_run, 0, 'user', @user);
@@ -471,6 +475,8 @@ public sealed class GoalLedgerStorePostgreSqlTests
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("completed_run", completedRunId);
         command.Parameters.AddWithValue("next_run", nextRunId);
+        command.Parameters.AddWithValue("scope", Guid.NewGuid());
+        command.Parameters.AddWithValue("isolated", isolated);
         command.Parameters.AddWithValue("next_user", nextUserId);
         command.Parameters.AddWithValue("assistant", assistantContent);
         command.Parameters.AddWithValue("user", userContent);
@@ -554,8 +560,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
         private int CountTokens(IReadOnlyList<HarnessMessage> messages) => CountPayloadTokens
             ? (messages.Sum(message => message.Content?.Length ?? 0) + 3) / 4 : 100;
         internal bool BlockMetadata { get; init; }
-        internal string CompletionContent { get; set; } =
-            """{"focus":"Implement the requested feature","goals":[{"outcome":"Finish the vertical slice","state":"active","details":[]}]}""";
+        internal string? CompletionContent { get; set; }
 
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider, CancellationToken cancellationToken) =>
@@ -614,7 +619,8 @@ public sealed class GoalLedgerStorePostgreSqlTests
             LastPromptCaching = promptCaching;
             LastMaxResponseBytes = maxResponseBytes;
             return Task.FromResult(new HarnessTextCompletion(
-                CompletionContent, FinishReason,
+                CompletionContent ?? GoalLedgerTestDelta.FromPrompt(messages[^1].Content!,
+                    "Implement the requested feature", "Finish the vertical slice"), FinishReason,
                 new HarnessTextUsage(100, 30, 130)));
         }
     }

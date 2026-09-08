@@ -335,6 +335,32 @@ test('conversation-state validation accepts a complete representative payload', 
   assert.equal(isConversationState(representativeConversationState(), 'conversation-a'), true)
 })
 
+test('persistent goal projection accepts empty state and rejects duplicate identities or cycles', () => {
+  const id = (n: number) => `10000000-0000-0000-0000-${n.toString().padStart(12, '0')}`
+  const base = {
+    updateId: 'update', attemptRevision: 1, status: 'succeeded', isolated: false,
+    attemptSourceMessageId: 'message', attemptSourceCreatedAt: '2026-01-01T00:00:00Z',
+    error: null, startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z',
+    providerName: null, providerModel: null, revision: 1,
+    processedThroughMessageId: 'message', processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+  }
+  const accepts = (ledger: unknown) => isConversationState({ ...representativeConversationState(),
+    goalLedger: { ...base, ledger } }, 'conversation-a')
+  const empty = { version: 3, scopeId: id(1), focus: 'No pending goals', goals: [] }
+  assert.equal(accepts(empty), true)
+  const goals = Array.from({ length: 128 }, (_, i) => ({
+    id: id(i + 2), outcome: `Goal ${i}`, state: 'paused', details: [],
+  }))
+  assert.equal(accepts({ ...empty, goals }), true)
+  assert.equal(accepts({ ...empty, goals: [...goals, { ...goals[0], id: id(999) }] }), false)
+  assert.equal(accepts({ ...empty, goals: [goals[0], goals[0]] }), false)
+  assert.equal(accepts({ ...empty, goals: [
+    { ...goals[0], parentId: goals[1]!.id }, { ...goals[1], parentId: goals[0]!.id },
+  ] }), false)
+  assert.equal(accepts({ ...empty, scopeId: 'unvalidated-scope' }), false)
+  assert.equal(accepts({ ...empty, version: 99 }), false)
+})
+
 test('conversation-state validation accepts a complete sparse goal ledger', () => {
   const state = { ...representativeConversationState(), goalLedger: {
     updateId: 'ledger-update-a',

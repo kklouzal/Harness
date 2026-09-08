@@ -43,6 +43,8 @@
 #define CONTROL_TERMINATE 3
 #define CONTROL_HEADER_BYTES 5
 #define MAX_CONTROL_INPUT_BYTES 16384
+#define INTERACTIVE_CLEANUP_CONFIRMED "Harness interactive cleanup confirmed all owned descendants stopped."
+#define INTERACTIVE_CLEANUP_UNCONFIRMED "Harness interactive cleanup could not confirm all owned descendants stopped."
 #define SESSION_SHUTDOWN_ATTEMPTS 20
 #define SESSION_SHUTDOWN_DELAY_NANOSECONDS 100000000L
 
@@ -62,8 +64,10 @@ static volatile sig_atomic_t stop_requested = 0;
 static volatile sig_atomic_t stop_signal = 0;
 static pid_t cleanup_child = -1;
 static int cleanup_master = -1;
+static pid_t interactive_owner = -1;
 
 static void terminate_session(pid_t session_id);
+static int confirm_interactive_cleanup(pid_t session_id);
 
 static void fail(const char *operation)
 {
@@ -78,6 +82,12 @@ static void fail(const char *operation)
         terminate_session(child);
         int status;
         while (waitpid(child, &status, 0) < 0 && errno == EINTR) { }
+        if (master >= 0)
+            (void)confirm_interactive_cleanup(child);
+    } else if (interactive_owner == getpid()) {
+        // This supervisor failed before creating a child; child-side failures
+        // inherit the owner PID and must never acknowledge supervisor cleanup.
+        fprintf(stderr, INTERACTIVE_CLEANUP_CONFIRMED "\n");
     }
     fprintf(stderr, "Harness execution sandbox failed: %s (errno %d).\n", operation, error);
     exit(125);
@@ -269,47 +279,55 @@ static void configure_child_terminal(int master, int slave)
         close(slave);
 }
 
+// Inspection is tri-state: present/matching, gone/nonmatching, or unknown.
+// An unreadable entry cannot establish that owned work has stopped.
 static int process_info(pid_t pid, pid_t *parent_pid, char *state)
 {
     char path[64];
     int length = snprintf(path, sizeof(path), "/proc/%ld/stat", (long)pid);
     if (length <= 0 || (size_t)length >= sizeof(path))
-        return 0;
+        return -1;
     FILE *file = fopen(path, "r");
     if (file == NULL)
-        return 0;
+        return errno == ENOENT || errno == ESRCH ? 0 : -1;
     char contents[4096];
-    char *read = fgets(contents, sizeof(contents), file);
+    size_t count = fread(contents, 1, sizeof(contents) - 1, file);
+    int failed = ferror(file);
+    int read_error = errno;
     fclose(file);
-    if (read == NULL)
-        return 0;
+    if (failed)
+        return read_error == ENOENT || read_error == ESRCH ? 0 : -1;
+    if (count == 0)
+        return -1;
+    contents[count] = '\0';
     char *name_end = strrchr(contents, ')');
     long parent = 0;
     if (name_end == NULL || sscanf(name_end + 1, " %c %ld", state, &parent) != 2
-        || parent <= 0)
-        return 0;
+        || parent < 0)
+        return -1;
     *parent_pid = (pid_t)parent;
     return 1;
 }
 
-static int process_is_live(pid_t pid)
-{
-    pid_t parent_pid;
-    char state;
-    return process_info(pid, &parent_pid, &state) && state != 'Z';
-}
-
 static int belongs_to_session(pid_t pid, pid_t session_id)
 {
-    return getsid(pid) == session_id && process_is_live(pid);
+    pid_t actual_session = getsid(pid);
+    if (actual_session < 0)
+        return errno == ESRCH ? 0 : -1;
+    if (actual_session != session_id)
+        return 0;
+    pid_t parent_pid;
+    char state;
+    int result = process_info(pid, &parent_pid, &state);
+    return result <= 0 ? result : state != 'Z';
 }
 
 static int is_live_child(pid_t pid, pid_t parent_pid)
 {
     pid_t process_parent;
     char state;
-    return process_info(pid, &process_parent, &state)
-        && process_parent == parent_pid && state != 'Z';
+    int result = process_info(pid, &process_parent, &state);
+    return result <= 0 ? result : process_parent == parent_pid && state != 'Z';
 }
 
 static int signal_matching_processes(
@@ -324,15 +342,24 @@ static int signal_matching_processes(
         return -1;
     }
     int live = 0;
-    struct dirent *entry;
-    while ((entry = readdir(directory)) != NULL) {
+    int inspection_failed = 0;
+    while (1) {
+        errno = 0;
+        struct dirent *entry = readdir(directory);
+        if (entry == NULL) {
+            inspection_failed |= errno != 0;
+            break;
+        }
         char *end = NULL;
         errno = 0;
         long value = strtol(entry->d_name, &end, 10);
         if (errno != 0 || end == entry->d_name || *end != '\0' || value <= 0)
             continue;
         pid_t pid = (pid_t)value;
-        if (!matches(pid, expected))
+        int matched = matches(pid, expected);
+        if (matched < 0)
+            inspection_failed = 1;
+        if (matched <= 0)
             continue;
         live++;
         if (signal_number != 0 && kill(pid, signal_number) != 0 && errno != ESRCH)
@@ -341,7 +368,9 @@ static int signal_matching_processes(
                 description, value);
     }
     closedir(directory);
-    return live;
+    if (inspection_failed)
+        fprintf(stderr, "Harness execution cleanup could not fully inspect owned processes.\n");
+    return inspection_failed ? -1 : live;
 }
 
 static int signal_session(pid_t session_id, int signal_number)
@@ -380,6 +409,21 @@ static void terminate_session(pid_t session_id)
         if (signal_session(session_id, 0) == 0 && signal_children(getpid(), 0) == 0)
             return;
     }
+}
+
+// Child stderr is attached to the PTY; this marker is launcher-owned stderr.
+static int confirm_interactive_cleanup(pid_t session_id)
+{
+    int adopted_status;
+    while (waitpid(-1, &adopted_status, WNOHANG) > 0) { }
+    int session_live = signal_session(session_id, 0);
+    int child_live = signal_children(getpid(), 0);
+    if (session_live == 0 && child_live == 0) {
+        fprintf(stderr, INTERACTIVE_CLEANUP_CONFIRMED "\n");
+        return 1;
+    }
+    fprintf(stderr, INTERACTIVE_CLEANUP_UNCONFIRMED "\n");
+    return 0;
 }
 
 static ssize_t read_exact(int descriptor, unsigned char *buffer, size_t length)
@@ -707,7 +751,10 @@ static int relay_interactive(pid_t child, int master)
                 fail("could not reap interactive command");
         }
     }
+    int settled = confirm_interactive_cleanup(child);
     cleanup_child = -1;
+    if (!settled)
+        return 125;
     if (stop_signal > 0)
         return 128 + stop_signal;
     return command_exit_code(child_status);
@@ -716,6 +763,7 @@ static int relay_interactive(pid_t child, int master)
 static int run_interactive(const char *workspace, const char *rows_text,
     const char *columns_text, const char *command_text)
 {
+    interactive_owner = getpid();
     int rows = parse_dimension(rows_text);
     int columns = parse_dimension(columns_text);
     int slave = -1;
@@ -744,6 +792,7 @@ static int run_interactive(const char *workspace, const char *rows_text,
         close(slave);
         if (sigprocmask(SIG_SETMASK, &execution_mask, NULL) != 0)
             fail("could not restore interactive shutdown signals");
+        fprintf(stderr, INTERACTIVE_CLEANUP_CONFIRMED "\n");
         return stop_signal > 0 ? 128 + stop_signal : 125;
     }
 
@@ -799,6 +848,8 @@ static int run_interactive(const char *workspace, const char *rows_text,
 int main(int argc, char **argv)
 {
     int interactive = argc == 6 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0;
+    if (interactive)
+        interactive_owner = getpid();
     int playwright = argc >= 4 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0;
     if ((!interactive && !playwright && argc != 3) ||
         (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive) ||

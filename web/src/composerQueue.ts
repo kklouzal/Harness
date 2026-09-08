@@ -8,6 +8,7 @@ export type QueuedTurn = {
   content: string
   attachmentIds?: string[]
   answerToQuestionId?: string
+  resumeRunId?: string
   phase: 'pending' | 'editing' | 'dispatching' | 'waiting-for-terminal' | 'failed'
   retryAfterRunId?: string | null
   steerRunId?: string

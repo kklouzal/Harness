@@ -6,7 +6,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ConversationCompactionMaintenancePostgreSqlTests
+public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
 {
     [Theory]
     [InlineData(false)]
@@ -155,7 +155,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             }
             await using var verifyConnection = new NpgsqlConnection(connectionString);
             await verifyConnection.OpenAsync();
-            await using var verify = new NpgsqlCommand("SELECT active_compaction_id FROM conversations WHERE id=@conversation", verifyConnection);
+            await using var verify = new NpgsqlCommand("SELECT active_compaction_id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'", verifyConnection);
             verify.Parameters.AddWithValue("conversation", conversationId);
             var active = await verify.ExecuteScalarAsync();
             if (changeSource || cancelDuringSummary)
@@ -210,7 +210,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 SELECT cc.status, cc.content, cc.error, cc.completed_at IS NOT NULL,
                        c.active_compaction_id
                 FROM conversation_compactions cc
-                INNER JOIN conversations c ON c.id = cc.conversation_id
+                INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
                 WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation;
                 """, verifyConnection);
             verify.Parameters.AddWithValue("owner", owner.Id);
@@ -277,7 +277,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                        c.provider_continuation_id, c.provider_continuation_fingerprint,
                        cc.protected_suffix_rendered_tokens
                 FROM conversation_compactions cc
-                INNER JOIN conversations c ON c.id = cc.conversation_id
+                INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
                 WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
                 """, connection);
             command.Parameters.AddWithValue("owner", owner.Id);
@@ -438,7 +438,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 SELECT status, source_unit_count, provider_id,
                        source_rendered_tokens, output_rendered_tokens,
                        context_tokens_before, context_tokens_after, error,
-                       (SELECT active_compaction_id FROM conversations WHERE id=@conversation)
+                       (SELECT active_compaction_id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary')
                 FROM conversation_compactions
                 WHERE owner_user_id = @owner AND conversation_id = @conversation;
                 """, verifyConnection);
@@ -558,7 +558,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 SELECT cc.parent_compaction_id, cc.content, cc.recent_content,
                        cc.id = c.active_compaction_id
                 FROM conversation_compactions cc
-                INNER JOIN conversations c ON c.id = cc.conversation_id
+                INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
                 WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
                 ORDER BY cc.created_at, cc.id;
                 """, verifyConnection);
@@ -641,9 +641,9 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                            1, 20, repeat('b', 64), 10, 'legacy-summary-model',
                            repeat('Legacy single-slot summary.', 20), '', clock_timestamp()
                     FROM cutoff;
-                    UPDATE conversations
+                    UPDATE execution_scopes
                     SET active_compaction_id = @compaction
-                    WHERE id = @conversation AND owner_user_id = @owner;
+                    WHERE conversation_id = @conversation AND owner_user_id = @owner AND kind='ordinary';
                     """, connection);
                 seed.Parameters.AddWithValue("owner", owner.Id);
                 seed.Parameters.AddWithValue("conversation", conversationId);
@@ -666,9 +666,9 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             await verifyConnection.OpenAsync();
             await using var verify = new NpgsqlCommand("""
                 SELECT cc.parent_compaction_id, cc.content, cc.recent_content
-                FROM conversations c
+                FROM execution_scopes c
                 INNER JOIN conversation_compactions cc ON cc.id = c.active_compaction_id
-                WHERE c.id = @conversation AND c.owner_user_id = @owner;
+                WHERE c.conversation_id = @conversation AND c.kind='ordinary' AND c.owner_user_id = @owner;
                 """, verifyConnection);
             verify.Parameters.AddWithValue("conversation", conversationId);
             verify.Parameters.AddWithValue("owner", owner.Id);
@@ -721,7 +721,7 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                        c.provider_continuation_id,
                        c.provider_continuation_fingerprint
                 FROM tool_executions te
-                INNER JOIN conversations c ON c.id = te.conversation_id
+                INNER JOIN execution_scopes c ON c.conversation_id = te.conversation_id AND c.kind='ordinary'
                 WHERE te.id = @tool AND te.owner_user_id = @owner;
                 """, connection);
             command.Parameters.AddWithValue("tool", toolId);
@@ -870,11 +870,11 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                 await connection.OpenAsync();
                 await using var verify = new NpgsqlCommand("""
                     SELECT c.active_compaction_id, c.provider_continuation_id,
-                           (SELECT count(*) FROM conversation_compactions cc WHERE cc.conversation_id=c.id),
-                           (SELECT count(*) FROM tool_executions t WHERE t.conversation_id=c.id),
-                           (SELECT sum(length(t.provider_result_content)) FROM tool_executions t WHERE t.conversation_id=c.id),
-                           (SELECT count(*) FROM messages m WHERE m.conversation_id=c.id)
-                    FROM conversations c WHERE c.id=@conversation;
+                           (SELECT count(*) FROM conversation_compactions cc WHERE cc.conversation_id=c.conversation_id),
+                           (SELECT count(*) FROM tool_executions t WHERE t.conversation_id=c.conversation_id),
+                           (SELECT sum(length(t.provider_result_content)) FROM tool_executions t WHERE t.conversation_id=c.conversation_id),
+                           (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id)
+                    FROM execution_scopes c WHERE c.conversation_id=@conversation AND c.kind='ordinary';
                     """, connection);
                 verify.Parameters.AddWithValue("conversation", conversationId);
                 await using var reader = await verify.ExecuteReaderAsync();
@@ -954,11 +954,11 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
             await using var verify = new NpgsqlCommand("""
                 SELECT c.active_compaction_id, cc.context_tokens_before, cc.error,
                        cc.status, c.provider_continuation_id,
-                       (SELECT count(*) FROM messages m WHERE m.conversation_id=c.id),
-                       (SELECT count(*) FROM messages m WHERE m.conversation_id=c.id
+                       (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id),
+                       (SELECT count(*) FROM messages m WHERE m.conversation_id=c.conversation_id
                         AND m.run_id IS NULL AND m.content LIKE 'Preserve this older requirement%')
-                FROM conversations c JOIN conversation_compactions cc ON cc.conversation_id=c.id
-                WHERE c.id=@conversation;
+                FROM execution_scopes c JOIN conversation_compactions cc ON cc.conversation_id=c.conversation_id
+                WHERE c.conversation_id=@conversation AND c.kind='ordinary';
                 """, connection);
             verify.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await verify.ExecuteReaderAsync();
@@ -991,11 +991,11 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         await using var command = new NpgsqlCommand("""
             INSERT INTO agents (id, owner_user_id, name, system_prompt)
             VALUES (@agent, @owner, 'Compaction agent', @system_prompt);
-            INSERT INTO conversations (
-                id, owner_user_id, agent_id, title,
-                provider_continuation_id, provider_continuation_fingerprint)
-            VALUES (@conversation, @owner, @agent, 'Compaction history',
-                    'old-thread', repeat('a', 64));
+            INSERT INTO conversations (id, owner_user_id, agent_id, title)
+            VALUES (@conversation, @owner, @agent, 'Compaction history');
+            UPDATE execution_scopes SET provider_continuation_id='old-thread',
+                provider_continuation_fingerprint=repeat('a',64)
+            WHERE conversation_id=@conversation AND kind='ordinary';
             INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
             VALUES
                 (gen_random_uuid(), @owner, @conversation, 'user', @old || 'one', clock_timestamp() - interval '6 seconds'),
@@ -1036,11 +1036,11 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
         await using var command = new NpgsqlCommand("""
             INSERT INTO agents (id, owner_user_id, name, system_prompt)
             VALUES (@agent, @owner, 'Tool-pair agent', 'Be precise.');
-            INSERT INTO conversations (
-                id, owner_user_id, agent_id, title,
-                provider_continuation_id, provider_continuation_fingerprint)
-            VALUES (@conversation, @owner, @agent, 'Compacted tool history',
-                    'native-thread', repeat('a', 64));
+            INSERT INTO conversations (id, owner_user_id, agent_id, title)
+            VALUES (@conversation, @owner, @agent, 'Compacted tool history');
+            UPDATE execution_scopes SET provider_continuation_id='native-thread',
+                provider_continuation_fingerprint=repeat('a',64)
+            WHERE conversation_id=@conversation AND kind='ordinary';
 
             INSERT INTO messages (
                 id, owner_user_id, conversation_id, role, content, created_at)
@@ -1099,9 +1099,9 @@ public sealed class ConversationCompactionMaintenancePostgreSqlTests
                     clock_timestamp() - interval '6 minutes',
                     1, 20, repeat('b', 64), 100, 180, 120, 200, 'tokens',
                     'summary-model', repeat('active summary ', 70), '', clock_timestamp());
-            UPDATE conversations
+            UPDATE execution_scopes
             SET active_compaction_id = @compaction
-            WHERE id = @conversation AND owner_user_id = @owner;
+            WHERE conversation_id = @conversation AND owner_user_id = @owner AND kind='ordinary';
             """, connection);
         command.Parameters.AddWithValue("agent", agentId);
         command.Parameters.AddWithValue("owner", ownerId);

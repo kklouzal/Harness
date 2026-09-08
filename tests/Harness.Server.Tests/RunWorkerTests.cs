@@ -506,7 +506,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var verify = new NpgsqlConnection(fixture.ConnectionString);
             await verify.OpenAsync();
             await using var query = new NpgsqlCommand("""
-                SELECT provider_continuation_id FROM conversations WHERE id = @conversation;
+                SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id = @conversation AND kind='ordinary';
                 SELECT status, provider_continuation_id, provider_native_turn_id,
                        prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens,
                        cache_write_prompt_tokens
@@ -558,7 +558,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     [PostgreSqlFact]
     public async Task IsolatedCronRunUsesOnlyItsOwnTranscriptAndStartsANewNativeContext()
     {
-        var fixture = await CreateFixture();
+        var fixture = await CreateFixture(isolated: true);
         try
         {
             await ConfigureCodexProvider(fixture);
@@ -567,10 +567,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
-                    UPDATE conversations
+                    UPDATE execution_scopes
                     SET provider_continuation_id='prior-native-thread',
                         provider_continuation_fingerprint=repeat('0', 64)
-                    WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
+                    WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND kind='ordinary';
                     INSERT INTO cron_jobs (
                         id, owner_user_id, agent_id, conversation_id, prompt,
                         interval_seconds, max_run_duration_seconds, isolated,
@@ -1207,7 +1207,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var verify = new NpgsqlConnection(fixture.ConnectionString);
             await verify.OpenAsync();
             await using var query = new NpgsqlCommand("""
-                SELECT provider_continuation_id FROM conversations WHERE id = @conversation;
+                SELECT provider_continuation_id FROM execution_scopes WHERE conversation_id = @conversation AND kind='ordinary';
                 """, verify);
             query.Parameters.AddWithValue("conversation", fixture.ConversationId);
             Assert.Equal(DBNull.Value, await query.ExecuteScalarAsync());
@@ -5350,7 +5350,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    private static async Task<Fixture> CreateFixture()
+    private static async Task<Fixture> CreateFixture(bool isolated = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
@@ -5365,19 +5365,23 @@ public sealed partial class RunWorkerPostgreSqlTests
         var runId = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
         var sql = """
             INSERT INTO agents (id, owner_user_id, name, system_prompt)
             VALUES (@agent_id, @user_id, 'Worker', 'Exact system prompt');
             INSERT INTO conversations (id, owner_user_id, agent_id, title)
             VALUES (@conversation_id, @user_id, @agent_id, 'Conversation');
-            INSERT INTO runs (id, owner_user_id, conversation_id, status)
-            VALUES (@run_id, @user_id, @conversation_id, 'queued');
+            INSERT INTO execution_scopes (id,owner_user_id,conversation_id,kind,root_run_id)
+            SELECT @run_id,@user_id,@conversation_id,'isolated',@run_id WHERE @isolated;
+            INSERT INTO runs (id, owner_user_id, conversation_id, status, execution_scope_id)
+            VALUES (@run_id, @user_id, @conversation_id, 'queued',CASE WHEN @isolated THEN @run_id ELSE NULL END);
             INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at) VALUES
               (@message_a, @user_id, @conversation_id, NULL, NULL, 'user', 'First user', '2026-01-01T00:00:01Z'),
               (@message_b, @user_id, @conversation_id, NULL, NULL, 'assistant', 'Earlier assistant', '2026-01-01T00:00:02Z'),
               (@message_c, @user_id, @conversation_id, @run_id, 0, 'user', 'Second user', '2026-01-01T00:00:03Z');
             """;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("isolated", isolated);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("user_id", user.Id);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -5386,6 +5390,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         command.Parameters.AddWithValue("message_c", Guid.NewGuid());
         command.Parameters.AddWithValue("run_id", runId);
         await command.ExecuteNonQueryAsync();
+        await transaction.CommitAsync();
         return new Fixture(connectionString, user.Id, agentId, conversationId, runId);
     }
 

@@ -1549,17 +1549,7 @@ internal static class ChannelManagementEndpoints
     {
         await using var command = new NpgsqlCommand("""
             UPDATE conversations c
-            SET provider_continuation_id = CASE
-                    WHEN c.provider_id IS DISTINCT FROM p.id
-                      OR c.selected_model IS DISTINCT FROM @selected_model THEN NULL
-                    ELSE c.provider_continuation_id
-                END,
-                provider_continuation_fingerprint = CASE
-                    WHEN c.provider_id IS DISTINCT FROM p.id
-                      OR c.selected_model IS DISTINCT FROM @selected_model THEN NULL
-                    ELSE c.provider_continuation_fingerprint
-                END,
-                provider_id = p.id,
+            SET provider_id = p.id,
                 selected_model = @selected_model,
                 reasoning_effort = @reasoning_effort
             FROM providers p

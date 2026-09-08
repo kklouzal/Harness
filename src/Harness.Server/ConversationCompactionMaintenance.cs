@@ -399,7 +399,7 @@ internal sealed class ConversationCompactionMaintenance(
         NpgsqlConnection? existingConnection = null,
         NpgsqlTransaction? transaction = null)
     {
-        const string sql = """
+        var sql = $"""
             SELECT a.system_prompt,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
@@ -407,11 +407,14 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text
             FROM conversations c
+            INNER JOIN execution_scopes scope
+                ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
+               AND scope.owner_user_id=c.owner_user_id AND scope.conversation_id=c.id
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
             INNER JOIN runs r ON r.id = @run_id AND r.conversation_id = c.id
                              AND r.owner_user_id = c.owner_user_id AND r.status = 'running'
             LEFT JOIN conversation_compactions cc
-                ON cc.id = c.active_compaction_id
+                ON cc.id = scope.active_compaction_id
                AND cc.owner_user_id = c.owner_user_id
                AND cc.conversation_id = c.id
                AND cc.status = 'succeeded'
@@ -419,8 +422,8 @@ internal sealed class ConversationCompactionMaintenance(
                 SELECT revision, ledger
                 FROM conversation_goal_ledger_updates
                 WHERE owner_user_id=c.owner_user_id AND conversation_id=c.id
-                  AND status='succeeded' AND NOT isolated
-                  AND evidence_version=c.goal_ledger_evidence_version
+                  AND status='succeeded' AND execution_scope_id=scope.id
+                  AND evidence_version=scope.evidence_epoch
                   AND (observation_cursor IS NOT NULL OR source_content_sha256=(
                       SELECT sha256(convert_to(content, 'UTF8')) FROM messages
                       WHERE id=source_message_id AND owner_user_id=c.owner_user_id
@@ -447,13 +450,16 @@ internal sealed class ConversationCompactionMaintenance(
                    m.created_at
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
+              AND m.execution_scope_id={ExecutionScopes.ContextSelectionSql}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
                    provider_arguments_json, provider_result_content, provider_pair_summary,
                    provider_turn_id, assistant_message_id, requested_at
             FROM tool_executions
-            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+            WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
+                  AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
+              AND conversation_id = @conversation_id AND owner_user_id = @owner_user_id
               AND status NOT IN ('pending', 'running')
               AND provider_tool_name IS NOT NULL
               AND (provider_arguments_json IS NOT NULL OR raw_payload_retired_at IS NOT NULL)
@@ -466,6 +472,7 @@ internal sealed class ConversationCompactionMaintenance(
         if (existingConnection is null) await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("run_id", triggerRunId);
+        command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue(
@@ -617,6 +624,8 @@ internal sealed class ConversationCompactionMaintenance(
             SET status = 'failed', completed_at = clock_timestamp(),
                 error = 'Conversation compaction was interrupted before it completed.'
             WHERE owner_user_id = @owner AND conversation_id = @conversation
+              AND trigger_run_id IN (SELECT id FROM runs WHERE execution_scope_id=
+                  (SELECT execution_scope_id FROM runs WHERE id=@run))
               AND status = 'pending';
 
             INSERT INTO conversation_compactions (
@@ -694,11 +703,12 @@ internal sealed class ConversationCompactionMaintenance(
             WHERE id = @id AND owner_user_id = @owner
               AND conversation_id = @conversation AND status = 'pending';
 
-            UPDATE conversations
+            UPDATE execution_scopes
             SET active_compaction_id = @id,
                 provider_continuation_id = NULL,
                 provider_continuation_fingerprint = NULL
-            WHERE id = @conversation AND owner_user_id = @owner
+            WHERE conversation_id = @conversation AND owner_user_id = @owner
+              AND id=(SELECT execution_scope_id FROM runs WHERE id=@run)
               AND active_compaction_id IS NOT DISTINCT FROM @parent;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -732,6 +742,7 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("recent_summary", recentSummary);
         command.Parameters.AddWithValue("output_tokens", outputUsage);
         command.Parameters.AddWithValue("context_usage_after", contextUsageAfter);
+        command.Parameters.AddWithValue("run", triggerRunId);
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 2)
             throw new InvalidOperationException(
                 "Conversation compaction was no longer current when it completed.");

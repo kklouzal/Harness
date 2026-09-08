@@ -13,7 +13,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     internal async Task<GoalLedgerObservationSource> BeginAsync(
         Guid ownerUserId, Guid conversationId, Guid runId, bool isolated,
         ProviderConfig? provider, CancellationToken cancellationToken,
-        int maxInputBytes = GoalLedgerSettings.MaxObserverInputBytes)
+        int maxInputBytes = GoalLedgerSettings.MaxObserverInputBytes, Guid? executionScopeId = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -22,56 +22,66 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         Guid sourceId;
         DateTime sourceTime;
         byte[] sourceHash;
+        Guid scopeId;
+        long evidenceEpoch;
         await using (var command = new NpgsqlCommand("""
-            SELECT m.id,m.created_at,sha256(convert_to(m.content,'UTF8'))
-            FROM messages m JOIN runs r ON r.id=m.run_id AND r.owner_user_id=m.owner_user_id
+            SELECT m.id,m.created_at,sha256(convert_to(m.content,'UTF8')),s.id,s.evidence_epoch,s.kind
+            FROM messages m LEFT JOIN runs r ON r.id=m.run_id AND r.owner_user_id=m.owner_user_id
               AND r.conversation_id=m.conversation_id
-            WHERE r.id=@run AND r.owner_user_id=@owner AND r.conversation_id=@conversation
+            JOIN execution_scopes s ON s.id=m.execution_scope_id
+            WHERE ((@scope::uuid IS NOT NULL AND s.id=@scope) OR (@scope::uuid IS NULL AND r.id=@run))
+              AND m.owner_user_id=@owner AND m.conversation_id=@conversation
               AND m.role='user'
-            ORDER BY m.run_sequence DESC,m.created_at DESC,m.id DESC LIMIT 1;
+            ORDER BY m.created_at DESC,m.id DESC LIMIT 1;
             """, connection, transaction))
         {
             Identity(command, ownerUserId, conversationId);
             command.Parameters.AddWithValue("run", runId);
+            command.Parameters.Add("scope", NpgsqlDbType.Uuid).Value = (object?)executionScopeId ?? DBNull.Value;
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 throw new InvalidOperationException("Goal-ledger observation requires the run's canonical user message.");
             sourceId = reader.GetGuid(0);
             sourceTime = reader.GetDateTime(1);
             sourceHash = reader.GetFieldValue<byte[]>(2);
+            scopeId = reader.GetGuid(3);
+            evidenceEpoch = reader.GetInt64(4);
+            isolated = reader.GetString(5) == "isolated";
         }
 
         GoalLedger? previousLedger = null;
         GoalLedgerCursor? cursor = null;
         long baseRevision = 0;
+        var legacyCursorIsCurrent = false;
         await using (var command = new NpgsqlCommand("""
-            SELECT gl.revision,gl.ledger::text,gl.observation_cursor::text
+            SELECT gl.revision,gl.ledger::text,gl.observation_cursor::text,gl.evidence_version=@epoch AND gl.source_content_sha256=sha256(convert_to(m.content,'UTF8'))
             FROM conversation_goal_ledger_updates gl
             JOIN messages m ON m.id=gl.source_message_id AND m.owner_user_id=gl.owner_user_id
               AND m.conversation_id=gl.conversation_id
             WHERE gl.owner_user_id=@owner AND gl.conversation_id=@conversation
-              AND gl.status='succeeded' AND gl.isolated=@isolated
-              AND gl.evidence_version=(SELECT goal_ledger_evidence_version FROM conversations
-                WHERE id=@conversation AND owner_user_id=@owner)
-              AND (NOT @isolated OR gl.run_id=@run)
-              AND (gl.observation_cursor IS NOT NULL
-                OR gl.source_content_sha256=sha256(convert_to(m.content,'UTF8')))
+              AND gl.status='succeeded' AND gl.execution_scope_id=@scope
             ORDER BY gl.revision DESC LIMIT 1;
             """, connection, transaction))
         {
             Identity(command, ownerUserId, conversationId);
-            command.Parameters.AddWithValue("isolated", isolated);
-            command.Parameters.AddWithValue("run", runId);
+            command.Parameters.AddWithValue("scope", scopeId);
+            command.Parameters.AddWithValue("epoch", evidenceEpoch);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (await reader.ReadAsync(cancellationToken))
             {
                 baseRevision = reader.GetInt64(0);
+                legacyCursorIsCurrent = reader.GetBoolean(3);
                 previousLedger = GoalLedgerContract.ParseStored(reader.GetString(1));
                 // Legacy suffix-only observations are not proof of complete coverage.
                 if (!reader.IsDBNull(2))
                     cursor = JsonSerializer.Deserialize<GoalLedgerCursor>(reader.GetString(2));
             }
         }
+
+        await PersistentGoalStore.InitializeAsync(connection, transaction, scopeId, previousLedger, evidenceEpoch, cancellationToken, legacyCursorIsCurrent ? cursor : null);
+        var persisted = await PersistentGoalStore.LoadAsync(connection, transaction, scopeId, cancellationToken);
+        cursor = persisted.Cursor;
+        previousLedger = PersistentGoalProjection.Create(scopeId, persisted.State, persisted.State.Complete ? 0 : 1);
 
         var candidates = new List<GoalLedgerObservedEvent>();
         await using (var command = new NpgsqlCommand("""
@@ -82,7 +92,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     || '; bytes=' || a.byte_length::text,E'\n' ORDER BY a.ordinal)
                     FROM message_attachments a WHERE a.message_id=m.id),'') AS content
                 FROM messages m WHERE m.owner_user_id=@owner AND m.conversation_id=@conversation
-                  AND (NOT @isolated OR m.run_id=@run) AND m.role IN ('user','assistant')
+                  AND m.execution_scope_id=@scope AND m.role IN ('user','assistant')
                 UNION ALL
                 SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1,'tool',
                   'Tool ' || COALESCE(t.provider_tool_name,'exec') || '; status=' || t.status
@@ -91,7 +101,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                      t.stdout || E'\n' || t.stderr)
                   || CASE WHEN t.error IS NULL THEN '' ELSE E'\nError: ' || t.error END
                 FROM tool_executions t WHERE t.owner_user_id=@owner AND t.conversation_id=@conversation
-                  AND (NOT @isolated OR t.run_id=@run) AND t.completed_at IS NOT NULL
+                  AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL
             ), pending AS (
                 SELECT *,CASE WHEN (at,kind,id)=(@at,@kind,@event)
                     AND (@hash::text IS NULL OR encode(sha256(convert_to(content,'UTF8')),'hex')=@hash)
@@ -102,13 +112,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 ORDER BY at,kind,id LIMIT @count
             )
             SELECT id,at,kind,role,substring(content FROM skip+1 FOR @characters),
-              skip,char_length(content),encode(sha256(convert_to(content,'UTF8')),'hex')
+              skip,char_length(content),encode(sha256(convert_to(content,'UTF8')),'hex'),
+              CASE WHEN kind=0 THEN (SELECT jsonb_agg(jsonb_build_object('start',start_offset,'end',end_offset,'origin',origin))
+                FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends
+                  WHERE message_id=pending.id AND start_offset<skip+@characters AND end_offset>skip
+                  ORDER BY start_offset LIMIT 1025) spans) ELSE NULL END
             FROM pending ORDER BY at,kind,id;
             """, connection, transaction))
         {
             Identity(command, ownerUserId, conversationId);
-            command.Parameters.AddWithValue("isolated", isolated);
-            command.Parameters.AddWithValue("run", runId);
+            command.Parameters.AddWithValue("scope", scopeId);
             command.Parameters.AddWithValue("at", cursor?.At ?? DateTime.UnixEpoch);
             command.Parameters.AddWithValue("kind", cursor?.Kind ?? 0);
             command.Parameters.Add(new NpgsqlParameter("event", NpgsqlDbType.Uuid) { Value = (object?)cursor?.Id ?? DBNull.Value });
@@ -124,16 +137,38 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     Kind = reader.GetInt32(2),
                     Offset = reader.GetInt32(5),
                     TotalCharacters = reader.GetInt32(6),
-                    ContentSha256 = reader.GetString(7)
+                    ContentSha256 = reader.GetString(7),
+                    Origins = reader.IsDBNull(8) ? [] : JsonSerializer.Deserialize<GoalLedgerInputSpan[]>(reader.GetString(8),
+                        new JsonSerializerOptions(JsonSerializerDefaults.Web))!
                 });
         }
 
-        var selected = Select(candidates, previousLedger, maxInputBytes);
-        if (selected.Count == 0)
+        if (candidates.Any(item => item.Origins.Count > 1024))
+            throw new GoalLedgerUnavailableException("An evidence fragment has excessive append provenance; progress was preserved.");
+        var selected = Select(candidates, previousLedger, maxInputBytes, persisted.State);
+        if (selected.Count == 0 && persisted.Generation <= persisted.ObservedGeneration)
         {
             await transaction.CommitAsync(cancellationToken);
             return new(Guid.Empty, baseRevision, sourceId, sourceTime, previousLedger, selected, false)
-            { HasNewEvents = false };
+            {
+                HasNewEvents = false,
+                ScopeId = scopeId,
+                PersistentState = persisted.State,
+                ProgressRevision = persisted.Progress,
+                EvidenceEpoch = evidenceEpoch,
+                DirtyGeneration = persisted.Generation,
+                InputCursor = cursor
+            };
+        }
+        if (selected.Count > 0)
+        {
+            await using var fence = new NpgsqlCommand("""
+                UPDATE conversations SET goal_evidence_fence=GREATEST(goal_evidence_fence,@frontier)
+                WHERE id=@conversation AND owner_user_id=@owner;
+                """, connection, transaction);
+            Identity(fence, ownerUserId, conversationId);
+            fence.Parameters.AddWithValue("frontier", selected[^1].CreatedAt);
+            await fence.ExecuteNonQueryAsync(cancellationToken);
         }
         long revision;
         await using (var command = new NpgsqlCommand("SELECT COALESCE(max(revision),0)+1 FROM conversation_goal_ledger_updates WHERE owner_user_id=@owner AND conversation_id=@conversation", connection, transaction))
@@ -147,23 +182,26 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
               revision,status,isolated,source_message_id,source_message_created_at,source_content_sha256,
               provider_id,provider_name,provider_type,provider_base_url,provider_model,
               provider_request_timeout_seconds,provider_configuration,prompt_version,schema_version,
-              started_at,base_revision,observation_cursor,evidence_version)
+              started_at,base_revision,observation_cursor,evidence_version,execution_scope_id,base_progress_revision)
             VALUES (@id,@owner,@conversation,@run,@revision,'pending',@isolated,@source,@time,@hash,
               @provider_id,@provider_name,@provider_type,@provider_url,@provider_model,@provider_timeout,
               @provider_configuration::jsonb,@prompt,@schema,clock_timestamp(),@base,@cursor::jsonb,
-              (SELECT goal_ledger_evidence_version FROM conversations WHERE id=@conversation AND owner_user_id=@owner));
+              @epoch,@scope,@progress);
             """, connection, transaction))
         {
             Identity(command, ownerUserId, conversationId);
+            command.Parameters.AddWithValue("scope", scopeId);
+            command.Parameters.AddWithValue("epoch", evidenceEpoch);
+            command.Parameters.AddWithValue("progress", persisted.Progress);
             command.Parameters.AddWithValue("id", attemptId);
-            command.Parameters.AddWithValue("run", runId);
+            command.Parameters.Add("run", NpgsqlDbType.Uuid).Value = runId == Guid.Empty ? DBNull.Value : runId;
             command.Parameters.AddWithValue("revision", revision);
             command.Parameters.AddWithValue("isolated", isolated);
             command.Parameters.AddWithValue("source", sourceId);
             command.Parameters.AddWithValue("time", sourceTime);
             command.Parameters.AddWithValue("hash", sourceHash);
             command.Parameters.AddWithValue("base", baseRevision);
-            command.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(Cursor(selected[^1])));
+            command.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(selected.Count > 0 ? Cursor(selected[^1]) : cursor));
             command.Parameters.AddWithValue("prompt", GoalLedgerObserver.PromptVersion);
             command.Parameters.AddWithValue("schema", GoalLedgerObserver.SchemaVersion);
             command.Parameters.Add(new NpgsqlParameter("provider_id", NpgsqlDbType.Uuid) { Value = (object?)provider?.Id ?? DBNull.Value });
@@ -175,14 +213,24 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         }
         await transaction.CommitAsync(cancellationToken);
         return new(attemptId, revision, sourceId, sourceTime, previousLedger, selected, false)
-        { Candidates = candidates, HasMoreEvents = HasMore(candidates, selected) };
+        {
+            HasMoreEvents = HasMore(candidates, selected),
+            ScopeId = scopeId,
+            PersistentState = persisted.State,
+            ProgressRevision = persisted.Progress,
+            EvidenceEpoch = evidenceEpoch,
+            DirtyGeneration = persisted.Generation,
+            InputCursor = selected.Count > 0 ? Cursor(selected[^1]) : cursor
+        };
     }
 
     internal async Task<GoalLedgerObservationSource> ResizeAsync(GoalLedgerObservationSource source,
         Guid ownerUserId, Guid conversationId, int maxInputBytes, CancellationToken cancellationToken)
     {
-        var events = Select(source.Candidates, source.PreviousLedger, maxInputBytes);
-        if (events.Count == 0) throw new InvalidOperationException("Goal-ledger batch cannot be empty.");
+        var events = Select(source.Events, source.PreviousLedger, maxInputBytes, source.PersistentState, source.ContextEvidence);
+        var cursor = events.Count > 0 ? Cursor(events[^1]) : source.InputCursor;
+        if (source.ContextEvidence.Any(item => !WithinFrontier(item, cursor)))
+            throw new GoalLedgerUnavailableException("Requested evidence is beyond the resized chronological frontier.");
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand("""
@@ -191,47 +239,168 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             """, connection);
         Identity(command, ownerUserId, conversationId);
         command.Parameters.AddWithValue("id", source.AttemptId);
-        command.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(Cursor(events[^1])));
+        command.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(cursor));
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Goal-ledger attempt changed while fitting input.");
-        return source with { Events = events, HasMoreEvents = HasMore(source.Candidates, events) };
+        return source with { Events = events, HasMoreEvents = source.HasMoreEvents || HasMore(source.Events, events), InputCursor = cursor };
     }
 
-    internal async Task CompleteAsync(Guid attemptId, Guid ownerUserId, Guid conversationId,
-        GoalLedger ledger, HarnessTextUsage? usage, CancellationToken cancellationToken)
+    internal async Task<GoalLedgerObservationSource> ExpandAsync(GoalLedgerObservationSource source,
+        Guid owner, Guid conversation, PersistentGoalContextRequestException request, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await LockAsync(connection, transaction, owner, conversation, token);
+        var refs = source.PersistentState!.Goals.Select(goal => $"g{goal.Alias}").Concat(request.Refs).Distinct().ToArray();
+        var persisted = await PersistentGoalStore.LoadAsync(connection, transaction, source.ScopeId, token, refs, request.Query);
+        await using (var epoch = new NpgsqlCommand("SELECT evidence_epoch FROM execution_scopes WHERE id=@scope", connection, transaction))
+        {
+            epoch.Parameters.AddWithValue("scope", source.ScopeId);
+            if (persisted.Progress != source.ProgressRevision || persisted.State.Revision != source.PersistentState.Revision
+                || (long)(await epoch.ExecuteScalarAsync(token))! != source.EvidenceEpoch)
+                throw new InvalidOperationException("Goal context changed during expansion.");
+        }
+        var evidence = source.ContextEvidence.ToList();
+        var ids = request.Refs.Where(value => Guid.TryParse(value, out _)).Select(Guid.Parse).ToArray();
+        if (ids.Length > 0)
+        {
+            await using var read = new NpgsqlCommand("""
+                WITH evidence AS (
+                    SELECT m.id,m.role,m.content || COALESCE((SELECT E'\n[Attachment metadata]\n' || string_agg(
+                        a.original_file_name || '; ' || a.kind || '; ' || COALESCE(a.media_type,'unknown')
+                        || '; bytes=' || a.byte_length::text,E'\n' ORDER BY a.ordinal)
+                        FROM message_attachments a WHERE a.message_id=m.id),'') AS content,
+                        COALESCE(m.goal_ledger_changed_at,m.created_at) AS at,0 AS kind
+                    FROM messages m WHERE m.id=ANY(@ids) AND m.execution_scope_id=@scope AND m.role IN ('user','assistant')
+                    UNION ALL
+                    SELECT tool.id,'tool',
+                        'Tool ' || COALESCE(provider_tool_name,'exec') || '; status=' || tool.status
+                        || E'\nArguments: ' || COALESCE(provider_arguments_json,command,'')
+                        || E'\nResult: ' || COALESCE(provider_result_content,provider_pair_summary,stdout || E'\n' || stderr)
+                        || CASE WHEN tool.error IS NULL THEN '' ELSE E'\nError: ' || tool.error END,
+                        COALESCE(tool.goal_ledger_changed_at,tool.completed_at),1
+                    FROM tool_executions tool JOIN runs run ON run.id=tool.run_id
+                    WHERE tool.id=ANY(@ids) AND run.execution_scope_id=@scope AND tool.completed_at IS NOT NULL
+                )
+                SELECT id,role,substring(content FROM 1 FOR CASE WHEN (at,kind,id)=(@frontier,@kind,@event)
+                        THEN LEAST(16384,@offset) ELSE 16384 END),at,char_length(content),kind,
+                    encode(sha256(convert_to(content,'UTF8')),'hex'),
+                    CASE WHEN kind=0 THEN (SELECT jsonb_agg(jsonb_build_object('start',start_offset,'end',end_offset,'origin',origin))
+                        FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends
+                            WHERE message_id=evidence.id AND start_offset<16384 ORDER BY start_offset LIMIT 1025) spans) ELSE NULL END
+                FROM evidence WHERE (at,kind,id)<=(@frontier,@kind,@event) ORDER BY at,kind,id LIMIT 32;
+                """, connection, transaction);
+            read.Parameters.AddWithValue("ids", ids);
+            read.Parameters.AddWithValue("scope", source.ScopeId);
+            read.Parameters.AddWithValue("frontier", source.InputCursor?.At ?? DateTime.UnixEpoch);
+            read.Parameters.AddWithValue("kind", source.InputCursor?.Kind ?? 0);
+            read.Parameters.AddWithValue("event", source.InputCursor?.Id ?? Guid.Empty);
+            read.Parameters.AddWithValue("offset", source.InputCursor?.Offset ?? 0);
+            await using var reader = await read.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                var id = reader.GetGuid(0);
+                if (evidence.All(item => item.Id != id) && source.Events.All(item => item.Id != id))
+                    evidence.Add(new(id, reader.GetString(1), reader.GetString(2), reader.GetDateTime(3))
+                    {
+                        TotalCharacters = reader.GetInt32(4),
+                        Kind = reader.GetInt32(5),
+                        ContentSha256 = reader.GetString(6),
+                        Origins = reader.IsDBNull(7) ? [] : JsonSerializer.Deserialize<GoalLedgerInputSpan[]>(reader.GetString(7),
+                            new JsonSerializerOptions(JsonSerializerDefaults.Web))!
+                    });
+            }
+        }
+        if (evidence.Any(item => item.Origins.Count > 1024))
+            throw new GoalLedgerUnavailableException("Requested evidence has excessive append provenance.");
+        if (evidence.Count > 32) throw new GoalLedgerUnavailableException("Goal evidence expansion exceeds its bound.");
+        if (persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
+            && evidence.Count == source.ContextEvidence.Count)
+            throw new GoalLedgerUnavailableException("Goal context request returned no additional available information.");
+        await transaction.CommitAsync(token);
+        var expanded = source with { PersistentState = persisted.State, ContextEvidence = evidence };
+        var resized = await ResizeAsync(expanded, owner, conversation, GoalLedgerSettings.MaxObserverInputBytes, token);
+        return resized;
+    }
+
+    internal async Task<GoalLedger> ApplyAsync(GoalLedgerObservationSource source, Guid ownerUserId,
+        Guid conversationId, string operations, HarnessTextUsage? usage, CancellationToken cancellationToken)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-        await using var command = new NpgsqlCommand("""
-            UPDATE conversation_goal_ledger_updates target
-            SET status='succeeded',ledger=@ledger::jsonb,prompt_tokens=@prompt,
-              completion_tokens=@completion,total_tokens=@total,completed_at=clock_timestamp(),error=NULL
-            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation AND status='pending'
-              AND evidence_version=(SELECT goal_ledger_evidence_version FROM conversations
-                WHERE id=@conversation AND owner_user_id=@owner)
-              AND source_content_sha256=(SELECT sha256(convert_to(content,'UTF8')) FROM messages
-                WHERE id=target.source_message_id AND owner_user_id=@owner AND conversation_id=@conversation)
-              AND NOT EXISTS (SELECT 1 FROM conversation_goal_ledger_updates newer
-                WHERE newer.owner_user_id=@owner AND newer.conversation_id=@conversation
-                  AND newer.status='succeeded' AND newer.isolated=target.isolated
-                  AND newer.evidence_version=target.evidence_version
-                  AND (newer.observation_cursor IS NOT NULL OR newer.source_content_sha256=(SELECT sha256(convert_to(m.content,'UTF8'))
-                    FROM messages m WHERE m.id=newer.source_message_id
-                      AND m.owner_user_id=@owner AND m.conversation_id=@conversation))
-                  AND (NOT target.isolated OR newer.run_id=target.run_id)
-                  AND newer.revision>target.base_revision);
-            """, connection, transaction);
-        Identity(command, ownerUserId, conversationId);
-        command.Parameters.AddWithValue("id", attemptId);
-        command.Parameters.AddWithValue("ledger", GoalLedgerContract.Serialize(ledger));
-        command.Parameters.Add(new NpgsqlParameter("prompt", NpgsqlDbType.Integer) { Value = (object?)usage?.PromptTokens ?? DBNull.Value });
-        command.Parameters.Add(new NpgsqlParameter("completion", NpgsqlDbType.Integer) { Value = (object?)usage?.CompletionTokens ?? DBNull.Value });
-        command.Parameters.Add(new NpgsqlParameter("total", NpgsqlDbType.Integer) { Value = (object?)usage?.TotalTokens ?? DBNull.Value });
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException("Goal-ledger attempt or its conversation input changed before completion.");
+        await using (var proof = new NpgsqlCommand("""
+            SELECT gl.status,gl.ledger::text FROM conversation_goal_ledger_updates gl
+            WHERE gl.id=@id AND gl.owner_user_id=@owner AND gl.conversation_id=@conversation;
+            """, connection, transaction))
+        {
+            Identity(proof, ownerUserId, conversationId);
+            proof.Parameters.AddWithValue("id", source.AttemptId);
+            await using var reader = await proof.ExecuteReaderAsync(cancellationToken);
+            if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("Observation is unavailable.");
+            if (reader.GetString(0) == "succeeded") return GoalLedgerContract.ParseStored(reader.GetString(1));
+            if (reader.GetString(0) != "pending") throw new InvalidOperationException("Observation is no longer pending.");
+        }
+        var previous = source.PersistentState ?? throw new InvalidOperationException("Missing canonical goal view.");
+        var state = PersistentGoalLedgerContract.Apply(operations, previous,
+            source.Events.Concat(source.ContextEvidence).Select(item => item.Id.ToString()).ToHashSet(StringComparer.Ordinal));
+        var projection = PersistentGoalProjection.Create(source.ScopeId, state, state.Complete ? 0 : 1);
+        await using (var advance = new NpgsqlCommand("""
+            UPDATE goal_ledgers ledger SET semantic_revision=@revision,next_alias=@next,
+                focus=@focus,focus_goal_id=@primary,progress_revision=progress_revision+1,
+                observation_cursor=@cursor::jsonb,accepted_epoch=@epoch,
+                observed_generation=CASE WHEN @caught_up THEN @generation ELSE observed_generation END
+            WHERE scope_id=@scope AND progress_revision=@progress
+              AND semantic_revision=@base AND EXISTS (
+                SELECT 1 FROM execution_scopes scope WHERE scope.id=ledger.scope_id AND scope.evidence_epoch=@epoch);
+            """, connection, transaction))
+        {
+            PersistentGoalStore.AddState(advance, source.ScopeId, state);
+            advance.Parameters.AddWithValue("base", previous.Revision);
+            advance.Parameters.AddWithValue("progress", source.ProgressRevision);
+            advance.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(source.InputCursor));
+            advance.Parameters.AddWithValue("epoch", source.EvidenceEpoch);
+            advance.Parameters.AddWithValue("generation", source.DirtyGeneration);
+            advance.Parameters.AddWithValue("caught_up", !source.HasMoreEvents);
+            if (await advance.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Goal state or observation progress changed before completion.");
+        }
+        foreach (var added in state.Goals.Where(goal => previous.Goals.All(old => old.Id != goal.Id)))
+        {
+            await using var duplicate = new NpgsqlCommand("""
+                SELECT alias FROM goal_nodes WHERE scope_id=@scope AND parent_id IS NOT DISTINCT FROM @parent
+                    AND payload->>'outcome'=@outcome AND NOT(id=ANY(@included)) ORDER BY alias LIMIT 1;
+                """, connection, transaction);
+            duplicate.Parameters.AddWithValue("scope", source.ScopeId);
+            duplicate.Parameters.Add("parent", NpgsqlDbType.Uuid).Value = (object?)added.ParentId ?? DBNull.Value;
+            duplicate.Parameters.AddWithValue("outcome", added.Outcome);
+            duplicate.Parameters.AddWithValue("included", previous.Goals.Select(goal => goal.Id).ToArray());
+            if (await duplicate.ExecuteScalarAsync(cancellationToken) is long existingAlias)
+                throw new PersistentGoalContextRequestException([$"g{existingAlias}"], null);
+        }
+        await PersistentGoalStore.SaveNodesAsync(connection, transaction, source.ScopeId,
+            previous.Goals, state.Goals, source.AttemptId, cancellationToken);
+        await using (var complete = new NpgsqlCommand("""
+            UPDATE conversation_goal_ledger_updates gl SET status='succeeded',ledger=@ledger::jsonb,
+                operations=@operations::jsonb,prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total,
+                completed_at=clock_timestamp(),error=NULL
+            WHERE id=@id AND status='pending' AND source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
+                FROM messages WHERE id=gl.source_message_id);
+            """, connection, transaction))
+        {
+            complete.Parameters.AddWithValue("id", source.AttemptId);
+            complete.Parameters.AddWithValue("ledger", GoalLedgerContract.Serialize(projection));
+            complete.Parameters.AddWithValue("operations", operations);
+            complete.Parameters.Add("prompt", NpgsqlDbType.Integer).Value = (object?)usage?.PromptTokens ?? DBNull.Value;
+            complete.Parameters.Add("completion", NpgsqlDbType.Integer).Value = (object?)usage?.CompletionTokens ?? DBNull.Value;
+            complete.Parameters.Add("total", NpgsqlDbType.Integer).Value = (object?)usage?.TotalTokens ?? DBNull.Value;
+            if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1)
+                throw new InvalidOperationException("Observation source changed before completion.");
+        }
         await transaction.CommitAsync(cancellationToken);
+        return projection;
     }
 
     internal async Task FailAsync(Guid attemptId, Guid ownerUserId, Guid conversationId,
@@ -254,13 +423,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     }
 
     private static List<GoalLedgerObservedEvent> Select(IReadOnlyList<GoalLedgerObservedEvent> candidates,
-        GoalLedger? previous, int budget)
+        GoalLedger? previous, int budget, PersistentGoalState? state = null,
+        IReadOnlyList<GoalLedgerObservedEvent>? contextEvidence = null)
     {
         if (budget <= 0 || budget > GoalLedgerSettings.MaxObserverInputBytes)
             throw new ArgumentOutOfRangeException(nameof(budget));
         var selected = new List<GoalLedgerObservedEvent>();
         int Size() => Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
-            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, selected, false));
+            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, selected, false, state, contextEvidence));
+        if (Size() > budget)
+            throw new GoalLedgerUnavailableException("Goal context exceeds configured observer headroom; progress was preserved.");
         foreach (var candidate in candidates.Take(MaxObservedEvents))
         {
             selected.Add(candidate);
@@ -286,6 +458,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             if (Cursor(candidate).Offset < candidate.TotalCharacters) break;
         }
         return selected;
+    }
+
+    private static bool WithinFrontier(GoalLedgerObservedEvent item, GoalLedgerCursor? frontier)
+    {
+        if (frontier is null) return false;
+        var order = item.CreatedAt.CompareTo(frontier.At);
+        if (order == 0) order = item.Kind.CompareTo(frontier.Kind);
+        // PostgreSQL UUID ordering is the hexadecimal/network ordering.
+        if (order == 0) order = string.CompareOrdinal(item.Id.ToString("N"), frontier.Id.ToString("N"));
+        return order < 0 || order == 0 && Cursor(item).Offset <= frontier.Offset;
     }
 
     private static bool HasMore(IReadOnlyList<GoalLedgerObservedEvent> candidates, IReadOnlyList<GoalLedgerObservedEvent> selected) =>
@@ -318,9 +500,15 @@ internal sealed record GoalLedgerObservationSource(Guid AttemptId, long Revision
     DateTime SourceMessageCreatedAt, GoalLedger? PreviousLedger,
     IReadOnlyList<GoalLedgerObservedEvent> Events, bool EarlierEventsOmitted)
 {
+    internal GoalLedgerCursor? InputCursor { get; init; }
+    internal IReadOnlyList<GoalLedgerObservedEvent> ContextEvidence { get; init; } = [];
+    internal Guid ScopeId { get; init; }
+    internal PersistentGoalState? PersistentState { get; init; }
+    internal long ProgressRevision { get; init; }
+    internal long EvidenceEpoch { get; init; }
+    internal long DirtyGeneration { get; init; }
     internal bool HasNewEvents { get; init; } = true;
     internal bool HasMoreEvents { get; init; }
-    internal IReadOnlyList<GoalLedgerObservedEvent> Candidates { get; init; } = [];
 }
 
 internal sealed record GoalLedgerObservedEvent(Guid Id, string Role, string Content, DateTime CreatedAt)
@@ -329,4 +517,7 @@ internal sealed record GoalLedgerObservedEvent(Guid Id, string Role, string Cont
     internal int Offset { get; init; }
     internal int TotalCharacters { get; init; }
     internal string? ContentSha256 { get; init; }
+    internal IReadOnlyList<GoalLedgerInputSpan> Origins { get; init; } = [];
 }
+
+internal sealed record GoalLedgerInputSpan(int Start, int End, string Origin);

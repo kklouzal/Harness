@@ -42,7 +42,8 @@ public sealed class ProviderDeletionTests
         Assert.Equal(3L, await fixture.Scalar<long>("""
             SELECT count(*) FROM conversations WHERE owner_user_id=@owner
                 AND provider_id=@default AND selected_model='test-model' AND reasoning_effort IS NULL
-                AND provider_continuation_id IS NULL AND provider_continuation_fingerprint IS NULL
+                AND NOT EXISTS(SELECT 1 FROM execution_scopes scope WHERE scope.conversation_id=conversations.id
+                    AND (scope.provider_continuation_id IS NOT NULL OR scope.provider_continuation_fingerprint IS NOT NULL))
             """));
         Assert.Equal(8L, await fixture.Scalar<long>("SELECT revision FROM cron_jobs WHERE owner_user_id=@owner"));
         Assert.Equal(12L, await fixture.Scalar<long>("SELECT revision FROM channel_bindings WHERE owner_user_id=@owner"));
@@ -74,11 +75,12 @@ public sealed class ProviderDeletionTests
                 'historic-compaction-model', request_timeout_seconds, configuration
             FROM providers WHERE id=@old;
             INSERT INTO conversation_goal_ledger_updates (id, owner_user_id, conversation_id,
-                run_id, revision, status, isolated, source_message_id, source_message_created_at,
+                run_id, execution_scope_id, revision, status, isolated, source_message_id, source_message_created_at,
                 provider_id, provider_name, provider_type, provider_base_url, provider_model,
                 provider_request_timeout_seconds, provider_configuration, prompt_version,
                 schema_version, started_at, completed_at, error)
-            SELECT gen_random_uuid(), @owner, @conversation, @run, 1, 'failed', false, @message,
+            SELECT gen_random_uuid(), @owner, @conversation, @run,
+                (SELECT execution_scope_id FROM runs WHERE id=@run), 1, 'failed', false, @message,
                 clock_timestamp(), id, name, type, base_url, 'historic-ledger-model',
                 request_timeout_seconds, configuration, 1, 1, clock_timestamp(), clock_timestamp(),
                 'Historic failure' FROM providers WHERE id=@old;
@@ -196,11 +198,12 @@ public sealed class ProviderDeletionTests
             INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
             VALUES (@message, @owner, @conversation, 'user', 'Task');
             INSERT INTO conversation_goal_ledger_updates (id, owner_user_id, conversation_id,
-                run_id, revision, status, isolated, source_message_id, source_message_created_at,
+                run_id, execution_scope_id, revision, status, isolated, source_message_id, source_message_created_at,
                 provider_id, provider_name, provider_type, provider_base_url, provider_model,
                 provider_request_timeout_seconds, provider_configuration, prompt_version,
                 schema_version, started_at)
-            SELECT gen_random_uuid(), @owner, @conversation, @run, 1, 'pending', false, @message,
+            SELECT gen_random_uuid(), @owner, @conversation, @run,
+                (SELECT execution_scope_id FROM runs WHERE id=@run), 1, 'pending', false, @message,
                 clock_timestamp(), id, name, type, base_url, model, request_timeout_seconds,
                 configuration, 1, 1, clock_timestamp() FROM providers WHERE id=@old;
             """, ("run", run), ("conversation", conversation.Id), ("message", message));
@@ -378,8 +381,9 @@ public sealed class ProviderDeletionTests
             var conversation = await PostgresTestSupport.CreateConversation(Client);
             await Execute("""
                 UPDATE conversations SET provider_id=@old, selected_model='historic-selected-model',
-                    reasoning_effort='high', provider_continuation_id='old-native-thread',
-                    provider_continuation_fingerprint=repeat('a', 64) WHERE id=@conversation
+                    reasoning_effort='high' WHERE id=@conversation;
+                UPDATE execution_scopes SET provider_continuation_id='old-native-thread',
+                    provider_continuation_fingerprint=repeat('a', 64) WHERE conversation_id=@conversation
                 """, ("conversation", conversation.Id));
             return conversation;
         }

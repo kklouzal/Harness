@@ -218,12 +218,22 @@ internal sealed class ChannelCommandService(
         }
         if (runId is null)
         {
+            // An idle conversation can still have timers or detached jobs. Stop
+            // their authority without deleting results or stopping the processes.
+            await using var revoke = new NpgsqlCommand("""
+                UPDATE execution_scopes SET autonomous_epoch=autonomous_epoch + 1
+                WHERE owner_user_id=@owner AND conversation_id=@conversation AND kind='ordinary';
+                """, connection, transaction);
+            revoke.Parameters.AddWithValue("owner", route.OwnerUserId);
+            revoke.Parameters.AddWithValue("conversation", route.ConversationId);
+            await revoke.ExecuteNonQueryAsync(cancellationToken);
             await transaction.CommitAsync(cancellationToken);
-            return Completed("command_no_active_run", "No Harness response is currently active.");
+            return Completed("command_no_active_run",
+                "No Harness response is currently active. Pending autonomous follow-ups were stopped.");
         }
 
         var mutation = await RunCancellationPersistence.CancelInTransactionAsync(
-            connection, transaction, route.OwnerUserId, runId.Value, cancellationToken)
+            connection, transaction, route.OwnerUserId, runId.Value, cancellationToken, suppressAutonomousWakes: true)
             ?? throw new InvalidOperationException(
                 "The locked active channel run could not be cancelled.");
         await transaction.CommitAsync(cancellationToken);
@@ -261,10 +271,6 @@ internal sealed class ChannelCommandService(
 
         await using var update = new NpgsqlCommand("""
             UPDATE conversations SET
-                provider_continuation_id=CASE WHEN selected_model IS DISTINCT FROM @model
-                    THEN NULL ELSE provider_continuation_id END,
-                provider_continuation_fingerprint=CASE WHEN selected_model IS DISTINCT FROM @model
-                    THEN NULL ELSE provider_continuation_fingerprint END,
                 selected_model=@model, reasoning_effort=@reasoning
             WHERE id=@conversation_id AND owner_user_id=@owner_user_id;
             """, connection, transaction);

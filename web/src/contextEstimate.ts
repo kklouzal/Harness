@@ -11,6 +11,7 @@ export type ContextEstimateIdentity = {
   conversationId: string
   candidateMessage: string | null
   durableRevision: string
+  resumeRunId?: string
 }
 
 export function normalizeCandidateMessage(draft: string): string | null {
@@ -25,6 +26,7 @@ export function contextEstimateIdentityMatches(
     && request.conversationId === current.conversationId
     && request.candidateMessage === current.candidateMessage
     && request.durableRevision === current.durableRevision
+    && request.resumeRunId === current.resumeRunId
 }
 
 export function contextEstimateSubjectMatches(
@@ -32,21 +34,25 @@ export function contextEstimateSubjectMatches(
   conversationId: string | null,
   candidateMessage: string | null,
   durableRevision: string,
+  resumeRunId?: string,
 ): boolean {
   return estimateIdentity !== null
     && estimateIdentity.conversationId === conversationId
     && estimateIdentity.candidateMessage === candidateMessage
     && estimateIdentity.durableRevision === durableRevision
+    && estimateIdentity.resumeRunId === resumeRunId
 }
 
 export function contextEstimateDurableSubjectMatches(
   estimateIdentity: ContextEstimateIdentity | null,
   conversationId: string | null,
   durableRevision: string,
+  resumeRunId?: string,
 ): boolean {
   return estimateIdentity !== null
     && estimateIdentity.conversationId === conversationId
     && estimateIdentity.durableRevision === durableRevision
+    && estimateIdentity.resumeRunId === resumeRunId
 }
 
 export function formatContextPercentage(currentPromptTokens: number, contextMaximum: number): string {

@@ -33,10 +33,12 @@ export function createQueueItemId(dependencies: QueueIdDependencies = {}): strin
   return [now().toString(36), fallbackQueueIdSequence.toString(36), random().toString(36).slice(2), random().toString(36).slice(2)].join('-')
 }
 
-export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds'>): { content: string; requestId: string; attachmentIds?: string[] } {
+export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds' | 'answerToQuestionId' | 'resumeRunId'>): { content: string; requestId: string; attachmentIds?: string[]; answerToQuestionId?: string; resumeRunId?: string } {
   return {
     content: turn.content,
     requestId: turn.id,
+    ...(turn.resumeRunId ? { resumeRunId: turn.resumeRunId } : {}),
+    ...(turn.answerToQuestionId ? { answerToQuestionId: turn.answerToQuestionId } : {}),
     ...(turn.attachmentIds?.length ? { attachmentIds: turn.attachmentIds } : {}),
   }
 }
@@ -99,6 +101,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
       if (!validKey(turn.id) || typeof turn.content !== 'string' || (!turn.content.trim() && attachmentIds.length === 0) || turn.content.length > MAX_CONTENT_LENGTH || !phases.has(turn.phase as QueuedTurn['phase'])) continue
       if (turn.retryAfterRunId !== undefined && turn.retryAfterRunId !== null && !validKey(turn.retryAfterRunId)) continue
       if (turn.steerRunId !== undefined && !validKey(turn.steerRunId)) continue
+      if (turn.resumeRunId !== undefined && !validKey(turn.resumeRunId)) continue
       if (turn.answerToQuestionId !== undefined && !validKey(turn.answerToQuestionId)) continue
       if (turn.waitForInternalWake !== undefined && turn.waitForInternalWake !== true) continue
       if (turn.error !== undefined && (typeof turn.error !== 'string' || turn.error.length > 1000)) continue
@@ -109,7 +112,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
           phase = 'failed'; error = AMBIGUOUS_EDIT_ERROR; retryAfterRunId = undefined
         } else editingTurnRecovered = true
       }
-      queue.push({ id: turn.id, content: turn.content, ...(attachmentIds.length ? { attachmentIds } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}) })
+      queue.push({ id: turn.id, content: turn.content, ...(typeof turn.resumeRunId === 'string' ? { resumeRunId: turn.resumeRunId } : {}), ...(attachmentIds.length ? { attachmentIds } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}) })
     }
     if (queue.length) queues[id] = queue
   }
