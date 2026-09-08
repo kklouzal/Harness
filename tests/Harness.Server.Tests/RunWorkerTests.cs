@@ -919,7 +919,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "context_status", "context_compact",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
-                        "attach_file", "tts", "image_generate", "media_view",
+                        "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                         "memory_search", "memory_get", "memory_list", "memory_edit",
                         "cron_list", "cron_edit", "yield_until", "ask_user"
                     },
@@ -1677,7 +1677,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
-                "attach_file", "tts", "image_generate", "media_view",
+                "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                 "memory_search", "memory_get", "memory_list", "memory_edit", "cron_list", "cron_edit",
                 "yield_until", "ask_user"
             }, tools

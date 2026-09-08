@@ -397,7 +397,8 @@ internal sealed class StorageGovernanceStore
 internal sealed class StorageGovernanceWorker(
     StorageGovernanceStore store,
     DatabaseInitializationReadiness readiness,
-    ILogger<StorageGovernanceWorker> logger) : BackgroundService
+    ILogger<StorageGovernanceWorker> logger,
+    SkillStore? skills = null) : BackgroundService
 {
     private static readonly TimeSpan Interval = TimeSpan.FromHours(6);
     private static readonly TimeSpan FailureRetryInterval = TimeSpan.FromMinutes(5);
@@ -432,6 +433,7 @@ internal sealed class StorageGovernanceWorker(
                     }
                 }
 
+                if (skills is not null) await RunClassAsync("skills", skills.RetireInactiveAsync);
                 var retired = await RunClassAsync(
                     "semantic-index", store.RetireSemanticIndexesAsync);
                 var staged = await RunClassAsync(

@@ -9,6 +9,118 @@ namespace Harness.Server.Tests;
 public sealed class RunWorkerContextToolsTests
 {
     [PostgreSqlFact]
+    public Task ReviewedSkillsAreInjectedAndLookedUpByDeferredProvider() => VerifySkillDeliveryAsync(false);
+
+    [PostgreSqlFact]
+    public Task ReviewedSkillsAreInjectedAndLookedUpByNativeProvider() => VerifySkillDeliveryAsync(true);
+
+    [PostgreSqlFact]
+    public Task RepeatedDeferredLookupsReuseTheFirstFullBody() => VerifySkillDeliveryAsync(false, automatic: false);
+
+    [PostgreSqlFact]
+    public async Task LookupServiceDeadlineFailsOnlyTheToolWhenModeReadIsBlocked()
+    {
+        await using var fixture = await Fixture.CreateAsync(native: true);
+        var ct = TestContext.Current.CancellationToken;
+        var skills = new SkillStore(fixture.ConnectionString);
+        await skills.SetModeAsync(fixture.User.Id, SkillMode.Active, ct);
+        var executor = new Executor(fixture.Claim.ProviderType, async request =>
+        {
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync(ct);
+            await using var transaction = await connection.BeginTransactionAsync(ct);
+            await using var block = new NpgsqlCommand("LOCK TABLE user_skill_settings IN ACCESS EXCLUSIVE MODE", connection, transaction);
+            await block.ExecuteNonQueryAsync(ct);
+            var watch = System.Diagnostics.Stopwatch.StartNew();
+            var result = await request.OrderedToolCallback!(new(
+                new HarnessToolCall("bounded-lookup", SkillLookupTool.Name, "{}"), []), ct).WaitAsync(TimeSpan.FromSeconds(10), ct);
+            Assert.False(result.Success);
+            Assert.Contains("Skill retrieval is unavailable", result.Content);
+            Assert.InRange(watch.Elapsed.TotalSeconds, 1, 8);
+            await transaction.RollbackAsync(ct);
+            return Done(true);
+        });
+        await fixture.ExecuteAsync(executor, null, native: true, skillStore: skills);
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+        Assert.Equal(1, await fixture.ToolCountAsync());
+    }
+
+    [PostgreSqlFact]
+    public Task FailedProviderDispatchReleasesSkillProtection() => VerifySkillDeliveryAsync(false, failProvider: true);
+
+    private static async Task VerifySkillDeliveryAsync(bool native, bool automatic = true, bool failProvider = false)
+    {
+        await using var fixture = await Fixture.CreateAsync(native: native);
+        var skills = new SkillStore(fixture.ConnectionString);
+        await skills.SetModeAsync(fixture.User.Id, SkillMode.Active, TestContext.Current.CancellationToken);
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        var task = automatic ? "Inspect the zebra archive before extraction" : "Perform the requested operation";
+        await using var source = new NpgsqlCommand("UPDATE messages SET content=@task WHERE run_id=@run RETURNING id", connection);
+        source.Parameters.AddWithValue("task", task);
+        source.Parameters.AddWithValue("run", fixture.Claim.Id);
+        var sourceId = (Guid)(await source.ExecuteScalarAsync())!;
+        StoredSkill skill;
+        await using (var transaction = await connection.BeginTransactionAsync())
+        {
+            skill = (await skills.PublishAsync(connection, transaction, fixture.User.Id, fixture.AgentId,
+                SkillContractTests.Example, [new SkillSourceProof("message", sourceId,
+                    SkillContract.HashContent(task))], false))!;
+            Assert.NotNull(skill);
+            await transaction.CommitAsync();
+        }
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, async request =>
+        {
+            turns++;
+            Assert.Equal(automatic ? 1 : 0, request.Messages.Count(message => message.Kind == HarnessMessageKind.SkillGuidance));
+            if (failProvider) throw new InvalidOperationException("Controlled provider failure after skill submission.");
+            var translated = SkillContextProjection.ForProvider(request.Messages);
+            Assert.DoesNotContain(translated, message => message.Kind == HarnessMessageKind.SkillGuidance);
+            var call = new HarnessToolCall("lookup-zebra", SkillLookupTool.Name, "{\"query\":\"zebra archive\"}");
+            if (native)
+            {
+                var result = await request.OrderedToolCallback!(new(call, []), TestContext.Current.CancellationToken);
+                Assert.True(result.Success);
+                using var lookup = JsonDocument.Parse(result.Content);
+                Assert.Equal(skill.Body, lookup.RootElement.GetProperty("skills")[0].GetProperty("body").GetString());
+                return Done(true);
+            }
+            if (turns == 1) return Tools(call, new HarnessToolCall("lookup-zebra-again", SkillLookupTool.Name, call.ArgumentsJson));
+            var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
+            Assert.Equal(2, results.Length);
+            for (var index = 0; index < results.Length; index++)
+            {
+                using var lookupResult = JsonDocument.Parse(results[index].Content!);
+                var item = lookupResult.RootElement.GetProperty("skills")[0];
+                if (!automatic && index == 0)
+                {
+                    Assert.Equal("full", item.GetProperty("delivery").GetString());
+                    Assert.Equal(skill.Body, item.GetProperty("body").GetString());
+                }
+                else
+                {
+                    Assert.Equal("already_available", item.GetProperty("delivery").GetString());
+                    Assert.False(item.TryGetProperty("body", out _));
+                }
+            }
+            return Done();
+        });
+        if (failProvider)
+            await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.ExecuteAsync(executor,
+                new Metrics(fixture.Claim.ProviderType), skillStore: skills));
+        else
+            await fixture.ExecuteAsync(executor, native ? null : new Metrics(fixture.Claim.ProviderType), native: native, skillStore: skills);
+        await using var protection = new NpgsqlCommand("SELECT count(*) FROM skill_context_deliveries WHERE needed_run_id=@run", connection);
+        protection.Parameters.AddWithValue("run", fixture.Claim.Id);
+        Assert.Equal(0L, await protection.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+        if (failProvider) { Assert.Equal(1, turns); return; }
+        Assert.Equal(native ? 1 : 2, turns);
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+        Assert.Equal(native ? 1 : 2, await fixture.ToolCountAsync());
+    }
+
+    [PostgreSqlFact]
     public Task DeferredSuccessfulCompactionReloadsTheCommittedSummaryAndKeepsTheActiveToolExchange() =>
         VerifySuccessfulCompactionAsync(native: false);
 
@@ -58,6 +170,68 @@ public sealed class RunWorkerContextToolsTests
         Assert.Equal(2, turns);
         Assert.Equal(1, fixture.SummaryMetrics!.CompletionCalls);
         Assert.Equal(1, await fixture.ToolCountAsync());
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task CompactionRetainsOnlyPostCompactionLookupBodiesInRuntimeAndEstimate()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        var compaction = Guid.NewGuid();
+        await using (var seed = new NpgsqlCommand("""
+            INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,provider_result_content,
+                command,status,exit_code,requested_at,started_at,completed_at)
+            VALUES(gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'old-skill',gen_random_uuid(),'skill_lookup','{}',
+                '{"status":"matched","skills":[{"id":"32f39057-c67c-4441-a74d-dd2b3c5d02ae","revision":1,"body":"OLD_MANUAL_BODY"}]}',
+                'skill_lookup','succeeded',0,'2026-01-03T00:00:00Z','2026-01-03T00:00:00Z','2026-01-03T00:00:00Z'),
+                (gen_random_uuid(),@owner,@agent,@conversation,@run,2,2,'new-skill',gen_random_uuid(),'skill_lookup','{}',
+                '{"status":"matched","skills":[{"id":"16ee6b0f-30ef-4b63-a24f-63c7c1de5637","revision":1,"body":"NEW_MANUAL_BODY"}]}',
+                'skill_lookup','succeeded',0,'2026-01-05T00:00:00Z','2026-01-05T00:00:00Z','2026-01-05T00:00:00Z');
+            INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,trigger_run_id,status,
+                cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,source_digest,model,
+                content,recent_content,output_rendered_tokens,created_at,completed_at)
+            SELECT @compaction,@owner,@conversation,@run,'succeeded','ordinary_turn',id,created_at,1,100,repeat('a',64),'summary',
+                'Prior requirement summary.','',10,'2026-01-04T00:00:00Z','2026-01-04T00:00:00Z'
+            FROM messages WHERE conversation_id=@conversation AND run_id IS NULL;
+            UPDATE execution_scopes SET active_compaction_id=@compaction WHERE id=(SELECT execution_scope_id FROM runs WHERE id=@run);
+            """, connection))
+        {
+            seed.Parameters.AddWithValue("owner", fixture.User.Id); seed.Parameters.AddWithValue("agent", fixture.AgentId);
+            seed.Parameters.AddWithValue("conversation", fixture.Claim.ConversationId); seed.Parameters.AddWithValue("run", fixture.Claim.Id);
+            seed.Parameters.AddWithValue("compaction", compaction);
+            await seed.ExecuteNonQueryAsync();
+        }
+        static void Verify(IReadOnlyList<HarnessMessage> messages)
+        {
+            var oldResult = Assert.Single(messages, message => message.ToolCallId == "old-skill");
+            Assert.DoesNotContain("OLD_MANUAL_BODY", oldResult.Content!);
+            Assert.Contains("32f39057-c67c-4441-a74d-dd2b3c5d02ae", oldResult.Content!);
+            Assert.Contains("NEW_MANUAL_BODY", Assert.Single(messages, message => message.ToolCallId == "new-skill").Content!);
+        }
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        var adapters = new ProviderAdapterCatalog([metrics]);
+        var estimator = new ConversationContextService(fixture.Configuration, adapters, new ProviderPluginDescriptorCatalog(adapters));
+        Assert.NotNull(await estimator.EstimateAsync(fixture.Claim.ConversationId, fixture.User.Id, null, TestContext.Current.CancellationToken));
+        Verify(metrics.LastCountedMessages!);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var maintenance = fixture.Maintenance(metrics, broadcaster);
+        var claim = fixture.Claim;
+        var provider = new ProviderConfig(claim.ProviderId, claim.OwnerUserId, claim.ProviderName, claim.ProviderType,
+            claim.ProviderBaseUrl, claim.ProviderModel, claim.ProviderRequestTimeout, true, 0,
+            ConfigurationJson: claim.ProviderConfigurationJson);
+        await maintenance.TryMaintainConversationAsync(claim.OwnerUserId, claim.ConversationId, claim.Id, provider,
+            TestContext.Current.CancellationToken);
+        Verify(metrics.LastCountedMessages!);
+        Assert.Equal(0, fixture.SummaryMetrics!.CompletionCalls);
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            Verify(request.Messages);
+            return Task.FromResult(Done());
+        });
+        await fixture.ExecuteAsync(executor, metrics);
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -713,6 +887,7 @@ public sealed class RunWorkerContextToolsTests
           IProviderRuntimeSystemMessageCapability
     {
         internal int CountCalls { get; private set; }
+        internal IReadOnlyList<HarnessMessage>? LastCountedMessages { get; private set; }
         internal int CompletionCalls { get; private set; }
         internal const string Summary = "Prior requirement preserved by the controlled summary.";
         public ProviderPluginDescriptor Descriptor { get; } = new(type, "Context test metrics",
@@ -724,6 +899,7 @@ public sealed class RunWorkerContextToolsTests
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice toolChoice, CancellationToken cancellationToken)
         {
+            LastCountedMessages = messages;
             HarnessTranscript.Validate(messages);
             if (rejectOverAggregate)
                 Assert.True(HarnessTranscript.MeasureUtf8(messages) <= HarnessProviderLimits.MaxAggregateContextContentBytes,
@@ -860,7 +1036,7 @@ public sealed class RunWorkerContextToolsTests
 
         internal Task ExecuteAsync(Executor executor, Metrics? metrics,
             ConversationCompactionMaintenance? maintenance = null, bool native = false,
-            bool withRuntimeStatus = false) =>
+            bool withRuntimeStatus = false, SkillStore? skillStore = null) =>
             RunWorker.ExecuteClaimedRunAsync(ConnectionString, Workspaces, Claim, executor, metrics,
                 native ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
                     : ProviderCapabilities.DeferredToolExecution,
@@ -870,7 +1046,7 @@ public sealed class RunWorkerContextToolsTests
                 conversationCompactionMaintenance: maintenance,
                 runtimeContextStatusService: withRuntimeStatus ? new RuntimeContextStatusService() : null,
                 providerRuntimeSystemMessage: withRuntimeStatus ? metrics : null,
-                contextStatusService: new(new()));
+                contextStatusService: new(new()), skillStore: skillStore);
 
         internal async Task<(string Status, string? Outcome)> ToolStateAsync(string callId)
         {

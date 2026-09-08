@@ -38,12 +38,16 @@ internal sealed class ConversationContextService(
                     : $"{providerLabel} context metadata was unavailable.");
         }
 
+        var retainedSkills = await SkillContextSession.LoadRetainedAsync(
+            configuration.GetConnectionString("Postgres")!, ownerUserId, loaded.AgentId, loaded.ScopeId,
+            SkillContextSession.WindowKey(loaded.Compaction?.Id, loaded.Provider, loaded.ReasoningEffort), cancellationToken);
         var currentMessages = HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
             loaded.Compaction,
             loaded.Messages,
             loaded.Tools);
         currentMessages = ProjectGoalLedger(currentMessages, loaded.GoalLedger);
+        currentMessages = SkillContextSession.Project(currentMessages, retainedSkills);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await adapter.CountPromptTokensAsync(
                 loaded.Provider, currentMessages, cancellationToken));
@@ -57,6 +61,7 @@ internal sealed class ConversationContextService(
                 loaded.Tools,
                 candidateUserMessage);
             candidateMessages = ProjectGoalLedger(candidateMessages, loaded.GoalLedger);
+            candidateMessages = SkillContextSession.Project(candidateMessages, retainedSkills);
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await adapter.CountPromptTokensAsync(
                     loaded.Provider, candidateMessages, cancellationToken));
@@ -84,7 +89,7 @@ internal sealed class ConversationContextService(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
-                   gl.revision, gl.ledger::text
+                   gl.revision, gl.ledger::text, c.agent_id, c.reasoning_effort, cc.completed_at
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id=@scope_id AND scope.kind<>'legacy_unknown'
@@ -137,7 +142,7 @@ internal sealed class ConversationContextService(
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
                    te.provider_tool_name, te.provider_arguments_json,
                    te.provider_result_content, te.provider_pair_summary,
-                   te.provider_turn_id, te.assistant_message_id, te.requested_at
+                   te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at
             FROM tool_executions te
             INNER JOIN conversations c ON c.id = te.conversation_id
             WHERE te.conversation_id = @conversation_id
@@ -186,6 +191,9 @@ internal sealed class ConversationContextService(
                 GoalLedgerContract.Render(GoalLedgerContract.ParseStored(reader.GetString(23)), revision),
                 revision);
         }
+        var agentId = reader.GetGuid(24);
+        var reasoningEffort = reader.IsDBNull(25) ? null : reader.GetString(25);
+        var compactedAt = reader.IsDBNull(26) ? (DateTime?)null : reader.GetDateTime(26);
         var messages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -213,7 +221,10 @@ internal sealed class ConversationContextService(
                 pairSummary is not null
                     ? HarnessTranscript.SummaryDerivedArguments()
                     : reader.GetString(5),
-                pairSummary ?? reader.GetString(6),
+                reader.GetString(4) == SkillLookupTool.Name && compactedAt is { } boundary
+                    && !reader.IsDBNull(11) && reader.GetDateTime(11) <= boundary
+                    ? SkillLookupTool.SummaryReceipt(pairSummary ?? reader.GetString(6))
+                    : pairSummary ?? reader.GetString(6),
                 pairSummary is not null,
                 reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetGuid(9),
@@ -222,7 +233,7 @@ internal sealed class ConversationContextService(
 
         var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
         return new(
-            systemPrompt, provider, compaction, projected.Messages, projected.Tools, goalLedger);
+            systemPrompt, provider, compaction, projected.Messages, projected.Tools, goalLedger, scopeId, agentId, reasoningEffort);
     }
 
     private static List<HarnessMessage> ProjectGoalLedger(
@@ -243,7 +254,7 @@ internal sealed class ConversationContextService(
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
-        GoalLedgerProjection? GoalLedger);
+        GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort);
 }
 
 internal sealed record ConversationContextEstimate(

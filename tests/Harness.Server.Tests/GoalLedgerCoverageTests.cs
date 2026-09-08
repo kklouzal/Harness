@@ -9,6 +9,31 @@ public sealed class GoalLedgerCoverageTests
     private static readonly GoalLedger Ledger = new("Continue the work", [new("Finish the work", "active", [])]);
 
     [PostgreSqlFact]
+    public async Task SkillLookupIsNotGoalEvidenceAndDoesNotScheduleObservation()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        await fixture.CompleteAsync(await fixture.BeginAsync());
+        await fixture.SqlAsync("""
+            INSERT INTO tool_executions (id,owner_user_id,agent_id,conversation_id,run_id,sequence,
+                run_sequence,provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,
+                provider_result_content,command,status,exit_code,requested_at,started_at,completed_at)
+            VALUES (gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'skill',gen_random_uuid(),'skill_lookup','{}',
+                '{"status":"found","skills":[{"body":"NOT_FACTUAL_EVIDENCE"}]}','skill_lookup','succeeded',0,
+                clock_timestamp(),clock_timestamp(),clock_timestamp());
+            """);
+        var source = await fixture.BeginAsync();
+        Assert.False(source.HasNewEvents);
+        Assert.Empty(source.Events);
+        await fixture.SqlAsync("""
+            INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+            VALUES(gen_random_uuid(),@owner,@conversation,@run,2,'assistant','Actual test passed');
+            """);
+        var next = await fixture.BeginAsync();
+        Assert.Single(next.Events);
+        Assert.Equal("Actual test passed", next.Events[0].Content);
+    }
+
+    [PostgreSqlFact]
     public async Task PartialToolEvidenceIsNotRetiredUntilItsRemainingContentIsObserved()
     {
         await using var fixture = await Fixture.CreateAsync();

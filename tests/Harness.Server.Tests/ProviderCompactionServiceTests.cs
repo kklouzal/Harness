@@ -9,6 +9,65 @@ namespace Harness.Server.Tests;
 public sealed class ProviderCompactionServiceTests
 {
     [Fact]
+    public async Task SkillPairCompactionUsesDeterministicReceiptWithoutProviderRequests()
+    {
+        var factory = new RecordingFactory((HttpRequestMessage _, CancellationToken _) => throw new InvalidOperationException("No provider requests expected."));
+        const string lookup = """{"status":"no_match","skills":[]}""";
+        var result = await CreateService(factory).SummarizeToolPairAsync(
+            new ToolPairSummarySource(SkillLookupTool.Name, "succeeded", "{}", lookup), CancellationToken.None);
+        Assert.Equal(SkillLookupTool.SummaryReceipt(lookup), result);
+    }
+
+    [Fact]
+    public void SkillBodiesAreExcludedWhileUserQuotesAndRealToolEvidenceRemain()
+    {
+        const string lookup = """{"status":"matched","skills":[{"id":"e62d49eb-67d6-46aa-9190-6321c34c0cd0","revision":1,"contentHash":"abc","title":"Build","validation":"observed","body":"LOOKUP_MANUAL_SECRET"}]}""";
+        var messages = ProviderCompactionService.BuildRecentConversationMessages(
+            new RecentConversationSummarySource(null, null,
+            [
+                HarnessMessage.SkillGuidance("AUTOMATIC_MANUAL_SECRET"),
+                HarnessMessage.RuntimeInstruction("TRANSIENT_GOAL_ENVELOPE"),
+                HarnessMessage.User("User explicitly quoted guidance: preserve this quotation."),
+                HarnessMessage.Assistant(null,
+                [new HarnessToolCall("skills", SkillLookupTool.Name, "{}"), new HarnessToolCall("exec", "exec", "{}")]),
+                HarnessMessage.ToolResult("skills", lookup),
+                HarnessMessage.ToolResult("exec", "Compiler failed: missing assembly")
+            ]), 8192);
+        var content = messages[1].Content!;
+        Assert.DoesNotContain("LOOKUP_MANUAL_SECRET", content);
+        Assert.DoesNotContain("AUTOMATIC_MANUAL_SECRET", content);
+        Assert.DoesNotContain("TRANSIENT_GOAL_ENVELOPE", content);
+        Assert.Contains("User explicitly quoted guidance: preserve this quotation.", content);
+        Assert.Contains("Compiler failed: missing assembly", content);
+        Assert.Contains("TOOL RESULT FOR: skills", content);
+        Assert.Contains(SkillLookupTool.SummaryReceipt(lookup), content);
+        var pair = ProviderCompactionService.BuildMessages(new ToolPairSummarySource(
+            SkillLookupTool.Name, "succeeded", "{}", lookup));
+        Assert.DoesNotContain("LOOKUP_MANUAL_SECRET", pair[1].Content!);
+        var historical = ProviderCompactionService.BuildRecentConversationMessages(
+            new RecentConversationSummarySource(null, null,
+            [
+                HarnessMessage.Assistant(null, [new HarnessToolCall("skills", SkillLookupTool.Name, "{}")]),
+                HarnessMessage.ToolResult("skills", HarnessTranscript.SummaryResultContent(SkillLookupTool.SummaryReceipt(lookup)))
+            ]), 8192);
+        Assert.Contains("e62d49eb-67d6-46aa-9190-6321c34c0cd0", historical[1].Content!);
+    }
+
+    [Fact]
+    public void ReusedToolCallIdentityDoesNotHideLaterExecutionEvidence()
+    {
+        var messages = ProviderCompactionService.BuildRecentConversationMessages(
+            new RecentConversationSummarySource(null, null,
+            [
+                HarnessMessage.Assistant(null, [new HarnessToolCall("reused", SkillLookupTool.Name, "{}")]),
+                HarnessMessage.ToolResult("reused", "{\"status\":\"no_match\",\"skills\":[]}"),
+                HarnessMessage.Assistant(null, [new HarnessToolCall("reused", "exec", "{}")]),
+                HarnessMessage.ToolResult("reused", "Actual validation failed: output checksum mismatch")
+            ]), 8192);
+        Assert.Contains("Actual validation failed: output checksum mismatch", messages[1].Content!);
+    }
+
+    [Fact]
     public void ConversationHintsAreBoundedAdvisoryInputInBothSummaryRequests()
     {
         const string hint = "Preserve migration identifier and failing test.";

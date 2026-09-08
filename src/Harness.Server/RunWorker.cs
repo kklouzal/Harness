@@ -33,7 +33,9 @@ internal sealed class RunWorker(
     GoalLedgerObserver goalLedgerObserver,
     TimeProvider timeProvider,
     RunActivityTracker activityTracker,
-    ILogger<RunWorker> logger) : BackgroundService
+    ILogger<RunWorker> logger,
+    SkillStore? skills = null,
+    SkillProviderActivity? skillActivity = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -178,7 +180,7 @@ internal sealed class RunWorker(
                     conversationWakeStore,
                     assistantAttachments,
                     goalLedgerObserver,
-                    contextStatusService);
+                    contextStatusService, skills, skillActivity);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -470,7 +472,9 @@ internal sealed class RunWorker(
         ConversationWakeStore? conversationWakeStore = null,
         AssistantAttachmentService? assistantAttachments = null,
         GoalLedgerObserver? goalLedgerObserver = null,
-        ContextStatusService? contextStatusService = null)
+        ContextStatusService? contextStatusService = null,
+        SkillStore? skillStore = null,
+        SkillProviderActivity? skillActivity = null)
     {
         var provider = new ProviderConfig(
             claim.ProviderId,
@@ -546,6 +550,12 @@ internal sealed class RunWorker(
             (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0,
             timeProvider ?? TimeProvider.System, conversationCompactionMaintenance is not null);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
+        SkillContextSession? skillSession = null;
+        if (skillStore is not null)
+            skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim,
+                provider, context.AgentId, context.Compaction?.Id,
+                context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                cancellationToken);
         var messages = context.Messages;
         if ((providerCapabilities & ProviderCapabilities.InlineToolExecution) != 0)
         {
@@ -583,7 +593,7 @@ internal sealed class RunWorker(
                 goalLedgerObserver,
                 ledgerRefresh,
                 contextTools,
-                conversationCompactionMaintenance);
+                conversationCompactionMaintenance, skillStore, skillSession, skillActivity);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -599,6 +609,8 @@ internal sealed class RunWorker(
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
                 provider.Type, nameof(IProviderPromptMetricsCapability));
+        if (skillSession is not null)
+            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
         var canonicalPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
         var preparedPrompt = await PreparePromptAsync(
             provider,
@@ -636,6 +648,12 @@ internal sealed class RunWorker(
             contextTools.Context = context;
             contextTools.PreviousNoOp = null;
             MediaViewTool.PreservePendingMedia(measuredMessages, context.Messages);
+            if (skillStore is not null)
+            {
+                skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                    context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken);
+                context = context with { Messages = await PrepareSkillsAsync(skillSession, context.Messages, goalLedgerProjection, logger, claim.Id, cancellationToken) };
+            }
             canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
             var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
@@ -678,6 +696,11 @@ internal sealed class RunWorker(
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
+                if (skillStore is not null)
+                    await EnsureRunActiveForSkillDispatchAsync(connectionString, claim, cancellationToken);
+                if (skillSession is not null)
+                    messages = await skillSession.SubmitAsync(messages, cancellationToken);
+                using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 turn = await providerTurnExecutor.ExecuteTurnAsync(
                     provider,
                     new HarnessTurnRequest(
@@ -736,6 +759,7 @@ internal sealed class RunWorker(
                             return ValueTask.CompletedTask;
                         }),
                     providerTimeout.Token);
+                if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                 requireToolOnNextTurn = false;
             }
             catch (Exception exception) when (
@@ -768,6 +792,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                if (skillSession is not null) await ReleaseSkillsAsync(skillSession, logger, claim.Id);
                 ledgerRefresh?.SetToolComposition(false);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
@@ -905,7 +930,7 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, providerTurnExecutor.SupportsImageToolResults, new MediaViewBudget(), providerTurnExecutor.SupportsVideoToolResults);
+                contextTools, providerTurnExecutor.SupportsImageToolResults, new MediaViewBudget(), providerTurnExecutor.SupportsVideoToolResults, skillStore, messages);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -997,6 +1022,12 @@ internal sealed class RunWorker(
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
                 lastAutomaticAttemptSequence = toolSequence; // The manual attempt already evaluated this boundary.
                 MediaViewTool.PreservePendingMedia(messages, context.Messages);
+                if (skillStore is not null)
+                {
+                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                        context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken);
+                    context = context with { Messages = await PrepareSkillsAsync(skillSession, context.Messages, goalLedgerProjection, logger, claim.Id, cancellationToken) };
+                }
                 canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
@@ -1055,7 +1086,8 @@ internal sealed class RunWorker(
         GoalLedgerObserver? goalLedgerObserver,
         GoalLedgerRefreshSession? ledgerRefresh,
         ContextToolSession contextTools,
-        ConversationCompactionMaintenance? conversationCompactionMaintenance)
+        ConversationCompactionMaintenance? conversationCompactionMaintenance,
+        SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -1085,13 +1117,13 @@ internal sealed class RunWorker(
             ? SelectNativeTurnMessages(
                 context.Messages, context.CurrentRunMessages, continuationId)
             : context.Messages.ToList();
-        if (supportsNativeContinuation && goalLedgerProjection is not null)
+        if (skillSession is not null)
+            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
+        if (supportsNativeContinuation)
         {
-            if (!TransientPromptEnvelope.TryProject(
-                    messages, [goalLedgerProjection.Content], useSystemRole: false,
-                    out messages))
-                throw new ProviderContextUnavailableException(
-                    "Goal-ledger projection exceeded the provider transcript limit.");
+            if (goalLedgerProjection is not null)
+                messages = ProjectGoalLedgerForPrompt(messages, goalLedgerProjection);
+            DropOptionalSkillsForTransport(messages);
         }
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
@@ -1140,7 +1172,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults);
+            contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults, Skills: skillStore);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1342,6 +1374,11 @@ internal sealed class RunWorker(
                 var providerFailed = false;
                 try
                 {
+                    if (skillStore is not null)
+                        await EnsureRunActiveForSkillDispatchAsync(connectionString, claim, cancellationToken);
+                    if (skillSession is not null)
+                        messages = await skillSession.SubmitAsync(messages, cancellationToken);
+                    using var foregroundActivity = skillActivity?.BeginForeground(provider);
                     result = await providerTurnExecutor.ExecuteTurnAsync(
                         provider,
                         new HarnessTurnRequest(
@@ -1416,6 +1453,7 @@ internal sealed class RunWorker(
                                 return ValueTask.CompletedTask;
                             }),
                         cancellationToken);
+                    if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                 }
                 catch
                 {
@@ -1458,6 +1496,7 @@ internal sealed class RunWorker(
             }
             finally
             {
+                if (skillSession is not null) await ReleaseSkillsAsync(skillSession, logger, claim.Id);
                 ledgerRefresh?.SetToolComposition(false);
                 activityTracker?.EndProviderTurn(claim.Id);
             }
@@ -1493,12 +1532,17 @@ internal sealed class RunWorker(
                 continuationId = null;
                 resumeContextCheckpoint = supportsNativeContinuation;
                 messages = context.Messages.ToList();
+                if (skillStore is not null)
+                {
+                    skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                        context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken);
+                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
+                }
                 if (supportsNativeContinuation)
                 {
-                    if (goalLedgerProjection is not null
-                        && !TransientPromptEnvelope.TryProject(messages, [goalLedgerProjection.Content],
-                            useSystemRole: false, out messages))
-                        throw new ProviderContextUnavailableException("Goal-ledger projection exceeded the provider transcript limit.");
+                    if (goalLedgerProjection is not null)
+                        messages = ProjectGoalLedgerForPrompt(messages, goalLedgerProjection);
+                    DropOptionalSkillsForTransport(messages);
                 }
                 else
                 {
@@ -1759,6 +1803,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(
                     call, null, null, null, null, null, null,
                     TextToSpeech: arguments)
+                : Malformed(error);
+        }
+        if (call.Name == SkillLookupTool.Name)
+        {
+            return SkillLookupTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, SkillLookup: arguments)
                 : Malformed(error);
         }
         if (call.Name == MediaViewTool.Name)
@@ -2190,6 +2240,34 @@ internal sealed class RunWorker(
                 NotifyChanged();
                 return new(content, Success: true);
             }
+            else if (call.SkillLookup is not null)
+            {
+                using var lookupDeadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                lookupDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+                try
+                {
+                    var selected = Array.Empty<StoredSkill>();
+                    var searchPerformed = false;
+                    if (context.Skills is not null && await context.Skills.GetModeAsync(context.Claim.OwnerUserId, lookupDeadline.Token) == SkillMode.Active)
+                    {
+                        var query = call.SkillLookup.Query ?? SkillLookupTool.TaskQuery(
+                            context.ContextTools?.Context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "");
+                        if (!string.IsNullOrWhiteSpace(query))
+                        {
+                            selected = (await context.Skills.LookupAsync(context.Claim.OwnerUserId, context.AgentId, query, lookupDeadline.Token)).ToArray();
+                            searchPerformed = true;
+                        }
+                    }
+                    content = await SkillLookupDelivery.CompleteAsync(context.ConnectionString, context.Claim,
+                        context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt);
+                }
+                catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && lookupDeadline.IsCancellationRequested)
+                {
+                    throw new TimeoutException("Skill lookup exceeded its service deadline.", exception);
+                }
+                NotifyChanged();
+                return new(content, true);
+            }
             else if (call.MediaViewPath is not null)
             {
                 var viewed = await MediaViewTool.ReadAsync(call.MediaViewPath, context.Workspace,
@@ -2445,7 +2523,9 @@ internal sealed class RunWorker(
         catch (Exception exception)
         {
             var publicError = exception.Message;
-            if (MemoryTools.IsKnown(call.Call.Name))
+            if (call.Call.Name == SkillLookupTool.Name)
+                publicError = "Skill retrieval is unavailable; continue the task without procedural guidance.";
+            else if (MemoryTools.IsKnown(call.Call.Name))
             {
                 context.Logger?.LogWarning(
                     exception,
@@ -2918,6 +2998,76 @@ internal sealed class RunWorker(
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
     }
 
+    private static async Task EnsureRunActiveForSkillDispatchAsync(string connectionString, RunClaim claim,
+        CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner AND status='running'", connection);
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        if (await command.ExecuteScalarAsync(token) is null)
+            throw new OperationCanceledException("Run was cancelled before skill-bearing provider dispatch.", token);
+    }
+
+    private static async Task ReleaseSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger, Guid runId)
+    {
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+        try { await session.ReleaseAsync(deadline.Token); }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException)
+        {
+            // Run settlement/restart recovery also ends protection if storage is unavailable.
+            logger?.LogWarning("Skill dispatch protection will reconcile with run settlement for {RunId}", runId);
+        }
+    }
+
+    private static async Task AcceptSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger,
+        Guid runId, CancellationToken token)
+    {
+        try { await session.AcceptAsync(token); }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        {
+            // The provider already succeeded. Keep the durable submitted receipt
+            // unconfirmed instead of discarding its output over auxiliary accounting.
+            logger?.LogWarning("Skill acceptance receipt remains unconfirmed for run {RunId}", runId);
+        }
+    }
+
+    private static async Task<List<HarnessMessage>> PrepareSkillsAsync(SkillContextSession session,
+        List<HarnessMessage> messages, GoalLedgerProjection? goals, ILogger<RunWorker>? logger,
+        Guid runId, CancellationToken token)
+    {
+        try { return await session.PrepareAsync(messages, goals?.Content, token); }
+        catch (SkillSelectionUnavailableException exception)
+        {
+            logger?.LogWarning("Skill selection unavailable for run {RunId}; retained guidance preserved", runId);
+            return exception.Messages;
+        }
+    }
+
+    internal static void DropOptionalSkillsForTransport(List<HarnessMessage> messages)
+    {
+        // Final provider projection joins each guidance block with a two-byte separator.
+        while ((long)HarnessTranscript.MeasureUtf8(messages)
+                + 2 * messages.Count(message => message.Kind == HarnessMessageKind.SkillGuidance)
+                > HarnessProviderLimits.MaxAggregateContextContentBytes
+            && messages.Any(message => message.OptionalSkill))
+            messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+    }
+
+    internal static List<HarnessMessage> ProjectGoalLedgerForPrompt(List<HarnessMessage> messages, GoalLedgerProjection goals)
+    {
+        while (true)
+        {
+            if (TransientPromptEnvelope.TryProject(messages, [goals.Content], useSystemRole: false, out var projected))
+                return projected;
+            var optionalIndex = messages.FindLastIndex(message => message.OptionalSkill);
+            if (optionalIndex < 0)
+                throw new ProviderContextUnavailableException("Goal-ledger projection exceeded the provider transcript limit.");
+            messages.RemoveAt(optionalIndex);
+        }
+    }
+
     internal static async Task<PreparedPrompt> PreparePromptAsync(
         ProviderConfig provider,
         List<HarnessMessage> messages,
@@ -2932,9 +3082,11 @@ internal sealed class RunWorker(
         Action<int, int, int>? recordMeasurement = null,
         Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null)
     {
+        DropOptionalSkillsForTransport(messages);
+        var pressureMessages = messages.Where(message => !message.OptionalSkill).ToList();
         if (maintainContext is not null
-            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
-                HarnessTranscript.MeasureUtf8(messages), HarnessProviderLimits.MaxAggregateContextContentBytes,
+            && await maintainContext(pressureMessages, new ContextRequestMeasurement(0, default,
+                HarnessTranscript.MeasureUtf8(pressureMessages), HarnessProviderLimits.MaxAggregateContextContentBytes,
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted;
         EnsureContextContentBudget(messages);
@@ -2947,20 +3099,39 @@ internal sealed class RunWorker(
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
         if (goalLedgerProjection is not null)
-        {
-            if (!TransientPromptEnvelope.TryProject(
-                    messages, [goalLedgerProjection.Content], useSystemRole: false,
-                    out var ledgerProjected))
-                throw new ProviderContextUnavailableException(
-                    "Goal-ledger projection exceeded the provider transcript limit.");
-            messages = ledgerProjected;
-        }
+            messages = ProjectGoalLedgerForPrompt(messages, goalLedgerProjection);
+        DropOptionalSkillsForTransport(messages);
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
             await promptMetrics.CountPromptTokensAsync(
                 provider, messages, toolChoice, cancellationToken));
+        int? optionalFreePromptTokens = null;
+        if (messages.Any(message => message.OptionalSkill))
+        {
+            var withoutGuidance = messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance).ToList();
+            var baseTokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
+                provider, withoutGuidance, toolChoice, cancellationToken));
+            if (!messages.Any(message => message.Kind == HarnessMessageKind.SkillGuidance && !message.OptionalSkill))
+                optionalFreePromptTokens = baseTokens;
+            var allowance = Math.Min(4096, contextMaximum * 8L / 100);
+            while (messages.Any(message => message.OptionalSkill)
+                && ((long)promptTokenCount + reservedHeadroom >= contextMaximum || promptTokenCount - baseTokens > allowance))
+            {
+                messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
+                promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
+                    provider, messages, toolChoice, cancellationToken));
+            }
+        }
+        var maintenanceMessages = messages;
+        var maintenanceTokens = promptTokenCount;
+        if (maintainContext is not null && messages.Any(message => message.OptionalSkill))
+        {
+            maintenanceMessages = messages.Where(message => !message.OptionalSkill).ToList();
+            maintenanceTokens = optionalFreePromptTokens ?? ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
+                provider, maintenanceMessages, toolChoice, cancellationToken));
+        }
         if (maintainContext is not null
-            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
-                promptTokenCount, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
+            && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
+                maintenanceTokens, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
             return compacted;
         var maxCompletionTokens = CalculateCompletionAdmission(
             contextMaximum, promptTokenCount, reservedHeadroom);
@@ -3020,9 +3191,17 @@ internal sealed class RunWorker(
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
+        var maintenanceMessages = messages;
+        var maintenanceTokens = promptTokenCount;
+        if (maintainContext is not null && messages.Any(message => message.OptionalSkill))
+        {
+            maintenanceMessages = messages.Where(message => !message.OptionalSkill).ToList();
+            maintenanceTokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
+                provider, maintenanceMessages, toolChoice, cancellationToken));
+        }
         if (maintainContext is not null
-            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
-                promptTokenCount, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
+            && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
+                maintenanceTokens, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
             return compacted.MaxCompletionTokens;
         var admitted = CalculateCompletionAdmission(contextMaximum, promptTokenCount, reservedHeadroom);
         recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
@@ -3213,7 +3392,7 @@ internal sealed class RunWorker(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit
+                   cc.context_usage_unit, cc.completed_at
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -3261,7 +3440,7 @@ internal sealed class RunWorker(
                    te.provider_tool_name, te.provider_arguments_json,
                    te.provider_result_content, te.provider_pair_summary,
                    te.provider_turn_id,
-                   te.assistant_message_id, te.requested_at
+                   te.assistant_message_id, te.requested_at, te.completed_at
             FROM tool_executions te
             INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
             WHERE active_run.id = @run_id
@@ -3303,6 +3482,7 @@ internal sealed class RunWorker(
             ? null
             : reader.GetString(3);
         var compaction = ActiveConversationCompaction.Read(reader, 4);
+        var compactedAt = reader.IsDBNull(14) ? (DateTime?)null : reader.GetDateTime(14);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -3330,7 +3510,10 @@ internal sealed class RunWorker(
                 pairSummary is not null
                     ? HarnessTranscript.SummaryDerivedArguments()
                     : reader.GetString(5),
-                pairSummary ?? reader.GetString(6),
+                reader.GetString(4) == SkillLookupTool.Name && compactedAt is { } boundary
+                    && !reader.IsDBNull(11) && reader.GetDateTime(11) <= boundary
+                    ? SkillLookupTool.SummaryReceipt(pairSummary ?? reader.GetString(6))
+                    : pairSummary ?? reader.GetString(6),
                 pairSummary is not null,
                 reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetGuid(9),
@@ -3346,7 +3529,7 @@ internal sealed class RunWorker(
                 projected.Messages, projected.Tools),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
-                .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content))
+                .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content).WithSource(message.Id))
                 .ToList(),
             providerContinuationId,
             providerContinuationFingerprint,
@@ -4355,7 +4538,8 @@ internal sealed class RunWorker(
         bool ContextStatus = false,
         ContextCompactArguments? ContextCompact = null,
         MemoryTools.MemoryListArguments? MemoryList = null,
-        string? MediaViewPath = null);
+        string? MediaViewPath = null,
+        SkillLookupTool.Arguments? SkillLookup = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -4388,7 +4572,9 @@ internal sealed class RunWorker(
         ContextToolSession? ContextTools = null,
         bool SupportsImageToolResults = false,
         MediaViewBudget? MediaBudget = null,
-        bool SupportsVideoToolResults = false);
+        bool SupportsVideoToolResults = false,
+        SkillStore? Skills = null,
+        IReadOnlyList<HarnessMessage>? CurrentPrompt = null);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

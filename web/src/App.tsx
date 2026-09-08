@@ -44,6 +44,7 @@ import { transcriptNodes } from './transcriptView.ts'
 import { hasTerminalRunError } from './transcript.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
+import { SkillsPanel } from './SkillsPanel.tsx'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -4027,6 +4028,7 @@ export function App() {
                     </section>
                   </WorkspaceBody>
                 </form>
+                <SkillsPanel key={selectedAgent.id} agentId={selectedAgent.id} />
                 <details className="agent-danger-zone">
                   <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
                   <div>

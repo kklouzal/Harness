@@ -1,0 +1,150 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import { createRequire } from 'node:module'
+import { randomUUID } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { createServer } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const htmlName = `.skills-panel-check-${randomUUID()}.html`
+const htmlPath = root + '/web/' + htmlName
+const agentA = '11111111-1111-4111-8111-111111111111'
+const agentB = '22222222-2222-4222-8222-222222222222'
+const skillA = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+const skillB = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+const html = `<!doctype html><html><head><link rel="stylesheet" href="/src/styles.css"></head><body>
+<button id="agent-a">Agent A</button><button id="agent-b">Agent B</button><main id="root"></main>
+<script type="module">
+import{createElement,StrictMode}from'react';import{createRoot}from'react-dom/client';import{SkillsPanel}from'/src/SkillsPanel.tsx';
+const root=createRoot(document.getElementById('root'));function show(id){root.render(createElement(StrictMode,null,createElement(SkillsPanel,{key:id,agentId:id})));}
+document.getElementById('agent-a').onclick=()=>show('${agentA}');document.getElementById('agent-b').onclick=()=>show('${agentB}');show('${agentA}');window.ready=true;
+</script></body></html>`
+let server, browser, ownsHtml = false, releaseSlow
+let slowPromise = Promise.resolve()
+const failures = []
+try {
+  await fs.writeFile(htmlPath, html, { flag: 'wx' }); ownsHtml = true
+  server = await createServer({ root: root + '/web', server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  await server.listen()
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const page = await browser.newPage(); page.setDefaultTimeout(15000)
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+  const requests = [], errors = []
+  let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false
+  const mining = { pending: 0, completed: 2, failed: 1, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold' }
+  page.on('pageerror', error => errors.push(error.message))
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.origin !== origin) { errors.push(`Unexpected external request: ${url.origin}`); return route.abort() }
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    const method = request.method(), path = url.pathname
+    requests.push({ method, path, body: request.postData(), search: url.search })
+    if (path === '/api/skills/settings') {
+      if (method === 'PUT') mode = request.postDataJSON().mode
+      return route.fulfill({ json: { mode } })
+    }
+    const base = `/api/agents/${agentA}/skills`, other = `/api/agents/${agentB}/skills`
+    if (path === `${base}/mining` || path === `${other}/mining`) {
+      if (deleted) return route.fulfill({ status: 503, json: { error: 'Controlled refresh failure after deletion' } })
+      return route.fulfill({ json: mining })
+    }
+    if (path === `${base}/mine`) { mining.pending += 2; return route.fulfill({ json: 2 }) }
+    if (path === `${base}/mining/retry`) { mining.pending++; mining.failed = 0; mining.lastFailure = null; return route.fulfill({ json: 1 }) }
+    if (path === base && method === 'GET') {
+      const summary = url.searchParams.has('after')
+        ? { id: skillB, title: 'Second page procedure', status: 'retired', revision: 1, retirementReason: 'operator' }
+        : { id: skillA, title: 'Archive procedure', status, revision: 1, retirementReason: null }
+      return route.fulfill({ json: { skills: deleted ? [] : [summary], hasMore: !deleted && !url.searchParams.has('after'), nextCursor: skillA } })
+    }
+    if (path === other) return route.fulfill({ json: { skills: [{ id: skillB, title: 'Agent B procedure', status: 'active', revision: 1, retirementReason: null }], hasMore: false, nextCursor: null } })
+    if (path === `${base}/${skillA}` && method === 'GET') {
+      if (slowDetail) await slowPromise
+      if (failDetail) return route.fulfill({ status: 409, json: { error: 'Controlled read conflict' } })
+      return route.fulfill({ json: { id: skillA, revision: 2, status, body: 'ARCHIVE_PROCEDURE_BODY', validation: 'evidence_reviewed' } })
+    }
+    if (path === `${other}/${skillB}`) return route.fulfill({ json: { id: skillB, revision: 1, status: 'active', body: 'AGENT_B_ONLY_BODY', validation: 'evidence_reviewed' } })
+    if (path === `${base}/${skillA}/activate`) {
+      assert.deepEqual(request.postDataJSON(), { expectedRevision: 2 })
+      if (failActivation) return route.fulfill({ status: 409, json: { error: 'Reviewed revision changed; reload it.' } })
+      status = 'active'; return route.fulfill({ status: 204 })
+    }
+    if (path === `${base}/${skillA}/retire`) { status = 'retired'; return route.fulfill({ status: 204 }) }
+    if (path === `${base}/${skillA}` && method === 'DELETE') { deleted = true; return route.fulfill({ status: 204 }) }
+    errors.push(`Unexpected API request: ${method} ${path}`)
+    return route.fulfill({ status: 404, json: { error: 'Unexpected test request' } })
+  })
+  await page.goto(origin + '/' + htmlName)
+  await page.waitForFunction(() => window.ready)
+  await page.getByText('Learned skills', { exact: true }).waitFor()
+  assert.equal(requests.length, 0)
+  await page.locator('summary').click()
+  await page.getByText('Archive procedure', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Mine past conversations', exact: true }).isDisabled(), true)
+  assert.equal(requests.some(request => request.path.endsWith(skillA)), false)
+  await page.getByLabel('Skill use across all agents').selectOption('shadow')
+  await page.waitForFunction(() => !document.querySelector('select').disabled)
+  await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
+  await page.getByText('2 conversation scopes queued for mining.', { exact: false }).waitFor()
+  await page.getByRole('button', { name: 'Retry held mining', exact: true }).click()
+  await page.getByText('1 held mining packets queued for another attempt.', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Read skill', exact: true }).click()
+  await page.getByText('ARCHIVE_PROCEDURE_BODY', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Activate reviewed skill', exact: true }).count(), 0)
+  await page.getByLabel('Skill use across all agents').selectOption('active')
+  await page.getByRole('button', { name: 'Activate reviewed skill', exact: true }).waitFor()
+  failActivation = true
+  await page.getByRole('button', { name: 'Activate reviewed skill', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'Reviewed revision changed' }).waitFor()
+  failActivation = false
+  await page.getByRole('button', { name: 'Activate reviewed skill', exact: true }).click()
+  await page.getByText('Reviewed skill activated for future tasks.', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Next page', exact: true }).click()
+  await page.getByText('Second page procedure', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'First page', exact: true }).click()
+  await page.getByText('Archive procedure', { exact: true }).waitFor()
+  failDetail = true
+  await page.getByRole('button', { name: 'Read skill', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'Controlled read conflict' }).waitFor()
+  failDetail = false; slowDetail = true
+  slowPromise = new Promise(resolve => { releaseSlow = resolve })
+  const [pending] = await Promise.all([
+    page.waitForRequest(request => new URL(request.url()).pathname === `/api/agents/${agentA}/skills/${skillA}`),
+    page.getByRole('button', { name: 'Read skill', exact: true }).click(),
+  ])
+  await Promise.all([
+    page.waitForEvent('requestfailed', { predicate: request => request === pending }),
+    page.locator('#agent-b').click().then(() => { releaseSlow() }),
+  ])
+  await page.locator('summary').click()
+  await page.getByText('Agent B procedure', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Read skill', exact: true }).click()
+  await page.getByText('AGENT_B_ONLY_BODY', { exact: true }).waitFor()
+  assert.equal(await page.getByText('ARCHIVE_PROCEDURE_BODY', { exact: true }).count(), 0)
+  slowDetail = false
+  await page.locator('#agent-a').click(); await page.locator('summary').click()
+  await page.getByText('Archive procedure', { exact: true }).waitFor()
+  await page.getByRole('button', { name: 'Retire', exact: true }).click()
+  await page.waitForFunction(() => ![...document.querySelectorAll('button')].some(button => button.textContent === 'Retire'))
+  await page.getByRole('button', { name: 'Read skill', exact: true }).click()
+  await page.getByText('ARCHIVE_PROCEDURE_BODY', { exact: true }).waitFor()
+  page.once('dialog', dialog => dialog.dismiss())
+  await page.getByRole('button', { name: 'Delete', exact: true }).click()
+  assert.equal(requests.filter(request => request.method === 'DELETE').length, 0)
+  page.once('dialog', async dialog => { assert.match(dialog.message(), /Active runs using it will stop/); await dialog.accept() })
+  await page.getByRole('button', { name: 'Delete', exact: true }).click()
+  await page.getByText('No learned skills for this agent yet.', { exact: true }).waitFor()
+  await page.getByRole('alert').filter({ hasText: 'Controlled refresh failure after deletion' }).waitFor()
+  assert.equal(await page.getByText('ARCHIVE_PROCEDURE_BODY', { exact: true }).count(), 0)
+  await page.getByText('Skill deleted and its guidance withdrawn.', { exact: true }).waitFor()
+  assert.equal(requests.filter(request => request.method === 'DELETE').length, 1)
+  assert.deepEqual(errors, [])
+  console.log('Chromium skills smoke passed: lazy loading, modes, mining/retry, reviewed revision activation, paging/detail, errors, keyed cancellation, retirement and confirmed deletion.')
+} catch (error) { failures.push(error) }
+finally {
+  releaseSlow?.()
+  const cleanup = await Promise.allSettled([browser?.close(), server?.close(), ownsHtml ? fs.unlink(htmlPath) : undefined])
+  for (const result of cleanup) if (result.status === 'rejected') failures.push(result.reason)
+}
+if (failures.length) throw new AggregateError(failures, 'Skills panel regression check failed.')

@@ -132,7 +132,7 @@ public sealed class CodexProviderAdapterTests
             [ExecTool.Name, PlaywrightPageTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              ContextTools.StatusName, ContextTools.CompactName,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
-             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, MediaViewTool.Name,
+             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, MediaViewTool.Name, SkillLookupTool.Name,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],
             tools.Select(tool => tool.Name));

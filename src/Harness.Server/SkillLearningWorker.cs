@@ -1,0 +1,294 @@
+using System.Text;
+using System.Text.Json;
+using Npgsql;
+
+internal sealed class SkillLearningWorker(
+    SkillLearningStore store,
+    SkillStore catalog,
+    IProviderRegistryReader providers,
+    ProviderAdapterCatalog adapters,
+    DatabaseInitializationReadiness databaseReadiness,
+    RuntimeRecoveryReadiness runtimeReadiness,
+    SkillProviderActivity activity,
+    ILogger<SkillLearningWorker> logger) : BackgroundService
+{
+    private static readonly HarnessJsonSchema DistillationSchema = SkillLearningContract.Schema("skill_distillation", """
+        {"type":"object","additionalProperties":false,"properties":{"candidate":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{"title":{"type":"string"},"summary":{"type":"string"},"useWhen":{"type":"string"},"requires":{"type":"array","items":{"type":"string"}},"procedure":{"type":"array","items":{"type":"string"}},"avoid":{"type":"array","items":{"type":"string"}},"verify":{"type":"array","items":{"type":"string"}},"capabilityRequirements":{"type":"array","items":{"type":"string"}}},"required":["title","summary","useWhen","requires","procedure","avoid","verify","capabilityRequirements"]}]},"evidenceRefs":{"type":"array","maxItems":32,"items":{"type":"string"}},"existingSkillId":{"type":["string","null"]},"expectedRevision":{"type":["integer","null"]},"readRequests":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"properties":{"sourceRef":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceRef","offset"]}}},"required":["candidate","evidenceRefs","existingSkillId","expectedRevision","readRequests"]}
+        """);
+
+    protected override async Task ExecuteAsync(CancellationToken stoppingToken)
+    {
+        await databaseReadiness.WaitAsync(stoppingToken);
+        await runtimeReadiness.WaitAsync(stoppingToken);
+        var recovered = false;
+        while (!stoppingToken.IsCancellationRequested)
+        {
+            try
+            {
+                if (!recovered) { await store.RecoverAsync(stoppingToken); recovered = true; }
+                if (await ProcessOneAsync(stoppingToken)) { await Task.Yield(); continue; }
+            }
+            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
+            catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+            {
+                logger.LogWarning("Skill learning storage is unavailable; durable work remains pending.");
+            }
+            await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
+        }
+    }
+
+    internal async Task<bool> ProcessOneAsync(CancellationToken token)
+    {
+        var selection = await store.SelectAsync(token);
+        var job = selection.Job;
+        if (job is null) return selection.MadeProgress;
+        try
+        {
+            if (job.Stage == "publish")
+            {
+                await store.PublishAsync(job, token);
+                return true;
+            }
+            var provider = await providers.GetDefaultGoalLedgerAsync(job.Owner, token);
+            if (provider is null || !provider.Enabled
+                || !adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
+                || !adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
+                || !adapters.TryResolveCapability<IProviderStructuredOutputCapability>(provider.Type, out _))
+            {
+                await store.FailAsync(job, "provider_unavailable", false, token);
+                return true;
+            }
+            using var admission = activity.TryBeginLearning(provider);
+            if (admission is null) { await store.DeferAsync(job, token); return true; }
+            var evidence = await store.LoadEvidenceAsync(job, token);
+            if (evidence is null)
+            {
+                await store.SaveAsync(job, "stale", job.State with { Candidate = null, Routines = [], Unresolved = [] }, token);
+                return true;
+            }
+            switch (job.Stage)
+            {
+                case "discovery":
+                    {
+                        var source = JsonSerializer.Serialize(new
+                        {
+                            instruction = "Discover up to four independently useful routines. Return no routines if none are established. Carry up to four concise unresolved evidence needs for later new evidence; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
+                            unresolved = job.State.Unresolved,
+                            evidence
+                        });
+                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.DiscoverySchema, token);
+                        if (await ExpandAsync(job, output, token)) break;
+                        var discovery = SkillLearningContract.Discovery(output, evidence);
+                        var state = job.State with { Routines = discovery.Routines, Unresolved = discovery.Unresolved };
+                        await store.SaveAsync(job, discovery.Routines.Length == 0 ? "done" : "distill", state, token);
+                        break;
+                    }
+                case "distill":
+                    {
+                        var routine = job.State.Routines[job.State.RoutineIndex];
+                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, token);
+                        var source = JsonSerializer.Serialize(new
+                        {
+                            instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidate:null if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply existingSkillId and expectedRevision copied from related skills; for a new method both fields are null. Include all essential operations and verification within an 8 KiB rendered body. Use placeholders for private values only where their replacement preserves the demonstrated technique.",
+                            routine,
+                            evidence,
+                            related = related.Select(item => new
+                            {
+                                id = item.Id,
+                                revision = item.Revision,
+                                body = item.Body,
+                                validation = item.Validation,
+                                status = item.Status,
+                                retirementReason = item.RetirementReason
+                            })
+                        });
+                        var output = await CompleteAsync(job, provider, source, DistillationSchema, token);
+                        if (await ExpandAsync(job, output, token)) break;
+                        var parsed = ParseCandidate(output, evidence);
+                        if (parsed.ExistingSkillId is { } existing && !related.Any(s => s.Id == existing && s.Revision == parsed.ExpectedRevision))
+                            throw new ProviderProtocolException("Skill refinement did not match a supplied current revision.");
+                        if (parsed.Candidate is null)
+                        {
+                            var next = SkillLearningStore.NextRoutine(job.State);
+                            await store.SaveAsync(job, next.Stage, next.State, token);
+                        }
+                        else await store.SaveAsync(job, "review", job.State with
+                        { Candidate = parsed.Candidate, CandidateEvidence = parsed.Refs, ExistingSkillId = parsed.ExistingSkillId, ExpectedRevision = parsed.ExpectedRevision }, token);
+                        break;
+                    }
+                case "review":
+                    {
+                        var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, job.State.Candidate!.Title, token);
+                        // Fresh messages contain only the immutable candidate and original sources, not author reasoning or previous review text.
+                        var reviewToken = Guid.NewGuid();
+                        var source = JsonSerializer.Serialize(new
+                        {
+                            instruction = "Independently review this exact candidate against original evidence. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
+                            workToken = reviewToken.ToString("D"),
+                            candidate = job.State.Candidate,
+                            evidence,
+                            related = related.Select(item => new
+                            {
+                                id = item.Id,
+                                revision = item.Revision,
+                                body = item.Body,
+                                validation = item.Validation,
+                                status = item.Status,
+                                retirementReason = item.RetirementReason
+                            })
+                        });
+                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.ReviewSchema, token);
+                        if (await ExpandAsync(job, output, token)) break;
+                        if (SkillLearningContract.Review(output, reviewToken, evidence))
+                        {
+                            var reviewedRefs = SkillLearningContract.Refs(SkillLearningContract.Parse(output).GetProperty("evidenceRefs"), evidence, true);
+                            await store.SaveAsync(job, "publish", job.State with
+                            { CandidateEvidence = job.State.CandidateEvidence.Concat(reviewedRefs).Distinct().ToArray() }, token);
+                        }
+                        else
+                        {
+                            var next = SkillLearningStore.NextRoutine(job.State);
+                            await store.SaveAsync(job, next.Stage, next.State, token);
+                        }
+                        break;
+                    }
+                default: throw new InvalidOperationException("Unknown skill learning stage.");
+            }
+            return true;
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+        catch (SkillLearningStaleException) { return true; }
+        catch (SkillLearningDeferredException) { return true; }
+        catch (NpgsqlException) { throw; }
+        catch (Exception exception) when (exception is ProviderProtocolException or ProviderContextUnavailableException
+            or ProviderUnavailableException or OperationCanceledException or HttpRequestException or ArgumentException)
+        {
+            var retry = exception is HttpRequestException or OperationCanceledException;
+            var category = exception switch
+            {
+                ProviderContextUnavailableException => "capacity_unavailable",
+                ProviderProtocolException or ArgumentException => "invalid_response",
+                OperationCanceledException => "provider_timeout",
+                HttpRequestException => "provider_transport",
+                _ => "provider_unavailable"
+            };
+            await store.FailAsync(job, category, retry, token);
+            logger.LogWarning("Skill learning job {JobId} held with category {Category}.", job.Id, category);
+            return true;
+        }
+    }
+
+    private async Task<bool> ExpandAsync(SkillLearningJob job, string output, CancellationToken token)
+    {
+        var root = SkillLearningContract.Parse(output);
+        string[] fields = job.Stage switch
+        {
+            "discovery" => ["routines", "unresolved", "capacityExceeded", "readRequests"],
+            "distill" => ["candidate", "evidenceRefs", "existingSkillId", "expectedRevision", "readRequests"],
+            "review" => ["workToken", "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability", "evidenceRefs", "issues", "readRequests"],
+            _ => throw new InvalidOperationException("This stage cannot expand source evidence.")
+        };
+        SkillLearningContract.Shape(root, fields);
+        var expanded = SkillLearningContract.Expand(output, job.State);
+        if (expanded is null) return false;
+        await store.SaveAsync(job, job.Stage, expanded, token);
+        return true;
+    }
+
+    private async Task<string> CompleteAsync(SkillLearningJob job, ProviderConfig provider,
+        string source, HarnessJsonSchema schema, CancellationToken token)
+    {
+        if (Encoding.UTF8.GetByteCount(source) > SkillLearningContract.MaxInputBytes + 32768)
+            throw new ProviderContextUnavailableException("Skill learning prompt exceeded its byte limit.");
+        HarnessMessage[] messages = [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(source)];
+        var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
+        var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
+        var options = new HarnessTextCompletionOptions(EnableThinking: false, JsonSchema: schema);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(provider.RequestTimeout);
+        var callId = await store.BeginCallAsync(job, provider.Id, token)
+            ?? throw new SkillLearningStaleException();
+        HarnessTextUsage? usage = new(0, 0, 0);
+        var success = false;
+        Exception? failure = null;
+        try
+        {
+            var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, timeout.Token));
+            if (metadata.Capability.ContextMaximum is not int maximum
+                || metadata.Compatibility.State != ProviderCompatibilityState.Compatible)
+                throw new ProviderContextUnavailableException("Skill learner requires known compatible context capability.");
+            var input = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPlainPromptTokensAsync(provider, messages, options, timeout.Token));
+            if ((long)input + SkillLearningContract.CompletionTokens > maximum)
+                throw new ProviderContextUnavailableException("Skill learning prompt leaves insufficient completion reserve.");
+            // Preflight awaits can admit foreground work after the initial stage gate.
+            // Recheck at generation dispatch; do not await between acceptance and invocation.
+            if (!activity.CanDispatchLearning(provider))
+            {
+                await store.DeferUndispatchedAsync(job, callId, token);
+                throw new SkillLearningDeferredException();
+            }
+            usage = null;
+            var result = await completion.CompleteNonStreamingAsync(provider, messages,
+                SkillLearningContract.CompletionTokens, 0, SkillLearningContract.MaxResponseBytes,
+                HarnessPromptCaching.PreferReuse, options, timeout.Token);
+            // Preserve actual usage even when the returned content or finish reason is invalid.
+            if (result.Usage is { } reported && (reported.PromptTokens < 0 || reported.CompletionTokens < 0
+                || (long)reported.PromptTokens + reported.CompletionTokens != reported.TotalTokens))
+                throw new ProviderProtocolException("Skill learner returned invalid token usage.");
+            usage = result.Usage;
+            result = ProviderResultContract.ValidateTextCompletion(result, SkillLearningContract.MaxResponseBytes);
+            if (result.FinishReason != HarnessFinishReason.Completed || string.IsNullOrWhiteSpace(result.Content))
+                throw new ProviderProtocolException("Skill learner returned an incomplete result.");
+            success = true;
+            return result.Content;
+        }
+        catch (Exception exception) { failure = exception; throw; }
+        finally
+        {
+            using var accounting = new CancellationTokenSource(TimeSpan.FromSeconds(7));
+            try
+            {
+                if (failure is not SkillLearningDeferredException)
+                    await store.RecordCallAsync(callId, usage, success, accounting.Token);
+            }
+            catch (Exception exception) when (failure is not null && exception is NpgsqlException or TimeoutException or OperationCanceledException)
+            {
+                // The durable started receipt remains explicitly unknown; preserve the original provider failure.
+                logger.LogWarning("Skill learning call {CallId} usage could not be persisted; its existing receipt remains unknown.", callId);
+            }
+        }
+    }
+
+    internal static (SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision) ParseCandidate(string text, IReadOnlyList<SkillLearningEvidence> evidence)
+    {
+        var root = SkillLearningContract.Parse(text);
+        SkillLearningContract.Shape(root, "candidate", "evidenceRefs", "existingSkillId", "expectedRevision", "readRequests");
+        Guid? existing = null;
+        int? revision = null;
+        var identity = root.GetProperty("existingSkillId");
+        var expected = root.GetProperty("expectedRevision");
+        if (identity.ValueKind != JsonValueKind.Null || expected.ValueKind != JsonValueKind.Null)
+        {
+            if (identity.ValueKind != JsonValueKind.String || !Guid.TryParseExact(SkillLearningContract.Text(identity, 36), "D", out var id)
+                || expected.ValueKind != JsonValueKind.Number || !expected.TryGetInt32(out var number) || number <= 0)
+                throw new ProviderProtocolException("Skill refinement identity must be a supplied skill and positive revision pair.");
+            existing = id; revision = number;
+        }
+        var document = root.GetProperty("candidate");
+        if (document.ValueKind == JsonValueKind.Null)
+        {
+            SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, false);
+            return (null, [], null, null);
+        }
+        SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements");
+        SkillDocument candidate;
+        try { candidate = document.Deserialize<SkillDocument>(SkillContract.Json)!; }
+        catch (JsonException e) { throw new ProviderProtocolException("Skill learner returned an invalid procedure.", e); }
+        SkillContract.Render(candidate);
+        return (candidate, SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, true), existing, revision);
+    }
+}
+
+internal sealed class SkillLearningStaleException : Exception { }
+
+internal sealed class SkillLearningDeferredException : Exception { }

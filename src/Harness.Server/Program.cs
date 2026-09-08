@@ -54,6 +54,10 @@ builder.Services.AddHostedService<StorageGovernanceWorker>();
 builder.Services.AddHostedService<MemoryCuratorWorker>();
 builder.Services.AddSingleton<ProviderRegistryStore>();
 builder.Services.AddSingleton<IProviderRegistryReader>(sp => sp.GetRequiredService<ProviderRegistryStore>());
+builder.Services.AddSingleton(services => new SkillStore(services.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<SkillProviderActivity>();
+builder.Services.AddSingleton<SkillLearningStore>();
+builder.Services.AddHostedService<SkillLearningWorker>();
 builder.Services.AddSingleton<GoalLedgerStore>();
 builder.Services.AddSingleton<GoalLedgerObserver>();
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
@@ -384,6 +388,7 @@ app.MapPut("/api/settings", async (
 
 app.MapHarnessFeatures();
 app.MapGoalLedger();
+app.MapSkills();
 app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();

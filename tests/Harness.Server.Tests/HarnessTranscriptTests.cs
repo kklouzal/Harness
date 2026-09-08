@@ -20,7 +20,7 @@ public sealed class HarnessTranscriptTests
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
-                "attach_file", "tts", "image_generate", "media_view",
+                "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                 "memory_search", "memory_get", "memory_list", "memory_edit",
                 "cron_list", "cron_edit", "yield_until", "ask_user"
             ],
@@ -66,10 +66,14 @@ public sealed class HarnessTranscriptTests
         var viewTool = document.RootElement.GetProperty("tools").EnumerateArray()
             .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == MediaViewTool.Name);
         var viewToolBytes = Encoding.UTF8.GetByteCount(viewTool.GetRawText());
-        // Keep the pre-existing catalog budget intact; explicitly bound the new capability.
+        var skillTool = document.RootElement.GetProperty("tools").EnumerateArray()
+            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == SkillLookupTool.Name);
+        var skillToolBytes = Encoding.UTF8.GetByteCount(skillTool.GetRawText());
+        // Keep the pre-existing catalog budget intact; separately cap each added capability.
         Assert.InRange(imageToolBytes, 1, 1024);
         Assert.InRange(viewToolBytes, 1, 1024);
-        Assert.InRange(toolBytes - imageToolBytes - viewToolBytes - 2, 1, MaxStaticToolDefinitionBytes);
+        Assert.InRange(skillToolBytes, 1, 512);
+        Assert.InRange(toolBytes - imageToolBytes - viewToolBytes - skillToolBytes - 3, 1, MaxStaticToolDefinitionBytes);
         Assert.InRange(
             Encoding.UTF8.GetByteCount(HarnessTranscript.CompactionAwarenessInstruction),
             1,

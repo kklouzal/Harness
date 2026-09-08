@@ -243,6 +243,10 @@ internal sealed class ProviderCompactionService
         ToolPairSummarySource source,
         CancellationToken cancellationToken)
     {
+        ArgumentNullException.ThrowIfNull(source);
+        cancellationToken.ThrowIfCancellationRequested();
+        if (source.ToolName == SkillLookupTool.Name)
+            return SkillLookupTool.SummaryReceipt(source.ResultContent);
         var provider = await ResolveProviderAsync(cancellationToken);
         var messages = BuildMessages(source);
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
@@ -305,7 +309,8 @@ internal sealed class ProviderCompactionService
         rendered.AppendLine("Arguments:");
         rendered.AppendLine(RenderSourceField(source.ArgumentsJson));
         rendered.AppendLine("Result:");
-        rendered.Append(RenderSourceField(source.ResultContent));
+        rendered.Append(RenderSourceField(source.ToolName == SkillLookupTool.Name
+            ? SkillLookupTool.SummaryReceipt(source.ResultContent) : source.ResultContent));
         var sourceTranscript = rendered.ToString();
         if (Encoding.UTF8.GetByteCount(sourceTranscript) > MaxSourceTranscriptBytes)
             throw new ArgumentException("Compaction source transcript exceeded its size limit.", nameof(source));
@@ -388,11 +393,14 @@ internal sealed class ProviderCompactionService
             rendered.AppendLine(EscapeConversationDelimiter(source.RecentSummary));
         }
         rendered.AppendLine("NEW VERBATIM CONTEXT TO SUMMARIZE:");
+        var skillCalls = new HashSet<string>(StringComparer.Ordinal);
         foreach (var message in source.Messages)
         {
             switch (message.Kind)
             {
                 case HarnessMessageKind.Instruction:
+                case HarnessMessageKind.RuntimeInstruction:
+                case HarnessMessageKind.SkillGuidance:
                     continue;
                 case HarnessMessageKind.User:
                     rendered.AppendLine("USER:");
@@ -406,6 +414,8 @@ internal sealed class ProviderCompactionService
                     }
                     foreach (var call in message.ToolCalls)
                     {
+                        if (call.Name == SkillLookupTool.Name) skillCalls.Add(call.CallId);
+                        else skillCalls.Remove(call.CallId);
                         rendered.Append("TOOL CALL: ")
                             .Append(EscapeConversationDelimiter(call.CallId))
                             .Append(" (")
@@ -418,7 +428,8 @@ internal sealed class ProviderCompactionService
                 case HarnessMessageKind.ToolResult:
                     rendered.Append("TOOL RESULT FOR: ")
                         .AppendLine(EscapeConversationDelimiter(message.ToolCallId!));
-                    rendered.AppendLine(EscapeConversationDelimiter(message.Content!));
+                    rendered.AppendLine(EscapeConversationDelimiter(skillCalls.Remove(message.ToolCallId!)
+                        ? SkillLookupTool.SummaryReceipt(message.Content!) : message.Content!));
                     break;
                 default:
                     throw new InvalidOperationException("Unsupported conversation summary message kind.");

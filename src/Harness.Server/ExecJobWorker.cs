@@ -22,6 +22,7 @@ internal sealed class ExecJobWorker(
     private long observedDropped = -1;
     private DateTime nextLifecyclePoll;
     private bool lifecycleUnavailable;
+    private DateTime nextEvidencePoll;
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         var active = new HashSet<Task>();
@@ -29,7 +30,7 @@ internal sealed class ExecJobWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
-            await InterruptRunningAsync(stoppingToken);
+            var recoveryBoundary = await InterruptRunningAsync(stoppingToken);
             runtimeRecoveryReadiness?.MarkJobsRecovered();
             while (!stoppingToken.IsCancellationRequested)
             {
@@ -40,6 +41,18 @@ internal sealed class ExecJobWorker(
                     var claim = await ClaimAsync(stoppingToken);
                     if (claim is null) break;
                     active.Add(RunObservedAsync(claim, jobsLifetime.Token));
+                }
+                if (active.Count == 0 && DateTime.UtcNow >= nextEvidencePoll)
+                {
+                    nextEvidencePoll = DateTime.UtcNow.AddSeconds(30);
+                    using var evidenceDeadline = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+                    evidenceDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+                    try { await ExecJobEvidence.BackfillAsync(_connectionString, workspaceSettings, evidenceDeadline.Token, recoveryBoundary); }
+                    catch (Exception exception) when (!stoppingToken.IsCancellationRequested &&
+                        exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
+                    {
+                        logger.LogWarning("Background job evidence capture is unavailable; eligible observations remain pending.");
+                    }
                 }
                 if (active.Count == 0) await wakeSignal.WaitAsync(PollInterval, stoppingToken);
                 else await Task.WhenAny(active.Append(Task.Delay(PollInterval, stoppingToken)));
@@ -101,11 +114,13 @@ internal sealed class ExecJobWorker(
         }
     }
 
-    internal async Task InterruptRunningAsync(CancellationToken token = default)
+    internal async Task<DateTime> InterruptRunningAsync(CancellationToken token = default)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
+        await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection, transaction);
+        var recoveryBoundary = (DateTime)(await clock.ExecuteScalarAsync(token))!;
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status = 'interrupted',
                 completed_at = GREATEST(clock_timestamp(), started_at),
@@ -144,6 +159,7 @@ internal sealed class ExecJobWorker(
                 job.OwnerUserId, job.ConversationId);
         }
         if (interrupted.Count > 0) conversationWakeSignal?.Signal();
+        return recoveryBoundary;
     }
 
     internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
@@ -248,6 +264,7 @@ internal sealed class ExecJobWorker(
             await CompleteAsync(claim, status, exitCode, error, stdoutRelative, stderrRelative,
                 stdoutBytes,
                 stderrBytes,
+                outputMeasured,
                 CancellationToken.None);
         }
         finally
@@ -289,7 +306,7 @@ internal sealed class ExecJobWorker(
     }
 
     private async Task CompleteAsync(JobClaim claim, string status, int? exitCode, string? error,
-        string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, CancellationToken token)
+        string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, bool outputDrained, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(_connectionString); await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
@@ -299,7 +316,7 @@ internal sealed class ExecJobWorker(
                 exit_code=CASE WHEN status='cancelled' THEN NULL ELSE @exit END,
                 error=CASE WHEN status='cancelled' THEN error ELSE @error END,
                 stdout_path=@stdout_path, stderr_path=@stderr_path,
-                stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes
+                stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes, output_drained=@drained
             WHERE id=@id AND status IN ('running', 'cancelled') AND started_at IS NOT NULL
             RETURNING status, completed_at, exit_code, error, stdout_bytes, stderr_bytes;
             """, connection, transaction);
@@ -308,6 +325,7 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("error", NpgsqlDbType.Text, (object?)error ?? DBNull.Value);
         command.Parameters.AddWithValue("stdout_path", stdoutPath); command.Parameters.AddWithValue("stderr_path", stderrPath);
         command.Parameters.AddWithValue("stdout_bytes", stdoutBytes); command.Parameters.AddWithValue("stderr_bytes", stderrBytes);
+        command.Parameters.AddWithValue("drained", outputDrained);
         CompletedJob? completed = null;
         await using (var reader = await command.ExecuteReaderAsync(token))
         {
@@ -331,7 +349,18 @@ internal sealed class ExecJobWorker(
         }
         await transaction.CommitAsync(token);
         wakeSignal.SignalCompleted(claim.Id);
-        if (completed is not null) conversationWakeSignal?.Signal();
+        if (completed is not null)
+        {
+            conversationWakeSignal?.Signal();
+            using var evidenceDeadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            evidenceDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+            try { await ExecJobEvidence.CaptureAsync(_connectionString, workspaceSettings, claim.Id, outputDrained, evidenceDeadline.Token); }
+            catch (Exception exception) when (!token.IsCancellationRequested &&
+                exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
+            {
+                logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
+            }
+        }
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 

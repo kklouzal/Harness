@@ -102,6 +102,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                   || CASE WHEN t.error IS NULL THEN '' ELSE E'\nError: ' || t.error END
                 FROM tool_executions t WHERE t.owner_user_id=@owner AND t.conversation_id=@conversation
                   AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL
+                  AND t.provider_tool_name IS DISTINCT FROM 'skill_lookup'
             ), pending AS (
                 SELECT *,CASE WHEN (at,kind,id)=(@at,@kind,@event)
                     AND (@hash::text IS NULL OR encode(sha256(convert_to(content,'UTF8')),'hex')=@hash)
@@ -282,6 +283,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                         COALESCE(tool.goal_ledger_changed_at,tool.completed_at),1
                     FROM tool_executions tool JOIN runs run ON run.id=tool.run_id
                     WHERE tool.id=ANY(@ids) AND run.execution_scope_id=@scope AND tool.completed_at IS NOT NULL
+                      AND tool.provider_tool_name IS DISTINCT FROM 'skill_lookup'
                 )
                 SELECT id,role,substring(content FROM 1 FOR CASE WHEN (at,kind,id)=(@frontier,@kind,@event)
                         THEN LEAST(16384,@offset) ELSE 16384 END),at,char_length(content),kind,

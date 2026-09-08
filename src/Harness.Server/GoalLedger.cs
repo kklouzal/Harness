@@ -422,7 +422,7 @@ internal static class TransientPromptEnvelope
         if (useSystemRole)
             projected.Insert(userIndex, HarnessMessage.RuntimeInstruction(content));
         else
-            projected[userIndex] = HarnessMessage.User(content + "\n\n" + projected[userIndex].Content);
+            projected[userIndex] = projected[userIndex].WithContent(content + "\n\n" + projected[userIndex].Content);
 
         var aggregateBytes = 0;
         foreach (var message in projected)

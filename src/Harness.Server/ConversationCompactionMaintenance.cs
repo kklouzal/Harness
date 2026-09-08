@@ -276,7 +276,14 @@ internal sealed class ConversationCompactionMaintenance(
             var recentResult = await compactionService.SummarizePreparedConversationAsync(
                 compactionProvider, preparedPrefix.Summary, cancellationToken);
 
-            var retainedGroups = groups.Skip(preparedPrefix.GroupCount).ToArray();
+            // A committed compaction retains lookup receipts, not procedural bodies,
+            // including lookups in its protected suffix. Measure that actual projection.
+            var retainedGroups = groups.Skip(preparedPrefix.GroupCount)
+                .Select(group => group with
+                {
+                    Tools = group.Tools.Select(tool => tool.ToolName == SkillLookupTool.Name
+                    ? tool with { ResultContent = SkillLookupTool.SummaryReceipt(tool.ResultContent) } : tool).ToArray()
+                }).ToArray();
             var compactedTranscript = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt,
@@ -405,7 +412,7 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
-                   gl.revision, gl.ledger::text
+                   gl.revision, gl.ledger::text, cc.completed_at
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
@@ -455,7 +462,7 @@ internal sealed class ConversationCompactionMaintenance(
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
                    provider_arguments_json, provider_result_content, provider_pair_summary,
-                   provider_turn_id, assistant_message_id, requested_at
+                   provider_turn_id, assistant_message_id, requested_at, completed_at
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
@@ -482,6 +489,7 @@ internal sealed class ConversationCompactionMaintenance(
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
         var active = ActiveConversationCompaction.Read(reader, 1);
+        var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;
         if (!reader.IsDBNull(11) && !reader.IsDBNull(12))
         {
@@ -508,7 +516,10 @@ internal sealed class ConversationCompactionMaintenance(
                 reader.GetGuid(0), reader.GetGuid(1), reader.GetInt32(2), reader.GetString(3),
                 reader.GetString(4),
                 pairSummary is null ? reader.GetString(5) : HarnessTranscript.SummaryDerivedArguments(),
-                pairSummary ?? reader.GetString(6), pairSummary is not null,
+                reader.GetString(4) == SkillLookupTool.Name && compactedAt is { } boundary
+                    && !reader.IsDBNull(11) && reader.GetDateTime(11) <= boundary
+                    ? SkillLookupTool.SummaryReceipt(pairSummary ?? reader.GetString(6))
+                    : pairSummary ?? reader.GetString(6), pairSummary is not null,
                 reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9),
                 reader.GetDateTime(10)));
         }

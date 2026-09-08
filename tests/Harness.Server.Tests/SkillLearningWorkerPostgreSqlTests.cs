@@ -1,0 +1,207 @@
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class SkillLearningWorkerPostgreSqlTests
+{
+    [PostgreSqlFact]
+    public Task NoCandidateUsesOneMockedCall() => RunLearningAsync(false, 1);
+
+    [PostgreSqlFact]
+    public Task PublishedShadowProcedureUsesExactlyThreeMockedCalls() => RunLearningAsync(true, 3);
+
+    [PostgreSqlFact]
+    public Task ShadowCandidateCannotBecomeActiveAcrossAModeChange() => RunLearningAsync(true, 3, true);
+
+    [PostgreSqlFact]
+    public Task HistoricalLearningDeliversReviewedBytesOnlyAfterExplicitActivation() => RunLearningAsync(true, 3, false, true);
+
+    [PostgreSqlFact]
+    public Task ForegroundArrivalDuringCountingDefersWithoutConsumingGenerationRetry() => RunLearningAsync(false, 1, deferDuringCount: true);
+
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill loop','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill loop');
+                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            await store.RequestHistoryAsync(owner.Id, agent, ct);
+            var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Mock learner", "skill-test", null, "mock", TimeSpan.FromSeconds(5), true, 0);
+            var plugin = new LearningPlugin(candidate, message);
+            var activity = new SkillProviderActivity();
+            using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
+                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+            using (var foreground = activity.BeginForeground(provider))
+            {
+                Assert.True(await worker.ProcessOneAsync(ct));
+                Assert.Equal(0, plugin.Calls);
+            }
+            await using (var available = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection))
+            { available.Parameters.AddWithValue("conversation", conversation); await available.ExecuteNonQueryAsync(ct); }
+            if (deferDuringCount)
+            {
+                IDisposable? foregroundDuringCount = null;
+                plugin.OnCount = () => foregroundDuringCount = activity.BeginForeground(provider);
+                try
+                {
+                    Assert.True(await worker.ProcessOneAsync(ct));
+                    Assert.Equal(0, plugin.Calls);
+                    await using var deferred = new NpgsqlCommand("""
+                        SELECT j.attempts,j.stage,j.available_at>clock_timestamp(),c.status,c.prompt_tokens,c.completion_tokens,c.id
+                        FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                        JOIN skill_learning_calls c ON c.job_id=j.id WHERE s.conversation_id=@conversation;
+                        """, connection);
+                    deferred.Parameters.AddWithValue("conversation", conversation);
+                    Guid receipt;
+                    await using (var reader = await deferred.ExecuteReaderAsync(ct))
+                    {
+                        Assert.True(await reader.ReadAsync(ct));
+                        Assert.Equal(0, reader.GetInt32(0)); Assert.Equal("discovery", reader.GetString(1));
+                        Assert.True(reader.GetBoolean(2)); Assert.Equal("deferred", reader.GetString(3));
+                        Assert.Equal(0, reader.GetInt32(4)); Assert.Equal(0, reader.GetInt32(5));
+                        receipt = reader.GetGuid(6);
+                    }
+                    Assert.False(await worker.ProcessOneAsync(ct));
+                    // Lost-ack replay cannot refund a second time or change the deadline.
+                    await using var jobRead = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE id=(SELECT job_id FROM skill_learning_calls WHERE id=@receipt)", connection);
+                    jobRead.Parameters.AddWithValue("receipt", receipt); await jobRead.ExecuteNonQueryAsync(ct);
+                    var job = (await store.NextAsync(ct))!;
+                    await store.DeferUndispatchedAsync(job, receipt, ct);
+                    Assert.NotNull(await store.NextAsync(ct));
+                }
+                finally { plugin.OnCount = null; foregroundDuringCount?.Dispose(); }
+            }
+            for (var stage = 0; stage < (candidate ? 4 : 1); stage++)
+            {
+                if (switchMode && stage == 3) await catalog.SetModeAsync(owner.Id, SkillMode.Active, ct);
+                Assert.True(await worker.ProcessOneAsync(ct));
+            }
+            Assert.Equal(expectedCalls, plugin.Calls);
+            if (switchMode) Assert.Null(await store.NextAsync(ct));
+            var status = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal(switchMode ? 0 : 1, status.Completed);
+            Assert.Equal(switchMode ? 1 : 0, status.Failed);
+            Assert.Equal(0, status.Pending);
+            Assert.Equal(expectedCalls, status.Calls);
+            Assert.Equal(expectedCalls * 100, status.PromptTokens);
+            Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+            var related = await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct);
+            Assert.Equal(candidate && !switchMode ? 1 : 0, related.Count);
+            await using var verify = new NpgsqlCommand("SELECT state->'Candidate',published_count FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
+            verify.Parameters.AddWithValue("conversation", conversation);
+            await using (var reader = await verify.ExecuteReaderAsync(ct))
+            {
+                Assert.True(await reader.ReadAsync(ct));
+                Assert.Equal("null", reader.GetString(0));
+                Assert.Equal(candidate && !switchMode ? 1 : 0, reader.GetInt32(1));
+            }
+            if (deliver)
+            {
+                var learned = Assert.Single(related);
+                Assert.Equal("shadow", learned.Status);
+                Assert.Equal(plugin.ReviewedBody, learned.Body);
+                await catalog.SetModeAsync(owner.Id, SkillMode.Active, ct);
+                Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+                Assert.Equal(SkillActivationOutcome.Activated,
+                    await catalog.ActivateAsync(owner.Id, agent, learned.Id, learned.Revision, ct));
+                var selected = Assert.Single(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
+                Assert.Equal(learned.ContentHash, selected.ContentHash);
+                Assert.Equal(plugin.ReviewedBody, selected.Body);
+                var nextConversation = Guid.NewGuid(); var nextRun = Guid.NewGuid(); var anchor = Guid.NewGuid();
+                const string task = "Validate a different zebra archive";
+                await using (var nextTask = new NpgsqlCommand("""
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Subsequent task');
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                      VALUES(@anchor,@owner,@conversation,@run,0,'user',@task);
+                    """, connection))
+                {
+                    nextTask.Parameters.AddWithValue("conversation", nextConversation); nextTask.Parameters.AddWithValue("owner", owner.Id);
+                    nextTask.Parameters.AddWithValue("agent", agent); nextTask.Parameters.AddWithValue("run", nextRun);
+                    nextTask.Parameters.AddWithValue("anchor", anchor); nextTask.Parameters.AddWithValue("task", task);
+                    await nextTask.ExecuteNonQueryAsync(ct);
+                }
+                var claim = new RunWorker.RunClaim(nextRun, owner.Id, nextConversation, provider.Id, provider.Name, provider.Type,
+                    provider.BaseUrl, provider.Model, null, provider.RequestTimeout);
+                var context = await SkillContextSession.CreateAsync(cs, catalog, claim, provider, agent, null, task, ct);
+                var prepared = await context.PrepareAsync([HarnessMessage.User(task).WithSource(anchor)], null, ct);
+                var outgoing = await context.SubmitAsync(prepared, ct);
+                var guidance = Assert.Single(outgoing, item => item.Skill is not null);
+                Assert.Equal(learned.Id, guidance.Skill!.SkillId);
+                Assert.Equal(learned.Revision, guidance.Skill.Revision);
+                Assert.Equal(SkillContextSession.Render(selected), guidance.Content);
+                Assert.EndsWith(plugin.ReviewedBody!, guidance.Content!);
+                await context.AcceptAsync(ct);
+                Assert.Equal(3, plugin.Calls); // Retrieval/context delivery performed no generation.
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private sealed class Registry(ProviderConfig provider) : IProviderRegistryReader
+    {
+        public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+        public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
+        public Task<ProviderConfig?> GetDefaultGoalLedgerAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+    }
+    private sealed class LearningPlugin(bool candidate, Guid source) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderStructuredOutputCapability
+    {
+        public ProviderPluginDescriptor Descriptor { get; } = new("skill-test", "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.StructuredOutput, []);
+        public int Calls { get; private set; }
+        public Action? OnCount { get; set; }
+        public string? ReviewedBody { get; private set; }
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => GetOrchestrationMetadataAsync(provider, cancellationToken);
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => Task.FromResult(new ProviderMetadata(new ProviderContextCapability(ProviderContextState.Available, 32768), new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessToolChoice toolChoice, CancellationToken cancellationToken) => Task.FromResult(100);
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken)
+        { OnCount?.Invoke(); return Task.FromResult(100); }
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken) => throw new InvalidOperationException("Structured output is required.");
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Calls++;
+            Assert.NotNull(options.JsonSchema);
+            Assert.False(options.EnableThinking);
+            Assert.Equal(SkillLearningContract.CompletionTokens, maxCompletionTokens);
+            string text;
+            switch (options.JsonSchema.Name)
+            {
+                case "skill_discovery":
+                    text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded = false, readRequests = Array.Empty<SkillLearningRead>() });
+                    break;
+                case "skill_distillation":
+                    text = JsonSerializer.Serialize(new { candidate = SkillContractTests.Example, evidenceRefs = new[] { source.ToString("D") }, existingSkillId = (Guid?)null, expectedRevision = (int?)null, readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
+                    break;
+                case "skill_review":
+                    var payload = JsonSerializer.Deserialize<JsonElement>(messages[^1].Content!);
+                    ReviewedBody = SkillContract.Render(payload.GetProperty("candidate").Deserialize<SkillDocument>(SkillContract.Json)!);
+                    text = JsonSerializer.Serialize(new { workToken = payload.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = "", readRequests = Array.Empty<SkillLearningRead>() });
+                    break;
+                default: throw new InvalidOperationException("Unexpected model stage.");
+            }
+            return Task.FromResult(new HarnessTextCompletion(text, HarnessFinishReason.Completed, new(100, 30, 130)));
+        }
+    }
+}

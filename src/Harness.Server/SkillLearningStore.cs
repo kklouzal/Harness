@@ -1,0 +1,787 @@
+using System.Text;
+using System.Text.Json;
+using Npgsql;
+using NpgsqlTypes;
+
+// One cursor per immutable scope and one frozen packet per bounded source window.
+// Only source identities are retained: every stage reloads original evidence.
+internal sealed class SkillLearningStore(IConfiguration configuration, SkillStore catalog)
+{
+    private readonly string connectionString = configuration.GetConnectionString("Postgres")
+        ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
+    internal const string SchemaSql = """
+        CREATE TABLE IF NOT EXISTS skill_learning_scopes(
+            scope_id uuid PRIMARY KEY REFERENCES execution_scopes(id) ON DELETE CASCADE,
+            after_at timestamptz NOT NULL,
+            after_kind integer NOT NULL DEFAULT -1,
+            after_id uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+            last_checked_at timestamptz NOT NULL DEFAULT '-infinity',
+            unresolved jsonb NOT NULL DEFAULT '[]', open_sources jsonb NOT NULL DEFAULT '[]',
+            -- Null means history never requested; infinity means requested/completed.
+            -- Finite/-infinity values are the pending historical cursor.
+            history_after_at timestamptz, history_after_kind integer NOT NULL DEFAULT -1,
+            history_after_id uuid NOT NULL DEFAULT '00000000-0000-0000-0000-000000000000',
+            -- Immutable enrollment boundary: historical sources are before this instant.
+            history_before timestamptz NOT NULL);
+        CREATE TABLE IF NOT EXISTS skill_learning_jobs(
+            id uuid PRIMARY KEY,
+            scope_id uuid NOT NULL REFERENCES execution_scopes(id) ON DELETE CASCADE,
+            evidence_epoch bigint NOT NULL,
+            mode text NOT NULL CHECK(mode IN ('shadow','active')),
+            published_count integer NOT NULL DEFAULT 0,
+            publication_disposition text,
+            stage text NOT NULL CHECK(stage IN ('discovery','distill','review','publish','done','failed','stale')),
+            state jsonb NOT NULL CHECK(octet_length(state::text)<=65536),
+            attempts integer NOT NULL DEFAULT 0 CHECK(attempts BETWEEN 0 AND 3),
+            available_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            failure_category text,
+            UNIQUE(scope_id,id));
+        CREATE UNIQUE INDEX IF NOT EXISTS skill_learning_one_pending_scope
+            ON skill_learning_jobs(scope_id) WHERE stage IN ('discovery','distill','review','publish');
+        CREATE INDEX IF NOT EXISTS skill_learning_ready ON skill_learning_jobs(available_at,id)
+            WHERE stage IN ('discovery','distill','review','publish');
+        CREATE TABLE IF NOT EXISTS skill_learning_calls(
+            id uuid PRIMARY KEY,
+            job_id uuid NOT NULL REFERENCES skill_learning_jobs(id) ON DELETE CASCADE,
+            stage text NOT NULL,
+            provider_id uuid NOT NULL,
+            status text NOT NULL CHECK(status IN ('started','completed','failed','unknown','deferred')),
+            prompt_tokens integer,
+            completion_tokens integer,
+            total_tokens integer,
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            completed_at timestamptz,
+            CHECK(prompt_tokens IS NULL OR prompt_tokens>=0),
+            CHECK(completion_tokens IS NULL OR completion_tokens>=0),
+            CHECK(total_tokens IS NULL OR total_tokens>=0));
+        DO $migration$
+        BEGIN
+            IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_learning_calls'::regclass
+                AND conname='skill_learning_calls_status_check'
+                AND position('deferred' IN pg_get_constraintdef(oid))=0) THEN
+                ALTER TABLE skill_learning_calls DROP CONSTRAINT skill_learning_calls_status_check;
+                ALTER TABLE skill_learning_calls ADD CONSTRAINT skill_learning_calls_status_check
+                    CHECK(status IN ('started','completed','failed','unknown','deferred'));
+            END IF;
+        END $migration$;
+        CREATE INDEX IF NOT EXISTS skill_learning_messages_cursor ON messages
+            (execution_scope_id,(COALESCE(goal_ledger_changed_at,created_at)),id);
+        CREATE INDEX IF NOT EXISTS skill_learning_user_setup ON messages
+            (execution_scope_id,(COALESCE(goal_ledger_changed_at,created_at)),id) WHERE role='user';
+        CREATE INDEX IF NOT EXISTS skill_learning_tools_cursor ON tool_executions
+            (run_id,(COALESCE(goal_ledger_changed_at,completed_at)),id) WHERE completed_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS skill_learning_pending_groups ON tool_executions(run_id,provider_turn_id)
+            WHERE status IN ('pending','running');
+        CREATE INDEX IF NOT EXISTS skill_learning_group_receipts ON tool_executions(run_id,provider_turn_id)
+            WHERE completed_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS skill_learning_source_refs ON skill_learning_jobs USING gin((state->'Sources'));
+        CREATE INDEX IF NOT EXISTS skill_learning_open_source_refs ON skill_learning_scopes USING gin(open_sources);
+        CREATE OR REPLACE FUNCTION invalidate_skill_learning_source() RETURNS trigger LANGUAGE plpgsql AS $$
+        BEGIN
+            IF TG_OP='UPDATE' THEN
+                IF TG_TABLE_NAME='messages' THEN
+                    IF NEW.content IS NOT DISTINCT FROM OLD.content THEN RETURN NEW; END IF;
+                ELSIF TG_TABLE_NAME='exec_jobs' THEN
+                    IF NEW.learning_evidence IS NOT DISTINCT FROM OLD.learning_evidence THEN RETURN NEW; END IF;
+                ELSE
+                    IF (NEW.provider_tool_name,NEW.provider_arguments_json,NEW.command,NEW.provider_result_content,NEW.status,NEW.stdout,NEW.stderr,NEW.error)
+                       IS NOT DISTINCT FROM (OLD.provider_tool_name,OLD.provider_arguments_json,OLD.command,OLD.provider_result_content,OLD.status,OLD.stdout,OLD.stderr,OLD.error)
+                    THEN RETURN NEW; END IF;
+                END IF;
+            END IF;
+            -- Cascading scope deletion may remove the parent before source triggers fire.
+            -- Do not update its doomed children and recheck an already-removed FK parent.
+            UPDATE skill_learning_scopes cursor SET unresolved='[]',open_sources='[]'
+            WHERE EXISTS(SELECT 1 FROM execution_scopes parent WHERE parent.id=cursor.scope_id)
+              AND (open_sources @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))
+              OR scope_id IN (SELECT scope_id FROM skill_learning_jobs WHERE state->'Sources' @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id))));
+            UPDATE skill_learning_jobs job SET
+              stage=CASE WHEN stage IN ('discovery','distill','review','publish') THEN 'stale' ELSE stage END,
+              state=state || '{"Candidate":null,"Routines":[],"Unresolved":[],"CandidateEvidence":[],"Reads":[]}'::jsonb,
+              failure_category='source_changed',updated_at=clock_timestamp()
+            WHERE EXISTS(SELECT 1 FROM execution_scopes parent WHERE parent.id=job.scope_id)
+              AND state->'Sources' @> jsonb_build_array(jsonb_build_object('Kind',CASE TG_TABLE_NAME WHEN 'messages' THEN 'message' WHEN 'exec_jobs' THEN 'job' ELSE 'tool' END,'Id',OLD.id));
+            IF TG_OP='DELETE' THEN RETURN OLD; END IF;
+            RETURN NEW;
+        END $$;
+        DROP TRIGGER IF EXISTS skill_learning_message_changed ON messages;
+        CREATE TRIGGER skill_learning_message_changed AFTER UPDATE OF content OR DELETE ON messages
+            FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
+        CREATE INDEX IF NOT EXISTS skill_learning_jobs_cursor ON exec_jobs(originating_run_id,learning_evidence_at,id)
+            WHERE learning_evidence IS NOT NULL;
+        DROP TRIGGER IF EXISTS skill_learning_job_changed ON exec_jobs;
+        CREATE TRIGGER skill_learning_job_changed AFTER UPDATE OF learning_evidence OR DELETE ON exec_jobs
+            FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
+        DROP TRIGGER IF EXISTS skill_learning_tool_changed ON tool_executions;
+        CREATE TRIGGER skill_learning_tool_changed AFTER UPDATE OR DELETE ON tool_executions
+            FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
+        """;
+
+    internal async Task<int> RequestHistoryAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO skill_learning_scopes(scope_id,after_at,history_before,history_after_at)
+            SELECT s.id,'-infinity','-infinity','infinity' FROM execution_scopes s
+            JOIN conversations c ON c.id=s.conversation_id AND c.owner_user_id=s.owner_user_id
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
+            WHERE s.owner_user_id=@owner AND c.agent_id=@agent AND s.kind<>'legacy_unknown'
+            ON CONFLICT(scope_id) DO UPDATE SET history_after_at='-infinity'
+            WHERE skill_learning_scopes.history_after_at IS NULL;
+            """, connection);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("agent", agent);
+        return await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task<int> RetryAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            WITH selected AS MATERIALIZED (
+                SELECT j.id,settings.mode FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                JOIN conversations c ON c.id=s.conversation_id
+                JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
+                WHERE s.owner_user_id=@owner AND c.agent_id=@agent AND j.stage='failed'
+                  AND j.failure_category IS DISTINCT FROM 'source_changed'
+                  AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
+                  AND j.id=(SELECT first.id FROM skill_learning_jobs first WHERE first.scope_id=j.scope_id AND first.stage='failed'
+                      AND first.failure_category IS DISTINCT FROM 'source_changed' ORDER BY first.created_at,first.id LIMIT 1)
+                ORDER BY j.created_at,j.id LIMIT 100 FOR UPDATE OF c SKIP LOCKED
+            ) UPDATE skill_learning_jobs j SET stage='discovery',attempts=0,mode=selected.mode,
+                state=jsonb_build_object('Sources',j.state->'Sources','Routines','[]'::jsonb,'RoutineIndex',0,
+                    'Candidate',NULL,'CandidateEvidence','[]'::jsonb,'Unresolved','[]'::jsonb,
+                    'ExistingSkillId',NULL,'ExpectedRevision',NULL,'Reads','[]'::jsonb,'ReadExpansions',0),
+                available_at=clock_timestamp(),updated_at=clock_timestamp(),failure_category=NULL
+            FROM selected WHERE j.id=selected.id AND j.stage='failed';
+            """, connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        return await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task<SkillLearningStatus> GetStatusAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            WITH jobs AS MATERIALIZED (
+                SELECT j.id,j.stage,j.failure_category,j.updated_at FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                JOIN conversations c ON c.id=s.conversation_id WHERE s.owner_user_id=@owner AND c.agent_id=@agent
+            ), calls AS (
+                SELECT count(*) FILTER(WHERE status<>'deferred') AS calls,COALESCE(sum(prompt_tokens),0) AS prompt,COALESCE(sum(completion_tokens),0) AS completion,
+                  count(*) FILTER(WHERE prompt_tokens IS NULL OR completion_tokens IS NULL) AS unknown
+                FROM skill_learning_calls WHERE job_id IN (SELECT id FROM jobs)
+            ) SELECT (SELECT count(*) FROM jobs WHERE stage IN ('discovery','distill','review','publish')),
+                (SELECT count(*) FROM jobs WHERE stage='done'),(SELECT count(*) FROM jobs WHERE stage IN ('failed','stale')),
+                calls,prompt,completion,unknown,(SELECT failure_category FROM jobs WHERE stage IN ('failed','stale') ORDER BY updated_at DESC,id DESC LIMIT 1) FROM calls;
+            """, connection);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        await reader.ReadAsync(token);
+        return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),
+            reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetString(7));
+    }
+
+    private const string ExhaustedAttemptsSql = """
+        WITH exhausted AS (
+            UPDATE skill_learning_jobs SET stage='failed',
+              state=state || '{"Candidate":null,"Routines":[],"Unresolved":[],"Reads":[]}'::jsonb,
+              failure_category='attempts_exhausted',updated_at=clock_timestamp()
+            WHERE stage IN ('discovery','distill','review') AND attempts>=3
+            RETURNING id
+        ) UPDATE skill_learning_calls SET status='unknown',completed_at=clock_timestamp()
+          WHERE status='started' AND job_id IN (SELECT id FROM exhausted);
+        """;
+
+    internal async Task RecoverAsync(CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand(ExhaustedAttemptsSql + """
+            UPDATE skill_learning_calls SET status='unknown',completed_at=clock_timestamp() WHERE status='started';
+            """, connection);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task<SkillLearningJob?> NextAsync(CancellationToken token) => (await SelectAsync(token)).Job;
+
+    internal async Task<SkillLearningSelection> SelectAsync(CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        // Reconciliation is restart-safe and excludes historical scopes until explicitly requested.
+        await using (var enroll = new NpgsqlCommand(ExhaustedAttemptsSql + """
+            DELETE FROM skill_learning_jobs WHERE id IN (
+                SELECT id FROM skill_learning_jobs WHERE stage IN ('done','failed','stale')
+                  AND updated_at<clock_timestamp()-interval '120 days' ORDER BY updated_at,id LIMIT 100);
+            INSERT INTO skill_learning_scopes(scope_id,after_at,history_before)
+            SELECT s.id,settings.learning_started_at,settings.learning_started_at FROM execution_scopes s
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
+                AND settings.mode<>'disabled' AND settings.learning_started_at IS NOT NULL
+            WHERE s.kind<>'legacy_unknown' AND NOT EXISTS(SELECT 1 FROM skill_learning_scopes cursor WHERE cursor.scope_id=s.id)
+            ORDER BY s.id LIMIT 100
+            ON CONFLICT DO NOTHING;
+            """, connection)) await enroll.ExecuteNonQueryAsync(token);
+        var reconciled = await ReconcileChangedPacketAsync(connection, token);
+        await using (var pending = new NpgsqlCommand("""
+            SELECT j.id,s.owner_user_id,c.agent_id,s.conversation_id,s.id,j.evidence_epoch,j.stage,j.attempts,j.state::text,j.mode
+            FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+            JOIN conversations c ON c.id=s.conversation_id
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
+            WHERE j.stage IN ('discovery','distill','review','publish') AND j.available_at<=clock_timestamp()
+            ORDER BY j.available_at,j.id LIMIT 1;
+            """, connection))
+        {
+            await using var reader = await pending.ExecuteReaderAsync(token);
+            if (await reader.ReadAsync(token)) return new(ReadJob(reader), true);
+        }
+        var progressed = reconciled;
+        for (var scan = 0; scan < 32; scan++)
+        {
+            var selected = await FreezeNextAsync(connection, token);
+            if (selected.Job is not null) return selected;
+            if (!selected.MadeProgress) return new(null, progressed);
+            progressed = true;
+        }
+        return new(null, progressed);
+    }
+
+    private static async Task<bool> ReconcileChangedPacketAsync(NpgsqlConnection connection, CancellationToken token)
+    {
+        Guid id, owner, conversation, scope;
+        await using (var select = new NpgsqlCommand("""
+            SELECT j.id,s.owner_user_id,s.conversation_id,s.id
+            FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode=j.mode
+            WHERE j.stage='stale' AND j.failure_category='source_changed'
+              AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs pending WHERE pending.scope_id=s.id AND pending.stage IN ('discovery','distill','review','publish'))
+            ORDER BY j.updated_at,j.id LIMIT 1;
+            """, connection))
+        {
+            await using var reader = await select.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return false;
+            id = reader.GetGuid(0); owner = reader.GetGuid(1); conversation = reader.GetGuid(2); scope = reader.GetGuid(3);
+        }
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await FenceAsync(connection, transaction, owner, conversation, token)) return false;
+        long epoch;
+        SkillLearningState previous;
+        await using (var read = new NpgsqlCommand("""
+            SELECT s.evidence_epoch,j.state::text FROM skill_learning_jobs j
+            JOIN execution_scopes s ON s.id=j.scope_id
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode=j.mode
+            WHERE j.id=@id AND j.stage='stale' AND j.failure_category='source_changed'
+              AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs pending WHERE pending.scope_id=s.id AND pending.stage IN ('discovery','distill','review','publish'))
+            FOR UPDATE OF j;
+            """, connection, transaction))
+        {
+            read.Parameters.AddWithValue("id", id);
+            await using var reader = await read.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return false;
+            epoch = reader.GetInt64(0); previous = JsonSerializer.Deserialize<SkillLearningState>(reader.GetString(1))!;
+        }
+        var surviving = new List<SkillLearningSource>();
+        foreach (var original in previous.Sources)
+        {
+            var source = await ReadSourceAsync(connection, transaction, scope, original, token, project: false);
+            if (source is not null) surviving.Add(original with { Hash = source.Value.Hash, Length = source.Value.Length });
+        }
+        var state = new SkillLearningState(surviving.ToArray(), [], 0, null, [], []);
+        await using (var update = new NpgsqlCommand("""
+            UPDATE skill_learning_jobs SET stage=@stage,state=@state,evidence_epoch=@epoch,attempts=0,
+                failure_category=@failure,available_at=clock_timestamp(),updated_at=clock_timestamp()
+            WHERE id=@id AND stage='stale' AND failure_category='source_changed';
+            """, connection, transaction))
+        {
+            update.Parameters.AddWithValue("id", id); update.Parameters.AddWithValue("epoch", epoch);
+            update.Parameters.AddWithValue("stage", surviving.Count == 0 ? "stale" : "discovery");
+            update.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state));
+            update.Parameters.AddWithValue("failure", NpgsqlDbType.Text, surviving.Count == 0 ? "sources_unavailable" : DBNull.Value);
+            await update.ExecuteNonQueryAsync(token);
+        }
+        await transaction.CommitAsync(token);
+        return true;
+    }
+
+    private async Task<SkillLearningSelection> FreezeNextAsync(NpgsqlConnection connection, CancellationToken token)
+    {
+        Guid scope, owner, agent, conversation, afterId;
+        DateTime afterAt;
+        int afterKind;
+        SkillUnresolved[] unresolved;
+        SkillLearningSource[] openSources;
+        bool historical;
+        DateTime historyBefore;
+        string mode;
+        await using (var select = new NpgsqlCommand("""
+            SELECT s.id,s.owner_user_id,c.agent_id,s.conversation_id
+            FROM skill_learning_scopes cursor JOIN execution_scopes s ON s.id=cursor.scope_id
+            JOIN conversations c ON c.id=s.conversation_id
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
+            WHERE NOT EXISTS(SELECT 1 FROM skill_learning_jobs j WHERE j.scope_id=s.id AND j.stage IN ('discovery','distill','review','publish'))
+              AND cursor.last_checked_at<clock_timestamp()-interval '1 minute'
+            ORDER BY cursor.last_checked_at,s.id LIMIT 1;
+            """, connection))
+        {
+            await using var reader = await select.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return new(null, false);
+            scope = reader.GetGuid(0); owner = reader.GetGuid(1); agent = reader.GetGuid(2); conversation = reader.GetGuid(3);
+
+        }
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await FenceAsync(connection, transaction, owner, conversation, token)) return new(null, true);
+        await using (var pending = new NpgsqlCommand("SELECT 1 FROM skill_learning_jobs WHERE scope_id=@scope AND stage IN ('discovery','distill','review','publish')", connection, transaction))
+        {
+            pending.Parameters.AddWithValue("scope", scope);
+            if (await pending.ExecuteScalarAsync(token) is not null) return new(null, true);
+        }
+        long epoch;
+        // Read mutable cursors and open descriptors only after the source fence.
+        // A correction may have cleared them while this scope awaited its lock.
+        await using (var current = new NpgsqlCommand("""
+            SELECT s.evidence_epoch,COALESCE(NULLIF(cursor.history_after_at,'infinity'::timestamptz),cursor.after_at),
+              CASE WHEN cursor.history_after_at IS NOT NULL AND cursor.history_after_at<>'infinity' THEN cursor.history_after_kind ELSE cursor.after_kind END,
+              CASE WHEN cursor.history_after_at IS NOT NULL AND cursor.history_after_at<>'infinity' THEN cursor.history_after_id ELSE cursor.after_id END,
+              cursor.unresolved::text,cursor.history_after_at IS NOT NULL AND cursor.history_after_at<>'infinity',cursor.history_before,
+              cursor.open_sources::text,settings.mode
+            FROM execution_scopes s JOIN skill_learning_scopes cursor ON cursor.scope_id=s.id
+            JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
+            WHERE s.id=@scope AND settings.mode<>'disabled';
+            """, connection, transaction))
+        {
+            current.Parameters.AddWithValue("scope", scope);
+            await using var reader = await current.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return new(null, true);
+            epoch = reader.GetInt64(0); afterAt = reader.GetDateTime(1); afterKind = reader.GetInt32(2); afterId = reader.GetGuid(3);
+            unresolved = JsonSerializer.Deserialize<SkillUnresolved[]>(reader.GetString(4))!;
+            historical = reader.GetBoolean(5); historyBefore = reader.GetDateTime(6);
+            openSources = JsonSerializer.Deserialize<SkillLearningSource[]>(reader.GetString(7))!; mode = reader.GetString(8);
+        }
+        // A completed member of an unfinished group is not yet an iteration boundary.
+        // Stop before its first receipt rather than skipping it and losing it behind the cursor.
+        var through = DateTime.MaxValue;
+        await using (var boundary = new NpgsqlCommand("""
+            SELECT min(COALESCE(t.goal_ledger_changed_at,t.completed_at))
+            FROM runs r JOIN tool_executions sibling ON sibling.run_id=r.id AND sibling.status IN ('pending','running')
+            JOIN tool_executions t ON t.run_id=sibling.run_id AND t.provider_turn_id=sibling.provider_turn_id
+              AND t.completed_at IS NOT NULL
+            WHERE r.execution_scope_id=@scope;
+            """, connection, transaction))
+        {
+            boundary.Parameters.AddWithValue("scope", scope);
+            if (await boundary.ExecuteScalarAsync(token) is DateTime cutoff) through = cutoff;
+        }
+        // During active work, wait for a useful volume of fully settled tool groups.
+        // Completed receipts have immutable source proofs; pending siblings cannot certify a group.
+        await using (var eligibility = new NpgsqlCommand("""
+            SELECT NOT EXISTS(SELECT 1 FROM runs WHERE conversation_id=@conversation AND status IN ('queued','running'))
+              OR 32=(SELECT count(*) FROM (
+                SELECT t.run_id,COALESCE(t.provider_turn_id,t.id) FROM tool_executions t
+                JOIN runs r ON r.id=t.run_id
+                WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
+                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact')
+                  AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
+                  AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
+                  AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
+                  AND NOT EXISTS(SELECT 1 FROM tool_executions sibling WHERE sibling.run_id=t.run_id
+                    AND sibling.provider_turn_id=t.provider_turn_id AND sibling.status IN ('pending','running'))
+                GROUP BY t.run_id,COALESCE(t.provider_turn_id,t.id) LIMIT 32) settled);
+            """, connection, transaction))
+        {
+            eligibility.Parameters.AddWithValue("conversation", conversation); eligibility.Parameters.AddWithValue("scope", scope);
+            eligibility.Parameters.AddWithValue("at", afterAt); eligibility.Parameters.AddWithValue("kind", afterKind);
+            eligibility.Parameters.AddWithValue("id", afterId); eligibility.Parameters.AddWithValue("historical", historical);
+            eligibility.Parameters.AddWithValue("before", historyBefore); eligibility.Parameters.AddWithValue("through", through);
+            if (await eligibility.ExecuteScalarAsync(token) is not true)
+            {
+                await using var checkedScope = new NpgsqlCommand("UPDATE skill_learning_scopes SET last_checked_at=clock_timestamp() WHERE scope_id=@scope", connection, transaction);
+                checkedScope.Parameters.AddWithValue("scope", scope); await checkedScope.ExecuteNonQueryAsync(token);
+                await transaction.CommitAsync(token);
+                return new(null, true);
+            }
+        }
+        // Fetch descriptors first. Hashing and projection happen only after the bounded LIMIT.
+        var sources = new List<SkillLearningSource>();
+        await using (var source = new NpgsqlCommand("""
+            WITH descriptors AS MATERIALIZED (
+                (SELECT m.id,COALESCE(m.goal_ledger_changed_at,m.created_at) AS at,0 AS kind
+                FROM messages m WHERE m.execution_scope_id=@scope AND m.role IN ('user','assistant')
+                  AND COALESCE(m.goal_ledger_changed_at,m.created_at)<@through
+                  AND (NOT @historical OR COALESCE(m.goal_ledger_changed_at,m.created_at)<@before)
+                  AND (COALESCE(m.goal_ledger_changed_at,m.created_at),0,m.id)>(@at,@kind,@id)
+                ORDER BY COALESCE(m.goal_ledger_changed_at,m.created_at),m.id LIMIT 32)
+                UNION ALL
+                (SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1
+                FROM tool_executions t JOIN runs r ON r.id=t.run_id
+                WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
+                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact')
+                  AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
+                  AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
+                  AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
+                ORDER BY COALESCE(t.goal_ledger_changed_at,t.completed_at),t.id LIMIT 32)
+                UNION ALL
+                (SELECT j.id,j.learning_evidence_at,2
+                FROM exec_jobs j JOIN runs r ON r.id=j.originating_run_id
+                WHERE r.execution_scope_id=@scope AND j.learning_evidence IS NOT NULL AND j.learning_evidence_at IS NOT NULL
+                  AND j.learning_evidence_at<@through AND (NOT @historical OR j.learning_evidence_at<@before)
+                  AND (j.learning_evidence_at,2,j.id)>(@at,@kind,@id)
+                ORDER BY j.learning_evidence_at,j.id LIMIT 32)
+            ) SELECT id,at,kind FROM descriptors ORDER BY at,kind,id LIMIT 32;
+            """, connection, transaction))
+        {
+            source.Parameters.AddWithValue("scope", scope); source.Parameters.AddWithValue("at", afterAt);
+            source.Parameters.AddWithValue("through", through);
+            source.Parameters.AddWithValue("historical", historical); source.Parameters.AddWithValue("before", historyBefore);
+            source.Parameters.AddWithValue("kind", afterKind); source.Parameters.AddWithValue("id", afterId);
+            await using var reader = await source.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+                sources.Add(new(reader.GetInt32(2) switch { 0 => "message", 1 => "tool", _ => "job" }, reader.GetGuid(0), reader.GetDateTime(1), ""));
+        }
+        var descriptors = sources;
+        // The nearest preceding user request explains this same-scope work without
+        // importing today's goal ledger into historical evidence. It remains original,
+        // source-linked evidence and follows the normal typed-provenance projection.
+        if (descriptors.Count > 0 && descriptors[0].Kind != "job")
+        {
+            await using var setup = new NpgsqlCommand("""
+                SELECT id,COALESCE(goal_ledger_changed_at,created_at) FROM messages
+                WHERE execution_scope_id=@scope AND role='user'
+                  AND NOT EXISTS(SELECT 1 FROM messages included WHERE included.id=ANY(@included) AND included.role='user')
+                  AND COALESCE(goal_ledger_changed_at,created_at)<@first
+                ORDER BY COALESCE(goal_ledger_changed_at,created_at) DESC,id DESC LIMIT 1;
+                """, connection, transaction);
+            setup.Parameters.AddWithValue("scope", scope); setup.Parameters.AddWithValue("first", descriptors[0].At);
+            setup.Parameters.AddWithValue("included", descriptors.Where(item => item.Kind == "message").Select(item => item.Id).ToArray());
+            SkillLearningSource? previousUser = null;
+            await using (var reader = await setup.ExecuteReaderAsync(token))
+                if (await reader.ReadAsync(token)) previousUser = new("message", reader.GetGuid(0), reader.GetDateTime(1), "");
+            if (previousUser is not null && !openSources.Any(item => item.Id == previousUser.Id))
+            {
+                var original = await ReadSourceAsync(connection, transaction, scope, previousUser, token, project: false);
+                if (original is not null)
+                    openSources = [.. openSources, previousUser with { Hash = original.Value.Hash, Length = original.Value.Length, RelatedContext = true }];
+            }
+        }
+        sources = [];
+        var carried = new List<SkillLearningSource>();
+        var carriedBytes = new Dictionary<Guid, int>();
+        var usedBytes = 2;
+        foreach (var open in openSources)
+        {
+            var content = await ReadSourceAsync(connection, transaction, scope, open, token, project: false);
+            if (content is null || content.Value.Hash != open.Hash) continue;
+            carried.Add(open);
+            var size = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(open, content.Value.Content)).Length + 1;
+            carriedBytes[open.Id] = size;
+            usedBytes += size;
+        }
+        foreach (var descriptor in descriptors)
+        {
+            if (sources.Count + carried.Count >= SkillLearningContract.MaxSources
+                && !carried.Any(item => item.Id == descriptor.Id)) break;
+            var content = await ReadSourceAsync(connection, transaction, scope, descriptor, token, project: false);
+            if (content is null) throw new InvalidOperationException("Frozen skill source disappeared under the conversation fence.");
+            var source = descriptor with { Hash = content.Value.Hash, Length = content.Value.Length };
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(source, content.Value.Content)).Length + 1;
+            var increment = bytes - carriedBytes.GetValueOrDefault(source.Id);
+            // Leave 32 KiB for bounded source expansion. Stop before, never skip,
+            // the first source that belongs to the next frozen packet.
+            if (sources.Count > 0 && usedBytes + increment > SkillLearningContract.MaxInputBytes - 32768) break;
+            sources.Add(source);
+            usedBytes += increment;
+            carried.RemoveAll(item => item.Id == source.Id);
+        }
+        var jobId = Guid.NewGuid();
+        var admitted = sources.Concat(carried).ToArray();
+        unresolved = unresolved.Where(r => r.EvidenceRefs.All(id => admitted.Any(s => s.Id.ToString("D") == id))).ToArray();
+        var state = new SkillLearningState(admitted, [], 0, null, [], unresolved);
+        if (sources.Count > 0)
+        {
+            await using var insert = new NpgsqlCommand("""
+                INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state) VALUES(@id,@scope,@epoch,@mode,'discovery',@state);
+                UPDATE conversations SET goal_evidence_fence=GREATEST(goal_evidence_fence,@frontier) WHERE id=@conversation;
+                UPDATE skill_learning_scopes SET
+                  after_at=CASE WHEN @historical THEN after_at ELSE @frontier END,
+                  after_kind=CASE WHEN @historical THEN after_kind ELSE @kind END,
+                  after_id=CASE WHEN @historical THEN after_id ELSE @source END,
+                  history_after_at=CASE WHEN @historical THEN @frontier ELSE history_after_at END,
+                  history_after_kind=CASE WHEN @historical THEN @kind ELSE history_after_kind END,
+                  history_after_id=CASE WHEN @historical THEN @source ELSE history_after_id END
+                WHERE scope_id=@scope;
+                """, connection, transaction);
+            insert.Parameters.AddWithValue("mode", mode);
+            insert.Parameters.AddWithValue("historical", historical);
+            insert.Parameters.AddWithValue("id", jobId); insert.Parameters.AddWithValue("scope", scope);
+            insert.Parameters.AddWithValue("epoch", epoch); insert.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state));
+            insert.Parameters.AddWithValue("frontier", sources[^1].At); insert.Parameters.AddWithValue("conversation", conversation);
+            insert.Parameters.AddWithValue("kind", sources[^1].Kind switch { "message" => 0, "tool" => 1, _ => 2 }); insert.Parameters.AddWithValue("source", sources[^1].Id);
+            await insert.ExecuteNonQueryAsync(token);
+        }
+        await using (var checkedCommand = new NpgsqlCommand("UPDATE skill_learning_scopes SET last_checked_at=clock_timestamp(),history_after_at=CASE WHEN @finished THEN 'infinity'::timestamptz ELSE history_after_at END WHERE scope_id=@scope", connection, transaction))
+        {
+            checkedCommand.Parameters.AddWithValue("scope", scope);
+            checkedCommand.Parameters.AddWithValue("finished", historical && sources.Count == 0 && through == DateTime.MaxValue);
+            await checkedCommand.ExecuteNonQueryAsync(token);
+        }
+        await transaction.CommitAsync(token);
+        return new(sources.Count == 0 ? null : new(jobId, owner, agent, conversation, scope, epoch, "discovery", 0, state, mode), true);
+    }
+
+    private static SkillLearningEvidence InitialEvidence(SkillLearningSource source, string content) => new(
+        source.Id.ToString("D"), source.Kind,
+        (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content,
+        source.Length > SkillLearningContract.MaxSourceCharacters);
+
+    internal async Task<IReadOnlyList<SkillLearningEvidence>?> LoadEvidenceAsync(SkillLearningJob job, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return null;
+        if (!await CurrentAsync(connection, transaction, job, token)) return null;
+        var result = new List<SkillLearningEvidence>();
+        var bytes = 2;
+        foreach (var source in job.State.Sources)
+        {
+            var loaded = await ReadSourceAsync(connection, transaction, job.Scope, source, token);
+            if (loaded is null || loaded.Value.Hash != source.Hash) return null;
+            var content = loaded.Value.Content;
+            var covered = SkillLearningContract.MaxSourceCharacters;
+            foreach (var read in (job.State.Reads ?? []).Where(r => r.SourceRef == source.Id.ToString("D")).OrderBy(r => r.Offset))
+            {
+                var extra = await ReadSourceAsync(connection, transaction, job.Scope, source, token, read.Offset);
+                if (extra is null || extra.Value.Hash != source.Hash) return null;
+                content += $"\n[Original source fragment at Unicode offset {read.Offset}]\n" + extra.Value.Content;
+                if (read.Offset <= covered) covered = Math.Max(covered, read.Offset + SkillLearningContract.MaxSourceCharacters);
+            }
+            var evidence = new SkillLearningEvidence(source.Id.ToString("D"), source.Kind,
+                (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content, covered < source.Length);
+            bytes += JsonSerializer.SerializeToUtf8Bytes(evidence).Length + 1;
+            if (bytes > SkillLearningContract.MaxInputBytes)
+                throw new ProviderContextUnavailableException("Skill evidence window exceeds its byte bound; work remains held.");
+            result.Add(evidence);
+        }
+        await transaction.CommitAsync(token);
+        return result;
+    }
+
+    private static async Task<(string Content, string Hash, bool Fragment, int Length)?> ReadSourceAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid scope, SkillLearningSource source, CancellationToken token, int offset = 0, bool project = true)
+    {
+        var sql = source.Kind == "message" ? """
+            SELECT substring(m.content FROM @offset+1 FOR 8192),encode(sha256(convert_to(m.content,'UTF8')),'hex'),char_length(m.content)>8192,
+              COALESCE((SELECT jsonb_agg(jsonb_build_object('start',a.start_offset,'end',a.end_offset,'origin',a.origin))
+                FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends WHERE message_id=m.id ORDER BY start_offset LIMIT 1025) a),'[]'::jsonb)::text,m.role,char_length(m.content)
+            FROM messages m WHERE m.id=@id AND m.execution_scope_id=@scope
+            """ : source.Kind == "job" ? """
+            SELECT substring(j.learning_evidence::text FROM @offset+1 FOR 8192),
+              encode(sha256(convert_to(j.learning_evidence::text,'UTF8')),'hex'),char_length(j.learning_evidence::text)>8192,
+              '[]','job',char_length(j.learning_evidence::text)
+            FROM exec_jobs j JOIN runs r ON r.id=j.originating_run_id
+            WHERE j.id=@id AND r.execution_scope_id=@scope AND j.learning_evidence IS NOT NULL AND j.learning_evidence_at IS NOT NULL
+            """ : $$"""
+            SELECT substring(({{SkillStore.ToolEvidenceSql}}) FROM @offset+1 FOR 8192),encode(sha256(convert_to(({{SkillStore.ToolEvidenceSql}}),'UTF8')),'hex'),
+              char_length(({{SkillStore.ToolEvidenceSql}}))>8192,'[]','tool',char_length(({{SkillStore.ToolEvidenceSql}}))
+            FROM tool_executions t WHERE t.id=@id AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("offset", offset);
+        command.Parameters.AddWithValue("id", source.Id); command.Parameters.AddWithValue("scope", scope);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token)) return null;
+        var content = reader.GetString(0);
+        if (source.Kind == "message")
+        {
+            if (project)
+            {
+                var spans = JsonSerializer.Deserialize<GoalLedgerInputSpan[]>(reader.GetString(3), new JsonSerializerOptions(JsonSerializerDefaults.Web))!;
+                content = ExcludeInternalAppends(content, spans.Select(span => span with { Start = span.Start - offset, End = span.End - offset }).ToArray());
+            }
+            content = reader.GetString(4) + ": " + content;
+        }
+        return (content, reader.GetString(1), reader.GetBoolean(2), reader.GetInt32(5));
+    }
+
+    internal static string ExcludeInternalAppends(string content, IReadOnlyList<GoalLedgerInputSpan> spans)
+    {
+        if (spans.Count > 1024) throw new ProviderContextUnavailableException("Skill source append provenance exceeds its bound.");
+        var runes = content.EnumerateRunes().ToArray();
+        var excluded = new bool[runes.Length];
+        foreach (var span in spans)
+            if (span.Origin != "user_steering")
+                for (var index = Math.Max(0, span.Start); index < Math.Min(runes.Length, span.End); index++) excluded[index] = true;
+        var result = new StringBuilder(content.Length);
+        for (var index = 0; index < runes.Length; index++)
+            if (!excluded[index]) result.Append(runes[index]);
+        return result.ToString();
+    }
+
+    internal async Task<Guid?> BeginCallAsync(SkillLearningJob job, Guid provider, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var id = Guid.NewGuid();
+        await using var command = new NpgsqlCommand("""
+            UPDATE skill_learning_jobs j SET attempts=j.attempts+1,updated_at=clock_timestamp()
+            FROM execution_scopes s JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
+            WHERE j.id=@job AND j.stage=@stage AND j.attempts<3 AND j.scope_id=s.id
+                AND s.id=@scope AND s.evidence_epoch=@epoch AND settings.mode=@mode AND j.mode=@mode;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("job", job.Id); command.Parameters.AddWithValue("stage", job.Stage);
+        command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("epoch", job.Epoch);
+        command.Parameters.AddWithValue("mode", job.Mode);
+        if (await command.ExecuteNonQueryAsync(token) != 1) return null;
+        await using var insert = new NpgsqlCommand("INSERT INTO skill_learning_calls(id,job_id,stage,provider_id,status) VALUES(@id,@job,@stage,@provider,'started')", connection, transaction);
+        insert.Parameters.AddWithValue("id", id); insert.Parameters.AddWithValue("job", job.Id);
+        insert.Parameters.AddWithValue("stage", job.Stage); insert.Parameters.AddWithValue("provider", provider);
+        await insert.ExecuteNonQueryAsync(token); await transaction.CommitAsync(token);
+        return id;
+    }
+
+    // Only call before generation was invoked. Settle/refund once; a stale scope,
+    // mode, or stage must never be revived by foreground-pressure deferral.
+    internal async Task DeferUndispatchedAsync(SkillLearningJob job, Guid call, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            WITH settled AS (
+                UPDATE skill_learning_calls SET status='deferred',prompt_tokens=0,completion_tokens=0,total_tokens=0,
+                  completed_at=clock_timestamp()
+                WHERE id=@call AND job_id=@job AND stage=@stage AND status='started'
+                RETURNING job_id
+            ) UPDATE skill_learning_jobs j SET attempts=j.attempts-1,
+                available_at=clock_timestamp()+interval '30 seconds',updated_at=clock_timestamp()
+              FROM settled,execution_scopes s,user_skill_settings settings
+              WHERE j.id=settled.job_id AND j.stage=@stage AND j.attempts>0
+                AND s.id=j.scope_id AND s.id=@scope AND s.evidence_epoch=@epoch
+                AND settings.owner_user_id=s.owner_user_id AND settings.mode=@mode AND j.mode=@mode;
+            """, connection);
+        command.Parameters.AddWithValue("call", call); command.Parameters.AddWithValue("job", job.Id);
+        command.Parameters.AddWithValue("stage", job.Stage); command.Parameters.AddWithValue("scope", job.Scope);
+        command.Parameters.AddWithValue("epoch", job.Epoch); command.Parameters.AddWithValue("mode", job.Mode);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task RecordCallAsync(Guid call, HarnessTextUsage? usage, bool success, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE skill_learning_calls SET status=@status,prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total,completed_at=clock_timestamp()
+            WHERE id=@id AND status='started';
+            """, connection);
+        command.Parameters.AddWithValue("id", call); command.Parameters.AddWithValue("status", success ? "completed" : "failed");
+        command.Parameters.Add(new("prompt", NpgsqlDbType.Integer) { Value = (object?)usage?.PromptTokens ?? DBNull.Value });
+        command.Parameters.Add(new("completion", NpgsqlDbType.Integer) { Value = (object?)usage?.CompletionTokens ?? DBNull.Value });
+        command.Parameters.Add(new("total", NpgsqlDbType.Integer) { Value = (object?)usage?.TotalTokens ?? DBNull.Value });
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task SaveAsync(SkillLearningJob job, string stage, SkillLearningState state, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
+        if (!await CurrentAsync(connection, transaction, job, token)) stage = "stale";
+        if (stage is "stale" or "failed") state = state with { Candidate = null, Routines = [], Unresolved = [], Reads = [] };
+        var openRefs = state.Unresolved.SelectMany(r => r.EvidenceRefs).Distinct().ToHashSet();
+        if (openRefs.Count > 8) throw new ProviderProtocolException("Open skill routines exceed the retained source-reference bound.");
+        var retainedSources = state.Sources.Where(s => openRefs.Contains(s.Id.ToString("D"))).ToArray();
+        await using var command = new NpgsqlCommand("""
+            WITH admission AS MATERIALIZED (SELECT octet_length(@state::jsonb::text)<=65536 AS fits),
+            updated AS (
+                UPDATE skill_learning_jobs SET stage=@next,state=@state,attempts=0,updated_at=clock_timestamp(),available_at=clock_timestamp()
+                WHERE id=@id AND stage=@old AND (SELECT fits FROM admission)
+                RETURNING scope_id
+            ), progress AS (
+                UPDATE skill_learning_scopes SET unresolved=@unresolved,open_sources=@open
+                WHERE scope_id=@scope AND scope_id IN (SELECT scope_id FROM updated)
+                RETURNING scope_id
+            ) SELECT fits FROM admission;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("next", stage); command.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state));
+        command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("old", job.Stage);
+        command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("unresolved", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state.Unresolved));
+        command.Parameters.AddWithValue("open", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(retainedSources));
+        if (await command.ExecuteScalarAsync(token) is not true)
+            throw new ProviderContextUnavailableException("Combined skill learning state exceeds its durable capacity; original work was preserved.");
+        await transaction.CommitAsync(token);
+    }
+
+    internal async Task DeferAsync(SkillLearningJob job, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp()+interval '30 seconds' WHERE id=@id AND stage=@stage", connection);
+        command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("stage", job.Stage);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task FailAsync(SkillLearningJob job, string category, bool retry, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE skill_learning_jobs SET stage=CASE WHEN @retry AND attempts<3 THEN stage ELSE 'failed' END,
+              state=CASE WHEN @retry AND attempts<3 THEN state ELSE state || '{"Candidate":null,"Routines":[],"Unresolved":[],"Reads":[]}'::jsonb END,
+              failure_category=@category,available_at=clock_timestamp()+interval '5 minutes',updated_at=clock_timestamp()
+            WHERE id=@id AND stage=@stage;
+            """, connection);
+        command.Parameters.AddWithValue("id", job.Id); command.Parameters.AddWithValue("stage", job.Stage);
+        command.Parameters.AddWithValue("category", category); command.Parameters.AddWithValue("retry", retry);
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal async Task PublishAsync(SkillLearningJob job, CancellationToken token)
+    {
+        await using var connection = await OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await FenceAsync(connection, transaction, job.Owner, job.Conversation, token)) return;
+        var current = await CurrentAsync(connection, transaction, job, token);
+        StoredSkill? published = null;
+        if (current)
+        {
+            var refs = job.State.CandidateEvidence.ToHashSet(StringComparer.Ordinal);
+            var proofs = job.State.Sources.Where(s => refs.Contains(s.Id.ToString("D")))
+                .Select(s => new SkillSourceProof(s.Kind, s.Id, s.Hash)).ToArray();
+            published = await catalog.PublishAsync(connection, transaction, job.Owner, job.Agent, job.State.Candidate!, proofs, job.Mode == "shadow", token, job.State.ExistingSkillId, job.State.ExpectedRevision);
+        }
+        var next = NextRoutine(job.State);
+        if (!current) next = ("stale", next.State with { Candidate = null, Routines = [], Unresolved = [], Reads = [], CandidateEvidence = [] });
+        await using var update = new NpgsqlCommand("UPDATE skill_learning_jobs SET stage=@stage,state=@state,attempts=0,published_count=published_count+@published,publication_disposition=@disposition,available_at=clock_timestamp(),updated_at=clock_timestamp() WHERE id=@id AND stage='publish'", connection, transaction);
+        update.Parameters.AddWithValue("published", published is null ? 0 : 1);
+        update.Parameters.AddWithValue("disposition", !current ? "stale" : published is null ? "duplicate_or_stale" : "published");
+        update.Parameters.AddWithValue("id", job.Id); update.Parameters.AddWithValue("stage", current ? next.Stage : "stale");
+        update.Parameters.AddWithValue("state", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(next.State));
+        await update.ExecuteNonQueryAsync(token); await transaction.CommitAsync(token);
+    }
+
+    internal static (string Stage, SkillLearningState State) NextRoutine(SkillLearningState state)
+    {
+        var next = state with { RoutineIndex = state.RoutineIndex + 1, Candidate = null, CandidateEvidence = [], ExistingSkillId = null, ExpectedRevision = null };
+        return next.RoutineIndex < next.Routines.Length ? ("distill", next) : ("done", next with { Routines = [], Reads = [] });
+    }
+    private static async Task<bool> CurrentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, SkillLearningJob job, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            SELECT 1 FROM execution_scopes s JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id
+            WHERE s.id=@scope AND s.evidence_epoch=@epoch AND settings.mode=@mode
+            """, connection, transaction);
+        command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("epoch", job.Epoch); command.Parameters.AddWithValue("mode", job.Mode);
+        return await command.ExecuteScalarAsync(token) is not null;
+    }
+    private static async Task<bool> FenceAsync(NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction);
+        command.Parameters.AddWithValue("conversation", conversation); command.Parameters.AddWithValue("owner", owner);
+        return await command.ExecuteScalarAsync(token) is not null;
+    }
+    private async Task<NpgsqlConnection> OpenAsync(CancellationToken token)
+    {
+        var connection = new NpgsqlConnection(connectionString);
+        try { await connection.OpenAsync(token); return connection; }
+        catch { await connection.DisposeAsync(); throw; }
+    }
+    private static SkillLearningJob ReadJob(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+        reader.GetGuid(3), reader.GetGuid(4), reader.GetInt64(5), reader.GetString(6), reader.GetInt32(7),
+        JsonSerializer.Deserialize<SkillLearningState>(reader.GetString(8))!, reader.GetString(9));
+}
+
+internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure);
+
+internal sealed record SkillLearningSelection(SkillLearningJob? Job, bool MadeProgress);

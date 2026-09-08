@@ -3445,6 +3445,15 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT exec_jobs_nonzero_check CHECK (status <> 'failed' OR exit_code <> 0)
         );
 
+        -- NULL predates or awaits worker settlement; false means completion/output is unknown.
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS output_drained boolean;
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS learning_evidence jsonb;
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS learning_evidence_at timestamptz;
+        CREATE INDEX IF NOT EXISTS exec_jobs_learning_pending_idx
+            ON exec_jobs (completed_at, id)
+            WHERE learning_evidence_at IS NULL AND status NOT IN ('queued','running');
+        CREATE INDEX IF NOT EXISTS exec_jobs_learning_retention_idx
+            ON exec_jobs (learning_evidence_at, id) WHERE learning_evidence IS NOT NULL;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_policy text;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS timeout_seconds integer;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS steer_on_complete boolean;
@@ -5679,6 +5688,11 @@ internal sealed class DatabaseInitializer(
         await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
+        foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, SkillLearningStore.SchemaSql })
+        {
+            await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);
+            await skillSchema.ExecuteNonQueryAsync(cancellationToken);
+        }
         await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return user;

@@ -7,6 +7,7 @@ internal enum HarnessMessageKind
 {
     Instruction,
     RuntimeInstruction,
+    SkillGuidance,
     User,
     Assistant,
     ToolResult
@@ -82,6 +83,7 @@ internal static class HarnessToolCatalog
         TextToSpeechTool.ToolDefinition,
         ImageGenerateTool.ToolDefinition,
         MediaViewTool.ToolDefinition,
+        SkillLookupTool.ToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
         MemoryTools.ListToolDefinition,
@@ -228,6 +230,9 @@ internal sealed record HarnessMessage
 
     internal HarnessMessageKind Kind { get; }
     internal string? Content { get; }
+    internal Guid? SourceMessageId { get; private init; }
+    internal SkillGuidanceReference? Skill { get; private init; }
+    internal bool OptionalSkill { get; private init; }
     internal string? ToolCallId { get; }
     internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -241,6 +246,15 @@ internal sealed record HarnessMessage
 
     internal static HarnessMessage RuntimeInstruction(string content) =>
         new(HarnessMessageKind.RuntimeInstruction, RequireContent(content), null, []);
+
+    internal static HarnessMessage SkillGuidance(string content, SkillGuidanceReference? skill = null, bool optional = false) =>
+        new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional };
+
+    internal HarnessMessage WithSource(Guid id) =>
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill };
+
+    internal HarnessMessage WithContent(string content) =>
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill };
 
     internal static HarnessMessage User(string content) =>
         new(HarnessMessageKind.User, RequireContent(content), null, []);
@@ -471,7 +485,7 @@ internal static class HarnessTranscript
             if (entry.Message is { } message)
             {
                 AddContextContentBytes(ref aggregateContentBytes, message.Content);
-                result.Add(HarnessMessage.FromStoredText(message.Role, message.Content));
+                result.Add(HarnessMessage.FromStoredText(message.Role, message.Content).WithSource(message.Id));
                 continue;
             }
 

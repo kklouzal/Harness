@@ -61,6 +61,7 @@ internal static class PersistentGoalStore
                 IF TG_OP='UPDATE' AND NEW.content IS NOT DISTINCT FROM OLD.content THEN RETURN NEW; END IF;
                 target_scope=NEW.execution_scope_id;
             ELSE
+                IF NEW.provider_tool_name='skill_lookup' THEN RETURN NEW; END IF;
                 IF TG_OP='UPDATE' AND NEW IS NOT DISTINCT FROM OLD THEN RETURN NEW; END IF;
                 SELECT execution_scope_id INTO target_scope FROM runs WHERE id=NEW.run_id;
             END IF;

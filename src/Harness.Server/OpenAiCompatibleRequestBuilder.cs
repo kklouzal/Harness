@@ -164,6 +164,7 @@ internal static class OpenAiChatMessageTranslator
     {
         ArgumentNullException.ThrowIfNull(messages);
         HarnessTranscript.Validate(messages);
+        messages = SkillContextProjection.ForProvider(messages);
         var result = new List<object>(messages.Count);
         var images = new List<object>();
         for (var index = 0; index < messages.Count; index++)

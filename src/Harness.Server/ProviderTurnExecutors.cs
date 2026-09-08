@@ -434,6 +434,7 @@ internal static class CodexMessageTranslator
     {
         ArgumentNullException.ThrowIfNull(messages);
         HarnessTranscript.Validate(messages);
+        messages = SkillContextProjection.ForProvider(messages);
         if (contextCheckpointResume && resumedThread)
             throw new InvalidOperationException(
                 "A context checkpoint must rebuild a new Codex thread from canonical history.");
