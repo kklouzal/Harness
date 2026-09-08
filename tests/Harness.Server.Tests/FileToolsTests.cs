@@ -889,6 +889,9 @@ public sealed class FileToolsTests : IDisposable
             (replacement.Outcome, replacement.Code, replacement.Operation,
                 replacement.CurrentSha256, replacement.Sha256));
         Assert.Equal("final", await File.ReadAllTextAsync(Path("replace.txt")));
+        using var receipt = JsonDocument.Parse(FileTools.ProviderContent(replacement));
+        Assert.Equal(old.LongLength, receipt.RootElement.GetProperty("old_bytes").GetInt64());
+        Assert.Equal(5, receipt.RootElement.GetProperty("bytes_written").GetInt64());
     }
 
     [Fact]

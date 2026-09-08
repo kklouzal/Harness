@@ -23,7 +23,7 @@ public sealed class GeneratedImageSanitizerTests
         {
             var bytes = mediaType == "image/jpeg" ? JpegWithoutApp0() : Convert.FromBase64String(LosslessWebp);
             await File.WriteAllBytesAsync(Path.Combine(workspace.FullName, "fixture.bin"), bytes);
-            var result = await ImageViewTool.ReadAsync("fixture.bin", workspace.FullName, CancellationToken.None);
+            var result = await MediaViewTool.ReadAsync("fixture.bin", workspace.FullName, true, true, CancellationToken.None);
             Assert.True(result.Success);
             Assert.Equal($"data:{mediaType};base64,{Convert.ToBase64String(bytes)}", result.Image!.DataUrl);
             Assert.Equal((1024, 1024), GeneratedImageSanitizer.Inspect(bytes, mediaType));
@@ -205,6 +205,24 @@ public sealed class GeneratedImageSanitizerTests
         Reject(Webp(WebpExtendedHeader(0x10), WebpChunk("ALPH", alpha[..^1]), pixels), "image/webp");
         Reject(Webp(WebpExtendedHeader(0x10), WebpChunk("ALPH", Concat(alpha, [1])), pixels), "image/webp");
         Reject(Webp(WebpExtendedHeader(0x10), WebpChunk("ALPH", [1]), pixels), "image/webp");
+    }
+
+    [Fact]
+    public void WebpInspectionChecksRawAlphaAgainstActualCanvasWithoutRelaxingGenerationSize()
+    {
+        // Structural 3x2 fixture: the container inspector does not decode VP8.
+        var header = WebpChunk("VP8X", [0x10, 0, 0, 0, 2, 0, 0, 1, 0, 0]);
+        var pixels = WebpChunk("VP8 ", [0x10, 0, 0, 0x9d, 1, 0x2a, 3, 0, 2, 0, 1]);
+        var alpha = new byte[1 + 3 * 2];
+        var valid = Webp(header, WebpChunk("ALPH", alpha), pixels);
+        Assert.Equal((3, 2), GeneratedImageSanitizer.Inspect(valid, "image/webp"));
+        Reject(valid, "image/webp");
+        Assert.Throws<IOException>(() => GeneratedImageSanitizer.Inspect(
+            Webp(header, WebpChunk("ALPH", alpha[..^1]), pixels), "image/webp"));
+        Assert.Throws<IOException>(() => GeneratedImageSanitizer.Inspect(
+            Webp(header, WebpChunk("ALPH", Concat(alpha, [1])), pixels), "image/webp"));
+        Assert.Throws<IOException>(() => GeneratedImageSanitizer.Inspect(
+            Webp(header, WebpChunk("ALPH", new byte[1 + 1024 * 1024]), pixels), "image/webp"));
     }
 
     [Fact]

@@ -57,7 +57,9 @@ export const toolBubblePresentation = (tool: {
         ? name === 'exec_interactive'
           ? 'Exchanging input and output with the run-scoped terminal now…'
           : 'Executing in Harness now…'
-        : null,
+        : tool.status === 'succeeded' && name === 'exec'
+          ? 'Exec request completed. Check command or background-job results and test assertions before treating the work as verified.'
+          : null,
     summary: `${displayName} · ${phase}${tool.exitCode !== null ? ` · exit ${tool.exitCode}` : ''}${
       tool.command && tool.command !== name ? ` · ${tool.command}` : ''
     }`,

@@ -707,13 +707,11 @@ internal sealed class RunWorker(
                 allowOrderedOutput: false);
             // Pixels served this continuation. Keep receipts/observations, not a
             // growing visual transcript that must be reprocessed on every call.
-            ImageViewTool.ReleasePixels(messages);
+            MediaViewTool.ReleaseMedia(messages);
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, turn.Usage,
                 turn.ProviderMetrics, providerLabel, cancellationToken);
-            logger?.LogInformation(
-                "Run {RunId} provider turn finished with reason {FinishReason} and {ToolCallCount} tool calls",
-                claim.Id, turn.FinishReason, turn.ToolCalls.Count);
+            LogProviderTurn(logger, claim.Id, turn);
             if (turn.ToolCalls.Count == 0)
             {
                 if (string.IsNullOrWhiteSpace(turn.AssistantContent))
@@ -834,7 +832,7 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, providerTurnExecutor.SupportsImageToolResults, new ImageViewBudget());
+                contextTools, providerTurnExecutor.SupportsImageToolResults, new MediaViewBudget(), providerTurnExecutor.SupportsVideoToolResults);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -884,7 +882,7 @@ internal sealed class RunWorker(
                     return;
                 }
                 messages.Add(HarnessMessage.ToolResult(
-                    parsedCall.Call.ProviderCallId, result.Content, result.Image));
+                    parsedCall.Call.ProviderCallId, result.Content, result.Image, result.Video));
             }
 
             // Native steering owns wake delivery for steering-capable providers. Keeping
@@ -923,7 +921,7 @@ internal sealed class RunWorker(
             {
                 context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
-                ImageViewTool.PreservePendingPixels(messages, context.Messages);
+                MediaViewTool.PreservePendingMedia(messages, context.Messages);
                 canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
@@ -1067,7 +1065,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools, providerTurnExecutor.SupportsImageToolResults);
+            contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults);
         while (true)
         {
             int? maxCompletionTokens = null;
@@ -1251,7 +1249,7 @@ internal sealed class RunWorker(
                     return new HarnessToolResult(
                         toolResult.Content, toolResult.Success,
                         ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
-                        Image: toolResult.Image);
+                        Image: toolResult.Image, Video: toolResult.Video);
                 }
                 finally
                 {
@@ -1391,6 +1389,7 @@ internal sealed class RunWorker(
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, result.Usage,
                 result.ProviderMetrics, providerDisplayName, cancellationToken);
+            LogProviderTurn(logger, claim.Id, result);
 
             if (contextTools.Pending is not null)
             {
@@ -1676,10 +1675,10 @@ internal sealed class RunWorker(
                     TextToSpeech: arguments)
                 : Malformed(error);
         }
-        if (call.Name == ImageViewTool.Name)
+        if (call.Name == MediaViewTool.Name)
         {
-            return ImageViewTool.TryParseArguments(call.ArgumentsJson, out var path, out var error)
-                ? new ParsedToolCall(call, null, null, null, null, null, null, ImageViewPath: path)
+            return MediaViewTool.TryParseArguments(call.ArgumentsJson, out var path, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, MediaViewPath: path)
                 : Malformed(error);
         }
         if (call.Name == ImageGenerateTool.Name)
@@ -2112,18 +2111,18 @@ internal sealed class RunWorker(
                 NotifyChanged();
                 return new(content, Success: true);
             }
-            else if (call.ImageViewPath is not null)
+            else if (call.MediaViewPath is not null)
             {
-                if (!context.SupportsImageToolResults)
-                    throw new InvalidOperationException("image_view is unavailable for this provider's current visual-input/context-accounting path. " +
-                        "No image was read or sent. Use a supported vision-capable conversation provider; do not substitute file_read/base64 or claim to have seen the image.");
-                var viewed = await ImageViewTool.ReadAsync(call.ImageViewPath, context.Workspace, cancellationToken);
-                context.ImageBudget?.Reserve(viewed.Image!);
+                var viewed = await MediaViewTool.ReadAsync(call.MediaViewPath, context.Workspace,
+                    context.SupportsImageToolResults, context.SupportsVideoToolResults, cancellationToken);
+                if (viewed.Image is { } image) context.MediaBudget?.Reserve(image);
+                if (viewed.Video is { } video) context.MediaBudget?.Reserve(video);
                 EnsureProviderToolResultBound(viewed.Content);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
-                    call.ExecutionId, viewed.Content, "succeeded", null, cancellationToken);
+                    call.ExecutionId, viewed.Content, "succeeded", null, cancellationToken,
+                    mediaPreview: viewed.MediaPreview ?? throw new InvalidOperationException("Media viewing produced no preview snapshot."));
                 NotifyChanged();
-                return new(viewed.Content, true, Image: viewed.Image);
+                return new(viewed.Content, true, Image: viewed.Image, Video: viewed.Video);
             }
             else if (call.ImageGeneration is not null)
             {
@@ -3435,9 +3434,19 @@ internal sealed class RunWorker(
         ExecTool.ExecResult result,
         string providerResultContent,
         CancellationToken cancellationToken,
-        Guid? observedExecJobId = null)
+        Guid? observedExecJobId = null,
+        HarnessMediaSnapshot? mediaPreview = null)
     {
-        const string sql = """
+        // Preview insertion is part of the same statement as completion. Ordinary
+        // tool results avoid touching the preview table altogether.
+        var previewGuard = mediaPreview is null ? "" : "AND provider_tool_name='media_view' AND @status='succeeded'";
+        var previewSql = mediaPreview is null ? "" : """
+            , preview_saved AS (
+                INSERT INTO tool_media_previews (tool_execution_id, media_type, content, sha256)
+                SELECT id, @preview_type, @preview_content, @preview_sha FROM completed
+            )
+            """;
+        var sql = $$"""
             WITH completed AS (
                 UPDATE tool_executions
                 SET status = @status,
@@ -3451,11 +3460,12 @@ internal sealed class RunWorker(
                   AND run_id = @run_id
                   AND owner_user_id = @owner_user_id
                   AND status = 'running'
+                  {{previewGuard}}
                   AND EXISTS (
                       SELECT 1 FROM runs
                       WHERE runs.id = @run_id AND runs.owner_user_id = @owner_user_id
                         AND runs.status = 'running')
-                RETURNING run_id, owner_user_id, conversation_id
+                RETURNING id, run_id, owner_user_id, conversation_id
             ), observed AS (
                 UPDATE conversation_wakes wake
                 SET delivered_at=clock_timestamp(), delivery_kind='observed',
@@ -3466,11 +3476,18 @@ internal sealed class RunWorker(
                   AND wake.owner_user_id=completed.owner_user_id
                   AND wake.conversation_id=completed.conversation_id
             )
+            {{previewSql}}
             SELECT count(*) FROM completed;
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        if (mediaPreview is not null)
+        {
+            command.Parameters.AddWithValue("preview_type", mediaPreview.MediaType);
+            command.Parameters.AddWithValue("preview_content", mediaPreview.Content);
+            command.Parameters.AddWithValue("preview_sha", mediaPreview.Sha256);
+        }
         command.Parameters.AddWithValue("id", executionId);
         command.Parameters.AddWithValue("run_id", claim.Id);
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
@@ -3545,7 +3562,8 @@ internal sealed class RunWorker(
         string status,
         string? error,
         CancellationToken cancellationToken,
-        Guid? observedExecJobId = null) =>
+        Guid? observedExecJobId = null,
+        HarnessMediaSnapshot? mediaPreview = null) =>
         PersistToolCompletedAsync(
             connectionString,
             claim,
@@ -3558,7 +3576,7 @@ internal sealed class RunWorker(
                 error is null ? null : Bound(error, ExecTool.MaxErrorLength)),
             providerResultContent,
             cancellationToken,
-            observedExecJobId);
+            observedExecJobId, mediaPreview);
 
     private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
         JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
@@ -3882,6 +3900,23 @@ internal sealed class RunWorker(
                 "The completed ask_user call could not be made pending.");
     }
 
+    private static void LogProviderTurn(ILogger<RunWorker>? logger, Guid runId, HarnessTurnResult turn)
+    {
+        if (logger?.IsEnabled(LogLevel.Information) != true) return;
+        // Per-turn values, not run totals. Missing provider measurements remain unknown.
+        logger.LogInformation(
+            "Run {RunId} provider turn finished with reason {FinishReason} and {ToolCallCount} deferred tool calls; " +
+            "prompt={PromptTokens} completion={CompletionTokens} cached={CachedPromptTokens} " +
+            "cache_write={CacheWritePromptTokens} context={ContextTokens}/{ContextMaximumTokens} " +
+            "ttft_ms={TimeToFirstTokenMilliseconds} queue_ms={QueueTimeMilliseconds} " +
+            "input_ms={InputProcessingMilliseconds} generation_ms={GenerationMilliseconds}",
+            runId, turn.FinishReason, turn.ToolCalls.Count,
+            turn.Usage.PromptTokens, turn.Usage.CompletionTokens, turn.Usage.CachedPromptTokens,
+            turn.Usage.CacheWritePromptTokens, turn.Usage.ContextTokens, turn.Usage.ContextMaximumTokens,
+            turn.ProviderMetrics?.TimeToFirstTokenMilliseconds, turn.ProviderMetrics?.QueueTimeMilliseconds,
+            turn.ProviderMetrics?.InputProcessingMilliseconds, turn.ProviderMetrics?.GenerationMilliseconds);
+    }
+
     private static async Task PersistUsageAsync(
         string connectionString,
         RunClaim claim,
@@ -4202,13 +4237,14 @@ internal sealed class RunWorker(
         bool ContextStatus = false,
         ContextCompactArguments? ContextCompact = null,
         MemoryTools.MemoryListArguments? MemoryList = null,
-        string? ImageViewPath = null);
+        string? MediaViewPath = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
         UserQuestion? Question = null,
         string? TerminalContent = null,
-        HarnessImageInput? Image = null);
+        HarnessImageInput? Image = null,
+        HarnessVideoInput? Video = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
@@ -4233,7 +4269,8 @@ internal sealed class RunWorker(
         AssistantAttachmentService? AssistantAttachments,
         ContextToolSession? ContextTools = null,
         bool SupportsImageToolResults = false,
-        ImageViewBudget? ImageBudget = null);
+        MediaViewBudget? MediaBudget = null,
+        bool SupportsVideoToolResults = false);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

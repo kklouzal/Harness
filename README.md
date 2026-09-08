@@ -292,7 +292,7 @@ Keep the identity key unchanged to retain the same user UUID. Changing only the 
 For the current local Kubernetes deployment, see [`deploy/kubernetes/README.md`](deploy/kubernetes/README.md).
 
 For the optional AUTOMATIC1111 provider, image-generation default, and native
-`image_generate` and `image_view` tools, see [Image generation and viewing](docs/image-generation.md). Generated
+`image_generate` and `media_view` tools, see [Image generation](docs/image-generation.md) and [Viewing workspace media](docs/media-view.md). Expanding a successful `media_view` tool shows its exact saved image/video snapshot, with playback controls and an original-file download. Generated
 images use the existing durable assistant attachment and channel-delivery paths.
 Viewing requires a vision-capable Codex or vLLM (0.27.1+) model; llama.cpp returns an
 explicit unsupported response until its multimodal context accounting is supported.
@@ -319,6 +319,8 @@ It reads the exec-runtime container, not the server or host. Unavailable values
 remain explicitly unknown.
 
 ## Local build and verification
+
+See [development workflow](docs/development-workflow.md) for workspace paths, checked scripts, incremental edits, and evidence-based verification.
 
 See [execution lifecycle and coding-tool contracts](docs/runtime-lifecycle.md)
 for restart notices, event delivery limits, baked toolchains, browser/PTY lifetime,

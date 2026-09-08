@@ -18,6 +18,6 @@ test('collapsed, unsuccessful and unrelated tools do not load images', () => {
     { tool, expanded: false },
     { tool: { ...tool, status: 'failed' as const }, expanded: true },
     { tool: { ...tool, status: 'running' as const }, expanded: true },
-    { tool: { ...tool, providerToolName: 'image_view' }, expanded: true },
+    { tool: { ...tool, providerToolName: 'media_view' }, expanded: true },
   ]) assert.equal(renderToStaticMarkup(createElement(GeneratedToolImage, props)), '')
 })

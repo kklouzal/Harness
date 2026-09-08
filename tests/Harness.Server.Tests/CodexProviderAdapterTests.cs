@@ -132,7 +132,7 @@ public sealed class CodexProviderAdapterTests
             [ExecTool.Name, PlaywrightPageTool.Name, ExecInteractiveTool.Name, ExecStatusTool.Name, ExecHistoryTool.Name, ExecCancelTool.Name,
              ContextTools.StatusName, ContextTools.CompactName,
              FileTools.ListName, FileTools.SearchName, FileTools.ReadName, FileTools.EditName, FileTools.CreateName,
-             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, ImageViewTool.Name,
+             AttachFileTool.Name, TextToSpeechTool.Name, ImageGenerateTool.Name, MediaViewTool.Name,
              MemoryTools.SearchName, MemoryTools.GetName, MemoryTools.ListName, MemoryTools.EditName,
              CronTools.ListName, CronTools.EditName, YieldUntilTool.Name, AskUserTool.Name],
             tools.Select(tool => tool.Name));
@@ -442,7 +442,7 @@ public sealed class CodexProviderAdapterTests
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(GeneratedImageSanitizerTests.CreatePng(false)));
         var toolResult = new HarnessToolResult("visual receipt", true, Image: image);
         await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest(
-            [HarnessMessage.User("inspect")], "gpt-codex", Tools: [ImageViewTool.ToolDefinition],
+            [HarnessMessage.User("inspect")], "gpt-codex", Tools: [MediaViewTool.ToolDefinition],
             ToolCallback: ordered ? null : (_, _) => Task.FromResult(toolResult),
             OrderedToolCallback: ordered ? (_, _) => Task.FromResult(toolResult) : null), CancellationToken.None);
         Assert.True(adapter.SupportsImageToolResults);

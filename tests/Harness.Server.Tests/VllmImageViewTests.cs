@@ -8,7 +8,7 @@ public sealed class VllmImageViewTests
     internal static List<HarnessMessage> Messages(HarnessImageInput? image = null) =>
     [
         HarnessMessage.User("Inspect the image."),
-        HarnessMessage.Assistant(null, [new("view", "image_view", "{\"path\":\"fixture.png\"}"), new("other", "file_list", "{}")]),
+        HarnessMessage.Assistant(null, [new("view", "media_view", "{\"path\":\"fixture.png\"}"), new("other", "file_list", "{}")]),
         HarnessMessage.ToolResult("view", "visual receipt", image ?? new("data:image/png;base64," + Convert.ToBase64String(GeneratedImageSanitizerTests.CreatePng(false)))),
         HarnessMessage.ToolResult("other", "file list")
     ];
@@ -36,28 +36,28 @@ public sealed class VllmImageViewTests
         Assert.True(TransientPromptEnvelope.TryProject(source, ["ledger"], false, out var projected));
         Assert.Same(source[2].Image, projected[2].Image);
         var restored = source.Select(message => message.Image is null ? message : HarnessMessage.ToolResult(message.ToolCallId!, message.Content!)).ToList();
-        ImageViewTool.PreservePendingPixels(source, restored);
+        MediaViewTool.PreservePendingMedia(source, restored);
         Assert.Same(source[2].Image, restored[2].Image);
-        ImageViewTool.ReleasePixels(restored);
+        MediaViewTool.ReleaseMedia(restored);
         Assert.All(restored, message => Assert.Null(message.Image));
         Assert.Equal("visual receipt", restored[2].Content);
         Assert.Equal(4, OpenAiChatMessageTranslator.Translate(restored).Length);
-        Assert.Throws<ProviderProtocolException>(() => ImageViewTool.PreservePendingPixels(source, []));
+        Assert.Throws<ProviderProtocolException>(() => MediaViewTool.PreservePendingMedia(source, []));
     }
 
     [Fact]
     public void GroupAndWireBudgetsBoundImagesWithoutEscapingBase64Expansion()
     {
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
-            Enumerable.Repeat((byte)251, ImageViewTool.MaxBytes).ToArray()));
-        var budget = new ImageViewBudget();
+            Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray()));
+        var budget = new MediaViewBudget();
         budget.Reserve(image);
         budget.Reserve(image);
         Assert.Throws<IOException>(() => budget.Reserve(image));
         Assert.True(OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64).Length
             < HarnessProviderLimits.MaxVisualRequestBytes);
         var small = new HarnessImageInput("data:image/png;base64,AAAA");
-        budget = new ImageViewBudget();
+        budget = new MediaViewBudget();
         for (var count = 0; count < 100; count++) budget.Reserve(small);
         // Image count belongs to the selected provider, not Harness's transport budget.
     }

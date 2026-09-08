@@ -1,0 +1,78 @@
+using Npgsql;
+
+// UI persistence only. This snapshot never enters transcript reconstruction.
+internal sealed record HarnessMediaSnapshot(byte[] Content, string MediaType, byte[] Sha256);
+internal sealed record ToolMediaPreviewMetadata(string Kind, string MediaType, int ByteLength);
+
+internal static class ToolMediaPreviews
+{
+    internal static void MapToolMediaPreviews(this WebApplication app)
+    {
+        app.MapGet("/api/tool-executions/{toolExecutionId:guid}/media", MetadataAsync);
+        app.MapGet("/api/tool-executions/{toolExecutionId:guid}/media/content", ContentAsync);
+    }
+
+    private const string OwnedPreview = """
+        FROM tool_media_previews preview
+        INNER JOIN tool_executions tool ON tool.id=preview.tool_execution_id
+        WHERE tool.id=@id AND tool.owner_user_id=@owner
+          AND tool.provider_tool_name='media_view' AND tool.status='succeeded'
+        """;
+
+    internal static async Task<IResult> MetadataAsync(
+        Guid toolExecutionId, HttpResponse response, IConfiguration configuration,
+        CurrentIdentity identity, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT preview.media_type, octet_length(preview.content) " + OwnedPreview, connection);
+        command.Parameters.AddWithValue("id", toolExecutionId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
+        response.Headers.CacheControl = "private, no-store";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        var mediaType = reader.GetString(0);
+        var kind = Kind(mediaType);
+        return kind is null ? Results.NotFound()
+            : Results.Ok(new ToolMediaPreviewMetadata(kind, mediaType, reader.GetInt32(1)));
+    }
+
+    internal static async Task<IResult> ContentAsync(
+        Guid toolExecutionId, bool? download, HttpResponse response, IConfiguration configuration,
+        CurrentIdentity identity, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(
+            "SELECT preview.content, preview.media_type, encode(preview.sha256, 'hex') " + OwnedPreview, connection);
+        command.Parameters.AddWithValue("id", toolExecutionId);
+        command.Parameters.AddWithValue("owner", identity.User.Id);
+        response.Headers.CacheControl = "private, no-store";
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        var mediaType = reader.GetString(1);
+        if (Kind(mediaType) is null) return Results.NotFound();
+        response.Headers.XContentTypeOptions = "nosniff";
+        response.Headers.ContentSecurityPolicy = "sandbox; default-src 'none'";
+        var extension = mediaType switch
+        {
+            "image/png" => ".png",
+            "image/jpeg" => ".jpg",
+            "image/webp" => ".webp",
+            "video/mp4" => ".mp4",
+            _ => ".mkv"
+        };
+        return Results.File(reader.GetFieldValue<byte[]>(0), mediaType,
+            fileDownloadName: download == true ? "viewed-media" + extension : null,
+            enableRangeProcessing: true,
+            entityTag: new Microsoft.Net.Http.Headers.EntityTagHeaderValue($"\"{reader.GetString(2)}\""));
+    }
+
+    private static string? Kind(string mediaType) => mediaType switch
+    {
+        "image/png" or "image/jpeg" or "image/webp" => "image",
+        "video/mp4" or "video/x-matroska" => "video",
+        _ => null
+    };
+}

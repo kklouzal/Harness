@@ -237,7 +237,7 @@ internal sealed class AssistantAttachmentService(
         if (image is not null)
         {
             payload["generation"] = new { requested_width = image.Width, requested_height = image.Height, seed = image.Seed };
-            payload["inspection"] = "You have not seen the pixels. To inspect or critique, call image_view with workspace_path as path (requires supported vision input).";
+            payload["inspection"] = "You have not seen the pixels. To inspect or critique, call media_view with workspace_path as path (requires supported vision input).";
         }
         var providerContent = JsonSerializer.Serialize(payload);
 
@@ -337,11 +337,19 @@ internal sealed class AssistantAttachmentService(
         long maximumBytes = AttachmentLimits.MaxFileBytes)
     {
         await using var input = WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
+        return await ReadFileBytesAsync(input, cancellationToken, maximumBytes);
+    }
+
+    // Caller owns the stream; consume from its current position through EOF.
+    internal static async Task<byte[]> ReadFileBytesAsync(
+        Stream input, CancellationToken cancellationToken, long maximumBytes)
+    {
         if (!input.CanSeek)
             throw new IOException("A regular workspace file is required.");
-        if (input.Length > maximumBytes)
+        var initialLength = input.Length;
+        if (initialLength > maximumBytes)
             throw new IOException($"Workspace file exceeds the {maximumBytes} byte limit.");
-        await using var output = new MemoryStream((int)input.Length);
+        await using var output = new MemoryStream((int)initialLength);
         var buffer = new byte[64 * 1024];
         while (true)
         {

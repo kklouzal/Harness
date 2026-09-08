@@ -217,7 +217,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        $"Atomically create UTF-8 workspace text and safe parents. Existing files require their expected_sha256 and may be up to {MaxMutationFileBytes} bytes.",
+        $"Atomic UTF-8 create (30,000 chars). Read + SHA-256 to replace; prefer file_edit. Targets: {MaxMutationFileBytes} bytes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -1140,7 +1140,7 @@ internal static class FileTools
                 return new CreateFileResult(
                     "success", "written", arguments.Path, arguments.ExpectedSha256,
                     currentHash, existed ? "replaced" : "created", newBytes.LongLength,
-                    Sha256(newBytes), null);
+                    Sha256(newBytes), null, currentBytes?.LongLength ?? 0);
             }
             catch (OperationCanceledException) { throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
@@ -1285,6 +1285,7 @@ internal static class FileTools
         expected_sha256 = result.ExpectedSha256,
         current_sha256 = result.CurrentSha256,
         operation = result.Operation,
+        old_bytes = result.OldBytes,
         bytes_written = result.BytesWritten,
         sha256 = result.Sha256,
         error = result.Error
@@ -2199,7 +2200,8 @@ internal static class FileTools
         string? Operation,
         long? BytesWritten,
         string? Sha256,
-        string? Error);
+        string? Error,
+        long? OldBytes = null);
     internal sealed record ListFileEntry(string Path, string Type);
     internal sealed record ListFileResult(
         string Outcome,

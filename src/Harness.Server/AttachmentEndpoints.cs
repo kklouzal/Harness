@@ -103,6 +103,7 @@ internal static class AttachmentEndpoints
         app.MapGet("/api/attachments/{attachmentId:guid}/content", DownloadAsync);
         app.MapGet("/api/attachments/{attachmentId:guid}/preview", PreviewAsync);
         app.MapGet("/api/tool-executions/{toolExecutionId:guid}/image", PreviewGeneratedImageAsync);
+        app.MapToolMediaPreviews();
     }
 
     private static async Task<IResult> ListStagedAsync(

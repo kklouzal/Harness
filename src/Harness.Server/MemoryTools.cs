@@ -64,7 +64,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Save an edit durably. Remember is searchable immediately; revise/forget require asynchronous curation.",
+        "Remember verified facts: searchable immediately. Revise/forget: asynchronous curation; quote obsolete fact/ID and correction in content.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -272,7 +272,9 @@ internal static class MemoryTools
                 }
                 else
                 {
-                    error = $"memory_edit arguments contain unsupported property '{Bound(property.Name, 100)}'.";
+                    error = property.Name == "id"
+                        ? "memory_edit has no 'id' field. Use action 'revise' or 'forget'; quote the obsolete fact and include its ID inside 'content', with the correction/removal. Curation is asynchronous."
+                        : $"memory_edit arguments contain unsupported property '{Bound(property.Name, 100)}'.";
                     return false;
                 }
             }

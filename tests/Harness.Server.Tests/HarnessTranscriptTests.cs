@@ -20,11 +20,35 @@ public sealed class HarnessTranscriptTests
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
-                "attach_file", "tts", "image_generate", "image_view",
+                "attach_file", "tts", "image_generate", "media_view",
                 "memory_search", "memory_get", "memory_list", "memory_edit",
                 "cron_list", "cron_edit", "yield_until", "ask_user"
             ],
             names);
+    }
+
+    [Fact]
+    public void HistoricalViewingCallsReplayWithoutReintroducingOldToolDeclarations()
+    {
+        List<HarnessMessage> messages =
+        [
+            HarnessMessage.User("Inspect the files."),
+            HarnessMessage.Assistant(null, [new("old-image", "image_view", "{\"path\":\"image.png\"}"),
+                new("old-video", "video_view", "{\"path\":\"video.mp4\"}")]),
+            HarnessMessage.ToolResult("old-image", "old image receipt"),
+            HarnessMessage.ToolResult("old-video", "old video receipt")
+        ];
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 64));
+        var history = request.RootElement.GetProperty("messages");
+        var calls = history[1].GetProperty("tool_calls");
+        Assert.Equal("image_view", calls[0].GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal("video_view", calls[1].GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal("old image receipt", history[2].GetProperty("content").GetString());
+        Assert.Equal("old video receipt", history[3].GetProperty("content").GetString());
+        Assert.Single(request.RootElement.GetProperty("tools").EnumerateArray(),
+            tool => tool.GetProperty("function").GetProperty("name").GetString() == "media_view");
+        Assert.DoesNotContain(request.RootElement.GetProperty("tools").EnumerateArray(),
+            tool => tool.GetProperty("function").GetProperty("name").GetString() is "image_view" or "video_view");
     }
 
     [Fact]
@@ -40,7 +64,7 @@ public sealed class HarnessTranscriptTests
             .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == ImageGenerateTool.Name);
         var imageToolBytes = Encoding.UTF8.GetByteCount(imageTool.GetRawText());
         var viewTool = document.RootElement.GetProperty("tools").EnumerateArray()
-            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == ImageViewTool.Name);
+            .Single(tool => tool.GetProperty("function").GetProperty("name").GetString() == MediaViewTool.Name);
         var viewToolBytes = Encoding.UTF8.GetByteCount(viewTool.GetRawText());
         // Keep the pre-existing catalog budget intact; explicitly bound the new capability.
         Assert.InRange(imageToolBytes, 1, 1024);

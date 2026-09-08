@@ -352,7 +352,7 @@ internal sealed class OpenAiCompatibleContextService
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
                 provider.Model, messages, toolChoice),
             cancellationToken, MaxContextMeasurementResponseBytes,
-            images: messages.Any(message => message.Image is not null));
+            images: messages.Any(message => message.HasVisualInput));
 
     internal Task<int> CountPlainVllmPromptTokensAsync(
         ProviderConfig provider,
@@ -386,7 +386,7 @@ internal sealed class OpenAiCompatibleContextService
                     || value.ValueKind != JsonValueKind.String
                     || !SupportsVllmImageCounting(value.GetString()))
                     throw new ProviderContextUnavailableException(
-                        "image_view requires vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
+                        "Visual tools require vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
             }
             var requestBytes = serializeRequest();
             using var document = await SendJsonAsync(
@@ -462,7 +462,7 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken)
     {
-        if (messages.Any(message => message.Image is not null))
+        if (messages.Any(message => message.HasVisualInput))
             throw new ProviderContextUnavailableException("llama.cpp visual token measurement is not supported by this adapter.");
         try
         {

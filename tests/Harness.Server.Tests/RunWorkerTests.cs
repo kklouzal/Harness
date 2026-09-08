@@ -919,7 +919,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                         "context_status", "context_compact",
                         "file_list", "file_search", "file_read", "file_edit", "file_create",
-                        "attach_file", "tts", "image_generate", "image_view",
+                        "attach_file", "tts", "image_generate", "media_view",
                         "memory_search", "memory_get", "memory_list", "memory_edit",
                         "cron_list", "cron_edit", "yield_until", "ask_user"
                     },
@@ -1677,7 +1677,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 "exec", "playwright_page", "exec_interactive", "exec_status", "exec_history", "exec_cancel",
                 "context_status", "context_compact",
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
-                "attach_file", "tts", "image_generate", "image_view",
+                "attach_file", "tts", "image_generate", "media_view",
                 "memory_search", "memory_get", "memory_list", "memory_edit", "cron_list", "cron_edit",
                 "yield_until", "ask_user"
             }, tools
@@ -5951,6 +5951,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     {
         public int CountCalls { get; private set; }
         public int ImageCountCalls { get; private set; }
+        public int VideoCountCalls { get; private set; }
 
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider,
@@ -5971,6 +5972,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             CountCalls++;
             if (messages.Any(message => message.Image is not null)) ImageCountCalls++;
+            if (messages.Any(message => message.Video is not null)) VideoCountCalls++;
             return Task.FromResult(messages.Any(message =>
                 message.Kind == HarnessMessageKind.RuntimeInstruction) ? 120 : 100);
         }
@@ -5997,11 +5999,13 @@ public sealed partial class RunWorkerPostgreSqlTests
     private sealed class DelegateTurnExecutor(
         Func<ProviderConfig, HarnessTurnRequest, CancellationToken, Task<HarnessTurnResult>> execute,
         string providerType = ProviderTypes.Codex,
-        bool supportsImageToolResults = false)
+        bool supportsImageToolResults = false,
+        bool supportsVideoToolResults = false)
         : IProviderTurnExecutor
     {
         public string ProviderType => providerType;
         public bool SupportsImageToolResults => supportsImageToolResults;
+        public bool SupportsVideoToolResults => supportsVideoToolResults;
 
         public Task<HarnessTurnResult> ExecuteTurnAsync(
             ProviderConfig provider,

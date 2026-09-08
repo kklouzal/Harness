@@ -8,7 +8,7 @@ import {
 } from './appState.ts'
 import { MessageBody } from './messageBody.ts'
 import { userQuestionAnswer } from './askUser.ts'
-import { GeneratedToolImage } from './generatedToolImage.ts'
+import { ToolMediaPreview } from './toolMediaPreview.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 
@@ -328,7 +328,7 @@ function ToolBubble({ tool, groupOpen }: { tool: ToolExecution; groupOpen: boole
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
-        {groupOpen && open && <GeneratedToolImage key={tool.id} tool={tool} expanded={true} />}
+        {groupOpen && open && <ToolMediaPreview key={tool.id} tool={tool} expanded={true} />}
         {tool.stdout && <pre><strong>{tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'}</strong>{'\n'}{tool.stdout}</pre>}
         {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
         {tool.error && <p className="tool-error">{tool.error}</p>}

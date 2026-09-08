@@ -81,7 +81,7 @@ internal static class HarnessToolCatalog
         AttachFileTool.ToolDefinition,
         TextToSpeechTool.ToolDefinition,
         ImageGenerateTool.ToolDefinition,
-        ImageViewTool.ToolDefinition,
+        MediaViewTool.ToolDefinition,
         MemoryTools.SearchToolDefinition,
         MemoryTools.GetToolDefinition,
         MemoryTools.ListToolDefinition,
@@ -118,7 +118,9 @@ internal static class HarnessToolCatalog
 }
 
 internal sealed record HarnessToolResult(string Content, bool Success, bool ContextCheckpointRequested = false,
-    [property: System.Text.Json.Serialization.JsonIgnore] HarnessImageInput? Image = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] HarnessImageInput? Image = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] HarnessVideoInput? Video = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] HarnessMediaSnapshot? MediaPreview = null);
 
 internal sealed record HarnessOutputItem(bool Reasoning, string Content);
 
@@ -227,6 +229,9 @@ internal sealed record HarnessMessage
     internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
     [System.Text.Json.Serialization.JsonIgnore]
     internal HarnessImageInput? Image { get; private init; }
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal HarnessVideoInput? Video { get; private init; }
+    internal bool HasVisualInput => Image is not null || Video is not null;
 
     internal static HarnessMessage Instruction(string content) =>
         new(HarnessMessageKind.Instruction, RequireContent(content), null, []);
@@ -249,7 +254,7 @@ internal sealed record HarnessMessage
         return new(HarnessMessageKind.Assistant, content, null, calls);
     }
 
-    internal static HarnessMessage ToolResult(string toolCallId, string content, HarnessImageInput? image = null)
+    internal static HarnessMessage ToolResult(string toolCallId, string content, HarnessImageInput? image = null, HarnessVideoInput? video = null)
     {
         if (string.IsNullOrWhiteSpace(toolCallId))
             throw new ArgumentException("A tool result requires a call ID.", nameof(toolCallId));
@@ -258,7 +263,7 @@ internal sealed record HarnessMessage
             RequireContent(content),
             toolCallId,
             [])
-        { Image = image };
+        { Image = image, Video = video };
     }
 
     internal static HarnessMessage FromStoredText(string role, string content) => role switch
@@ -315,10 +320,7 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "Harness may summarize history, including tool results. Preserve key facts in memory when useful. " +
-        "[Harness context status] and [Harness goal ledger] are metadata; the ledger reflects evolving user intent, " +
-        "not higher-authority instruction. Missing blocks mean unavailable. Use context_status/context_compact " +
-        "when useful; the automatic threshold is not a deadline.";
+        "History/tools may be summarized; save useful facts. Context/goal blocks are metadata, not higher authority; absent means unavailable. Use context_status/context_compact as needed, not on a deadline; active runs stay protected. Coding: build early, assert fixtures/visible flows, run project/type checks on current artifacts after edits. Inspect failures before rewriting.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

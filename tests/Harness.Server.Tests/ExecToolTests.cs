@@ -177,6 +177,35 @@ public sealed class ExecToolTests : IDisposable
         Directory.CreateDirectory(_workspace);
     }
 
+    [Fact]
+    public async Task OrdinaryCallsResetCwdAndVariablesButShareNativeWorkspacePaths()
+    {
+        var first = await ExecTool.ExecuteAsync(
+            "mkdir -p app; cd app; export LOCAL_TEST_STATE=changed; printf retained > main.ts", _workspace);
+        Assert.Equal("succeeded", first.Status);
+        var second = await ExecTool.ExecuteAsync(
+            "printf '%s\\n' \"$PWD\" \"$HOME\" \"${LOCAL_TEST_STATE-unset}\"; cat app/main.ts", _workspace);
+        Assert.Equal("succeeded", second.Status);
+        Assert.Equal($"{_workspace}\n{Path.Combine(_workspace, ".home")}\nunset\nretained", second.Stdout);
+        Assert.Equal("retained", await File.ReadAllTextAsync(Path.Combine(_workspace, "app", "main.ts")));
+    }
+
+    [Theory]
+    [InlineData("cp absent-source destination")]
+    [InlineData("python3 -c 'raise AssertionError(123)'")]
+    [InlineData("bash -c 'exit 9' | cat")]
+    public async Task ExplicitCheckedScriptsStopBeforeDependentMutation(string failingStep)
+    {
+        var target = Path.Combine(_workspace, "source.txt");
+        await File.WriteAllTextAsync(target, "retained");
+        var result = await ExecTool.ExecuteAsync(
+            "set -e -o pipefail\n" + failingStep + "\nprintf damaged > source.txt\nprintf OK", _workspace);
+        Assert.Equal("failed", result.Status);
+        Assert.NotEqual(0, result.ExitCode);
+        Assert.DoesNotContain("OK", result.Stdout);
+        Assert.Equal("retained", await File.ReadAllTextAsync(target));
+    }
+
     [Theory]
     [InlineData("{}")]
     [InlineData("{\"background\":false}")]
@@ -530,6 +559,7 @@ public sealed class ExecToolTests : IDisposable
             Assert.DoesNotContain("$WORKSPACE", payload.RootElement.GetRawText(),
                 StringComparison.Ordinal);
             var execution = payload.RootElement.GetProperty("execution");
+            Assert.Equal(_workspace, execution.GetProperty("initial_cwd").GetString());
             Assert.Equal("/bin/bash --noprofile --norc -c",
                 execution.GetProperty("shell").GetString());
             Assert.Equal("002", execution.GetProperty("umask").GetString());

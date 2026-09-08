@@ -7,6 +7,7 @@ internal interface IProviderTurnExecutor
     // True only when the executor can deliver visual tool output and account for
     // its context through its native continuation or multimodal admission path.
     bool SupportsImageToolResults => false;
+    bool SupportsVideoToolResults => false;
 
     Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,

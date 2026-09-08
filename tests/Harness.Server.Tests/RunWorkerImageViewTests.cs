@@ -22,7 +22,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 step++;
                 if (step == 1)
                     return Task.FromResult(new HarnessTurnResult(null, null, null, null,
-                        [new("view", ImageViewTool.Name, "{\"path\":\"fixture.png\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                        [new("view", MediaViewTool.Name, "{\"path\":\"fixture.png\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
                 if (step == 2)
                 {
                     Assert.Single(request.Messages, message => message.Image is not null);
@@ -45,7 +45,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(1, metrics.ImageCountCalls);
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
-            await using var command = new NpgsqlCommand("SELECT provider_result_content FROM tool_executions WHERE run_id=@run AND provider_tool_name='image_view'", connection);
+            await using var command = new NpgsqlCommand("SELECT provider_result_content FROM tool_executions WHERE run_id=@run AND provider_tool_name='media_view'", connection);
             command.Parameters.AddWithValue("run", fixture.RunId);
             Assert.DoesNotContain("base64", Assert.IsType<string>(await command.ExecuteScalarAsync()));
         }
@@ -61,11 +61,11 @@ public sealed partial class RunWorkerPostgreSqlTests
             await ConfigureCodexProvider(fixture);
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {
-                var result = await request.OrderedToolCallback!(new(new("unsupported-view", ImageViewTool.Name,
+                var result = await request.OrderedToolCallback!(new(new("unsupported-view", MediaViewTool.Name,
                     "{\"path\":\"does-not-exist.png\"}"), []), token);
                 Assert.False(result.Success);
                 Assert.Null(result.Image);
-                Assert.Contains("No image was read or sent", result.Content);
+                Assert.Contains("No media was read or sent", result.Content);
                 return new HarnessTurnResult("image-thread", "image-turn", "Image viewing unavailable.", null, [],
                     new(null, null, null), HarnessFinishReason.Completed);
             });
@@ -89,7 +89,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await File.WriteAllBytesAsync(Path.Combine(agentWorkspace, "view-test.png"), GeneratedImageSanitizerTests.CreatePng(false));
             var executor = new DelegateTurnExecutor(async (_, request, token) =>
             {
-                var result = await request.OrderedToolCallback!(new(new("view-test", ImageViewTool.Name,
+                var result = await request.OrderedToolCallback!(new(new("view-test", MediaViewTool.Name,
                     "{\"path\":\"view-test.png\"}"), []), token);
                 Assert.True(result.Success);
                 Assert.StartsWith("data:image/png;base64,", result.Image!.DataUrl);
@@ -103,7 +103,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution);
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
-            await using var command = new NpgsqlCommand("SELECT provider_result_content FROM tool_executions WHERE run_id=@run AND provider_tool_name='image_view'", connection);
+            await using var command = new NpgsqlCommand("SELECT provider_result_content FROM tool_executions WHERE run_id=@run AND provider_tool_name='media_view'", connection);
             command.Parameters.AddWithValue("run", fixture.RunId);
             var receipt = Assert.IsType<string>(await command.ExecuteScalarAsync());
             Assert.DoesNotContain("base64", receipt);

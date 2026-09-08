@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { createElement } from 'react'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { loadViewedMedia, parseViewedMedia, ToolMediaPreview, ViewedMediaContent } from './toolMediaPreview.ts'
+
+const tool = { id: 'view-id', providerToolName: 'media_view', status: 'succeeded' as const }
+
+test('collapsed, failed, running and unrelated tools do not mount a preview', () => {
+  for (const props of [
+    { tool, expanded: false },
+    { tool: { ...tool, status: 'failed' as const }, expanded: true },
+    { tool: { ...tool, status: 'running' as const }, expanded: true },
+    { tool: { ...tool, providerToolName: 'exec' }, expanded: true },
+  ]) assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, props)), '')
+})
+
+test('expanded media_view mounts lazy metadata loading while generation keeps its existing preview', () => {
+  const html = renderToStaticMarkup(createElement(ToolMediaPreview, { tool, expanded: true }))
+  assert.match(html, /Loading viewed media/)
+  assert.doesNotMatch(html, /<img|<video|src=/)
+  const generated = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'image_generate' }, expanded: true }))
+  assert.match(generated, /\/api\/tool-executions\/view-id\/image/)
+})
+
+test('image and video previews use only the exact local tool snapshot with a download fallback', () => {
+  const image = renderToStaticMarkup(createElement(ViewedMediaContent, { id: 'view/id', media: { kind: 'image', mediaType: 'image/png', byteLength: 10 } }))
+  assert.match(image, /src="\/api\/tool-executions\/view%2Fid\/media\/content"/)
+  assert.match(image, /loading="lazy"/)
+  assert.match(image, /alt="Viewed image"/)
+  const video = renderToStaticMarkup(createElement(ViewedMediaContent, { id: 'video-id', media: { kind: 'video', mediaType: 'video/mp4', byteLength: 10 } }))
+  assert.match(video, /<video/)
+  assert.match(video, /controls=""/)
+  assert.match(video, /playsInline=""/)
+  assert.match(video, /preload="metadata"/)
+  assert.doesNotMatch(video, /autoplay/i)
+  assert.match(video, /\/media\/content\?download=true/)
+})
+
+test('metadata rejects mismatched types, executable formats and invalid sizes', () => {
+  for (const metadata of [null, {},
+    { kind: 'image', mediaType: 'video/mp4', byteLength: 1 },
+    { kind: 'image', mediaType: 'image/svg+xml', byteLength: 1 },
+    { kind: 'video', mediaType: 'video/mp4', byteLength: 0 },
+    { kind: 'video', mediaType: 'video/mp4', byteLength: 10 * 1024 * 1024 + 1 },
+  ]) assert.throws(() => parseViewedMedia(metadata))
+})
+
+test('metadata fetch is scoped to tool id, uncached, cancellable and distinguishes absent snapshots', async () => {
+  const controller = new AbortController()
+  const fetcher: typeof fetch = async (input, options) => {
+    assert.equal(input, '/api/tool-executions/view%2Fid/media')
+    assert.equal(options?.signal, controller.signal)
+    assert.equal(options?.cache, 'no-store')
+    return new Response(JSON.stringify({ kind: 'video', mediaType: 'video/mp4', byteLength: 10 }))
+  }
+  assert.equal((await loadViewedMedia('view/id', controller.signal, fetcher))?.kind, 'video')
+  assert.equal(await loadViewedMedia('old', controller.signal, async () => new Response(null, { status: 404 })), null)
+  await assert.rejects(() => loadViewedMedia('bad', controller.signal, async () => new Response(null, { status: 500 })))
+  await assert.rejects(() => loadViewedMedia('cancelled', controller.signal, async () => { throw new DOMException('Aborted', 'AbortError') }))
+})

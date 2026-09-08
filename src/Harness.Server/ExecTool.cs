@@ -29,7 +29,7 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Execute Bash in this agent's persistent workspace (002 umask). Use $TMPDIR for private persistent scratch; /tmp is a shared volatile 1 GiB tmpfs. Effective CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
+        "Fresh Bash at workspace root; cwd/variables reset. Native paths share root; HOME=.home (git-ignored). Umask 002. Use $TMPDIR; /tmp is a shared volatile 1 GiB tmpfs. CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -40,7 +40,7 @@ internal static class ExecTool
                     type = "string",
                     minLength = 1,
                     maxLength = MaxCommandLength,
-                    description = "Nonblank command to execute through non-login, non-interactive Bash."
+                    description = "Dependent steps: set -e -o pipefail; check preconditions. Failure leaves prior changes."
                 },
                 background = new
                 {
@@ -450,6 +450,7 @@ internal static class ExecTool
         execution = result.Environment is null ? null : new
         {
             shell = BashInvocation,
+            initial_cwd = Path.GetDirectoryName(result.Environment.Home),
             umask = "002",
             sourced_files = false
         },

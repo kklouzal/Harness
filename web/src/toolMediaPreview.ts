@@ -1,0 +1,65 @@
+import { createElement, useEffect, useState } from 'react'
+import type { ToolExecution } from './appTypes.ts'
+import { GeneratedToolImage } from './generatedToolImage.ts'
+
+type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
+export type ViewedMedia = { kind: 'image' | 'video'; mediaType: string; byteLength: number }
+
+export function parseViewedMedia(value: unknown): ViewedMedia {
+  if (!value || typeof value !== 'object') throw new Error('Invalid media preview metadata.')
+  const media = value as Record<string, unknown>
+  const images = ['image/png', 'image/jpeg', 'image/webp']
+  const videos = ['video/mp4', 'video/x-matroska']
+  if (typeof media.mediaType !== 'string'
+    || !(media.kind === 'image' ? images : media.kind === 'video' ? videos : []).includes(media.mediaType)
+    || typeof media.byteLength !== 'number' || !Number.isSafeInteger(media.byteLength)
+    || media.byteLength < 1 || media.byteLength > 10 * 1024 * 1024) throw new Error('Invalid media preview metadata.')
+  return { kind: media.kind as ViewedMedia['kind'], mediaType: media.mediaType, byteLength: media.byteLength }
+}
+
+export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: typeof fetch = fetch): Promise<ViewedMedia | null> {
+  const response = await fetcher(`/api/tool-executions/${encodeURIComponent(id)}/media`, { signal, cache: 'no-store' })
+  if (response.status === 404) return null
+  if (!response.ok) throw new Error('Media preview could not be loaded.')
+  return parseViewedMedia(await response.json())
+}
+
+export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
+  if (!expanded || tool.status !== 'succeeded') return null
+  if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { tool, expanded })
+  if (tool.providerToolName !== 'media_view') return null
+  return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
+}
+
+function ViewedMediaPreview({ id }: { id: string }) {
+  const [media, setMedia] = useState<ViewedMedia | null>(null)
+  const [note, setNote] = useState('Loading viewed media…')
+  useEffect(() => {
+    const controller = new AbortController()
+    let active = true
+    const timeout = setTimeout(() => controller.abort(), 15_000)
+    void loadViewedMedia(id, controller.signal).then((result) => {
+      if (!active) return
+      setMedia(result)
+      setNote(result ? '' : 'No saved preview is available for this call.')
+    }).catch(() => {
+      if (active) setNote('Media preview could not be loaded. Reopen the bubble to retry.')
+    }).finally(() => clearTimeout(timeout))
+    return () => { active = false; clearTimeout(timeout); controller.abort() }
+  }, [id])
+  return media ? createElement(ViewedMediaContent, { id, media })
+    : createElement('p', { className: 'tool-phase-note', role: 'status' }, note)
+}
+
+export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMedia }) {
+  const [failed, setFailed] = useState(false)
+  const source = `/api/tool-executions/${encodeURIComponent(id)}/media/content`
+  const content = failed
+    ? createElement('p', { className: 'tool-phase-note' }, 'Your browser could not display this media. You can download the saved file.')
+    : media.kind === 'image'
+      ? createElement('img', { className: 'attachment-image', alt: 'Viewed image', loading: 'lazy', src: source, onError: () => setFailed(true) })
+      : createElement('video', { className: 'attachment-video', 'aria-label': 'Viewed video', controls: true, playsInline: true,
+        preload: 'metadata', src: source, onError: () => setFailed(true) })
+  return createElement('div', null, content,
+    createElement('a', { href: `${source}?download=true`, download: true }, 'Download viewed media'))
+}

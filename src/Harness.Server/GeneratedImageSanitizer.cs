@@ -43,13 +43,15 @@ internal static class GeneratedImageSanitizer
         }
         try
         {
-            using var output = new MemoryStream(content.Length);
+            // Only WebP needs a buffer to rewrite its RIFF length. Inspection
+            // discards sanitized bytes; PNG/JPEG can validate into a null sink.
+            using var output = mediaType == "image/webp" ? new MemoryStream(content.Length) : null;
             switch (mediaType)
             {
-                case "image/png": SanitizePng(content, output, Check); break;
-                case "image/jpeg": SanitizeJpeg(content, output, Check); break;
-                case "image/webp": SanitizeWebp(content, output, Check); break;
-                default: throw new IOException("image_view supports static PNG, JPEG and WebP images.");
+                case "image/png": SanitizePng(content, Stream.Null, Check); break;
+                case "image/jpeg": SanitizeJpeg(content, Stream.Null, Check); break;
+                case "image/webp": SanitizeWebp(content, output!, Check); break;
+                default: throw new IOException("media_view supports static PNG, JPEG and WebP images.");
             }
         }
         catch (ProviderProtocolException)
@@ -224,6 +226,7 @@ internal static class GeneratedImageSanitizer
         var alpha = false;
         var pixels = false;
         var imageAlpha = false;
+        uint canvasWidth = 0, canvasHeight = 0;
         byte flags = 0;
         while (offset < limit)
         {
@@ -240,7 +243,9 @@ internal static class GeneratedImageSanitizer
             {
                 if (offset != 12 || size != 10 || data[1] != 0 || data[2] != 0 || data[3] != 0
                     || (data[0] & 0xc3) != 0) throw Invalid(); // Includes animation and reserved bits.
-                dimensions(Read24(data[4..]) + 1, Read24(data[7..]) + 1);
+                canvasWidth = Read24(data[4..]) + 1;
+                canvasHeight = Read24(data[7..]) + 1;
+                dimensions(canvasWidth, canvasHeight);
                 flags = data[0]; extended = true;
                 output.Write(source.Slice(offset, 8));
                 output.WriteByte((byte)(flags & 0x10)); // Only alpha survives; strip ICC/EXIF/XMP flags.
@@ -251,7 +256,7 @@ internal static class GeneratedImageSanitizer
             {
                 if (!extended || pixels || alpha || size < 2 || (data[0] & 0xc0) != 0
                     || (data[0] & 3) > 1 || ((data[0] >> 4) & 3) > 1
-                    || (data[0] & 3) == 0 && size != 1 + 1024 * 1024) throw Invalid();
+                    || (data[0] & 3) == 0 && (ulong)size != 1 + (ulong)canvasWidth * canvasHeight) throw Invalid();
                 alpha = true;
             }
             else if (type.SequenceEqual("VP8 "u8))

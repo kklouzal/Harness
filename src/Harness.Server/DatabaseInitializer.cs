@@ -5048,6 +5048,14 @@ internal sealed class DatabaseInitializer(
             ON channel_topology_events (available_at, created_at, id)
             WHERE status IN ('received','processing');
 
+        CREATE TABLE IF NOT EXISTS tool_media_previews (
+            tool_execution_id uuid PRIMARY KEY REFERENCES tool_executions (id) ON DELETE CASCADE,
+            media_type text NOT NULL CHECK (media_type IN (
+                'image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/x-matroska')),
+            content bytea NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 10485760),
+            sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32)
+        );
+
         CREATE TABLE IF NOT EXISTS message_attachments (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,

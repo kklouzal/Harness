@@ -178,6 +178,27 @@ public sealed class MemoryToolsTests
             "{\"action\":\"remember\",\"content\":\"first\",\"content\":\"second\"}", out _, out _));
     }
 
+    [Theory]
+    [InlineData("revise")]
+    [InlineData("forget")]
+    public void CorrectionTargetBelongsInContentAndUnsupportedIdExplainsRecovery(string action)
+    {
+        const string id = "memory:84a0190d-6951-46a3-bfdc-4f7b0d238909";
+        Assert.False(MemoryTools.TryParseEditArguments(
+            JsonSerializer.Serialize(new { action, id, content = "Obsolete workspace mapping." }),
+            out var rejected, out var error));
+        Assert.Null(rejected);
+        Assert.Contains("inside 'content'", error!, StringComparison.Ordinal);
+        Assert.Contains("asynchronous", error!, StringComparison.Ordinal);
+
+        var content = $"{id}: Obsolete workspace mapping; the verified workspace is /workspace, not HOME.";
+        Assert.True(MemoryTools.TryParseEditArguments(
+            JsonSerializer.Serialize(new { action, content }), out var accepted, out error));
+        Assert.Null(error);
+        Assert.Equal(content, accepted!.Content);
+        Assert.Equal(action == "revise" ? MemoryEditAction.Revise : MemoryEditAction.Forget, accepted.Action);
+    }
+
     [Fact]
     public void ProviderDefinitionsExposeOnlyUnifiedMemorySurface()
     {

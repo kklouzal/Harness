@@ -33,6 +33,31 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.Equal(supported, tokenized);
     }
 
+    [Theory]
+    [InlineData("0.27.1+custom", true)]
+    [InlineData("0.10.0", false)]
+    public async Task VideoCountingChecksVersionAndUsesNativeVideoTokenizePayload(string version, bool supported)
+    {
+        var tokenized = false;
+        var handler = new RecordingHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/version")
+                return Json(JsonSerializer.Serialize(new { version }));
+            Assert.Equal("/prefix/tokenize", request.RequestUri.AbsolutePath);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal("video_url", body.RootElement.GetProperty("messages")[4].GetProperty("content")[1].GetProperty("type").GetString());
+            tokenized = true;
+            return Json("{\"count\":1123}");
+        });
+        var service = CreateService(handler);
+        if (supported)
+            Assert.Equal(1123, await service.CountVllmPromptTokensAsync(Provider(), VllmVideoViewTests.Messages(includeImage: false), "auto", CancellationToken.None));
+        else
+            await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => service.CountVllmPromptTokensAsync(
+                Provider(), VllmVideoViewTests.Messages(includeImage: false), "auto", CancellationToken.None));
+        Assert.Equal(supported, tokenized);
+    }
+
     [Fact]
     public async Task VisualCountingAllowsLargerPayloadAndUsesProviderRejectionWithoutGeneration()
     {
@@ -303,7 +328,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             AttachFileTool.Name,
             TextToSpeechTool.Name,
             ImageGenerateTool.Name,
-            ImageViewTool.Name,
+            MediaViewTool.Name,
             MemoryTools.SearchName,
             MemoryTools.GetName,
             MemoryTools.ListName,

@@ -824,3 +824,18 @@ test('rename result reconciles A after A to B to A without applying stale edit e
     version: 2,
   }), false)
 })
+
+
+test('successful exec receipts describe process completion without certifying tests', () => {
+  const result = toolBubblePresentation({ status: 'succeeded', exitCode: 0, providerToolName: 'exec', command: 'false; echo OK' })
+  assert.match(result.phaseNote!, /Check command or background-job results and test assertions/)
+  assert.match(result.summary, /exit 0/)
+  assert.equal(result.open, false)
+})
+
+
+test('queued background exec success does not claim the command exited', () => {
+  const result = toolBubblePresentation({ status: 'succeeded', exitCode: 0, providerToolName: 'exec', command: 'python3 -m http.server' })
+  assert.match(result.phaseNote!, /background-job results/)
+  assert.doesNotMatch(result.phaseNote!, /exited successfully/)
+})

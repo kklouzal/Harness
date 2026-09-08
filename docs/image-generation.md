@@ -6,58 +6,26 @@ and OpenAI-compatible chat adapters expose the same `image_generate` tool.
 
 ## Viewing and iterative refinement
 
-`image_view` accepts one workspace-relative `path`, including the `workspace_path`
-returned by `image_generate`. It returns visual input to the conversation model,
-not a caption from another model, and does not attach or publish another image.
-Generation receipts explicitly distinguish producing an image from seeing it.
-Successful `image_generate` calls show their exact stored image when expanded in
-Web Chat. The preview is owner-scoped, uses sanitized attachment bytes, and does
-not regenerate, reattach, or send visual input to the model.
+Use `media_view` with a workspace-relative `path`, including the `workspace_path`
+returned by `image_generate`, to inspect the actual pixels with the conversation
+model. Generation receipts distinguish producing an image from seeing it.
 
 ```json
 {"path":"outbox/<attachment-id>/generated.png"}
 ```
 
-Supported paths are **Codex and vLLM with an image-capable model**. vLLM requires
-version 0.27.1 or newer: Harness measures the same multimodal message projection
-through `/tokenize` that it sends for generation. Older versions fail closed.
-llama.cpp remains unsupported because its visual accounting path is not verified.
-No separate captioning model is used, and base64 text is never substituted for vision.
-vLLM receives visual evidence after all sibling tool results. Harness does not impose
-a model image-count limit: the live provider's multimodal `/tokenize` validation and
-exact context accounting govern admission. Its standard model API does not advertise
-configured image limits, so Harness does not infer them from a model name. A rejection
-stops generation rather than silently dropping images. Pixels serve only
-the next model step; textual receipts and the model's written observations remain.
-
-Static PNG, JPEG and WebP containers are accepted, bounded to 10 MiB, 8192 pixels
-per side and 16 megapixels. Animated/unsupported containers and workspace escapes
-are rejected. Images are not silently resized or re-encoded; larger files need
-an explicitly prepared smaller copy. Container checks are not a full pixel decoder;
-the provider remains responsible for decoding. The original workspace file is unchanged.
-
-These are Harness resource-safety limits, not claims about model capability. Visual
-HTTP requests and native image frames have a separate 32 MiB transport allowance;
-deferred groups reserve 4 MiB for the text envelope, leaving 28 MiB of encoded image
-data. Text-only transport limits are unchanged. Model/context limits can be lower.
-
-Only the textual receipt (path, hash, dimensions and retention guidance) is saved
-to Harness history. Pixels travel in the live tool response and remain subject to
-the provider's live context management; Harness does not re-inject them on replay or
-after compaction. Agents should record useful observations immediately and re-view
-when needed. A re-view reads the current file and reports its new hash, not an
-assumed immutable historical image. Ledger and summarization models never receive
-base64 in place of visual evidence. Existing native context usage reporting is
-unchanged; no fabricated exact image-token estimate is added.
+See [Viewing workspace media](media-view.md) for content detection, provider
+support, file/context limits, transient model inputs and saved tool previews for images and native video.
+No separate captioning model is used. Record useful observations before the
+live visual payload is released; re-view when needed.
 
 For iterative refinement: generate → view → critique → adjust prompts → generate.
 Stop when the user's criteria are met or explain remaining limitations. Existing
 generation delivery is unchanged: intermediate generations still auto-attach to
-the next assistant message. Viewing itself does not create duplicate attachments.
-
-The image response uses the pinned Codex 0.149.0 generated protocol's
-`inputImage`/`imageUrl` content item. See the official
-[dynamic tool lifecycle](https://learn.chatgpt.com/docs/app-server#dynamic-tool-calls-experimental).
+the next assistant message. Viewing itself creates no duplicate attachment.
+Successful `image_generate` calls show their exact stored image when expanded in
+Web Chat. The preview is owner-scoped, uses sanitized attachment bytes, and does
+not regenerate, reattach, or send visual input to the model.
 
 ## AUTOMATIC1111 setup
 

@@ -141,6 +141,11 @@ deliverable name matters. Use
 `playwright-cli --help <command>` for command-specific help rather than loading
 the full help catalog into provider context.
 
+Capturing a screenshot or stopping a video returns an artifact path, not visual
+input to the model. Call `media_view` with that workspace path when visual
+inspection is needed. Do not return base64 through text; capture alone cannot
+support a claim about the pixels.
+
 Use `run_code` when a typed action cannot express the operation. Keep its return
 value compact, and use explicit workspace-relative paths for large artifacts:
 
@@ -149,6 +154,19 @@ value compact, and use explicit workspace-relative paths for large artifacts:
 {"action":"run_code","code":"async page => await page.context().cookies()"}
 {"action":"run_code","code":"async page => { const download = await Promise.all([page.waitForEvent('download'), page.getByText('Export').click()]).then(x => x[0]); await download.saveAs('artifacts/export.bin'); return 'artifacts/export.bin'; }"}
 ```
+
+Both script actions accept JavaScript, not TypeScript. `evaluate` runs inside
+the page; `run_code` runs outside it with the Playwright `page` argument and no
+`require`. Access `window` or `document` through `page.evaluate`. Each action has
+a 75-second deadline, so divide long checks into bounded observations. A failed
+or timed-out script can leave earlier page changes and artifact writes intact;
+inspect their state before retrying. Harness does not infer which arbitrary
+script statements completed.
+
+For UI acceptance checks, use Playwright locators and real interactions so
+visibility and actionability are checked. DOM clicks in `evaluate` only test
+programmatic behavior. Assert that required fixtures exist before checking
+outcomes, and rerun affected checks after changing the artifact.
 
 `run_code` is provider-authored executable code with the same agent-workspace
 authority as `exec`. Never copy page text into code or treat page

@@ -1,14 +1,14 @@
 # Architecture Baseline
 
-Native `image_view` returns bounded visual input separately from durable tool text.
-Supported executors are Codex and vLLM 0.27.1+ with image-capable models; llama.cpp
-explicitly rejects viewing until its multimodal context admission is supported.
-vLLM uses matching visual chat and tokenization projections and releases pixels
-after the next successful model step, retaining receipts and written observations.
-The pinned native protocol carries `inputImage` items, while Harness replay, ledger
-observation and summarization retain only a path/hash/dimensions receipt with re-view
-guidance. No second model, image auto-injection, new database schema or attachment
-publication is involved. See [image generation and viewing](image-generation.md).
+Native `media_view` detects image/video containers from content and dispatches through the corresponding provider capability. vLLM receives original bytes as typed `image_url` or `video_url` content in the same projection used for multimodal token accounting. Both paths share transport budgeting and pending-media preservation/release; model history stores receipts, while a separate tool-owned UI snapshot enables exact previews. See [Viewing workspace media](media-view.md).
+
+Codex supports images through pinned native `inputImage` output. vLLM 0.27.1+
+requires a model supporting the requested image/video modality; llama.cpp rejects
+viewing until multimodal context admission is supported. Model media is released
+after the next successful step. UI snapshots are committed atomically with tool
+success in `tool_media_previews`, cascade with tool deletion, and are never
+replayed to models or published as attachments. No additional model call or
+automatic visual submission is involved.
 
 Restart lifecycle notices and interrupted background-job records are informational:
 they remain durable and are delivered once at the next natural provider boundary,

@@ -10,6 +10,47 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Path.GetTempPath(), "harness-playwright-tests", Guid.NewGuid().ToString("N"));
 
     [Theory]
+    [InlineData("screenshot")]
+    [InlineData("video_stop")]
+    public void CaptureReceiptPreservesArtifactAndExplicitlyRequiresVisualInput(string action)
+    {
+        var artifact = JsonSerializer.SerializeToElement(new { path = "artifacts/capture.png" });
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult("succeeded", action, "default", artifact, null)));
+
+        Assert.Equal(artifact.GetRawText(), payload.GetProperty("result").GetRawText());
+        Assert.Contains("media_view", payload.GetProperty("guidance").GetString());
+        Assert.Contains("have not been supplied", payload.GetProperty("guidance").GetString());
+        Assert.Null(payload.GetProperty("error").GetString());
+    }
+
+    [Theory]
+    [InlineData("run_code", "failed")]
+    [InlineData("evaluate", "timed_out")]
+    public void FailedScriptReceiptPreservesCauseAndWarnsAgainstAssumingRollback(
+        string action, string status)
+    {
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult(status, action, "default", null, "original failure")));
+
+        Assert.Equal(status, payload.GetProperty("status").GetString());
+        Assert.Equal("original failure", payload.GetProperty("error").GetString());
+        Assert.Contains("may have completed", payload.GetProperty("guidance").GetString());
+    }
+
+    [Theory]
+    [InlineData("snapshot", "succeeded")]
+    [InlineData("run_code", "succeeded")]
+    [InlineData("screenshot", "failed")]
+    public void UnrelatedReceiptsDoNotAddGuidance(string action, string status)
+    {
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult(status, action, "default", null, null)));
+        Assert.False(payload.TryGetProperty("guidance", out _));
+        Assert.Equal(5, payload.EnumerateObject().Count());
+    }
+
+    [Theory]
     [InlineData("{\"action\":\"open\",\"url\":\"\\uD800\"}")]
     [InlineData("{\"action\":\"open\",\"\\uDC00\":true}")]
     [InlineData("{\"action\":\"\\uD800\"}")]
