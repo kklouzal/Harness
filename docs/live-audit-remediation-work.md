@@ -66,3 +66,11 @@ Second-review build passed with zero warnings/errors. Full backend suite and for
 All review findings resolved and checked. Full backend/PostgreSQL suite: **2,118 passed, 0 failed, 0 skipped**, 5m15s. Build, format verification and diff check passed. Native smoke success and early-exit failure cleanup passed using the unchanged native image. New evidence logs are `evidence/live-audit-2026-09-08/remediation/once-over-{build,focused,full,format}.log`. No new provider calls or runtime mutations.
 
 The latest C# source is built and tested; the earlier container image was reused only to validate its unchanged native binaries. Build a new release image before deployment. Previously recorded production rollout, provider restart, and semantic-review quality limitations remain unchanged.
+
+## Release 271ec8a
+
+User authorized commit, push, rebuild and Kubernetes redeployment, explicitly holding the provider restart. Source commit `271ec8a6e3d43d57bfad16dae544c918a518275d` was pushed before rebuilding all three images. Images imported and verified on all three schedulable nodes; canonical manifests now reference this source. Server and web rollouts passed; all containers ready with zero restarts and image configuration digests matching build output. LAN page/live/ready endpoints returned HTTP200, deployed native dynamic-tool smoke passed, and post-apply manifest diff is empty. Deployment configuration tests9passed; rebuilt sidecar launcher lifecycle tests passed.
+
+Read-only postdeployment verification:33/33 ledgers initialized; Beginnings DB/API exposes its six original goals. Skills remain disabled, goals shadow, shared Gemma provider unchanged. At the captured catch-up snapshot there were4 successful new observations,1 invalid-completion-envelope failure, and1 pending observation; do not claim complete catch-up or attribute the failure to whitespace without evidence. Retain that provider-response finding for subsequent investigation.
+
+Provider container StartedAt remains2026-09-05T15:54:25.45427788Z. Its prepared Compose whitespace setting has not been activated. The explicit restart hold remains in force. Release receipts: `evidence/release-271ec8a/`; build/import/rollout logs retained under `/tmp/harness-release-271ec8a-*`.
