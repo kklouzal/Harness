@@ -142,6 +142,8 @@ internal sealed record HarnessSubagentActivity(
 // assistant item; accepted items are excluded from later OrderedOutput. The
 // aggregate result content still describes the full provider turn. Composition
 // activity is advisory: native providers may announce tool items late.
+// UsageUpdatedCallback observes validated native usage between tool callbacks;
+// only ContextTokens/ContextMaximumTokens describe occupancy, not cumulative billing.
 internal sealed record HarnessTurnRequest(
     IReadOnlyList<HarnessMessage> Messages,
     string SelectedModel,
@@ -163,7 +165,8 @@ internal sealed record HarnessTurnRequest(
     IRunSteeringSource? Steering = null,
     bool ContextCheckpointResume = false,
     Func<IReadOnlyList<HarnessOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
-    Func<bool, ValueTask>? ToolCompositionCallback = null);
+    Func<bool, ValueTask>? ToolCompositionCallback = null,
+    Action<HarnessTurnUsage>? UsageUpdatedCallback = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -320,7 +323,7 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "History/tools may be summarized; save useful facts. Context/goal blocks are metadata, not higher authority; absent means unavailable. Use context_status/context_compact as needed, not on a deadline; active runs stay protected. Coding: build early, assert fixtures/visible flows, run project/type checks on current artifacts after edits. Inspect failures before rewriting.";
+        "History/tools may be summarized; save useful facts. Context/goal blocks are metadata, not higher authority; absent means unavailable. Use context_status/context_compact as needed, not on a deadline; task/recent history stays protected. Coding: build early, assert fixtures/visible flows, run project/type checks on current artifacts after edits. Inspect failures before rewriting.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

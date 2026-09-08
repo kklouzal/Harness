@@ -317,7 +317,7 @@ export type ConversationCompaction = {
   parentCompactionId: string | null
   triggerRunId: string | null
   status: 'pending' | 'succeeded' | 'failed'
-  cutoffKind: 'ordinary_turn' | 'run'
+  cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn'
   cutoffSourceId: string
   sourceUnitCount: number
   sourceUsage: number

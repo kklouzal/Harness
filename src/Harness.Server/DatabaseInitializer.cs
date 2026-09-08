@@ -3019,7 +3019,7 @@ internal sealed class DatabaseInitializer(
             status text NOT NULL CONSTRAINT conversation_compactions_status_check
                 CHECK (status IN ('pending', 'succeeded', 'failed')),
             cutoff_kind text NOT NULL
-                CHECK (cutoff_kind IN ('ordinary_turn', 'run')),
+                CHECK (cutoff_kind IN ('ordinary_turn', 'run', 'provider_turn')),
             cutoff_source_id uuid NOT NULL,
             cutoff_created_at timestamp with time zone NOT NULL,
             source_unit_count bigint NOT NULL CHECK (source_unit_count > 0),
@@ -3061,6 +3061,12 @@ internal sealed class DatabaseInitializer(
                     AND output_rendered_tokens IS NULL AND error IS NOT NULL)
             )
         );
+
+        ALTER TABLE conversation_compactions
+            DROP CONSTRAINT IF EXISTS conversation_compactions_cutoff_kind_check;
+        ALTER TABLE conversation_compactions
+            ADD CONSTRAINT conversation_compactions_cutoff_kind_check
+                CHECK (cutoff_kind IN ('ordinary_turn', 'run', 'provider_turn'));
 
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS recent_content text
             CHECK (recent_content IS NULL OR char_length(recent_content) <= 100000);

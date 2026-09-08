@@ -15,7 +15,8 @@ internal sealed record CodexAppServerExecution(
     Func<HarnessSubagentActivity, ValueTask>? SubagentActivityCallback = null,
     IRunSteeringSource? Steering = null,
     Func<IReadOnlyList<CodexAppServerOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
-    Func<bool, ValueTask>? ToolCompositionCallback = null);
+    Func<bool, ValueTask>? ToolCompositionCallback = null,
+    Action<HarnessTurnUsage>? UsageUpdatedCallback = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -267,6 +268,7 @@ internal sealed class CodexAppServerRuntime(
                     execution.SubagentActivityCallback,
                     execution.OutputCompletedCallback,
                     execution.ToolCompositionCallback,
+                    execution.UsageUpdatedCallback,
                     executionTimeout, steeringLifetime.Token,
                     onContextCheckpoint: () => checkpointRequested = true);
             }
@@ -377,6 +379,7 @@ internal sealed class CodexAppServerRuntime(
         Func<HarnessSubagentActivity, ValueTask>? onSubagentActivity,
         Func<IReadOnlyList<CodexAppServerOutputItem>, CancellationToken, Task>? onOutputCompleted,
         Func<bool, ValueTask>? onToolComposition,
+        Action<HarnessTurnUsage>? onUsageUpdated,
         TimeSpan inactivityTimeout,
         CancellationToken cancellationToken,
         Action onContextCheckpoint)
@@ -600,6 +603,7 @@ internal sealed class CodexAppServerRuntime(
                                     usage = AccumulateUsage(
                                         usage, latest,
                                         updated.TokenUsage.ModelContextWindow);
+                                    onUsageUpdated?.Invoke(usage);
                                     break;
                                 }
                             case CodexAppServerProtocol.TurnCompletedMethod:

@@ -17,7 +17,7 @@ internal static class ContextTools
 
     internal static readonly HarnessToolDefinition StatusToolDefinition = new(
         StatusName,
-        "Last-request usage, threshold and summary boundaries without model calls. " +
+        "Last-measured usage, threshold and summary boundaries without model calls. " +
         "Not a live meter; threshold is not a deadline. Query only when useful.",
         JsonSerializer.SerializeToElement(new
         {
@@ -28,7 +28,7 @@ internal static class ContextTools
 
     internal static readonly HarnessToolDefinition CompactToolDefinition = new(
         CompactName,
-        "Compact eligible older history at a safe checkpoint; active/recent history stays protected. " +
+        "Compact older history at a safe checkpoint; current task/recent work stay protected. " +
         "Hints prioritize source details, not guaranteed verbatim retention. " +
         "Must be the final tool in a provider segment. Don't repeat unchanged requests; deferred is not completed.",
         JsonSerializer.SerializeToElement(new
@@ -121,7 +121,7 @@ internal static class ContextTools
         JsonSerializer.Serialize(status, JsonOptions);
 }
 
-// This snapshot belongs to one admitted provider request, never cumulative run usage.
+// One admitted request or provider occupancy report, never cumulative run usage.
 // utf8_bytes describes Harness transport pressure, not the model's token window.
 internal sealed record ContextRequestMeasurement(
     int RequestSequence,
@@ -130,7 +130,8 @@ internal sealed record ContextRequestMeasurement(
     long MaximumUsage,
     string UsageUnit,
     int? ReservedResponseTokens,
-    bool IsExact);
+    bool IsExact,
+    bool IsProviderReported = false);
 
 internal sealed record ContextHistoryBoundary(string Kind, Guid SourceId);
 
@@ -183,41 +184,48 @@ internal sealed class ContextStatusService(CompactionPolicySettings settings)
                 throw new ArgumentOutOfRangeException(nameof(measurement));
         }
 
-        var groups = ConversationCompactionProjection.BuildGroups(projectedMessages, projectedTools);
-        var candidates = groups.TakeWhile(group =>
-            group.Kind != ConversationCompactionProjection.RunKind || group.SourceId != activeRunId).Count();
+        var groups = ConversationCompactionProjection.BuildGroups(projectedMessages, projectedTools, activeRunId);
+        var latestActiveGroup = -1;
+        for (var index = 0; index < groups.Count; index++)
+            if (groups[index].Messages.Any(message => message.RunId == activeRunId))
+                latestActiveGroup = index;
+        var candidates = latestActiveGroup < 0 ? groups.Count : latestActiveGroup;
         var first = groups.FirstOrDefault();
         var tokens = measurement?.UsageUnit == "tokens";
         var guidance =
             "The automatic threshold starts considering maintenance; it is not the context limit or a deadline. " +
-            "Continue normal work. Measurements describe the last admitted request, not ongoing generation or subsequent tool results. " +
-            "Token measurements include that request's tool definitions and injected metadata; cached tokens still occupy context. " +
-            "Automatic maintenance is considered between runs, not when generation crosses the threshold. " +
+            "Continue normal work. Measurements describe the last admitted request or provider occupancy report, not a live meter. " +
+            "Admitted token measurements include tool definitions and injected metadata; cached tokens still occupy context. " +
+            (nativeContinuation
+                ? "The native provider owns automatic compaction during its invocation; Harness's configured percentage is not its policy. "
+                : "Pressure can trigger maintenance between completed model/tool iterations, including within this run. ") +
             "The historical cutoff is separate from that threshold. Retained history may contain summarized tool exchanges, " +
-            "so it is not necessarily all verbatim. The active run and recent suffix remain protected; " +
+            "so it is not necessarily all verbatim. The current task, pending tools, latest iteration and recent suffix remain protected; " +
             "candidate history does not guarantee safe compaction or useful savings. Summaries are not lossless backups.";
         if (nativeContinuation)
-            guidance += " Native provider context is provider-managed; Harness byte pressure is not model token occupancy.";
+            guidance += " Native occupancy uses the latest provider report when available, for status only. Harness byte pressure is not model token occupancy. " +
+                "Use an explicit final-tool context_compact checkpoint when useful; Harness does not interrupt arbitrary native callbacks.";
 
         return new(
             activeRunId,
             provider?.Name,
             provider?.Type,
             provider?.Model,
-            measurement is null ? "unavailable" : "last_admitted_request",
+            measurement is null ? "unavailable"
+                : measurement.IsProviderReported ? "last_provider_report" : "last_admitted_request",
             measurement,
             tokens ? measurement!.MaximumUsage : null,
             settings.TriggerPercentage,
-            measurement is null ? null : TriggerUsage(measurement.MaximumUsage, settings.TriggerPercentage),
+            measurement is null || nativeContinuation ? null : TriggerUsage(measurement.MaximumUsage, settings.TriggerPercentage),
             tokens ? measurement!.ReservedResponseTokens : null,
             compaction is null ? null : new(
                 compaction.Id, new(compaction.CutoffKind, compaction.CutoffSourceId), compaction.Receipt),
             first is null ? null : new(first.Kind, first.SourceId),
             projectedTools.Count(tool => tool.IsSummary),
             candidates,
-            true,
+            false,
             candidates == 0
-                ? "no_older_history_candidates; active run remains protected"
+                ? "no_older_history_candidates; current task and latest iteration remain protected"
                 : "older_history_candidates_exist; protected suffix and savings require planning",
             guidance);
     }

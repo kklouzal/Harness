@@ -21,7 +21,7 @@ export type SequencedFailedRun = {
 }
 export type SequencedCompaction = {
   id: string
-  cutoffKind: 'ordinary_turn' | 'run'
+  cutoffKind: 'ordinary_turn' | 'run' | 'provider_turn'
   cutoffSourceId: string
   createdAt: string
   active?: boolean
@@ -124,7 +124,9 @@ export function insertCompactionBoundaries<
       if (!item) continue
       if (compaction.cutoffKind === 'run'
         ? runId(item) === compaction.cutoffSourceId
-        : item.kind === 'message' && item.message.id === compaction.cutoffSourceId) {
+        : compaction.cutoffKind === 'provider_turn'
+          ? item.kind === 'tool' && item.tool.providerTurnId === compaction.cutoffSourceId
+          : item.kind === 'message' && item.message.id === compaction.cutoffSourceId) {
         anchor = index
         break
       }

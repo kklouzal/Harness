@@ -139,6 +139,75 @@ public sealed class RunWorkerContextToolsTests
     }
 
     [PostgreSqlFact]
+    public async Task StatusExcludesIncompleteBatchWithAnAlreadyRejectedLaterSibling()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.Equal(turns, metrics.CountCalls);
+            if (turns == 1)
+                return Task.FromResult(Tools(
+                    new("mixed-status", ContextTools.StatusName, "{}"),
+                    new("mixed-invalid", ExecTool.Name, "{\"command\":42}"),
+                    new("mixed-valid", ExecTool.Name, "{\"command\":\"printf x >> mixed-effects\"}")));
+            Assert.Equal(2, turns);
+            var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
+            Assert.Equal(3, results.Length);
+            using var status = JsonDocument.Parse(Assert.Single(results,
+                message => message.ToolCallId == "mixed-status").Content!);
+            Assert.Equal("last_admitted_request", status.RootElement.GetProperty("measurement_scope").GetString());
+            Assert.Equal(100, status.RootElement.GetProperty("measurement").GetProperty("prompt_usage").GetInt32());
+            Assert.Contains(results, message => message.ToolCallId == "mixed-invalid");
+            Assert.Contains(results, message => message.ToolCallId == "mixed-valid");
+            return Task.FromResult(Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics);
+
+        Assert.Equal(("succeeded", (string?)null), await fixture.ToolStateAsync("mixed-status"));
+        Assert.Equal("malformed_arguments", (await fixture.ToolStateAsync("mixed-invalid")).Status);
+        Assert.Equal("succeeded", (await fixture.ToolStateAsync("mixed-valid")).Status);
+        Assert.Equal("x", await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "mixed-effects")));
+        Assert.Equal(2, metrics.CountCalls);
+        Assert.Equal(0, metrics.CompletionCalls);
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task StatusSeesOlderCompletedIterationsWithinTheActiveRun()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.Equal(turns, metrics.CountCalls);
+            if (turns <= 3)
+                return Task.FromResult(Tools(new HarnessToolCall(
+                    $"history-status-{turns}", ContextTools.StatusName, "{}")));
+            Assert.Equal(4, turns);
+            var result = Assert.Single(request.Messages,
+                message => message.ToolCallId == "history-status-3" && message.Kind == HarnessMessageKind.ToolResult);
+            using var status = JsonDocument.Parse(result.Content!);
+            Assert.True(status.RootElement.GetProperty("older_history_candidate_groups").GetInt32() > 0);
+            Assert.Equal(3, status.RootElement.GetProperty("measurement").GetProperty("request_sequence").GetInt32());
+            return Task.FromResult(Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics);
+
+        Assert.Equal(4, metrics.CountCalls);
+        Assert.Equal(0, metrics.CompletionCalls);
+        Assert.Equal(3, await fixture.ToolCountAsync());
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
     public async Task DeferredCompactionSettlesWholeToolBatchBeforeRebuildingWithoutRepeatingSideEffects()
     {
         await using var fixture = await Fixture.CreateAsync();
@@ -304,6 +373,319 @@ public sealed class RunWorkerContextToolsTests
         Assert.Equal(("running", (string?)null), await fixture.ToolStateAsync("unacknowledged"));
     }
 
+    [PostgreSqlFact]
+    public async Task AutomaticPressureCompactsCompletedIterationsWithinOneRunWithoutRepeatingTools()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true, requireHint: false);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
+            if (turns <= 3)
+            {
+                Assert.Equal(0, metrics.CompletionCalls);
+                return Task.FromResult(LargeToolIteration(turns));
+            }
+            Assert.Equal(4, turns);
+            Assert.Equal(1, metrics.CompletionCalls);
+            Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+            Assert.DoesNotContain(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
+                && message.ToolCallId == "pressure-1");
+            Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
+                && message.ToolCallId == "pressure-3");
+            return Task.FromResult(Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(4, turns);
+        Assert.Equal(3, await fixture.ToolCountAsync());
+        Assert.Equal("provider_turn", await fixture.LatestCompactionCutoffKindAsync());
+        Assert.Equal("xxx", await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task NativePressureReportsStatusWithoutInterruptingSiblingToolCallbacks()
+    {
+        await using var fixture = await Fixture.CreateAsync(native: true, noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true, requireHint: false);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var maintenance = fixture.Maintenance(metrics, broadcaster, compactable: true, requireHint: false);
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, async request =>
+        {
+            turns++;
+            request.UsageUpdatedCallback!(new HarnessTurnUsage(null, null, null,
+                ContextTokens: 90_000, ContextMaximumTokens: 120_000));
+            for (var iteration = 1; iteration <= 3; iteration++)
+            {
+                var result = await request.OrderedToolCallback!(new(
+                    Assert.Single(LargeToolIteration(iteration).ToolCalls), []), CancellationToken.None);
+                Assert.True(result.Success);
+                Assert.False(result.ContextCheckpointRequested);
+            }
+            var status = await request.OrderedToolCallback!(new(
+                new("native-pressure-status", ContextTools.StatusName, "{}"), []), CancellationToken.None);
+            Assert.False(status.ContextCheckpointRequested);
+            using var json = JsonDocument.Parse(status.Content);
+            Assert.Equal("last_provider_report", json.RootElement.GetProperty("measurement_scope").GetString());
+            Assert.Equal(90_000, json.RootElement.GetProperty("measurement").GetProperty("prompt_usage").GetInt32());
+            return Done(native: true);
+        });
+
+        await fixture.ExecuteAsync(executor, null, maintenance, native: true);
+
+        Assert.Equal(1, turns);
+        Assert.Equal(0, fixture.SummaryMetrics!.CompletionCalls);
+        Assert.Equal(4, await fixture.ToolCountAsync());
+        Assert.Equal("xxx", await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task FailedSummaryOfOverLimitBatchRejectsLocallyWithoutTokenizationOrReplay()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
+            requireHint: false, failSummary: true, countDivisor: 10, rejectOverAggregate: true);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.InRange(turns, 1, 2);
+            if (turns == 2)
+            {
+                var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
+                Assert.Equal(20, results.Length);
+                Assert.Equal(Enumerable.Range(1, 20).Select(iteration => $"pressure-{iteration}"),
+                    results.Select(message => message.ToolCallId));
+            }
+            return Task.FromResult(Tools(Enumerable.Range((turns - 1) * 20 + 1, 20)
+                .SelectMany(iteration => LargeToolIteration(iteration).ToolCalls).ToArray()));
+        });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.ExecuteAsync(
+            executor, metrics, fixture.Maintenance(metrics, broadcaster)));
+
+        Assert.Contains("context", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(2, turns);
+        Assert.Equal(1, metrics.CompletionCalls);
+        Assert.Equal(0, await fixture.SuccessfulCompactionCountAsync());
+        Assert.Equal(40, await fixture.ToolCountAsync());
+        Assert.Equal(40, await fixture.VerbatimSuccessfulPressureToolCountAsync());
+        Assert.Equal(new string('x', 40), await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+    }
+
+    [PostgreSqlFact]
+    public async Task CompletedBatchCrossingTransportLimitCompactsBeforeTokenization()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
+            requireHint: false, countDivisor: 10, rejectOverAggregate: true);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.InRange(turns, 1, 3);
+            Assert.True(HarnessTranscript.MeasureUtf8(request.Messages) < HarnessProviderLimits.MaxAggregateContextContentBytes);
+            Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
+            if (turns <= 2)
+            {
+                Assert.Equal(0, metrics.CompletionCalls);
+                return Task.FromResult(Tools(Enumerable.Range((turns - 1) * 20 + 1, 20)
+                    .SelectMany(iteration => LargeToolIteration(iteration).ToolCalls).ToArray()));
+            }
+            Assert.True(metrics.CompletionCalls > 0);
+            Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+            var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
+            Assert.Equal(20, results.Length);
+            Assert.Equal(Enumerable.Range(21, 20).Select(iteration => $"pressure-{iteration}"),
+                results.Select(message => message.ToolCallId));
+            return Task.FromResult(Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(3, turns);
+        Assert.Equal(1, await fixture.SuccessfulCompactionCountAsync());
+        Assert.Equal(40, await fixture.ToolCountAsync());
+        Assert.Equal(new string('x', 40), await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task TransportPressureCompactsEvenWhenExactTokenUsageRemainsBelowThreshold()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
+            requireHint: false, countDivisor: 10);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.InRange(turns, 1, 27);
+            Assert.True(Metrics.Count(request.Messages) / 10 < 84_000,
+                "This fixture must remain below the token compaction threshold.");
+            Assert.True(HarnessTranscript.MeasureUtf8(request.Messages) < HarnessProviderLimits.MaxAggregateContextContentBytes);
+            Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
+            if (turns > 1)
+                Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
+                    && message.ToolCallId == $"pressure-{turns - 1}");
+            if (turns == 27)
+            {
+                Assert.True(metrics.CompletionCalls > 0);
+                Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+                return Task.FromResult(Done());
+            }
+            return Task.FromResult(LargeToolIteration(turns));
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(27, turns);
+        Assert.True(await fixture.SuccessfulCompactionCountAsync() > 0);
+        Assert.Equal(26, await fixture.ToolCountAsync());
+        Assert.Equal(new string('x', 26), await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task RepeatedPressureCompactionAdvancesWithinRunWithoutReplayingTools()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true, requireHint: false);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
+            Assert.True(Metrics.Count(request.Messages) + 16 < 120_000,
+                "Every admitted request must retain response headroom.");
+            if (turns >= 4)
+            {
+                Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+                Assert.DoesNotContain(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
+                    && message.ToolCallId == "pressure-1");
+                Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
+                    && message.ToolCallId == $"pressure-{turns - 1}");
+            }
+            Assert.InRange(turns, 1, 9);
+            return Task.FromResult(turns <= 8 ? LargeToolIteration(turns) : Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(9, turns);
+        Assert.True(await fixture.SuccessfulCompactionCountAsync() >= 2);
+        Assert.True(await fixture.LatestCompactionHasArchiveAndRecentAsync());
+        Assert.Equal("provider_turn", await fixture.LatestCompactionCutoffKindAsync());
+        Assert.Equal(8, await fixture.ToolCountAsync());
+        Assert.Equal("xxxxxxxx", await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeUsageWithoutCurrentOccupancyAndCapacityDoesNotCheckpoint()
+    {
+        await using var fixture = await Fixture.CreateAsync(native: true, noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var executor = new Executor(fixture.Claim.ProviderType, async request =>
+        {
+            request.UsageUpdatedCallback!(new HarnessTurnUsage(500_000, 10, null));
+            var cumulative = await request.OrderedToolCallback!(new(
+                new("native-cumulative", ContextTools.StatusName, "{}"), []), CancellationToken.None);
+            Assert.False(cumulative.ContextCheckpointRequested);
+            request.UsageUpdatedCallback!(new HarnessTurnUsage(null, null, null, ContextTokens: 90_000));
+            var missingCapacity = await request.OrderedToolCallback!(new(
+                new("native-missing-capacity", ContextTools.StatusName, "{}"), []), CancellationToken.None);
+            Assert.False(missingCapacity.ContextCheckpointRequested);
+            return Done(native: true);
+        });
+
+        await fixture.ExecuteAsync(executor, null, fixture.Maintenance(metrics, broadcaster), native: true);
+
+        Assert.Equal(0, fixture.SummaryMetrics!.CompletionCalls);
+        Assert.Equal(2, await fixture.ToolCountAsync());
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task BelowPressureIterationsReuseAdmissionCountsWithoutSummarization()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var initialCounts = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            if (turns == 1) initialCounts = metrics.CountCalls;
+            Assert.Equal(initialCounts + turns - 1, metrics.CountCalls);
+            Assert.Equal(0, metrics.CompletionCalls);
+            return Task.FromResult(turns < 4
+                ? Tools(new HarnessToolCall($"below-pressure-{turns}", ContextTools.StatusName, "{}"))
+                : Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(4, turns);
+        Assert.Equal(initialCounts + 3, metrics.CountCalls);
+        Assert.Equal(0, metrics.CompletionCalls);
+    }
+
+    [PostgreSqlFact]
+    public async Task FailedPressureSummaryRetainsSourceAndRejectsOverCapacityRequest()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
+            requireHint: false, failSummary: true);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.InRange(turns, 1, 4);
+            if (turns > 1)
+                Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
+                    && message.ToolCallId == "pressure-1");
+            Assert.DoesNotContain(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+            return Task.FromResult(LargeToolIteration(turns));
+        });
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.ExecuteAsync(
+            executor, metrics, fixture.Maintenance(metrics, broadcaster)));
+
+        Assert.Contains("context", failure.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(4, turns);
+        Assert.InRange(metrics.CompletionCalls, 1, 2);
+        Assert.Equal(4, await fixture.ToolCountAsync());
+        Assert.Equal("xxxx", await File.ReadAllTextAsync(Path.Combine(
+            fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+    }
+
+    private static HarnessTurnResult LargeToolIteration(int iteration) => Tools(new HarnessToolCall(
+        $"pressure-{iteration}", ExecTool.Name, JsonSerializer.Serialize(new
+        {
+            command = $"printf x >> pressure-effects; printf 'ITERATION_{iteration} '; head -c 30000 /dev/zero | tr '\\0' x"
+        })));
+
     private static HarnessTurnResult Tools(params HarnessToolCall[] calls) =>
         new(null, null, null, null, calls, new(null, null, null), HarnessFinishReason.ToolCalls);
 
@@ -324,7 +706,9 @@ public sealed class RunWorkerContextToolsTests
             Task.FromResult("context-checkpoint-test");
     }
 
-    private sealed class Metrics(string type, bool compactable = false, bool increasingCounts = false)
+    private sealed class Metrics(string type, bool compactable = false, bool increasingCounts = false,
+        bool requireHint = true, bool failSummary = false, int countDivisor = 1,
+        bool rejectOverAggregate = false)
         : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability,
           IProviderRuntimeSystemMessageCapability
     {
@@ -341,16 +725,19 @@ public sealed class RunWorkerContextToolsTests
             HarnessToolChoice toolChoice, CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
+            if (rejectOverAggregate)
+                Assert.True(HarnessTranscript.MeasureUtf8(messages) <= HarnessProviderLimits.MaxAggregateContextContentBytes,
+                    "Over-limit context must be compacted before any tokenizer request.");
             CountCalls++;
             // Every group's marginal size is zero, deliberately leaving no safe
             // prefix beyond the protected suffix. No summarizer can be invoked.
-            return Task.FromResult(compactable ? Count(messages) : increasingCounts ? CountCalls * 100 : 100);
+            return Task.FromResult(compactable ? Count(messages) / countDivisor : increasingCounts ? CountCalls * 100 : 100);
         }
         public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             Task.FromResult(true);
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => compactable
-                ? Task.FromResult(Count(messages))
+                ? Task.FromResult(Count(messages) / countDivisor)
                 : throw new InvalidOperationException("Unexpected summarizer admission.");
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature,
@@ -358,11 +745,12 @@ public sealed class RunWorkerContextToolsTests
         {
             Assert.True(compactable, "A no-eligible-history fixture must not call a summarizer.");
             CompletionCalls++;
-            Assert.Contains("Preserve the prior requirement.", messages.Last().Content);
+            if (requireHint) Assert.Contains("Preserve the prior requirement.", messages.Last().Content);
+            if (failSummary) throw new InvalidOperationException("Controlled summarizer failure.");
             return Task.FromResult(new HarnessTextCompletion(Summary, HarnessFinishReason.Completed,
-                new HarnessTextUsage(Count(messages), 8, Count(messages) + 8)));
+                new HarnessTextUsage(Count(messages) / countDivisor, 8, Count(messages) / countDivisor + 8)));
         }
-        private static int Count(IReadOnlyList<HarnessMessage> messages) =>
+        internal static int Count(IReadOnlyList<HarnessMessage> messages) =>
             10 + messages.Sum(message => (message.Content?.Length ?? 0)
                 + message.ToolCalls.Sum(call => call.ArgumentsJson.Length + call.Name.Length));
     }
@@ -379,7 +767,8 @@ public sealed class RunWorkerContextToolsTests
         internal required string DefaultProviderType { get; init; }
         internal Metrics? SummaryMetrics { get; private set; }
 
-        internal static async Task<Fixture> CreateAsync(bool native = false, bool isolated = false, bool largeHistory = false)
+        internal static async Task<Fixture> CreateAsync(bool native = false, bool isolated = false, bool largeHistory = false,
+            bool noPriorHistory = false)
         {
             var connectionString = PostgreSqlFactAttribute.ConnectionString!;
             var configuration = PostgresTestSupport.Configuration(connectionString,
@@ -409,6 +798,13 @@ public sealed class RunWorkerContextToolsTests
                 seed.Parameters.AddWithValue("conversation", conversation);
                 seed.Parameters.AddWithValue("run", run);
                 await seed.ExecuteNonQueryAsync();
+                if (noPriorHistory)
+                {
+                    await using var removeHistory = new NpgsqlCommand(
+                        "DELETE FROM messages WHERE conversation_id=@conversation AND run_id IS NULL", connection);
+                    removeHistory.Parameters.AddWithValue("conversation", conversation);
+                    await removeHistory.ExecuteNonQueryAsync();
+                }
                 if (largeHistory)
                 {
                     await using var expand = new NpgsqlCommand("""
@@ -448,11 +844,11 @@ public sealed class RunWorkerContextToolsTests
         }
 
         internal ConversationCompactionMaintenance Maintenance(Metrics metrics, AssistantDeltaBroadcaster broadcaster,
-            bool compactable = false)
+            bool compactable = false, bool requireHint = true)
         {
             var policy = new CompactionPolicySettings();
             var registry = new ProviderRegistryStore(Configuration);
-            SummaryMetrics = metrics.Descriptor.Type == DefaultProviderType ? metrics : new Metrics(DefaultProviderType, compactable);
+            SummaryMetrics = metrics.Descriptor.Type == DefaultProviderType ? metrics : new Metrics(DefaultProviderType, compactable, requireHint: requireHint);
             var adapters = new ProviderAdapterCatalog(ReferenceEquals(SummaryMetrics, metrics) ? [metrics] : [metrics, SummaryMetrics]);
             var summary = new ProviderCompactionService(policy, registry, new CurrentIdentity(User), adapters);
             return new(Configuration, policy, new StaticRuntimeSettingsAccessor(16), adapters, summary,
@@ -487,6 +883,18 @@ public sealed class RunWorkerContextToolsTests
             Assert.True(await reader.ReadAsync());
             return (reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1));
         }
+
+        internal async Task<bool> LatestCompactionHasArchiveAndRecentAsync() => (bool)(await ScalarAsync(
+            "SELECT content <> '' AND recent_content <> '' FROM conversation_compactions WHERE trigger_run_id=@run AND status='succeeded' ORDER BY created_at DESC LIMIT 1"))!;
+
+        internal async Task<int> VerbatimSuccessfulPressureToolCountAsync() => Convert.ToInt32(await ScalarAsync(
+            "SELECT count(*) FROM tool_executions WHERE run_id=@run AND status='succeeded' AND provider_result_content LIKE '%ITERATION_%'"));
+
+        internal async Task<int> SuccessfulCompactionCountAsync() => Convert.ToInt32(await ScalarAsync(
+            "SELECT count(*) FROM conversation_compactions WHERE trigger_run_id=@run AND status='succeeded'"));
+
+        internal async Task<string?> LatestCompactionCutoffKindAsync() => (string?)(await ScalarAsync(
+            "SELECT cutoff_kind FROM conversation_compactions WHERE trigger_run_id=@run AND status='succeeded' ORDER BY created_at DESC LIMIT 1"));
 
         internal async Task<int> ToolCountAsync() => Convert.ToInt32(await ScalarAsync(
             "SELECT count(*) FROM tool_executions WHERE run_id=@run"));

@@ -321,7 +321,8 @@ internal sealed class CodexProviderAdapter(
                     : (output, token) => request.OutputCompletedCallback(
                         output.Select(item => new HarnessOutputItem(item.Reasoning, item.Text)).ToArray(),
                         token),
-                ToolCompositionCallback: request.ToolCompositionCallback);
+                ToolCompositionCallback: request.ToolCompositionCallback,
+                UsageUpdatedCallback: request.UsageUpdatedCallback);
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,

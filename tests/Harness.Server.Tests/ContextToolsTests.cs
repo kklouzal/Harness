@@ -126,11 +126,12 @@ public sealed class ContextToolsTests
         Assert.Equal(100, result.ReservedResponseHeadroomTokens);
         Assert.Equal(0, result.OlderHistoryCandidateGroups);
         Assert.Contains("no_older_history_candidates", result.CompactionAvailability);
-        Assert.True(result.ActiveRunProtected);
+        Assert.False(result.ActiveRunProtected);
         Assert.Contains("not the context limit or a deadline", result.Guidance);
         Assert.Contains("tool definitions and injected metadata", result.Guidance);
         Assert.Contains("cached tokens still occupy context", result.Guidance);
-        Assert.Contains("not when generation crosses the threshold", result.Guidance);
+        Assert.Contains("between completed model/tool iterations", result.Guidance);
+        Assert.Contains("current task, pending tools, latest iteration and recent suffix", result.Guidance);
         using var json = JsonDocument.Parse(ContextTools.SerializeStatus(result));
         Assert.Equal(700, json.RootElement.GetProperty("measurement").GetProperty("prompt_usage").GetInt64());
         Assert.False(json.RootElement.TryGetProperty("live_usage", out _));
@@ -146,7 +147,7 @@ public sealed class ContextToolsTests
 
         Assert.Null(result.ModelCapacityTokens);
         Assert.Null(result.ReservedResponseHeadroomTokens);
-        Assert.Equal(700, result.AutomaticTriggerUsage);
+        Assert.Null(result.AutomaticTriggerUsage);
         Assert.Equal("utf8_bytes", result.Measurement!.UsageUnit);
         Assert.Contains("not model token occupancy", result.Guidance);
         var unknown = service.Create(run, null, [Message(run)], [], null, true);
@@ -154,6 +155,45 @@ public sealed class ContextToolsTests
         Assert.Null(unknown.AutomaticTriggerUsage);
         Assert.Null(unknown.ModelCapacityTokens);
         Assert.Equal("unavailable", unknown.MeasurementScope);
+    }
+
+    [Fact]
+    public void NativeProviderOccupancyRetainsItsReportedScopeAndUnits()
+    {
+        var run = Guid.NewGuid();
+        var measurement = new ContextRequestMeasurement(4, DateTimeOffset.UtcNow,
+            800, 1_000, "tokens", null, false, IsProviderReported: true);
+        var result = new ContextStatusService(new(70)).Create(run, null,
+            [Message(run)], [], measurement, nativeContinuation: true);
+        Assert.Same(measurement, result.Measurement);
+        Assert.Equal("last_provider_report", result.MeasurementScope);
+        Assert.Equal(1_000, result.ModelCapacityTokens);
+        Assert.Null(result.AutomaticTriggerUsage);
+        Assert.Null(result.ReservedResponseHeadroomTokens);
+        Assert.Contains("latest provider report when available", result.Guidance);
+        Assert.Contains("native provider owns automatic compaction", result.Guidance);
+        Assert.Contains("for status only", result.Guidance);
+        Assert.Contains("does not interrupt arbitrary native callbacks", result.Guidance);
+        Assert.Contains("not model token occupancy", result.Guidance);
+    }
+
+    [Fact]
+    public void CompletedActiveIterationsBecomeCandidatesWithoutCountingTheLatestBatch()
+    {
+        var run = Guid.NewGuid();
+        var first = Tool(run, false);
+        var second = Tool(run, false) with { RunSequence = 2 };
+        var sibling = Tool(run, false) with { RunSequence = 3, TurnGroupId = second.TurnGroupId };
+        var service = new ContextStatusService(new());
+        var result = service.Create(run, null, [Message(run)], [first, second, sibling], null);
+        Assert.Equal(1, result.OlderHistoryCandidateGroups);
+        Assert.False(result.ActiveRunProtected);
+        Assert.Equal(ConversationCompactionProjection.ProviderTurnKind, result.RetainedHistoryBeginsAt!.Kind);
+        Assert.Equal(first.TurnGroupId, result.RetainedHistoryBeginsAt.SourceId);
+        Assert.Contains("require planning", result.CompactionAvailability);
+        var latestOnly = service.Create(run, null, [Message(run)], [second, sibling], null);
+        Assert.Equal(0, latestOnly.OlderHistoryCandidateGroups);
+        Assert.Contains("latest iteration remain protected", latestOnly.CompactionAvailability);
     }
 
     [Fact]

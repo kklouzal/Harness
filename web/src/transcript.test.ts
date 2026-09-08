@@ -120,3 +120,23 @@ test('places the active boundary before a bounded history whose cutoff is not lo
     'active-cut', 'visible',
   ])
 })
+
+
+test('anchors intra-run compactions after every sibling tool and before subsequent iterations', () => {
+  const at = '2026-01-01T00:00:00Z'
+  const items = orderedTranscriptItemsWithReasoning(
+    [{ id: 'user', runId: 'run', runSequence: 0, createdAt: at },
+      { id: 'final', runId: 'run', runSequence: 5, createdAt: at }],
+    [{ id: 'first', runId: 'run', runSequence: 1, providerTurnId: 'turn-one', requestedAt: at },
+      { id: 'sibling', runId: 'run', runSequence: 2, providerTurnId: 'turn-one', requestedAt: at },
+      { id: 'next', runId: 'run', runSequence: 4, providerTurnId: 'turn-two', requestedAt: at }],
+    [{ id: 'reasoning', runId: 'run', runSequence: 3, createdAt: at }],
+  )
+  const withBoundaries = insertCompactionBoundaries(items, [
+    { id: 'first-cut', cutoffKind: 'provider_turn', cutoffSourceId: 'turn-one', createdAt: at },
+    { id: 'second-cut', cutoffKind: 'provider_turn', cutoffSourceId: 'turn-two', createdAt: at },
+  ])
+  assert.deepEqual(withBoundaries.map((item) => item.kind === 'message' ? item.message.id
+    : item.kind === 'tool' ? item.tool.id : item.kind === 'compaction' ? item.compaction.id : item.kind),
+  ['user', 'first', 'sibling', 'first-cut', 'reasoning', 'next', 'second-cut', 'final'])
+})

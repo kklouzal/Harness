@@ -516,7 +516,7 @@ export function isConversationState(
     (compaction.parentCompactionId === null || isId(compaction.parentCompactionId)) &&
     (compaction.triggerRunId === null || isId(compaction.triggerRunId)) &&
     typeof compaction.status === 'string' && compactionStatuses.has(compaction.status) &&
-    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run') &&
+    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run' || compaction.cutoffKind === 'provider_turn') &&
     isId(compaction.cutoffSourceId) &&
     typeof compaction.sourceUnitCount === 'number' &&
     Number.isSafeInteger(compaction.sourceUnitCount) && compaction.sourceUnitCount > 0 &&

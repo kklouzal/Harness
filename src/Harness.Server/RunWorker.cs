@@ -572,6 +572,35 @@ internal sealed class RunWorker(
         var projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
+        var lastAutomaticAttemptSequence = -1;
+
+        async Task<PreparedPrompt?> MaintainRequestAsync(
+            IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
+        {
+            if (claim.Isolated || conversationCompactionMaintenance is null || toolSequence == 0 || requireToolOnNextTurn
+                || lastAutomaticAttemptSequence == toolSequence) return null;
+            if (!conversationCompactionMaintenance.IsUnderPressure(measurement.PromptUsage,
+                    measurement.MaximumUsage, measurement.ReservedResponseTokens ?? 0)) return null;
+            lastAutomaticAttemptSequence = toolSequence;
+            if (goalLedgerObserver is not null)
+                goalLedgerProjection = await goalLedgerObserver.ObserveAsync(
+                    claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated, cancellationToken);
+            var outcome = await conversationCompactionMaintenance.MaintainAtBoundaryAsync(
+                claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken);
+            if (outcome.Status != "compacted") return null;
+            context = await LoadContextAsync(connectionString, claim, cancellationToken);
+            contextTools.Context = context;
+            contextTools.PreviousNoOp = null;
+            MediaViewTool.PreservePendingMedia(measuredMessages, context.Messages);
+            canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
+            var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
+                promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
+                providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
+                goalLedgerProjection, contextTools.RecordMeasurement);
+            messages = refreshed.Messages;
+            projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
+            return refreshed;
+        }
 
         while (true)
         {
@@ -590,7 +619,7 @@ internal sealed class RunWorker(
             {
                 maxCompletionTokens = await CalculateCompletionAdmissionAsync(
                     provider, messages, toolChoice, promptMetrics,
-                    runtimeSettingsAccessor, cancellationToken, contextTools.RecordMeasurement);
+                    runtimeSettingsAccessor, cancellationToken, contextTools.RecordMeasurement, MaintainRequestAsync);
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(provider.RequestTimeout);
@@ -903,6 +932,7 @@ internal sealed class RunWorker(
                         claim.OwnerUserId, claim.ConversationId);
                 }
             }
+            if (contextTools.Pending is null) contextTools.PreviousNoOp = null;
             ledgerRefresh?.Request(); // The complete tool group (and any boundary input) is durable.
             var previousGoalLedgerProjection = goalLedgerProjection;
             var projectionGeneration = ledgerRefresh?.ProjectionGeneration ?? 0;
@@ -921,12 +951,13 @@ internal sealed class RunWorker(
             {
                 context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
                     contextTools, conversationCompactionMaintenance, deltaBroadcaster, cancellationToken);
+                lastAutomaticAttemptSequence = toolSequence; // The manual attempt already evaluated this boundary.
                 MediaViewTool.PreservePendingMedia(messages, context.Messages);
                 canonicalPromptUser = context.Messages.Last(message => message.Kind == HarnessMessageKind.User);
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
-                    claim.ProviderReasoningEffort, goalLedgerProjection, contextTools.RecordMeasurement);
+                    claim.ProviderReasoningEffort, goalLedgerProjection, contextTools.RecordMeasurement, MaintainRequestAsync);
                 messages = refreshed.Messages;
                 projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
@@ -938,7 +969,7 @@ internal sealed class RunWorker(
                 var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
                     promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                     providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
-                    goalLedgerProjection, contextTools.RecordMeasurement);
+                    goalLedgerProjection, contextTools.RecordMeasurement, MaintainRequestAsync);
                 messages = refreshed.Messages;
                 projectedPromptUser = messages.Last(message => message.Kind == HarnessMessageKind.User);
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
@@ -1246,6 +1277,7 @@ internal sealed class RunWorker(
                             : parsedCall.ExecutionId;
                     }
                     activityTracker?.ProviderProgress(claim.Id);
+                    if (parsedCall.ContextCompact is null) contextTools.PreviousNoOp = null;
                     return new HarnessToolResult(
                         toolResult.Content, toolResult.Success,
                         ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
@@ -1323,6 +1355,16 @@ internal sealed class RunWorker(
                             PromptCaching: HarnessPromptCaching.PreferReuse,
                             Steering: steering,
                             ContextCheckpointResume: resumeContextCheckpoint,
+                            UsageUpdatedCallback: usage =>
+                            {
+                                if (usage.ContextTokens is long occupied && usage.ContextMaximumTokens is long capacity)
+                                {
+                                    // Native occupancy belongs to the provider, not a
+                                    // reconstruction or accumulated billing counters.
+                                    contextTools.RecordNativeMeasurement(occupied, capacity);
+                                }
+                                else contextTools.ResetMeasurement();
+                            },
                             OutputCompletedCallback: AdmitOutputAsync,
                             ToolCompositionCallback: composing =>
                             {
@@ -1797,6 +1839,10 @@ internal sealed class RunWorker(
                 {
                     var service = session.StatusService
                         ?? throw new InvalidOperationException("Context status is unavailable for this run.");
+                    // Completed active iterations can become candidates during this
+                    // run. Refresh only when status is requested; never recount tokens.
+                    session.Context = await LoadContextAsync(context.ConnectionString, context.Claim, cancellationToken,
+                        completedGroupsOnly: true);
                     content = ContextTools.SerializeStatus(service.Create(context.Claim.Id,
                         session.Context.Compaction, session.Context.DurableMessages,
                         session.Context.DurableTools, session.Measurement, session.NativeContinuation,
@@ -1810,12 +1856,6 @@ internal sealed class RunWorker(
                 else if (!session.MaintenanceAvailable)
                 {
                     throw new InvalidOperationException("Conversation compaction is unavailable.");
-                }
-                else if (!session.Context.DurableMessages.Any(message => message.RunId != context.Claim.Id)
-                    && !session.Context.DurableTools.Any(tool => tool.RunId != context.Claim.Id))
-                {
-                    content = JsonSerializer.Serialize(new ConversationCompactionOutcome(
-                        "no_eligible_history", "Only the active run is present; it remains protected."), ContextTools.JsonOptions);
                 }
                 else if (session.PreviousNoOp is not null)
                 {
@@ -2850,8 +2890,15 @@ internal sealed class RunWorker(
         CancellationToken cancellationToken,
         string? reasoningEffort = null,
         GoalLedgerProjection? goalLedgerProjection = null,
-        Action<int, int, int>? recordMeasurement = null)
+        Action<int, int, int>? recordMeasurement = null,
+        Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null)
     {
+        if (maintainContext is not null
+            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
+                HarnessTranscript.MeasureUtf8(messages), HarnessProviderLimits.MaxAggregateContextContentBytes,
+                "utf8_bytes", null, false)) is { } transportCompacted)
+            return transportCompacted;
+        EnsureContextContentBudget(messages);
         var metadata = ProviderResultContract.Validate(
             await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
         if (metadata.Capability.ContextMaximum is not int contextMaximum)
@@ -2872,6 +2919,10 @@ internal sealed class RunWorker(
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
             await promptMetrics.CountPromptTokensAsync(
                 provider, messages, toolChoice, cancellationToken));
+        if (maintainContext is not null
+            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
+                promptTokenCount, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
+            return compacted;
         var maxCompletionTokens = CalculateCompletionAdmission(
             contextMaximum, promptTokenCount, reservedHeadroom);
         if (runtimeContextStatusService is not null
@@ -2910,8 +2961,15 @@ internal sealed class RunWorker(
         IProviderPromptMetricsCapability promptMetrics,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor,
         CancellationToken cancellationToken,
-        Action<int, int, int>? recordMeasurement = null)
+        Action<int, int, int>? recordMeasurement = null,
+        Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null)
     {
+        if (maintainContext is not null
+            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
+                HarnessTranscript.MeasureUtf8(messages), HarnessProviderLimits.MaxAggregateContextContentBytes,
+                "utf8_bytes", null, false)) is { } transportCompacted)
+            return transportCompacted.MaxCompletionTokens;
+        EnsureContextContentBudget(messages);
         var metadata = ProviderResultContract.Validate(
             await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
         if (metadata.Capability.ContextMaximum is not int contextMaximum)
@@ -2923,9 +2981,21 @@ internal sealed class RunWorker(
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
+        if (maintainContext is not null
+            && await maintainContext(messages, new ContextRequestMeasurement(0, default,
+                promptTokenCount, contextMaximum, "tokens", reservedHeadroom, true)) is { } compacted)
+            return compacted.MaxCompletionTokens;
         var admitted = CalculateCompletionAdmission(contextMaximum, promptTokenCount, reservedHeadroom);
         recordMeasurement?.Invoke(promptTokenCount, contextMaximum, reservedHeadroom);
         return admitted;
+    }
+
+    private static void EnsureContextContentBudget(IReadOnlyList<HarnessMessage> messages)
+    {
+        var bytes = 0;
+        foreach (var message in messages)
+            if (message.Content is not null)
+                HarnessTranscript.AddContextContentBytes(ref bytes, message.Content);
     }
 
     internal static int CalculateCompletionAdmission(
@@ -3096,7 +3166,8 @@ internal sealed class RunWorker(
     private static async Task<RunContext> LoadContextAsync(
         string connectionString,
         RunClaim claim,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool completedGroupsOnly = false)
     {
         const string sql = """
             SELECT a.id, a.system_prompt, c.provider_continuation_id,
@@ -3156,6 +3227,10 @@ internal sealed class RunWorker(
               AND active_run.status = 'running'
               AND (NOT @isolated OR te.run_id = @run_id)
               AND te.status NOT IN ('pending', 'running')
+              AND (NOT @completed_groups_only OR NOT EXISTS (
+                  SELECT 1 FROM tool_executions sibling
+                  WHERE sibling.run_id=te.run_id AND sibling.provider_turn_id=te.provider_turn_id
+                    AND sibling.status IN ('pending', 'running')))
               AND te.provider_tool_name IS NOT NULL
               AND (te.provider_arguments_json IS NOT NULL OR te.raw_payload_retired_at IS NOT NULL)
               AND (te.provider_result_content IS NOT NULL OR te.provider_pair_summary IS NOT NULL)
@@ -3170,6 +3245,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         command.Parameters.AddWithValue("isolated", claim.Isolated);
+        command.Parameters.AddWithValue("completed_groups_only", completedGroupsOnly);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -4289,6 +4365,9 @@ internal sealed class RunWorker(
             Measurement = new(++_requestSequence, timeProvider.GetUtcNow(), prompt, maximum,
                 "tokens", reserved, IsExact: true);
 
+        internal void RecordNativeMeasurement(long occupied, long capacity) =>
+            Measurement = new(++_requestSequence, timeProvider.GetUtcNow(), occupied, capacity,
+                "tokens", null, IsExact: false, IsProviderReported: true);
         internal void ResetMeasurement() => Measurement = null;
     }
 
@@ -4308,10 +4387,9 @@ internal sealed class RunWorker(
             outcome.Status == "failed" ? "execution_failed" : "succeeded",
             outcome.Status == "failed" ? outcome.Reason : null, cancellationToken);
         session.Pending = null;
-        // A no-op is evaluated once per run. A later run observes external source
-        // edits and changed protection pressure without repeated planning here.
+        // Reuse a no-op until another completed iteration changes the candidates.
         if (outcome.Status is "not_needed" or "no_eligible_history")
-            session.PreviousNoOp = outcome with { Reason = outcome.Reason + " Already evaluated in this run; retry in a later run." };
+            session.PreviousNoOp = outcome with { Reason = outcome.Reason + " Already evaluated at this checkpoint; continue work before retrying." };
         session.Context = await LoadContextAsync(connectionString, claim, cancellationToken);
         session.ResetMeasurement();
         broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);

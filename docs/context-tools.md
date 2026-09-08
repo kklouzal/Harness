@@ -10,15 +10,18 @@ and excludes its own text and subsequent output. It is not refreshed during
 tool exchanges. It deliberately does not display a numeric distance to automatic
 compaction: that distance is not a budget for how much work the agent can do.
 When newer details would help, `context_status` uses the latest already-counted
-admitted request, including its tool definitions and transient metadata. No extra
-model call, periodic polling or additional token-count request is needed.
+admitted request, including its tool definitions and transient metadata, or the
+latest native provider occupancy report. No extra model call, periodic polling
+or additional token-count request is needed.
 
 ## `context_status({})`
 
 Returns a compact structured snapshot without a provider request, token-counting
 call, summarizer call, or per-group compaction planning pass. It uses the run's
-loaded canonical history projection and the latest available admitted-request
-measurement. It is not cumulative run usage or a live generation meter.
+current durable projection of completed tool groups and the latest available measurement.
+History is refreshed only when status is requested; token counts are reused. The
+measurement scope distinguishes an admitted request from a native provider
+occupancy report. Neither is cumulative run usage or a live generation meter.
 
 The result distinguishes:
 
@@ -33,19 +36,41 @@ The result distinguishes:
   percentage.
 - Individually summarized tool exchanges in the retained history. A retained
   suffix is therefore not necessarily entirely verbatim.
-- Older history candidates from actual eligibility. The recent protected suffix,
-  complete tool-pair boundaries, and useful savings still require planning.
+- Older history candidates from actual eligibility, including completed iterations
+  of the active run. The latest active iteration is excluded from candidates;
+  the recent protected suffix, complete tool batches, and useful savings still
+  require planning. The compatibility field `active_run_protected` is false:
+  protection applies to the current task and safe boundaries, not the entire run.
 
 An unavailable measurement is explicitly unknown. Native continuation providers
-manage their own context; Harness UTF-8 serialization pressure is not model token
-occupancy. Cached tokens still occupy context, and cumulative input usage must not
-be substituted for current prompt occupancy.
+report context occupancy when available; Harness exposes the latest valid
+occupancy and capacity report for status only. The native provider owns automatic
+compaction within its invocation. Its policy is separate from Harness's configured
+trigger percentage, so `automatic_trigger_usage` is unavailable for native
+continuations. Harness's canonical history planner remains bounded in explicitly
+labeled UTF-8 bytes, which are not model token occupancy. No exact token-capacity
+guarantee is inferred when native occupancy is unavailable.
+Cached tokens still occupy context, and cumulative input usage must not be
+substituted for current prompt occupancy.
 
 The automatic threshold starts considering maintenance. It is neither the model
 context limit nor a deadline, and crossing it does not guarantee compaction.
-Automatic maintenance is considered between runs, not when ongoing generation
-crosses a number. The active run remains protected. `context_compact` is the
-explicit safe-checkpoint option; neither tool needs to be called on a schedule.
+For providers whose model/tool loop Harness controls, automatic maintenance is
+considered at safe boundaries between completed model/tool iterations, including
+during a long active run. It preserves the
+current user task, pending tool calls, the latest iteration, and a recent suffix.
+Pressure triggers consideration, not elapsed time or iteration count.
+`context_compact` is the explicit safe-checkpoint option; neither tool needs to be
+called on a schedule.
+
+For native Codex invocations, automatic context reduction belongs to Codex.
+The documented `model_auto_compact_token_limit` controls its token threshold;
+when unset, the model's default applies. See the
+[official configuration reference](https://learn.chatgpt.com/docs/config-file/config-reference).
+Harness does not interrupt arbitrary native callbacks for automatic maintenance:
+a usage report cannot prove that queued sibling tools finished or prior media was
+consumed. Explicit final-tool `context_compact` checkpoints remain supported and
+can now compact older completed iterations within the active run.
 
 The UI's **Stored context** and channel's **Stored context estimate** are separate
 draft-independent durable-history estimates, not live provider occupancy. They
@@ -76,23 +101,31 @@ summarizer admission. They are not separately injected into future prompts or
 automatically written to memory or the goal ledger.
 
 A manual request bypasses the automatic trigger, not integrity protections. The
-active run and recent suffix remain protected. A very large ongoing run can thus
-have no older history that can safely be compacted. Tool calls must remain paired
-with their results. Request compaction as the final tool in a provider segment;
+current task, latest iteration, pending tools and recent suffix remain protected.
+Older completed iterations of the active run are eligible; a provider turn's
+sibling calls and linked assistant output stay together. A large protected suffix
+can still leave no safely compactable prefix. Tool calls remain paired with their
+results. Request compaction as the final tool in a provider segment;
 earlier tools must finish before the checkpoint. A successful compaction must commit before execution resumes
 using rebuilt context; a deferred request is not a completed compaction. Native
 continuations require a controlled transition because changing the database alone
 does not replace a provider's already-running context.
 
-Each attempt selects the largest admissible prefix of complete historical groups.
-If a vLLM or llama.cpp prompt-measurement request or response exceeds Harness's bounded measurement size, that
-candidate is rejected and the existing prefix search tries smaller chunks; the
-response limit and exact-count requirement are not relaxed. Timeouts, malformed
-responses, and provider outages remain failures, not signals to retry smaller
-requests. One chunk is committed per attempt. Later maintenance passes or explicit
-requests continue with the remaining history, carrying the committed summaries
-forward. If even one whole group or the existing summaries cannot fit, the prior
-projection remains intact; groups are never silently truncated or skipped.
+Each attempt selects a prefix outside the protected recent suffix. Whole-suffix
+measurements grow geometrically and then refine a measured-safe boundary, avoiding
+one tokenizer request per historical iteration and avoiding additive-token
+assumptions. Below pressure, Harness reuses the normal admission measurement.
+Text transport pressure also triggers consideration before the aggregate context
+limit, even when the model has a larger token window.
+
+The existing summarizer admission may split oversized input into bounded chunks
+and merge their summaries. The complete selected prefix is published atomically;
+partial chunk results never replace history. Before/after savings use the same
+canonical projection, so omitted live media or runtime metadata cannot count as
+savings. The next request is independently admitted with its actual live media,
+metadata and response headroom. If the protected task/latest batch, existing
+summaries, or transport bounds prevent compaction/admission, execution fails safely
+rather than truncating source or sending an over-capacity request.
 
 Whole-conversation prompt measurement has a separate 8 MiB response ceiling for
 rendered templates/token arrays, versus 1 MiB during summary admission. This lets
@@ -110,11 +143,11 @@ live free space or semantic fidelity. The persisted historical receipt's after
 measurement excludes the receipt's own text; status labels that scope explicitly.
 Compaction acceptance also measures the resulting projection with receipt overhead.
 
-Within a run, an evaluated `not_needed` or `no_eligible_history` outcome is reused
-without another planning/counting pass or summarizer request, even if a later
-hint differs. A later run can reevaluate history, including external edits or
-changed pressure. Failed attempts are not cached as permanent no-ops. Multiple
-pending checkpoint requests do not start concurrent summarization. A native
+An evaluated `not_needed` or `no_eligible_history` outcome is reused at an
+unchanged checkpoint without another planning/counting pass or summarizer request,
+even if a later hint differs. Another completed iteration permits reevaluation
+because eligible history and context pressure may have changed. Failed attempts
+are not cached as permanent no-ops. Multiple pending checkpoint requests do not start concurrent summarization. A native
 provider must acknowledge the checkpoint before maintenance starts; a normal
 completion without that acknowledgement is a protocol failure, not compaction.
 

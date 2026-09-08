@@ -40,6 +40,18 @@ internal sealed class ConversationCompactionMaintenance(
         => await MaintainAsync(ownerUserId, conversationId, triggerRunId,
             contextProvider, null, false, cancellationToken);
 
+    internal bool IsUnderPressure(long usage, long maximum, int reserved = 0) =>
+        usage >= (maximum / 100 * settings.TriggerPercentage
+            + (maximum % 100 * settings.TriggerPercentage + 99) / 100)
+        || maximum - usage - reserved < 1;
+
+    internal Task<ConversationCompactionOutcome> MaintainAtBoundaryAsync(
+        Guid ownerUserId, Guid conversationId, Guid triggerRunId,
+        ProviderConfig contextProvider, ContextRequestMeasurement measurement,
+        CancellationToken cancellationToken) =>
+        MaintainAsync(ownerUserId, conversationId, triggerRunId, contextProvider,
+            null, false, cancellationToken, measurement);
+
     internal Task<ConversationCompactionOutcome> CompactAsync(
         Guid ownerUserId,
         Guid conversationId,
@@ -57,7 +69,8 @@ internal sealed class ConversationCompactionMaintenance(
         ProviderConfig contextProvider,
         string? hint,
         bool manual,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ContextRequestMeasurement? boundaryMeasurement = null)
     {
         ArgumentNullException.ThrowIfNull(contextProvider);
         ProviderCompactionService.ValidateCompactionHint(hint);
@@ -76,89 +89,128 @@ internal sealed class ConversationCompactionMaintenance(
             var projected = ConversationCompactionProjection.Apply(
                 loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             var groups = ConversationCompactionProjection.BuildGroups(
-                projected.Messages, projected.Tools);
-            if (groups.Count < 2) return new("no_eligible_history", "No historical prefix can be removed while retaining the active run and recent history.");
+                projected.Messages, projected.Tools, triggerRunId);
+            if (groups.Count < 2) return new("no_eligible_history", "No completed prefix can be removed while retaining the current task and recent history.");
 
             var hasExactMetrics = providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 contextProvider.Type, out var promptMetrics);
+            var byteAnalysis = boundaryMeasurement is { UsageUnit: "utf8_bytes", IsExact: false };
+            hasExactMetrics &= !byteAnalysis;
             var usesNativeStoragePressure = !hasExactMetrics
                 && providerAdapters.GetDescriptor(contextProvider.Type)
                     .Supports(ProviderCapabilities.NativeContinuation);
-            if (!hasExactMetrics && !usesNativeStoragePressure) return new("not_needed", "This provider does not expose a supported context measurement.");
+            if (!hasExactMetrics && !usesNativeStoragePressure && !byteAnalysis) return new("not_needed", "This provider does not expose a supported context measurement.");
 
             var usageUnit = hasExactMetrics ? "tokens" : "utf8_bytes";
+            var pressureRequested = boundaryMeasurement is not null && IsUnderPressure(
+                boundaryMeasurement.PromptUsage, boundaryMeasurement.MaximumUsage,
+                boundaryMeasurement.ReservedResponseTokens ?? 0);
+            if (!manual && boundaryMeasurement is not null && !pressureRequested)
+                return new("not_needed", "Usage is below the automatic maintenance threshold.",
+                    UsageBefore: checked((int)boundaryMeasurement.PromptUsage), UsageUnit: boundaryMeasurement.UsageUnit);
+
             int contextMaximum;
             int currentUsage;
-            int baseline;
             if (hasExactMetrics)
             {
-                var metadata = ProviderResultContract.Validate(
-                    await promptMetrics!.GetMetadataAsync(contextProvider, cancellationToken));
-                if (metadata.Capability.ContextMaximum is not int maximum) return new("not_needed", "The provider context capacity is unavailable.");
-                contextMaximum = maximum;
+                if (boundaryMeasurement is { UsageUnit: "tokens", IsExact: true })
+                {
+                    contextMaximum = checked((int)boundaryMeasurement.MaximumUsage);
+                }
+                else
+                {
+                    var metadata = ProviderResultContract.Validate(
+                        await promptMetrics!.GetMetadataAsync(contextProvider, cancellationToken));
+                    if (metadata.Capability.ContextMaximum is not int maximum)
+                        return new("not_needed", "The provider context capacity is unavailable.");
+                    contextMaximum = maximum;
+                }
+                // The boundary request includes live media and transient runtime
+                // metadata. Compare canonical durable projections on both sides
+                // so removing that transient content cannot masquerade as savings.
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics.CountPromptTokensAsync(
-                        contextProvider,
-                        CreateProjectedTranscript(
-                            loaded.SystemPrompt,
-                            loaded.ActiveCompaction,
-                            projected.Messages, projected.Tools, loaded.GoalLedger),
-                        cancellationToken));
-                baseline = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics.CountPromptTokensAsync(
-                        contextProvider, HarnessTranscript.Create("", []), cancellationToken));
+                    await promptMetrics!.CountPromptTokensAsync(contextProvider,
+                        CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
+                            projected.Messages, projected.Tools, loaded.GoalLedger), cancellationToken));
             }
             else
             {
                 contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
-                currentUsage = HarnessTranscript.MeasureUtf8(
-                    CreateProjectedTranscript(
-                        loaded.SystemPrompt,
-                        loaded.ActiveCompaction,
+                currentUsage = HarnessTranscript.MeasureUtf8(byteAnalysis
+                    ? CreateMaintenanceTranscript(
+                        HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
+                        groups, loaded.GoalLedger)
+                    : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
                         projected.Messages, projected.Tools, loaded.GoalLedger));
-                baseline = HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
             }
-            if (!manual && currentUsage < ConversationCompactionPlanner.TriggerTokens(
+            if (!manual && !pressureRequested && currentUsage < ConversationCompactionPlanner.TriggerTokens(
                     contextMaximum, settings.TriggerPercentage))
                 return new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: currentUsage, UsageUnit: usageUnit);
 
-            var units = new List<ContextUnit>(groups.Count);
-            foreach (var group in groups)
+            var baseline = hasExactMetrics
+                ? ProviderResultContract.ValidatePromptTokenCount(
+                    await promptMetrics!.CountPromptTokensAsync(
+                        contextProvider, HarnessTranscript.Create("", []), cancellationToken))
+                : HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
+
+            // Never summarize the newest active iteration: its results may include
+            // media awaiting consumption, or siblings of a pending checkpoint tool.
+            var protectedActiveGroup = groups.LastOrDefault(group =>
+                group.Messages.Any(message => message.RunId == triggerRunId));
+            async Task<int> MeasureGroupsAsync(int start, int count)
             {
-                var groupTranscript = HarnessTranscript.Create(
-                    "", group.Messages, group.Tools);
-                var count = hasExactMetrics
+                var selected = groups.Skip(start).Take(count).ToArray();
+                var transcript = byteAnalysis
+                    ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), selected)
+                    : HarnessTranscript.Create("",
+                        selected.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
+                        selected.SelectMany(group => group.Tools).ToArray());
+                var usage = hasExactMetrics
                     ? ProviderResultContract.ValidatePromptTokenCount(
                         await promptMetrics!.CountPromptTokensAsync(
-                            contextProvider, groupTranscript, cancellationToken))
-                    : HarnessTranscript.MeasureUtf8(groupTranscript);
-                units.Add(new ContextUnit(
-                    group.SourceId,
-                    group.Kind,
-                    group.CreatedAt,
-                    group.Kind == ConversationCompactionProjection.RunKind
-                        && group.SourceId == triggerRunId,
-                    [],
-                    Math.Max(0, count - baseline)));
+                            contextProvider, transcript, cancellationToken))
+                    : HarnessTranscript.MeasureUtf8(transcript);
+                return Math.Max(0, usage - baseline);
             }
 
             var configuredProtectedSuffix = hasExactMetrics
                 ? settings.ProtectedSuffixTokens
                 : (int)Math.Min(
                     int.MaxValue, (long)settings.ProtectedSuffixTokens * 4);
-            var cut = ConversationCompactionPlanner.Plan(
-                units,
-                currentUsage,
-                contextMaximum,
-                settings.TriggerPercentage,
-                ConversationCompactionPlanner.EffectiveProtectedSuffix(
-                    configuredProtectedSuffix, contextMaximum), bypassTrigger: manual);
-            if (cut is null) return new("no_eligible_history", "The active run and protected recent history leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit);
-            var compactableGroups = groups.Take(cut.Prefix.Count).ToArray();
-            if (!compactableGroups.Select(group => (group.Kind, group.SourceId))
-                    .SequenceEqual(cut.Prefix.Select(unit => (unit.Kind, unit.Id))))
-                throw new InvalidOperationException(
-                    "Conversation compaction groups did not match the planned prefix.");
+            var protectedSuffixTarget = ConversationCompactionPlanner.EffectiveProtectedSuffix(
+                configuredProtectedSuffix, contextMaximum);
+            var retainedCount = protectedActiveGroup is null
+                ? 1
+                : groups.Count - groups.TakeWhile(group =>
+                    !ReferenceEquals(group, protectedActiveGroup)).Count();
+            if (retainedCount == groups.Count)
+                return new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+
+            // Token counts are not additive across independently rendered groups.
+            // Grow whole suffixes geometrically, then refine while preserving a
+            // measured-safe candidate; a long run needs logarithmic tokenizer calls.
+            var insufficientCount = retainedCount - 1;
+            var protectedSuffixUsage = await MeasureGroupsAsync(groups.Count - retainedCount, retainedCount);
+            while (protectedSuffixUsage < protectedSuffixTarget && retainedCount < groups.Count - 1)
+            {
+                insufficientCount = retainedCount;
+                retainedCount = (int)Math.Min(groups.Count - 1L, (long)retainedCount * 2);
+                protectedSuffixUsage = await MeasureGroupsAsync(groups.Count - retainedCount, retainedCount);
+            }
+            if (protectedSuffixUsage < protectedSuffixTarget)
+                return new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+            while (retainedCount - insufficientCount > 1)
+            {
+                var candidateCount = insufficientCount + (retainedCount - insufficientCount) / 2;
+                var candidateUsage = await MeasureGroupsAsync(groups.Count - candidateCount, candidateCount);
+                if (candidateUsage >= protectedSuffixTarget)
+                {
+                    retainedCount = candidateCount;
+                    protectedSuffixUsage = candidateUsage;
+                }
+                else insufficientCount = candidateCount;
+            }
+            var compactableGroups = groups.Take(groups.Count - retainedCount).ToArray();
 
             var compactionProvider = await compactionService.ResolveProviderAsync(cancellationToken);
             var compactionAdmission = await compactionService
@@ -171,7 +223,7 @@ internal sealed class ConversationCompactionMaintenance(
                 compactionProvider,
                 compactionAdmission,
                 currentRuntimeSettings.RecentSummaryTargetCharacters,
-                cancellationToken, hint);
+                cancellationToken, hint, byteAnalysis);
             if (preparedPrefix is null) return new("no_eligible_history", "The selected historical prefix could not be admitted within the summarizer budget and bounded chunk limits; no summary was generated.", UsageBefore: currentUsage, UsageUnit: usageUnit);
             PreparedConversationSummary? preparedArchive = null;
             var preservedArchive = loaded.ActiveCompaction?.ArchiveContent ?? "";
@@ -192,11 +244,10 @@ internal sealed class ConversationCompactionMaintenance(
                 .Take(preparedPrefix.GroupCount)
                 .ToArray();
 
-            var sourceMessages = compactedGroups.SelectMany(group => group.Messages).ToArray();
+            var sourceMessages = compactedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray();
             var sourceTools = compactedGroups.SelectMany(group => group.Tools).ToArray();
             var cutoffGroup = compactedGroups[^1];
-            var sourceUsage = SumUsage(
-                cut.Prefix.Take(preparedPrefix.GroupCount));
+            var sourceUsage = await MeasureGroupsAsync(0, preparedPrefix.GroupCount);
             pendingId = Guid.NewGuid();
             var sourceDigest = DigestSource(
                 loaded.ActiveCompaction, sourceMessages, sourceTools);
@@ -212,7 +263,7 @@ internal sealed class ConversationCompactionMaintenance(
                 sourceDigest,
                 currentUsage,
                 contextMaximum,
-                cut.ProtectedSuffixRenderedTokens,
+                protectedSuffixUsage,
                 usageUnit,
                 compactionProvider,
                 cancellationToken);
@@ -226,11 +277,15 @@ internal sealed class ConversationCompactionMaintenance(
                 compactionProvider, preparedPrefix.Summary, cancellationToken);
 
             var retainedGroups = groups.Skip(preparedPrefix.GroupCount).ToArray();
-            var compactedTranscript = CreateProjectedTranscript(
+            var compactedTranscript = byteAnalysis
+                ? CreateMaintenanceTranscript(
+                    HarnessTranscript.CreateConversation(loaded.SystemPrompt,
+                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, loaded.GoalLedger)
+                : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 archiveResult.Content,
                 recentResult.Content,
-                retainedGroups.SelectMany(group => group.Messages).ToArray(),
+                retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(),
                 loaded.GoalLedger);
             var contextUsageAfter = hasExactMetrics
@@ -248,18 +303,44 @@ internal sealed class ConversationCompactionMaintenance(
 
             // The persisted receipt describes the summary projection without its own text.
             // Admission of the actual projection must also include that deterministic receipt.
-            var withReceipt = CreateProjectedTranscript(
+            var candidateCompaction = new ActiveConversationCompaction(pendingId.Value, cutoffGroup.Kind,
+                cutoffGroup.SourceId, archiveResult.Content, recentResult.Content,
+                new ConversationCompactionReceipt(currentUsage, contextUsageAfter,
+                    contextMaximum, protectedSuffixUsage, usageUnit));
+            var withReceipt = byteAnalysis
+                ? CreateMaintenanceTranscript(
+                    HarnessTranscript.CreateConversation(loaded.SystemPrompt, candidateCompaction, [], []),
+                    retainedGroups, loaded.GoalLedger)
+                : CreateProjectedTranscript(
                 loaded.SystemPrompt,
-                new ActiveConversationCompaction(pendingId.Value, cutoffGroup.Kind,
-                    cutoffGroup.SourceId, archiveResult.Content, recentResult.Content,
-                    new ConversationCompactionReceipt(currentUsage, contextUsageAfter,
-                        contextMaximum, cut.ProtectedSuffixRenderedTokens, usageUnit)),
-                retainedGroups.SelectMany(group => group.Messages).ToArray(),
+                candidateCompaction,
+                retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics!.CountPromptTokensAsync(contextProvider, withReceipt, cancellationToken))
                 : HarnessTranscript.MeasureUtf8(withReceipt);
+            var aggregateContentBytes = 0;
+            var fitsAggregateContent = true;
+            if (byteAnalysis)
+            {
+                foreach (var message in withReceipt)
+                {
+                    if (message.Content is not null
+                        && !HarnessTranscript.TryAddContextContentBytes(ref aggregateContentBytes, message.Content))
+                    {
+                        fitsAggregateContent = false;
+                        break;
+                    }
+                }
+            }
+            if (!fitsAggregateContent)
+            {
+                await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
+                    "Conversation compaction still exceeded the provider aggregate content limit.");
+                return new("not_needed", "Protected history still exceeds the provider content limit; the prior projection was retained.",
+                    pendingId, currentUsage, actualUsageAfter, usageUnit);
+            }
             if (actualUsageAfter >= currentUsage)
             {
                 await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
@@ -284,7 +365,7 @@ internal sealed class ConversationCompactionMaintenance(
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             return new("compacted", "Compaction committed; rebuild the provider context before resuming generation. Usage after includes the receipt.",
                 pendingId, currentUsage, actualUsageAfter, usageUnit, cutoffGroup.Kind,
-                cutoffGroup.SourceId, cut.ProtectedSuffixRenderedTokens,
+                cutoffGroup.SourceId, protectedSuffixUsage,
                 compactableGroups.Length - preparedPrefix.GroupCount);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -425,6 +506,58 @@ internal sealed class ConversationCompactionMaintenance(
                 reader.GetDateTime(10)));
         }
         return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger);
+    }
+
+    // Analysis only: validate each indivisible group with the normal builder,
+    // but admit a bounded concatenation so old history can be reduced after a
+    // completed iteration crosses the aggregate request limit. This transcript
+    // never goes directly to a provider; summary admission bounds every chunk.
+    private static List<HarnessMessage> CreateMaintenanceTranscript(
+        IReadOnlyList<HarnessMessage> prefix,
+        IReadOnlyList<ConversationHistoryGroup> groups,
+        GoalLedgerProjection? goalLedger = null)
+    {
+        var result = prefix.ToList();
+        var bytes = HarnessTranscript.MeasureUtf8(result);
+        var anchors = new HashSet<Guid>();
+        void RequireBounded()
+        {
+            if (bytes > HarnessProviderLimits.MaxProviderRequestBytes)
+                throw new ProviderContextUnavailableException(
+                    "Conversation maintenance analysis exceeded its bounded transcript limit.");
+        }
+        RequireBounded();
+        foreach (var group in groups)
+        {
+            var rendered = HarnessTranscript.Create("", group.Messages, group.Tools);
+            var skip = 1; // Empty per-group instruction.
+            var anchor = group.Messages.SingleOrDefault(message =>
+                message.RunId.HasValue && message.RunSequence == 0);
+            if (anchor is not null && !anchors.Add(anchor.Id))
+            {
+                if (rendered.Count < 2 || rendered[1].Kind != HarnessMessageKind.User
+                    || rendered[1].Content != anchor.Content)
+                    throw new InvalidOperationException("Maintenance group did not begin with its durable task anchor.");
+                skip++;
+            }
+            var fragment = rendered.Skip(skip).ToArray();
+            bytes = checked(bytes + HarnessTranscript.MeasureUtf8(fragment));
+            RequireBounded();
+            result.AddRange(fragment);
+        }
+        if (goalLedger is not null)
+        {
+            var userIndex = result.FindLastIndex(message => message.Kind == HarnessMessageKind.User);
+            if (userIndex < 0 || !TransientPromptEnvelope.TryProject(
+                    [result[userIndex]], [goalLedger.Content], useSystemRole: false, out var projected))
+                throw new ProviderContextUnavailableException("Goal-ledger projection exceeded the provider transcript limit.");
+            bytes = checked(bytes - HarnessTranscript.MeasureUtf8([result[userIndex]])
+                + HarnessTranscript.MeasureUtf8(projected));
+            RequireBounded();
+            result[userIndex] = projected[0];
+        }
+        HarnessTranscript.Validate(result);
+        return result;
     }
 
     private static List<HarnessMessage> CreateProjectedTranscript(
@@ -584,10 +717,10 @@ internal sealed class ConversationCompactionMaintenance(
         if (current is null || current.ActiveCompaction?.Id != expectedParentId)
             throw new InvalidOperationException("The active run or compaction changed before completion.");
         var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
-        var sourceGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools)
+        var sourceGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId)
             .Take(sourceGroupCount).ToArray();
         if (sourceGroups.Length != sourceGroupCount || DigestSource(current.ActiveCompaction,
-                sourceGroups.SelectMany(group => group.Messages).ToArray(),
+                sourceGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 sourceGroups.SelectMany(group => group.Tools).ToArray()) != expectedSourceDigest)
             throw new InvalidOperationException("Conversation compaction source changed before completion.");
         await using var command = new NpgsqlCommand(sql, connection, transaction);
@@ -660,13 +793,16 @@ internal sealed class ConversationCompactionMaintenance(
         ConversationSummaryAdmission admission,
         int targetCharacters,
         CancellationToken cancellationToken,
-        string? hint)
+        string? hint,
+        bool byteAnalysis)
     {
         if (groups.Count == 0) return null;
 
-        var source = new RecentConversationSummarySource(active?.ArchiveContent, active?.RecentContent,
-            HarnessTranscript.Create("", groups.SelectMany(group => group.Messages).ToArray(),
-                groups.SelectMany(group => group.Tools).ToArray()));
+        var sourceTranscript = byteAnalysis
+            ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), groups)
+            : HarnessTranscript.Create("", groups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
+                groups.SelectMany(group => group.Tools).ToArray());
+        var source = new RecentConversationSummarySource(active?.ArchiveContent, active?.RecentContent, sourceTranscript);
         var full = await compactionService.TryPrepareRecentConversationAsync(
             provider, source, admission, targetCharacters, cancellationToken, hint);
         if (full is not null) return new PreparedPrefix(groups.Count, full);
@@ -677,13 +813,6 @@ internal sealed class ConversationCompactionMaintenance(
         // Do not fall back to the same tiny prefix before an oversized run:
         // its receipt can consume all savings on every subsequent maintenance pass.
         return chunked is null ? null : new PreparedPrefix(groups.Count, chunked);
-    }
-
-    private static int SumUsage(IEnumerable<ContextUnit> units)
-    {
-        var total = 0;
-        foreach (var unit in units) total = checked(total + unit.RenderedTokens);
-        return total;
     }
 
     private static string DigestSource(

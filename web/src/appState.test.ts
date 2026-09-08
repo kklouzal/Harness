@@ -479,6 +479,8 @@ test('conversation-state validation accepts coherent pending and completed compa
     active: true,
   }]
   assert.equal(isConversationState(state, 'conversation-a'), true)
+  state.compactions[0] = { ...state.compactions[0], cutoffKind: 'provider_turn', cutoffSourceId: 'turn-a' }
+  assert.equal(isConversationState(state, 'conversation-a'), true)
 
   state.compactions[0] = {
     ...state.compactions[0],

@@ -74,6 +74,83 @@ public sealed class ConversationCompactionProjectionTests
                     Guid.NewGuid(), "summary")));
     }
 
+    [Fact]
+    public void SplitsOnlySelectedRunIntoAtomicTurnsAndReplaysRepeatedPartialThenWholeCuts()
+    {
+        var at = new DateTime(2026, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+        var oldUser = Message(null, null, "user", "older task", at.AddSeconds(-1));
+        var run = Guid.NewGuid();
+        var user = Message(run, 0, "user", "preserve the exact current task", at);
+        var first = Message(run, 1, "assistant", "first iteration", at);
+        var second = Message(run, 4, "assistant", "second iteration", at);
+        var final = Message(run, 6, "assistant", "final output", at);
+        // Reverse IDs and input order ensure ordering follows durable sequences.
+        var firstTurn = Guid.Parse("ffffffff-ffff-ffff-ffff-ffffffffffff");
+        var secondTurn = Guid.Parse("00000000-0000-0000-0000-000000000001");
+        HarnessDurableToolExecution Tool(int sequence, Guid turn, Guid assistant) =>
+            new(Guid.NewGuid(), run, sequence, "call-" + sequence, "lookup", "{}",
+                "result", false, turn, assistant, at);
+        var firstTool = Tool(2, firstTurn, first.Id);
+        var sibling = Tool(3, firstTurn, first.Id);
+        var secondTool = Tool(5, secondTurn, second.Id);
+        HarnessDurableMessage[] messages = [final, second, oldUser, first, user];
+        HarnessDurableToolExecution[] tools = [secondTool, sibling, firstTool];
+
+        Assert.Equal(2, ConversationCompactionProjection.BuildGroups(messages, tools).Count);
+        var groups = ConversationCompactionProjection.BuildGroups(messages, tools, run);
+        Assert.Equal([oldUser.Id, firstTurn, secondTurn, run], groups.Select(group => group.SourceId));
+        Assert.Equal([firstTool.Id, sibling.Id], groups[1].Tools.Select(tool => tool.Id));
+        Assert.Equal([user.Id, first.Id], groups[1].Messages.Select(message => message.Id));
+        foreach (var group in groups)
+            Assert.NotEmpty(HarnessTranscript.Create("", group.Messages, group.Tools));
+
+        ActiveConversationCompaction Cut(string kind, Guid source) =>
+            new(Guid.NewGuid(), kind, source, "summary");
+        var partial = ConversationCompactionProjection.Apply(messages, tools,
+            Cut(ConversationCompactionProjection.ProviderTurnKind, firstTurn));
+        Assert.Equal([user.Id, second.Id, final.Id], partial.Messages.Select(message => message.Id));
+        Assert.Equal(secondTool.Id, Assert.Single(partial.Tools).Id);
+        Assert.NotEmpty(HarnessTranscript.Create("", partial.Messages, partial.Tools));
+        var remaining = ConversationCompactionProjection.BuildGroups(partial.Messages, partial.Tools, run);
+        Assert.Equal([secondTurn, run], remaining.Select(group => group.SourceId));
+        var repeated = ConversationCompactionProjection.Apply(messages, tools,
+            Cut(ConversationCompactionProjection.ProviderTurnKind, secondTurn));
+        Assert.Equal([user.Id, final.Id], repeated.Messages.Select(message => message.Id));
+        Assert.Empty(repeated.Tools);
+        Assert.NotEmpty(HarnessTranscript.Create("", repeated.Messages, repeated.Tools));
+        var whole = ConversationCompactionProjection.Apply(messages, tools,
+            Cut(ConversationCompactionProjection.RunKind, run));
+        Assert.Empty(whole.Messages);
+        Assert.Empty(whole.Tools);
+        var wholeAfterPartial = ConversationCompactionProjection.Apply(repeated.Messages, repeated.Tools,
+            Cut(ConversationCompactionProjection.RunKind, run));
+        Assert.Empty(wholeAfterPartial.Messages);
+        Assert.Empty(wholeAfterPartial.Tools);
+    }
+
+    [Fact]
+    public void PartialCutRetainsUserAnchorWhenNoTailRemainsAndRejectsCrossedTurns()
+    {
+        var run = Guid.NewGuid();
+        var at = DateTime.UtcNow;
+        var user = Message(run, 0, "user", "task", at);
+        var assistant = Message(run, 1, "assistant", "work", at);
+        var turn = Guid.NewGuid();
+        var tool = new HarnessDurableToolExecution(Guid.NewGuid(), run, 2, "call", "lookup",
+            "{}", "result", false, turn, assistant.Id, at);
+        var projected = ConversationCompactionProjection.Apply([user, assistant], [tool],
+            new(Guid.NewGuid(), ConversationCompactionProjection.ProviderTurnKind, turn, "summary"));
+        Assert.Equal(user, Assert.Single(projected.Messages));
+        Assert.Empty(projected.Tools);
+        Assert.NotEmpty(HarnessTranscript.Create("", projected.Messages, projected.Tools));
+        var crossed = tool with { Id = Guid.NewGuid(), RunSequence = 3, TurnGroupId = Guid.NewGuid() };
+        Assert.Throws<InvalidOperationException>(() =>
+            ConversationCompactionProjection.BuildGroups([user, assistant], [tool, crossed], run));
+        Assert.Throws<InvalidOperationException>(() =>
+            ConversationCompactionProjection.Apply([user, assistant], [tool],
+                new(Guid.NewGuid(), ConversationCompactionProjection.ProviderTurnKind, Guid.NewGuid(), "summary")));
+    }
+
     private static HarnessDurableMessage Message(
         Guid? runId,
         int? runSequence,

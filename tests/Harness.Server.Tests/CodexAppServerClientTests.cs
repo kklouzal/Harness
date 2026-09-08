@@ -1227,6 +1227,7 @@ public sealed class CodexAppServerClientTests
     [Fact]
     public async Task RuntimeAccumulatesPerResponseCodexCacheUsageForTheActiveTurn()
     {
+        var observed = new List<HarnessTurnUsage>();
         var factory = RuntimeFactory(async process =>
         {
             using var thread = await process.ReadClientMessageAsync();
@@ -1242,6 +1243,21 @@ public sealed class CodexAppServerClientTests
             await WriteUsageAsync(process,
                 total: new { inputTokens = 170, cachedInputTokens = 90, cacheWriteInputTokens = 20, outputTokens = 8, reasoningOutputTokens = 3, totalTokens = 178 },
                 last: new { inputTokens = 70, cachedInputTokens = 50, outputTokens = 3, reasoningOutputTokens = 1, totalTokens = 73 });
+            await process.WriteServerMessageAsync(new
+            {
+                id = "usage-tool",
+                method = "item/tool/call",
+                @params = new
+                {
+                    threadId = "thread-usage",
+                    turnId = "turn-usage",
+                    callId = "usage-call",
+                    tool = "lookup",
+                    arguments = new { }
+                }
+            });
+            using var response = await process.ReadClientMessageAsync();
+            Assert.True(response.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
             await process.WriteServerMessageAsync(new
             {
                 method = "turn/completed",
@@ -1268,9 +1284,87 @@ public sealed class CodexAppServerClientTests
 
         var result = await runtime.ExecuteAsync(
             CodexAppServerLaunchOptions.Default, ClientInfo,
-            new CodexAppServerExecution("hello"), timeout: TimeSpan.FromSeconds(5));
+            new CodexAppServerExecution("hello", UsageUpdatedCallback: observed.Add),
+            (_, _) =>
+            {
+                Assert.Equal(2, observed.Count);
+                Assert.Equal(73, observed[^1].ContextTokens);
+                return Task.FromResult(new CodexAppServerProtocol.DynamicToolCallResponse(
+                    [CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromText("ok")], true));
+            }, timeout: TimeSpan.FromSeconds(5));
 
         Assert.Equal(new HarnessTurnUsage(170, 8, 90, 20, 73, 258_400), result.Usage);
+        Assert.Equal(new[]
+        {
+            new HarnessTurnUsage(100, 5, 40, 20, 105, 258_400),
+            new HarnessTurnUsage(170, 8, 90, 20, 73, 258_400)
+        }, observed);
+    }
+
+    [Theory]
+    [InlineData(null, 100, false)]
+    [InlineData(0L, 100, true)]
+    [InlineData(258400L, -1, true)]
+    public async Task RuntimeUsageObserverPreservesUnknownOccupancyAndRejectsInvalidUsage(
+        long? window, int inputTokens, bool invalid)
+    {
+        var observed = new List<HarnessTurnUsage>();
+        var factory = RuntimeFactory(async process =>
+        {
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new { thread = new { id = "thread-usage" } });
+            using var turn = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-usage", status = "inProgress", items = Array.Empty<object>() }
+            });
+            var usage = new
+            {
+                inputTokens,
+                cachedInputTokens = 0,
+                outputTokens = 5,
+                reasoningOutputTokens = 0,
+                totalTokens = inputTokens + 5
+            };
+            await process.WriteServerMessageAsync(new
+            {
+                method = "thread/tokenUsage/updated",
+                @params = new
+                {
+                    threadId = "thread-usage",
+                    turnId = "turn-usage",
+                    tokenUsage = new { total = usage, last = usage, modelContextWindow = window }
+                }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                {
+                    threadId = "thread-usage",
+                    turn = new { id = "turn-usage", status = "completed", items = Array.Empty<object>() }
+                }
+            });
+        });
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        var operation = runtime.ExecuteAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("hello", UsageUpdatedCallback: observed.Add),
+            timeout: TimeSpan.FromSeconds(5));
+        if (invalid)
+        {
+            await Assert.ThrowsAnyAsync<CodexAppServerProtocolException>(() => operation);
+            Assert.Empty(observed);
+        }
+        else
+        {
+            var result = await operation;
+            var update = Assert.Single(observed);
+            Assert.Equal(result.Usage, update);
+            Assert.Equal(100, update.PromptTokens);
+            Assert.Null(update.ContextTokens);
+            Assert.Null(update.ContextMaximumTokens);
+        }
     }
 
     [Fact]

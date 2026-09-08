@@ -194,6 +194,7 @@ public sealed class CodexProviderAdapterTests
         HarnessToolCall? observedCall = null;
         using var cancellation = new CancellationTokenSource();
 
+        Action<HarnessTurnUsage> usageObserver = _ => { };
         var result = await adapter.ExecuteTurnAsync(
             provider,
             new HarnessTurnRequest(
@@ -227,9 +228,11 @@ public sealed class CodexProviderAdapterTests
                 {
                     composition.Add(active);
                     return ValueTask.CompletedTask;
-                }),
+                },
+                UsageUpdatedCallback: usageObserver),
             cancellation.Token);
 
+        Assert.Same(usageObserver, runtime.Execution!.UsageUpdatedCallback);
         Assert.Equal("/opt/codex", runtime.LaunchOptions!.FileName);
         Assert.Null(runtime.LaunchOptions.WorkingDirectory);
         Assert.Equal("/state/codex", runtime.LaunchOptions.Environment!["CODEX_HOME"]);
