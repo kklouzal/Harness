@@ -44,6 +44,8 @@ internal static class ExecutionScopes
         ALTER TABLE conversation_wakes ADD COLUMN IF NOT EXISTS execution_scope_id uuid;
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS execution_scope_id uuid;
 
+        -- Skip migrated scopes before INSERT: BEFORE triggers run even when
+        -- ON CONFLICT would discard the fresh identity and its compaction pointer.
         INSERT INTO execution_scopes(owner_user_id,conversation_id,kind,evidence_epoch,
             provider_continuation_id,provider_continuation_fingerprint,active_compaction_id)
         SELECT owner_user_id,id,'ordinary',goal_ledger_evidence_version,
@@ -54,6 +56,8 @@ internal static class ExecutionScopes
             CASE WHEN EXISTS(SELECT 1 FROM cron_job_runs cr WHERE cr.conversation_id=conversations.id
                 AND NOT EXISTS(SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.run_id=cr.run_id AND NOT gl.isolated)) THEN NULL ELSE active_compaction_id END
         FROM conversations
+        WHERE NOT EXISTS (SELECT 1 FROM execution_scopes scope
+            WHERE scope.conversation_id=conversations.id AND scope.kind='ordinary')
         ON CONFLICT (conversation_id) WHERE kind='ordinary' DO NOTHING;
 
         -- A mutable cron setting cannot establish historical isolation. Retain

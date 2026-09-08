@@ -9,6 +9,45 @@ namespace Harness.Server.Tests;
 public sealed class ExecutionScopesPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task RestartPreservesExistingScopeWithRunBackedCompaction()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"scope-restart-{Guid.NewGuid():N}", "Restart owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync();
+            var compaction = Guid.NewGuid();
+            await using var setup = new NpgsqlCommand("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@run,@owner,@conversation,'succeeded');
+                INSERT INTO conversation_compactions(id,owner_user_id,conversation_id,trigger_run_id,status,
+                    cutoff_kind,cutoff_source_id,cutoff_created_at,source_unit_count,source_rendered_tokens,source_digest,
+                    output_rendered_tokens,model,content,recent_content,completed_at)
+                VALUES(@compaction,@owner,@conversation,@run,'succeeded','run',@run,clock_timestamp(),
+                    1,100,repeat('b',64),50,'test-model','Summary','',clock_timestamp());
+                UPDATE execution_scopes SET active_compaction_id=@compaction WHERE conversation_id=@conversation;
+                UPDATE conversations SET active_compaction_id=@compaction WHERE id=@conversation;
+                SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary';
+                """, connection);
+            setup.Parameters.AddWithValue("run", Guid.NewGuid());
+            setup.Parameters.AddWithValue("owner", owner.Id);
+            setup.Parameters.AddWithValue("conversation", conversation.Id);
+            setup.Parameters.AddWithValue("compaction", compaction);
+            var scope = (Guid)(await setup.ExecuteScalarAsync())!;
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var verify = new NpgsqlCommand("SELECT active_compaction_id FROM execution_scopes WHERE id=@scope", connection);
+            verify.Parameters.AddWithValue("scope", scope);
+            Assert.Equal(compaction, await verify.ExecuteScalarAsync());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task ScopeAndRunAuthorityAreImmutableAndNewTurnsCaptureCurrentEpoch()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
