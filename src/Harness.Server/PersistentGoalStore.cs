@@ -97,13 +97,91 @@ internal static class PersistentGoalStore
             EXECUTE FUNCTION harness_retry_goal_configuration();
         """;
 
+    // Startup imports local state before endpoints become ready. Batches bound
+    // retained scope metadata; no observation/provider work runs in this migration.
+    internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        CancellationToken token)
+    {
+        var after = Guid.Empty;
+        while (true)
+        {
+            var scopes = new List<(Guid Scope, Guid Owner, Guid Conversation)>();
+            await using (var query = new NpgsqlCommand("""
+                SELECT scope.id,scope.owner_user_id,scope.conversation_id
+                FROM execution_scopes scope
+                LEFT JOIN goal_ledgers ledger ON ledger.scope_id=scope.id
+                WHERE scope.id>@after AND scope.kind IN ('ordinary','isolated')
+                    AND NOT COALESCE(ledger.initialized,FALSE)
+                    AND EXISTS(SELECT 1 FROM messages m WHERE m.execution_scope_id=scope.id
+                        AND m.owner_user_id=scope.owner_user_id AND m.conversation_id=scope.conversation_id
+                        AND m.role='user')
+                ORDER BY scope.id LIMIT 64;
+                """, connection, transaction))
+            {
+                query.Parameters.AddWithValue("after", after);
+                await using var reader = await query.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token))
+                    scopes.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2)));
+            }
+            if (scopes.Count == 0) return;
+            foreach (var scope in scopes)
+            {
+                await using var gate = new NpgsqlCommand("""
+                    SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE;
+                    """, connection, transaction);
+                gate.Parameters.AddWithValue("conversation", scope.Conversation);
+                gate.Parameters.AddWithValue("owner", scope.Owner);
+                if (await gate.ExecuteScalarAsync(token) is null) continue;
+                // Read the epoch after acquiring the same evidence gate used by
+                // foreground observation, including any writer we waited for.
+                await using var current = new NpgsqlCommand(
+                    "SELECT evidence_epoch FROM execution_scopes WHERE id=@scope", connection, transaction);
+                current.Parameters.AddWithValue("scope", scope.Scope);
+                if (await current.ExecuteScalarAsync(token) is not long epoch) continue;
+                var legacy = await ReadLegacyAsync(connection, transaction, scope.Owner, scope.Conversation,
+                    scope.Scope, epoch, token);
+                await InitializeAsync(connection, transaction, scope.Scope, legacy.Ledger, epoch, token, legacy.Cursor);
+            }
+            after = scopes[^1].Scope;
+        }
+    }
+
+    // A legacy snapshot preserves goals, but proves coverage only while its
+    // source hash and evidence epoch still match. Suffix-only snapshots have no
+    // cursor and must replay; importing never fabricates accepted evidence.
+    internal static async Task<(long Revision, GoalLedger? Ledger, GoalLedgerCursor? Cursor)> ReadLegacyAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, Guid owner, Guid conversation,
+        Guid scope, long epoch, CancellationToken token)
+    {
+        await using var query = new NpgsqlCommand("""
+            SELECT gl.revision,gl.ledger::text,gl.observation_cursor::text,
+                (gl.evidence_version=@epoch AND gl.source_content_sha256=sha256(convert_to(m.content,'UTF8'))) IS TRUE
+            FROM conversation_goal_ledger_updates gl
+            JOIN messages m ON m.id=gl.source_message_id AND m.owner_user_id=gl.owner_user_id
+                AND m.conversation_id=gl.conversation_id AND m.execution_scope_id=gl.execution_scope_id
+            WHERE gl.owner_user_id=@owner AND gl.conversation_id=@conversation
+                AND gl.status='succeeded' AND gl.execution_scope_id=@scope
+            ORDER BY gl.revision DESC LIMIT 1;
+            """, connection, transaction);
+        query.Parameters.AddWithValue("owner", owner);
+        query.Parameters.AddWithValue("conversation", conversation);
+        query.Parameters.AddWithValue("scope", scope);
+        query.Parameters.AddWithValue("epoch", epoch);
+        await using var reader = await query.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token)) return (0, null, null);
+        return (reader.GetInt64(0), GoalLedgerContract.ParseStored(reader.GetString(1)),
+            reader.GetBoolean(3) && !reader.IsDBNull(2)
+                ? JsonSerializer.Deserialize<GoalLedgerCursor>(reader.GetString(2)) : null);
+    }
+
     internal static async Task InitializeAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         Guid scope, GoalLedger? legacy, long epoch, CancellationToken token, GoalLedgerCursor? importedCursor = null)
     {
         await using var insert = new NpgsqlCommand("""
             INSERT INTO goal_ledgers(scope_id,accepted_epoch) VALUES(@scope,@epoch)
             ON CONFLICT DO NOTHING;
-            UPDATE goal_ledgers SET initialized=TRUE WHERE scope_id=@scope AND NOT initialized RETURNING scope_id;
+            UPDATE goal_ledgers SET initialized=TRUE,failed_generation=-1
+            WHERE scope_id=@scope AND NOT initialized RETURNING scope_id;
             """, connection, transaction);
         insert.Parameters.AddWithValue("scope", scope);
         insert.Parameters.AddWithValue("epoch", epoch);

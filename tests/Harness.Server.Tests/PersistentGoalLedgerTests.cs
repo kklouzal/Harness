@@ -378,6 +378,25 @@ public sealed class PersistentGoalLedgerTests
     }
 
     [Fact]
+    public void GenerationSchemaOmitsUnsupportedUniquenessButReceiptStillRejectsDuplicates()
+    {
+        Assert.DoesNotContain("uniqueItems", PersistentGoalLedgerContract.JsonSchema.Schema.GetRawText());
+        var add = Add("a", "A");
+        add["evidenceRefs"] = new[] { "e1", "e1" };
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, add));
+        foreach (var field in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
+        {
+            var json = JsonSerializer.Serialize(new
+            {
+                decision = "need_context",
+                requests = new Dictionary<string, string[]> { [field] = ["e1", "e1"] }
+            });
+            Assert.Throws<GoalLedgerUnavailableException>(() =>
+                PersistentGoalLedgerContract.Apply(json, Empty, Evidence));
+        }
+    }
+
+    [Fact]
     public void CapacityAndContextResponsesNeverProduceReplacementState()
     {
         Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(

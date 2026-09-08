@@ -5688,6 +5688,7 @@ internal sealed class DatabaseInitializer(
         await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
+        await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);
         foreach (var schema in new[] { SkillStore.SchemaSql, SkillContextSession.SchemaSql, SkillLearningStore.SchemaSql })
         {
             await using var skillSchema = new NpgsqlCommand(schema, connection, transaction);

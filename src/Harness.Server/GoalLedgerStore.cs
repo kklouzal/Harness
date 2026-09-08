@@ -49,39 +49,14 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             isolated = reader.GetString(5) == "isolated";
         }
 
-        GoalLedger? previousLedger = null;
-        GoalLedgerCursor? cursor = null;
-        long baseRevision = 0;
-        var legacyCursorIsCurrent = false;
-        await using (var command = new NpgsqlCommand("""
-            SELECT gl.revision,gl.ledger::text,gl.observation_cursor::text,gl.evidence_version=@epoch AND gl.source_content_sha256=sha256(convert_to(m.content,'UTF8'))
-            FROM conversation_goal_ledger_updates gl
-            JOIN messages m ON m.id=gl.source_message_id AND m.owner_user_id=gl.owner_user_id
-              AND m.conversation_id=gl.conversation_id
-            WHERE gl.owner_user_id=@owner AND gl.conversation_id=@conversation
-              AND gl.status='succeeded' AND gl.execution_scope_id=@scope
-            ORDER BY gl.revision DESC LIMIT 1;
-            """, connection, transaction))
-        {
-            Identity(command, ownerUserId, conversationId);
-            command.Parameters.AddWithValue("scope", scopeId);
-            command.Parameters.AddWithValue("epoch", evidenceEpoch);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            if (await reader.ReadAsync(cancellationToken))
-            {
-                baseRevision = reader.GetInt64(0);
-                legacyCursorIsCurrent = reader.GetBoolean(3);
-                previousLedger = GoalLedgerContract.ParseStored(reader.GetString(1));
-                // Legacy suffix-only observations are not proof of complete coverage.
-                if (!reader.IsDBNull(2))
-                    cursor = JsonSerializer.Deserialize<GoalLedgerCursor>(reader.GetString(2));
-            }
-        }
-
-        await PersistentGoalStore.InitializeAsync(connection, transaction, scopeId, previousLedger, evidenceEpoch, cancellationToken, legacyCursorIsCurrent ? cursor : null);
+        var legacy = await PersistentGoalStore.ReadLegacyAsync(connection, transaction,
+            ownerUserId, conversationId, scopeId, evidenceEpoch, cancellationToken);
+        var baseRevision = legacy.Revision;
+        await PersistentGoalStore.InitializeAsync(connection, transaction, scopeId, legacy.Ledger,
+            evidenceEpoch, cancellationToken, legacy.Cursor);
         var persisted = await PersistentGoalStore.LoadAsync(connection, transaction, scopeId, cancellationToken);
-        cursor = persisted.Cursor;
-        previousLedger = PersistentGoalProjection.Create(scopeId, persisted.State, persisted.State.Complete ? 0 : 1);
+        var cursor = persisted.Cursor;
+        var previousLedger = PersistentGoalProjection.Create(scopeId, persisted.State, persisted.State.Complete ? 0 : 1);
 
         var candidates = new List<GoalLedgerObservedEvent>();
         await using (var command = new NpgsqlCommand("""

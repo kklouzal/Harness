@@ -22,7 +22,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     [PostgreSqlFact]
     public Task ForegroundArrivalDuringCountingDefersWithoutConsumingGenerationRetry() => RunLearningAsync(false, 1, deferDuringCount: true);
 
-    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false)
+    [PostgreSqlFact]
+    public Task IncompleteOutputPersistsBoundedFailureAndUsageWithoutRetry() => RunLearningAsync(false, 1, incomplete: true);
+
+    [PostgreSqlFact]
+    public Task NullJsonOutputIsHeldWithoutCrashingWorkerOrRetrying() => RunLearningAsync(false, 1, nullOutput: true);
+
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
@@ -47,7 +53,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Mock learner", "skill-test", null, "mock", TimeSpan.FromSeconds(5), true, 0);
-            var plugin = new LearningPlugin(candidate, message);
+            var plugin = new LearningPlugin(candidate, message, incomplete, nullOutput);
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
@@ -99,8 +105,16 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(expectedCalls, plugin.Calls);
             if (switchMode) Assert.Null(await store.NextAsync(ct));
             var status = await store.GetStatusAsync(owner.Id, agent, ct);
-            Assert.Equal(switchMode ? 0 : 1, status.Completed);
-            Assert.Equal(switchMode ? 1 : 0, status.Failed);
+            Assert.Equal(switchMode || incomplete || nullOutput ? 0 : 1, status.Completed);
+            Assert.Equal(switchMode || incomplete || nullOutput ? 1 : 0, status.Failed);
+            if (incomplete || nullOutput)
+            {
+                Assert.Equal(incomplete ? "invalid_response:incomplete:output_limit" : "invalid_response:invalid_schema", status.LastFailure);
+                Assert.Equal(30, status.CompletionTokens);
+                Assert.Equal(0, status.UnknownUsageCalls);
+                Assert.False(await worker.ProcessOneAsync(ct));
+                Assert.Equal(1, plugin.Calls);
+            }
             Assert.Equal(0, status.Pending);
             Assert.Equal(expectedCalls, status.Calls);
             Assert.Equal(expectedCalls * 100, status.PromptTokens);
@@ -167,7 +181,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
         public Task<ProviderConfig?> GetDefaultGoalLedgerAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-    private sealed class LearningPlugin(bool candidate, Guid source) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderStructuredOutputCapability
+    private sealed class LearningPlugin(bool candidate, Guid source, bool incomplete, bool nullOutput) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderStructuredOutputCapability
     {
         public ProviderPluginDescriptor Descriptor { get; } = new("skill-test", "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.StructuredOutput, []);
         public int Calls { get; private set; }
@@ -185,6 +199,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.NotNull(options.JsonSchema);
             Assert.False(options.EnableThinking);
             Assert.Equal(SkillLearningContract.CompletionTokens, maxCompletionTokens);
+            if (nullOutput) return Task.FromResult(new HarnessTextCompletion("null", HarnessFinishReason.Completed, new(100, 30, 130)));
+            if (incomplete) return Task.FromResult(new HarnessTextCompletion("{\"routines\":[]   ", HarnessFinishReason.OutputLimit, new(100, 30, 130)));
             string text;
             switch (options.JsonSchema.Name)
             {

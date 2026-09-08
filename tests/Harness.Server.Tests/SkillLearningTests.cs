@@ -8,6 +8,35 @@ public sealed class SkillLearningTests
     private static readonly Guid Source = Guid.Parse("12345678-1234-1234-1234-123456789abc");
     private static readonly SkillLearningEvidence[] Evidence = [new(Source.ToString("D"), "tool", "Verified output", false)];
 
+    [Theory]
+    [InlineData("{", "invalid_response:invalid_json")]
+    [InlineData("{\"routines\":[],\"routines\":[]}", "invalid_response:invalid_schema")]
+    public void ParserDiagnosticsAreFixedCodesWithoutResponseContent(string content, string category)
+    {
+        var error = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(content, Evidence));
+        Assert.Equal(category, error.Category);
+    }
+
+    [Theory]
+    [InlineData((int)HarnessFinishReason.OutputLimit, "{\"routines\":[] ", "invalid_response:incomplete:output_limit")]
+    [InlineData((int)HarnessFinishReason.ToolCalls, "secret", "invalid_response:incomplete:tool_calls")]
+    [InlineData((int)HarnessFinishReason.Completed, "  ", "invalid_response:empty:completed")]
+    public void CompletionDiagnosticsPreserveKnownFinishReason(int finish, string content, string category)
+    {
+        var error = Assert.Throws<SkillLearningResponseException>(() =>
+            SkillLearningWorker.ValidateCompletion(new(content, (HarnessFinishReason)finish, new(1, 2, 3))));
+        Assert.Equal(category, error.Category);
+        Assert.DoesNotContain("secret", error.Category);
+    }
+
+    [Fact]
+    public void InventedEvidenceHasADistinctDiagnostic()
+    {
+        var refs = JsonSerializer.Deserialize<JsonElement>("[\"unknown\"]");
+        Assert.Equal("invalid_response:invalid_evidence", Assert.Throws<SkillLearningResponseException>(() =>
+            SkillLearningContract.Refs(refs, Evidence, true)).Category);
+    }
+
     [Fact]
     public void DiscoveryNoCandidateIsSuccessfulAndUnresolvedWorkRemainsBounded()
     {
@@ -28,10 +57,10 @@ public sealed class SkillLearningTests
             capacityExceeded = false,
             readRequests = Array.Empty<SkillLearningRead>()
         });
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Discovery(bad, Evidence));
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Discovery(
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Discovery(bad, Evidence));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Discovery(
             "{\"routines\":[],\"routines\":[],\"unresolved\":[],\"capacityExceeded\":false}", Evidence));
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Discovery(
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Discovery(
             "{\"routines\":[],\"unresolved\":[],\"capacityExceeded\":true}", Evidence));
     }
 
@@ -50,7 +79,7 @@ public sealed class SkillLearningTests
         Assert.NotNull(parsed.Candidate);
         Assert.Equal(Source.ToString("D"), Assert.Single(parsed.Refs));
         Assert.Null(parsed.ExistingSkillId);
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningWorker.ParseCandidate(json, []));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningWorker.ParseCandidate(json, []));
         var incomplete = JsonSerializer.Serialize(new
         {
             candidate = SkillContractTests.Example with { Verify = [] },
@@ -81,7 +110,7 @@ public sealed class SkillLearningTests
             readRequests = Array.Empty<SkillLearningRead>()
         });
         Assert.Equal(expected, SkillLearningContract.Review(json, token, Evidence));
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Review(json, Guid.NewGuid(), Evidence));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Review(json, Guid.NewGuid(), Evidence));
     }
 
     [Fact]
@@ -96,9 +125,22 @@ public sealed class SkillLearningTests
     public void MalformedProviderUnicodeIsAProtocolFailure()
     {
         var value = SkillLearningContract.Parse("\"\\uD800\"");
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Text(value, 100));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Text(value, 100));
         var invalidProperty = SkillLearningContract.Parse("{\"\\uD800\":true}");
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Shape(invalidProperty, "expected"));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Shape(invalidProperty, "expected"));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("true")]
+    [InlineData("42")]
+    [InlineData("\"text\"")]
+    public void SourceExpansionRejectsNonObjectResponsesAsHeldProtocolFailures(string content)
+    {
+        var state = new SkillLearningState([], [], 0, null, [], []);
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Expand(content, state));
+        Assert.Equal("invalid_response:invalid_schema", failure.Category);
     }
 
     [Fact]
@@ -108,12 +150,12 @@ public sealed class SkillLearningTests
         string Read(int offset) => JsonSerializer.Serialize(new { readRequests = new[] { new { sourceRef = Source.ToString("D"), offset } } });
         var first = SkillLearningContract.Expand(Read(8192), state)!;
         Assert.Equal(1, first.ReadExpansions);
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Expand(Read(8192), first));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Expand(Read(8192), first));
         var restored = JsonSerializer.Deserialize<SkillLearningState>(JsonSerializer.Serialize(first))!;
         var second = SkillLearningContract.Expand(Read(16384), restored)!;
         Assert.Equal(2, second.ReadExpansions);
         Assert.Throws<ProviderContextUnavailableException>(() => SkillLearningContract.Expand(Read(24576), second));
-        Assert.Throws<ProviderProtocolException>(() => SkillLearningContract.Expand(Read(40000), state));
+        Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Expand(Read(40000), state));
     }
 
     [Fact]

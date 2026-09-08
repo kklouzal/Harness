@@ -26,6 +26,8 @@ RUN npm ci --ignore-scripts --omit=dev \
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS codex
 ARG CODEX_VERSION=0.149.0
 ARG CODEX_ARCHIVE_SHA256=7368b2055ed02157fea2695bb9f5af3ee7b0e40c5a3bebc81dfc596704244cfd
+ARG CODEX_HOST_ARCHIVE_SHA256=3600a45ac2b09fe3c995f4f49860131fea388b46c409c82a0266fc4d0342a04c
+ARG CODEX_HOST_BINARY_SHA256=ba0f620a1d242a7555750e96c30c4c03b8b89ec0d4cff987e21bcd79fa18a363
 ARG CODEX_BINARY_SHA256=bbc3341e44c9ead340ed9570c17be936e37870f570751a941699ffd04d672827
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl \
@@ -39,7 +41,16 @@ RUN apt-get update \
     && echo "${CODEX_BINARY_SHA256}  ${CODEX_BINARY}" | sha256sum --check --strict \
     && install -m 0755 "$CODEX_BINARY" /usr/local/bin/codex \
     && test "$(/usr/local/bin/codex --version)" = "codex-cli ${CODEX_VERSION}" \
-    && rm -rf /tmp/codex.tar.gz "$CODEX_BINARY" /var/lib/apt/lists/*
+    && curl --fail --location --proto '=https' --tlsv1.2 \
+        --output /tmp/codex-host.tar.gz \
+        "https://github.com/openai/codex/releases/download/rust-v${CODEX_VERSION}/codex-code-mode-host-x86_64-unknown-linux-musl.tar.gz" \
+    && echo "${CODEX_HOST_ARCHIVE_SHA256}  /tmp/codex-host.tar.gz" | sha256sum --check --strict \
+    && tar --extract --gzip --file /tmp/codex-host.tar.gz --directory /tmp \
+    && CODEX_HOST_BINARY=/tmp/codex-code-mode-host-x86_64-unknown-linux-musl \
+    && echo "${CODEX_HOST_BINARY_SHA256}  ${CODEX_HOST_BINARY}" | sha256sum --check --strict \
+    && install -m 0755 "$CODEX_HOST_BINARY" /usr/local/bin/codex-code-mode-host \
+    && /usr/local/bin/codex-code-mode-host --help \
+    && rm -rf /tmp/codex.tar.gz /tmp/codex-host.tar.gz "$CODEX_BINARY" "$CODEX_HOST_BINARY" /var/lib/apt/lists/*
 
 FROM mcr.microsoft.com/dotnet/aspnet:10.0 AS language-tools
 ARG RUST_VERSION=1.98.1
@@ -169,6 +180,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /app .
 COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
+COPY --from=codex /usr/local/bin/codex-code-mode-host /usr/local/bin/codex-code-mode-host
 COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
 RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/channels/cloak \

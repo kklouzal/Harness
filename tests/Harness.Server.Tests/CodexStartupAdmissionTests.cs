@@ -25,7 +25,53 @@ public sealed class CodexStartupAdmissionTests : IDisposable
 
         await admission.AdmitAsync();
 
-        Assert.Equal("/usr/local/bin/codex", probe.ExecutablePath);
+        Assert.Equal("/usr/local/bin/codex-code-mode-host", probe.ExecutablePath);
+    }
+
+    [Fact]
+    public async Task MissingCodeModeHostFailsAdmissionAfterValidMainExecutable()
+    {
+        var executable = Path.Combine(_home, "codex");
+        await WriteExecutableAsync(executable, "#!/bin/sh\nprintf 'codex-cli 0.149.0\\n'\n");
+        var admission = new CodexStartupAdmission(
+            new CodexSettings(executable, _home, "codex-cli 0.149.0"),
+            new CodexVersionProbe(), Configuration(_home));
+
+        var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() => admission.AdmitAsync());
+
+        Assert.Contains("code-mode host", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ProbesHostBesideResolvedMainExecutable()
+    {
+        var directory = Directory.CreateDirectory(Path.Combine(_home, "bin"));
+        var executable = Path.Combine(directory.FullName, "codex");
+        await WriteExecutableAsync(executable, "#!/bin/sh\nexit 0\n");
+        var link = Path.Combine(_home, "codex-link");
+        File.CreateSymbolicLink(link, executable);
+        var probe = new StubProbe(new(0, "codex-cli 0.149.0", string.Empty));
+        var admission = new CodexStartupAdmission(
+            new CodexSettings(link, _home, "codex-cli 0.149.0"), probe, Configuration(_home));
+
+        await admission.AdmitAsync();
+
+        Assert.Equal(Path.Combine(directory.FullName, "codex-code-mode-host"), probe.ExecutablePath);
+    }
+
+    [Theory]
+    [InlineData(1, "")]
+    [InlineData(0, "unexpected executable")]
+    public async Task RejectsUnusableCodeModeHost(int exitCode, string output)
+    {
+        var admission = new CodexStartupAdmission(
+            new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.149.0"),
+            new StubProbe(new(0, "codex-cli 0.149.0", string.Empty), new(exitCode, output, string.Empty)),
+            Configuration(_home));
+
+        var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() => admission.AdmitAsync());
+
+        Assert.Contains("code-mode host", error.Message, StringComparison.Ordinal);
     }
 
     [Theory]
@@ -227,16 +273,18 @@ public sealed class CodexStartupAdmissionTests : IDisposable
         new ConfigurationBuilder().AddInMemoryCollection(
             new Dictionary<string, string?> { ["CODEX_HOME"] = home }).Build();
 
-    private sealed class StubProbe(CodexVersionProbeResult result) : ICodexVersionProbe
+    private sealed class StubProbe(CodexVersionProbeResult result, CodexVersionProbeResult? hostResult = null) : ICodexVersionProbe
     {
         internal string? ExecutablePath { get; private set; }
 
         public Task<CodexVersionProbeResult> ProbeAsync(
             string executablePath,
-            CancellationToken cancellationToken)
+            CancellationToken cancellationToken, string argument = "--version")
         {
             ExecutablePath = executablePath;
-            return Task.FromResult(result);
+            return Task.FromResult(argument == "--help"
+                ? hostResult ?? new(0, "Usage: codex-code-mode-host [OPTIONS]", string.Empty)
+                : result);
         }
     }
 }

@@ -106,7 +106,7 @@ internal sealed class SkillLearningWorker(
                         if (await ExpandAsync(job, output, token)) break;
                         var parsed = ParseCandidate(output, evidence);
                         if (parsed.ExistingSkillId is { } existing && !related.Any(s => s.Id == existing && s.Revision == parsed.ExpectedRevision))
-                            throw new ProviderProtocolException("Skill refinement did not match a supplied current revision.");
+                            throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement did not match a supplied current revision.");
                         if (parsed.Candidate is null)
                         {
                             var next = SkillLearningStore.NextRoutine(job.State);
@@ -123,7 +123,7 @@ internal sealed class SkillLearningWorker(
                         var reviewToken = Guid.NewGuid();
                         var source = JsonSerializer.Serialize(new
                         {
-                            instruction = "Independently review this exact candidate against original evidence. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
+                            instruction = "Independently review this exact candidate against original evidence. Reject claims that an observed choice is necessary or alternatives fail without comparative or explicit authoritative evidence. Reject verification claims stronger than the actual check (including byte identity from string equality), and distinguish proposed checks from executed checks. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
                             workToken = reviewToken.ToString("D"),
                             candidate = job.State.Candidate,
                             evidence,
@@ -167,13 +167,15 @@ internal sealed class SkillLearningWorker(
             var category = exception switch
             {
                 ProviderContextUnavailableException => "capacity_unavailable",
-                ProviderProtocolException or ArgumentException => "invalid_response",
+                SkillLearningResponseException response => response.Category,
+                ArgumentException => "invalid_response:invalid_procedure",
+                ProviderProtocolException => "invalid_response:provider_protocol",
                 OperationCanceledException => "provider_timeout",
                 HttpRequestException => "provider_transport",
                 _ => "provider_unavailable"
             };
             await store.FailAsync(job, category, retry, token);
-            logger.LogWarning("Skill learning job {JobId} held with category {Category}.", job.Id, category);
+            logger.LogWarning("Skill learning job {JobId} at stage {Stage} held with category {Category}.", job.Id, job.Stage, category);
             return true;
         }
     }
@@ -232,13 +234,11 @@ internal sealed class SkillLearningWorker(
                 SkillLearningContract.CompletionTokens, 0, SkillLearningContract.MaxResponseBytes,
                 HarnessPromptCaching.PreferReuse, options, timeout.Token);
             // Preserve actual usage even when the returned content or finish reason is invalid.
-            if (result.Usage is { } reported && (reported.PromptTokens < 0 || reported.CompletionTokens < 0
+            if (result?.Usage is { } reported && (reported.PromptTokens < 0 || reported.CompletionTokens < 0
                 || (long)reported.PromptTokens + reported.CompletionTokens != reported.TotalTokens))
-                throw new ProviderProtocolException("Skill learner returned invalid token usage.");
-            usage = result.Usage;
-            result = ProviderResultContract.ValidateTextCompletion(result, SkillLearningContract.MaxResponseBytes);
-            if (result.FinishReason != HarnessFinishReason.Completed || string.IsNullOrWhiteSpace(result.Content))
-                throw new ProviderProtocolException("Skill learner returned an incomplete result.");
+                throw new SkillLearningResponseException(SkillLearningFailure.InvalidUsage, "Skill learner returned invalid token usage.");
+            usage = result?.Usage;
+            result = ValidateCompletion(result);
             success = true;
             return result.Content;
         }
@@ -259,6 +259,20 @@ internal sealed class SkillLearningWorker(
         }
     }
 
+    internal static HarnessTextCompletion ValidateCompletion(HarnessTextCompletion? result)
+    {
+        try { result = ProviderResultContract.ValidateTextCompletion(result, SkillLearningContract.MaxResponseBytes); }
+        catch (ProviderProtocolException exception)
+        { throw new SkillLearningResponseException(SkillLearningFailure.InvalidEnvelope, "Skill learner returned an invalid envelope.", exception); }
+        if (result.FinishReason != HarnessFinishReason.Completed)
+            throw new SkillLearningResponseException(result.FinishReason == HarnessFinishReason.OutputLimit
+                ? SkillLearningFailure.IncompleteOutputLimit : SkillLearningFailure.IncompleteToolCalls,
+                "Skill learner returned an incomplete result.");
+        if (string.IsNullOrWhiteSpace(result.Content))
+            throw new SkillLearningResponseException(SkillLearningFailure.EmptyCompleted, "Skill learner returned empty content.");
+        return result;
+    }
+
     internal static (SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision) ParseCandidate(string text, IReadOnlyList<SkillLearningEvidence> evidence)
     {
         var root = SkillLearningContract.Parse(text);
@@ -271,7 +285,7 @@ internal sealed class SkillLearningWorker(
         {
             if (identity.ValueKind != JsonValueKind.String || !Guid.TryParseExact(SkillLearningContract.Text(identity, 36), "D", out var id)
                 || expected.ValueKind != JsonValueKind.Number || !expected.TryGetInt32(out var number) || number <= 0)
-                throw new ProviderProtocolException("Skill refinement identity must be a supplied skill and positive revision pair.");
+                throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement identity must be a supplied skill and positive revision pair.");
             existing = id; revision = number;
         }
         var document = root.GetProperty("candidate");
@@ -283,7 +297,7 @@ internal sealed class SkillLearningWorker(
         SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements");
         SkillDocument candidate;
         try { candidate = document.Deserialize<SkillDocument>(SkillContract.Json)!; }
-        catch (JsonException e) { throw new ProviderProtocolException("Skill learner returned an invalid procedure.", e); }
+        catch (JsonException e) { throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure.", e); }
         SkillContract.Render(candidate);
         return (candidate, SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, true), existing, revision);
     }

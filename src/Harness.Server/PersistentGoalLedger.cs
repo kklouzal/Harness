@@ -481,6 +481,7 @@ internal static class PersistentGoalLedgerContract
         object TextSchema(int max = 500) => new { type = "string", minLength = 1, maxLength = max };
         object RefSchema(bool nullable = false) => nullable
             ? new { anyOf = new object[] { TextSchema(64), new { type = "null" } } } : TextSchema(64);
+        // Generation grammars do not all support uniqueItems; Strings enforces uniqueness on receipt.
         var variants = new List<object>();
         foreach (var (name, fields) in Fields)
         {
@@ -488,7 +489,7 @@ internal static class PersistentGoalLedgerContract
             {
                 ["op"] = new { @const = name },
                 ["reason"] = TextSchema(),
-                ["evidenceRefs"] = new { type = "array", minItems = 1, maxItems = 32, uniqueItems = true, items = TextSchema(128) }
+                ["evidenceRefs"] = new { type = "array", minItems = 1, maxItems = 32, items = TextSchema(128) }
             };
             foreach (var field in fields)
             {
@@ -514,7 +515,7 @@ internal static class PersistentGoalLedgerContract
         }
         var requests = new Dictionary<string, object>();
         foreach (var key in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
-            requests[key] = new { type = "array", minItems = 0, maxItems = 32, uniqueItems = true, items = TextSchema(128) };
+            requests[key] = new { type = "array", minItems = 0, maxItems = 32, items = TextSchema(128) };
         requests["query"] = TextSchema(1024);
         return JsonSerializer.SerializeToElement(new
         {

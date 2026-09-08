@@ -25,7 +25,7 @@ internal interface ICodexStartupAdmission
 
 internal interface ICodexVersionProbe
 {
-    Task<CodexVersionProbeResult> ProbeAsync(string executablePath, CancellationToken cancellationToken);
+    Task<CodexVersionProbeResult> ProbeAsync(string executablePath, CancellationToken cancellationToken, string argument = "--version");
 }
 
 internal sealed record CodexVersionProbeResult(int ExitCode, string StandardOutput, string StandardError);
@@ -37,7 +37,8 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe
 
     public async Task<CodexVersionProbeResult> ProbeAsync(
         string executablePath,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        string argument = "--version")
     {
         cancellationToken.ThrowIfCancellationRequested();
         var startInfo = new ProcessStartInfo
@@ -47,7 +48,7 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe
             RedirectStandardError = true,
             UseShellExecute = false
         };
-        startInfo.ArgumentList.Add("--version");
+        startInfo.ArgumentList.Add(argument);
         startInfo.Environment.Clear();
         startInfo.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin";
 
@@ -145,6 +146,25 @@ internal sealed class CodexStartupAdmission(
             || !string.Equals(result.StandardOutput.TrimEnd('\r', '\n'), settings.RequiredVersion, StringComparison.Ordinal))
             throw new CodexStartupAdmissionException(
                 $"Codex executable must report exact version '{settings.RequiredVersion}'.");
+
+        // The pinned bare-binary layout resolves this sibling, not PATH. The helper
+        // has no version command; release and binary hashes are verified in the image.
+        var executable = new FileInfo(settings.ExecutablePath);
+        var resolved = executable.LinkTarget is null ? executable.FullName
+            : executable.ResolveLinkTarget(returnFinalTarget: true)!.FullName;
+        var hostPath = Path.Combine(Path.GetDirectoryName(resolved)!, "codex-code-mode-host");
+        CodexVersionProbeResult host;
+        try
+        {
+            host = await versionProbe.ProbeAsync(hostPath, cancellationToken, "--help");
+        }
+        catch (CodexStartupAdmissionException exception)
+        {
+            throw new CodexStartupAdmissionException("Codex code-mode host is missing or cannot be started.", exception);
+        }
+        if (host.ExitCode != 0
+            || !host.StandardOutput.StartsWith("Usage: codex-code-mode-host ", StringComparison.Ordinal))
+            throw new CodexStartupAdmissionException("Codex code-mode host is missing or cannot be started.");
 
         if (!Directory.Exists(settings.HomePath))
             throw new CodexStartupAdmissionException("Configured Codex home does not exist.");

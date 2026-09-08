@@ -1,3 +1,4 @@
+using System.Net.Http.Json;
 using System.Text.Json;
 using Npgsql;
 using Xunit;
@@ -6,6 +7,182 @@ namespace Harness.Server.Tests;
 
 public sealed class PersistentGoalStorePostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task StartupImportsIdleLegacyGoalsOnceAndOnlyKeepsProvenCoverage()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-migration-{Guid.NewGuid():N}", "Goal migration owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var cases = new List<(Guid Conversation, Guid Scope, Guid User, GoalLedgerCursor Cursor)>();
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            for (var variant = 0; variant < 5; variant++)
+            {
+                var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
+                Guid scope;
+                GoalLedgerCursor cursor;
+                await using (var read = new NpgsqlCommand("""
+                    SELECT execution_scope_id,created_at,encode(sha256(convert_to(content,'UTF8')),'hex')
+                    FROM messages WHERE id=@user;
+                    """, connection))
+                {
+                    read.Parameters.AddWithValue("user", user);
+                    await using var reader = await read.ExecuteReaderAsync(token);
+                    Assert.True(await reader.ReadAsync(token));
+                    scope = reader.GetGuid(0);
+                    cursor = new(reader.GetDateTime(1), 0, user, "Build package".Length,
+                        "Build package".Length, reader.GetString(2));
+                }
+                // Reproduce a pre-upgrade database with successful v2 observations,
+                // no canonical nodes and either no ledger or an uninitialized row.
+                await using var seed = new NpgsqlCommand("""
+                    UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                    DELETE FROM goal_ledgers WHERE scope_id=@scope;
+                    INSERT INTO goal_ledgers(scope_id,failed_generation) SELECT @scope,1 WHERE @variant=1;
+                    INSERT INTO conversation_goal_ledger_updates(id,owner_user_id,conversation_id,
+                        run_id,execution_scope_id,revision,status,isolated,source_message_id,
+                        source_message_created_at,source_content_sha256,prompt_version,schema_version,
+                        ledger,observation_cursor,evidence_version,started_at,completed_at)
+                    SELECT gen_random_uuid(),@owner,@conversation,@run,@scope,1,'succeeded',FALSE,m.id,
+                        m.created_at,CASE WHEN @variant=4 THEN NULL WHEN @variant=3 THEN sha256('stale'::bytea)
+                            ELSE sha256(convert_to(m.content,'UTF8')) END,2,2,@ledger::jsonb,
+                        CASE WHEN @variant=1 THEN NULL ELSE @cursor::jsonb END,
+                        scope.evidence_epoch + CASE WHEN @variant=2 THEN 1 ELSE 0 END,
+                        clock_timestamp(),clock_timestamp()
+                    FROM messages m JOIN execution_scopes scope ON scope.id=m.execution_scope_id WHERE m.id=@user;
+                    """, connection);
+                seed.Parameters.AddWithValue("run", run);
+                seed.Parameters.AddWithValue("scope", scope);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation);
+                seed.Parameters.AddWithValue("user", user);
+                seed.Parameters.AddWithValue("variant", variant);
+                seed.Parameters.AddWithValue("cursor", JsonSerializer.Serialize(cursor));
+                seed.Parameters.AddWithValue("ledger", GoalLedgerContract.Serialize(new("Build package",
+                    [new("Build package", "active", [new("constraint", "Preserve units.")])])));
+                await seed.ExecuteNonQueryAsync(token);
+                cases.Add((conversation, scope, user, cursor));
+            }
+            await DatabaseInitializer.InitializeAsync(config);
+            var identities = new List<Guid>();
+            for (var variant = 0; variant < cases.Count; variant++)
+            {
+                var item = cases[variant];
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                var loaded = await PersistentGoalStore.LoadAsync(connection, transaction, item.Scope, token);
+                var goal = Assert.Single(loaded.State.Goals);
+                Assert.Equal("Build package", goal.Outcome);
+                Assert.Equal("imported", goal.Origin);
+                Assert.True(goal.SupportPending);
+                Assert.True(Assert.Single(goal.Details).SupportPending);
+                Assert.Equal(variant == 0 ? item.Cursor : null, loaded.Cursor);
+                Assert.Equal(0, loaded.Progress);
+                Assert.True(loaded.Generation > loaded.ObservedGeneration);
+                identities.Add(goal.Id);
+                await transaction.CommitAsync(token);
+            }
+            // Imported state is visible before any model request or foreground turn.
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var page = await client.GetFromJsonAsync<JsonElement>(
+                $"/api/conversations/{cases[0].Conversation}/goals", token);
+            Assert.Equal("Build package", page.GetProperty("goals")[0].GetProperty("outcome").GetString());
+            var pending = new HashSet<Guid>();
+            var after = Guid.Empty;
+            while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, after, token) is { } work)
+            {
+                pending.Add(work.Scope);
+                after = work.Scope;
+            }
+            Assert.All(cases, item => Assert.Contains(item.Scope, pending));
+            await DatabaseInitializer.InitializeAsync(config);
+            for (var variant = 0; variant < cases.Count; variant++)
+            {
+                var item = cases[variant];
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                var loaded = await PersistentGoalStore.LoadAsync(connection, transaction, item.Scope, token);
+                Assert.Equal(identities[variant], Assert.Single(loaded.State.Goals).Id);
+                await transaction.CommitAsync(token);
+                var source = await new GoalLedgerStore(config).BeginAsync(owner.Id, item.Conversation,
+                    Guid.Empty, false, null, token, executionScopeId: item.Scope);
+                Assert.Equal(variant == 0 ? 0 : 1, source.Events.Count);
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task StartupBatchesKnownScopesAndPreservesInitializedHoldsWithoutAdmittingUnknownHistory()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-migration-batch-{Guid.NewGuid():N}", "Goal batch owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        var conversation = Guid.NewGuid();
+        var scopes = Enumerable.Range(0, 67).Select(_ => Guid.NewGuid()).ToArray();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var transaction = await connection.BeginTransactionAsync(token))
+            {
+                await using var seed = new NpgsqlCommand("""
+                    INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Goal migration batch','');
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Goal migration batch');
+                    INSERT INTO execution_scopes(id,owner_user_id,conversation_id,kind,root_run_id)
+                    SELECT id,@owner,@conversation,CASE WHEN ordinal=67 THEN 'legacy_unknown' ELSE 'isolated' END,id
+                    FROM unnest(@scopes) WITH ORDINALITY AS item(id,ordinal);
+                    INSERT INTO runs(id,owner_user_id,conversation_id,execution_scope_id,status)
+                    SELECT id,@owner,@conversation,id,'succeeded' FROM unnest(@scopes) AS item(id);
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    SELECT gen_random_uuid(),@owner,@conversation,id,0,'user','Review this occurrence.' FROM unnest(@scopes) AS item(id);
+                    DELETE FROM goal_ledgers WHERE scope_id=ANY(@scopes);
+                    INSERT INTO goal_ledgers(scope_id,initialized,failed_generation) VALUES(@held,TRUE,1);
+                    """, connection, transaction);
+                seed.Parameters.AddWithValue("agent", Guid.NewGuid());
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation);
+                seed.Parameters.AddWithValue("scopes", scopes);
+                seed.Parameters.AddWithValue("held", scopes[0]);
+                await seed.ExecuteNonQueryAsync(token);
+                await transaction.CommitAsync(token);
+            }
+            // 65 eligible scopes cross the 64-row migration boundary. Restart
+            // must neither admit unknown history nor clear an authoritative hold.
+            for (var restart = 0; restart < 2; restart++)
+            {
+                await DatabaseInitializer.InitializeAsync(config);
+                await using var verify = new NpgsqlCommand("""
+                    SELECT count(*),count(*) FILTER(WHERE ledger.initialized),
+                        count(*) FILTER(WHERE ledger.failed_generation=ledger.dirty_generation),
+                        count(*) FILTER(WHERE ledger.dirty_generation>ledger.observed_generation
+                            AND ledger.failed_generation<ledger.dirty_generation),
+                        count(*) FILTER(WHERE ledger.observation_cursor IS NOT NULL AND ledger.observation_cursor<>'null'::jsonb),
+                        sum(ledger.progress_revision),
+                        count(*) FILTER(WHERE scope.kind<>'isolated'),
+                        (SELECT count(*) FROM conversation_goal_ledger_updates WHERE conversation_id=@conversation)
+                    FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
+                    WHERE scope.conversation_id=@conversation;
+                    """, connection);
+                verify.Parameters.AddWithValue("conversation", conversation);
+                await using var reader = await verify.ExecuteReaderAsync(token);
+                Assert.True(await reader.ReadAsync(token));
+                Assert.Equal(66L, reader.GetInt64(0));
+                Assert.Equal(66L, reader.GetInt64(1));
+                Assert.Equal(1L, reader.GetInt64(2));
+                Assert.Equal(65L, reader.GetInt64(3));
+                Assert.Equal(0L, reader.GetInt64(4));
+                Assert.Equal(0m, reader.GetDecimal(5));
+                Assert.Equal(0L, reader.GetInt64(6));
+                Assert.Equal(0L, reader.GetInt64(7));
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public async Task SemanticNoOpAdvancesOnlyObservationProgressAndIsIdempotent()
     {
