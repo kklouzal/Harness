@@ -5,6 +5,7 @@ internal enum ConversationTurnAdmissionStatus
     Admitted,
     Replayed,
     NotFound,
+    SubagentReadOnly,
     ContentConflict,
     AttachmentConflict,
     ProviderDisabled,
@@ -97,7 +98,7 @@ internal sealed class ConversationTurnAdmissionService(
             || attachments.Distinct().Count() != attachments.Length)
             return new(ConversationTurnAdmissionStatus.AttachmentConflict);
         const string lockSql = """
-            SELECT p.enabled, p.type
+            SELECT p.enabled, p.type, EXISTS(SELECT 1 FROM subagent_tasks WHERE child_conversation_id=c.id)
             FROM conversations c
             INNER JOIN providers p
                 ON p.id = c.provider_id AND p.owner_user_id = c.owner_user_id
@@ -143,6 +144,7 @@ internal sealed class ConversationTurnAdmissionService(
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 return new(ConversationTurnAdmissionStatus.NotFound);
+            if (reader.GetBoolean(2)) return new(ConversationTurnAdmissionStatus.SubagentReadOnly);
             var enabled = reader.GetBoolean(0);
             var providerType = reader.GetString(1);
             await reader.DisposeAsync();

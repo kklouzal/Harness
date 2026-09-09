@@ -7,6 +7,20 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
 {
     internal const int MaxObservedEvents = 128;
     internal const int MaxObservedEventCharacters = 16_384;
+    // JSON escaping expands one input UTF-8 byte to at most six bytes. Each of
+    // two proposals has a bounded reason and fixed metadata/usage overhead.
+    internal const int MaxRejectedProposalStorageBytes = 2 * (GoalLedgerSettings.MaxProviderResponseBytes * 6 + 1000 * 6 + 1024);
+    internal static readonly string RejectedProposalConstraintSql = $"""
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_rejected_proposals_bound_check'
+                AND conrelid='conversation_goal_ledger_updates'::regclass) THEN
+                ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_rejected_proposals_bound_check
+                    CHECK(jsonb_typeof(rejected_proposals)='array' AND jsonb_array_length(rejected_proposals)<=2
+                        AND octet_length(rejected_proposals::text)<={MaxRejectedProposalStorageBytes});
+            END IF;
+        END $migration$;
+        """;
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
 
@@ -421,6 +435,44 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         }
         await transaction.CommitAsync(cancellationToken);
         return projection;
+    }
+
+    // Rejections are audit evidence, never applied operations. Persist before a
+    // correction call; its success must not erase the first rejected proposal.
+    internal async Task RecordRejectedProposalAsync(GoalLedgerObservationSource source, Guid ownerUserId,
+        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, CancellationToken token)
+    {
+        if (Encoding.UTF8.GetByteCount(proposal) > GoalLedgerSettings.MaxProviderResponseBytes)
+            throw new GoalLedgerUnavailableException("Rejected goal proposal exceeded its audit storage bound.");
+        var rejected = JsonSerializer.Serialize(new { proposal, reason = TextBounds.Truncate(reason, 1000), usage });
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await LockAsync(connection, transaction, ownerUserId, conversationId, token);
+        await using var command = new NpgsqlCommand("""
+            UPDATE conversation_goal_ledger_updates attempt SET
+                rejected_proposals=rejected_proposals || jsonb_build_array(@rejected::jsonb)
+            WHERE attempt.id=@id AND attempt.owner_user_id=@owner AND attempt.conversation_id=@conversation
+                AND attempt.status='pending' AND jsonb_array_length(attempt.rejected_proposals)<2
+            RETURNING COALESCE(attempt.source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
+                    FROM messages WHERE id=attempt.source_message_id)
+                AND EXISTS(SELECT 1 FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
+                    WHERE ledger.scope_id=@scope AND ledger.progress_revision=@progress
+                        AND ledger.semantic_revision=@revision AND scope.evidence_epoch=@epoch), FALSE);
+            """, connection, transaction);
+        Identity(command, ownerUserId, conversationId);
+        command.Parameters.AddWithValue("id", source.AttemptId);
+        command.Parameters.AddWithValue("rejected", rejected);
+        command.Parameters.AddWithValue("scope", source.ScopeId);
+        command.Parameters.AddWithValue("progress", source.ProgressRevision);
+        command.Parameters.AddWithValue("revision", source.PersistentState!.Revision);
+        command.Parameters.AddWithValue("epoch", source.EvidenceEpoch);
+        var current = await command.ExecuteScalarAsync(token);
+        if (current is not bool)
+            throw new InvalidOperationException("Goal observation changed before its rejected proposal could be recorded.");
+        await transaction.CommitAsync(token);
+        if (current is false)
+            throw new GoalLedgerUnavailableException("Goal state or evidence changed; the rejected proposal was retained without requesting a correction.");
     }
 
     internal async Task FailAsync(GoalLedgerObservationSource source, Guid ownerUserId, Guid conversationId,

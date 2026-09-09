@@ -6,6 +6,297 @@ namespace Harness.Server.Tests;
 
 public sealed class ConversationWakePostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task SubagentReportPreservesLongSummaryAndIsDeliveredOnceAtBoundary()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"child-boundary-{Guid.NewGuid():N}", "Child boundary owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var signal = new ConversationWakeSignal();
+        var store = new ConversationWakeStore(config, signal);
+        var run = Guid.NewGuid();
+        var tool = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, Guid.NewGuid(), conversation, run, tool);
+            var child = await CreateChildAsync(config, cs, run, tool);
+            var report = "[Harness subagent result]\n" + new string('x', 7_000);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var transaction = await connection.BeginTransactionAsync(token))
+            {
+                await ConversationWakeStore.EnqueueSubagentCompletionAsync(connection, transaction, child, report, token);
+                await ConversationWakeStore.EnqueueSubagentCompletionAsync(connection, transaction, child, report, token);
+                await transaction.CommitAsync(token);
+            }
+            // A second startup must accept already-persisted child records and
+            // long subagent wakes, without narrowing their migration constraints.
+            Assert.Equal(owner.Id, (await DatabaseInitializer.InitializeAsync(config)).Id);
+            var claim = await ClaimAsync(cs, run);
+            var delivered = Assert.IsType<ConversationWakeBoundaryDelivery>(
+                await store.TryDeliverAtProviderBoundaryAsync(claim, DateTime.UtcNow, token));
+            Assert.Equal(1, delivered.Count);
+            Assert.Contains(report, delivered.Content, StringComparison.Ordinal);
+            Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(claim, DateTime.UtcNow, token));
+            await using var verify = new NpgsqlCommand("""
+                SELECT count(*) FROM conversation_wakes WHERE source_id=@child AND delivery_kind='boundary';
+                """, connection);
+            verify.Parameters.AddWithValue("child", child);
+            Assert.Equal(1L, await verify.ExecuteScalarAsync(token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task SubagentReportCanSteerAndWakeIdleParentWithoutRevivingChild()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"child-wake-{Guid.NewGuid():N}", "Child wake owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var signal = new ConversationWakeSignal();
+        var store = new ConversationWakeStore(config, signal);
+        var run = Guid.NewGuid();
+        var tool = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, Guid.NewGuid(), conversation, run, tool);
+            var child = await CreateChildAsync(config, cs, run, tool);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var transaction = await connection.BeginTransactionAsync(token))
+            {
+                await ConversationWakeStore.EnqueueSubagentCompletionAsync(connection, transaction, child, "Child complete with verified result.", token);
+                await transaction.CommitAsync(token);
+            }
+            var due = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
+            Assert.Equal(conversation, due.ConversationId);
+            Assert.Equal("subagent", Assert.Single(due.Wakes).Kind);
+            var reserved = await store.ReserveSteeringAsync(due.Wakes[0].Id, run, token);
+            Assert.Equal("Child complete with verified result.", reserved);
+            Assert.Null(await store.TryDeliverAtProviderBoundaryAsync(await ClaimAsync(cs, run), DateTime.UtcNow, token));
+            // A reservation not received before the parent ends stays durable and
+            // may become the next parent turn; it must never start another child.
+            await using (var finish = new NpgsqlCommand("""
+                UPDATE runs SET status='succeeded',started_at=COALESCE(started_at,created_at),completed_at=clock_timestamp()
+                    WHERE id=ANY(@runs);
+                UPDATE runs SET status='failed',error='Expected child failure' WHERE id=@child;
+                INSERT INTO conversation_wakes(id,owner_user_id,conversation_id,kind,source_id,content,wake_at)
+                    SELECT gen_random_uuid(),owner_user_id,conversation_id,'runtime',id,
+                        'Child runtime failure notice',clock_timestamp() FROM runs WHERE id=@child;
+                """, connection))
+            {
+                finish.Parameters.AddWithValue("runs", new[] { run, child });
+                finish.Parameters.AddWithValue("child", child);
+                await finish.ExecuteNonQueryAsync(token);
+            }
+            var queued = Assert.IsType<ConversationWakeQueuedRun>(await store.TryQueueDueRunAsync(
+                owner.Id, conversation, "llama.cpp", null, DateTime.UtcNow, token));
+            Assert.Equal(conversation, queued.ConversationId);
+            Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ExplicitStopSuppressesLateSubagentReportAndRetainsEvidence()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"child-stop-{Guid.NewGuid():N}", "Child stop owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var signal = new ConversationWakeSignal();
+        var store = new ConversationWakeStore(config, signal);
+        var run = Guid.NewGuid();
+        var tool = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, Guid.NewGuid(), conversation, run, tool);
+            var child = await CreateChildAsync(config, cs, run, tool);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var transaction = await connection.BeginTransactionAsync(token))
+            {
+                Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
+                    owner.Id, run, token, suppressAutonomousWakes: true));
+                await ConversationWakeStore.EnqueueSubagentCompletionAsync(connection, transaction, child,
+                    "Partial work remains available after cancellation.", token);
+                await transaction.CommitAsync(token);
+            }
+            Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
+            Assert.Null(await store.TryQueueDueRunAsync(owner.Id, conversation, "llama.cpp", null, DateTime.UtcNow, token));
+            await using var verify = new NpgsqlCommand("""
+                SELECT count(*) FROM conversation_wakes WHERE kind='subagent' AND source_id=@child AND delivered_at IS NULL;
+                """, connection);
+            verify.Parameters.AddWithValue("child", child);
+            Assert.Equal(1L, await verify.ExecuteScalarAsync(token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task OneShotHistoryWaitsForChildExecutionSettlementAndDurableReport()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"child-one-shot-{Guid.NewGuid():N}", "Child one-shot owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        var run = Guid.NewGuid();
+        var tool = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var agent = Guid.NewGuid();
+        var job = Guid.NewGuid();
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, agent, conversation, run, tool);
+            var child = await CreateChildAsync(config, cs, run, tool);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var setup = new NpgsqlCommand("""
+                INSERT INTO cron_jobs(id,owner_user_id,agent_id,conversation_id,prompt,interval_seconds,
+                    max_run_duration_seconds,one_shot,one_shot_run_id,schedule_offset_seconds,next_run_at)
+                VALUES(@job,@owner,@agent,@conversation,'One shot parent',60,60,true,@run,0,clock_timestamp());
+                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
+                """, connection))
+            {
+                setup.Parameters.AddWithValue("job", job);
+                setup.Parameters.AddWithValue("owner", owner.Id);
+                setup.Parameters.AddWithValue("agent", agent);
+                setup.Parameters.AddWithValue("conversation", conversation);
+                setup.Parameters.AddWithValue("run", run);
+                await setup.ExecuteNonQueryAsync(token);
+            }
+            var cron = new CronJobStore(config);
+            Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            Assert.Equal(CronMutationStatus.Active, await cron.DeleteAsync(owner.Id, job, token));
+            await using (var finish = new NpgsqlCommand("""
+                UPDATE runs SET status='succeeded',started_at=created_at,completed_at=clock_timestamp() WHERE id=@child;
+                """, connection))
+            {
+                finish.Parameters.AddWithValue("child", child);
+                await finish.ExecuteNonQueryAsync(token);
+            }
+            Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            Assert.Equal(CronMutationStatus.Active, await cron.DeleteAsync(owner.Id, job, token));
+            await using (var settle = new NpgsqlCommand("UPDATE subagent_tasks SET settled_at=clock_timestamp() WHERE id=@child", connection))
+            {
+                settle.Parameters.AddWithValue("child", child);
+                await settle.ExecuteNonQueryAsync(token);
+            }
+            Assert.False((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            // A consumed terminal report has no remaining autonomous consumer.
+            await using (var report = new NpgsqlCommand("""
+                UPDATE subagent_tasks SET reported_at=clock_timestamp(),summary='Verified child outcome' WHERE id=@child;
+                """, connection))
+            {
+                report.Parameters.AddWithValue("child", child);
+                await report.ExecuteNonQueryAsync(token);
+            }
+            Assert.True((await cron.ProcessOneAsync(DateTime.UtcNow, token)).Progressed);
+            await using var verify = new NpgsqlCommand("SELECT count(*) FROM subagent_tasks WHERE id=@child", connection);
+            verify.Parameters.AddWithValue("child", child);
+            Assert.Equal(0L, await verify.ExecuteScalarAsync(token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ChildJobCompletionRoutesToActiveChildOrTerminalChildsParent()
+    {
+        await VerifyChildJobCompletionRouteAsync(childTerminal: false);
+        await VerifyChildJobCompletionRouteAsync(childTerminal: true);
+    }
+
+    private static async Task VerifyChildJobCompletionRouteAsync(bool childTerminal)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"child-job-{Guid.NewGuid():N}", "Child job owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        using var signal = new ConversationWakeSignal();
+        var store = new ConversationWakeStore(config, signal);
+        var run = Guid.NewGuid();
+        var tool = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var agent = Guid.NewGuid();
+        var job = Guid.NewGuid();
+        try
+        {
+            await InsertRunningToolAsync(cs, owner.Id, agent, conversation, run, tool);
+            var child = await CreateChildAsync(config, cs, run, tool);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            Guid childConversation;
+            await using (var setup = new NpgsqlCommand("""
+                UPDATE runs SET status=CASE WHEN @terminal THEN 'succeeded' ELSE 'running' END,
+                    started_at=created_at,completed_at=CASE WHEN @terminal THEN clock_timestamp() ELSE NULL END
+                    WHERE id=@child RETURNING conversation_id;
+                """, connection))
+            {
+                setup.Parameters.AddWithValue("child", child);
+                setup.Parameters.AddWithValue("terminal", childTerminal);
+                childConversation = (Guid)(await setup.ExecuteScalarAsync(token))!;
+            }
+            await InsertCompletedExecJobAsync(cs, owner.Id, agent, childConversation, child, job, true);
+            await using (var transaction = await connection.BeginTransactionAsync(token))
+            {
+                await store.EnqueueExecCompletionAsync(connection, transaction, job, owner.Id, childConversation,
+                    "printf complete", "succeeded", DateTime.UtcNow.AddMinutes(-1), 0, null, 8, 0, token);
+                await transaction.CommitAsync(token);
+            }
+            var candidate = Assert.IsType<ConversationWakeCandidate>(await store.PeekDueAsync(DateTime.UtcNow, token));
+            var expectedConversation = childTerminal ? conversation : childConversation;
+            var expectedRun = childTerminal ? run : child;
+            Assert.Equal(expectedConversation, candidate.ConversationId);
+            Assert.Equal(expectedRun, candidate.ActiveRunId);
+            var wake = Assert.Single(candidate.Wakes);
+            Assert.Equal("exec_job", wake.Kind);
+            Assert.NotNull(await store.ReserveSteeringAsync(wake.Id, expectedRun, token));
+            await using (var verify = new NpgsqlCommand("SELECT conversation_id FROM exec_jobs WHERE id=@job", connection))
+            {
+                verify.Parameters.AddWithValue("job", job);
+                Assert.Equal(childConversation, await verify.ExecuteScalarAsync(token));
+            }
+            // If delivery was reserved for a live child but it ended first, its
+            // undelivered notice must not manufacture another child run.
+            if (!childTerminal)
+            {
+                await using var finish = new NpgsqlCommand("UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@child", connection);
+                finish.Parameters.AddWithValue("child", child);
+                await finish.ExecuteNonQueryAsync(token);
+                Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
+                Assert.Null(await store.TryQueueDueRunAsync(owner.Id, childConversation, "llama.cpp", null, DateTime.UtcNow, token));
+            }
+            else
+            {
+                await using var transaction = await connection.BeginTransactionAsync(token);
+                Assert.NotNull(await RunCancellationPersistence.CancelInTransactionAsync(connection, transaction,
+                    owner.Id, run, token, suppressAutonomousWakes: true));
+                await transaction.CommitAsync(token);
+                Assert.Null(await store.PeekDueAsync(DateTime.UtcNow, token));
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private static async Task<Guid> CreateChildAsync(Microsoft.Extensions.Configuration.IConfiguration config,
+        string connectionString, Guid parentRun, Guid creationTool)
+    {
+        using var cancellation = new RunCancellationCoordinator();
+        using var runSignal = new RunWorkerWakeSignal();
+        using var wakeSignal = new ConversationWakeSignal();
+        var children = new SubagentStore(config, cancellation, runSignal, wakeSignal);
+        var result = await children.CreateAsync(await ClaimAsync(connectionString, parentRun), creationTool,
+            new SubagentTools.Arguments("Review bounded work", "Inspect the assigned code and report evidence."),
+            TestContext.Current.CancellationToken);
+        using var document = System.Text.Json.JsonDocument.Parse(result);
+        return document.RootElement.GetProperty("subagent_id").GetGuid();
+    }
+
     private static RuntimeRecoveryReadiness RecoveredRuntime()
     {
         var readiness = new RuntimeRecoveryReadiness();

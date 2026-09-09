@@ -463,7 +463,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                     owner.Id, conversationId, runId, isolated: false,
                     CancellationToken.None));
 
-            Assert.Contains("failed at a required conversation boundary", exception.Message,
+            Assert.Contains("Goal-ledger provider timed out.", exception.Message,
                 StringComparison.Ordinal);
             Assert.Equal(1, plugin.MetadataCallCount);
             Assert.Equal(0, plugin.CallCount);
@@ -488,7 +488,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task ObserverMakesOneStrictCallPerObservedRunAndShadowNeverProjects()
+    public async Task ObserverUsesOneCallForValidProposalsAndOneCorrectionForRejectionsInBothModes()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -554,7 +554,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             plugin.CompletionContent = "not JSON";
             var (failedShadowConversation, failedShadowRun) =
                 await InsertRunningConversationAsync(
-                    connectionString, owner.Id, "Shadow failure must fail closed just like active.");
+                    connectionString, owner.Id, "Shadow goal validation remains strict just like active.");
             await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => shadow.ObserveAsync(
                 owner.Id, failedShadowConversation, failedShadowRun, isolated: false,
                 CancellationToken.None));
@@ -567,11 +567,11 @@ public sealed class GoalLedgerStorePostgreSqlTests
 
             var (failedActiveConversation, failedActiveRun) =
                 await InsertRunningConversationAsync(
-                    connectionString, owner.Id, "Active failure must fail closed.");
+                    connectionString, owner.Id, "Active goal validation must reject invalid proposals.");
             await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => active.ObserveAsync(
                 owner.Id, failedActiveConversation, failedActiveRun, isolated: false,
                 CancellationToken.None));
-            Assert.Equal(4, plugin.CallCount);
+            Assert.Equal(6, plugin.CallCount); // Two successful calls and two bounded failed corrections.
 
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
@@ -909,7 +909,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             if (BeforeCompletion is not null) await BeforeCompletion(cancellationToken);
             LastCompletionAllowance = maxCompletionTokens;
             Admissions.Add((CountTokens(messages), maxCompletionTokens));
-            using (var payload = System.Text.Json.JsonDocument.Parse(messages[^1].Content!))
+            using (var payload = System.Text.Json.JsonDocument.Parse(messages[1].Content!))
                 foreach (var item in payload.RootElement.GetProperty("events").EnumerateArray())
                     ObservedContents.Add(item.GetProperty("content").GetString()!);
             LastOptions = options;
@@ -918,7 +918,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             LastMaxResponseBytes = maxResponseBytes;
             if (InvalidFunction) throw new ProviderFunctionSubmissionException("Test provider", "missing_call", new HarnessTextUsage(100, 30, 130));
             return new HarnessTextCompletion(
-                CompletionContent ?? GoalLedgerTestDelta.FromPrompt(messages[^1].Content!,
+                CompletionContent ?? GoalLedgerTestDelta.FromPrompt(messages[1].Content!,
                     "Implement the requested feature", "Finish the vertical slice"), FinishReason,
                 new HarnessTextUsage(100, 30, 130));
         }

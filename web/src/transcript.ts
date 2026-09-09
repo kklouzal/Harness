@@ -14,7 +14,7 @@ export type SequencedTool = {
 export type SequencedReasoning = { runId: string; runSequence: number; createdAt: string }
 export type SequencedRunError = {
   id: string
-  status: 'failed' | 'succeeded' | 'cancelled'
+  status: 'queued' | 'running' | 'failed' | 'succeeded' | 'cancelled'
   createdAt: string
   completedAt: string | null
   error: string | null
@@ -24,6 +24,11 @@ export function hasTerminalRunError<T extends { status: string; error: string | 
 ): run is T & { status: SequencedRunError['status'] } {
   return run.status === 'failed' ||
     ((run.status === 'succeeded' || run.status === 'cancelled') && run.error !== null)
+}
+export function hasRunDiagnostic<T extends { status: string; error: string | null; goalLedgerError?: string | null }>(
+  run: T,
+): run is T & { status: SequencedRunError['status'] } {
+  return hasTerminalRunError(run) || Boolean(run.goalLedgerError)
 }
 export type SequencedCompaction = {
   id: string

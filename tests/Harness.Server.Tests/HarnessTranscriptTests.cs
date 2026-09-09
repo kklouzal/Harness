@@ -6,7 +6,8 @@ namespace Harness.Server.Tests;
 
 public sealed class HarnessTranscriptTests
 {
-    private const int MaxStaticToolDefinitionBytes = 18_432;
+    // Four bounded delegation controls add at most 2 KiB; children keep the prior catalog budget.
+    private const int MaxStaticToolDefinitionBytes = 20_480;
     private const int MaxCompactionAwarenessBytes = 384;
 
     [Fact]
@@ -22,7 +23,8 @@ public sealed class HarnessTranscriptTests
                 "file_list", "file_search", "file_read", "file_edit", "file_create",
                 "attach_file", "tts", "image_generate", "media_view", "skill_lookup",
                 "memory_search", "memory_get", "memory_list", "memory_edit",
-                "cron_list", "cron_edit", "yield_until", "ask_user"
+                "cron_list", "cron_edit", "yield_until", "ask_user",
+                "subagent_create", "subagent_status", "subagent_cancel", "subagent_wait"
             ],
             names);
     }

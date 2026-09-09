@@ -92,12 +92,16 @@ internal static class HarnessToolCatalog
         CronTools.EditToolDefinition,
         YieldUntilTool.ToolDefinition,
         AskUserTool.ToolDefinition
-    });
+    }.Concat(SubagentTools.ToolDefinitions).ToArray());
+
+    internal static readonly IReadOnlyList<HarnessToolDefinition> ChildTools =
+        Array.AsReadOnly(All.Where(tool => !tool.Name.StartsWith("subagent_", StringComparison.Ordinal)).ToArray());
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,
         string providerScope,
-        string systemPrompt)
+        string systemPrompt,
+        IReadOnlyList<HarnessToolDefinition>? effectiveTools = null)
     {
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
         {
@@ -108,7 +112,7 @@ internal static class HarnessToolCatalog
             provider.ConfigurationJson,
             providerScope,
             systemPrompt,
-            tools = All.Select(tool => new
+            tools = (effectiveTools ?? All).Select(tool => new
             {
                 tool.Name,
                 tool.Description,

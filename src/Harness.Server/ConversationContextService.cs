@@ -25,6 +25,7 @@ internal sealed class ConversationContextService(
             throw new ProviderContextUnavailableException(
                 "The selected provider does not expose exact prompt counting.");
         }
+        if (loaded.IsSubagent) adapter = new SubagentPromptMetrics(adapter!);
         var capability = ProviderResultContract.Validate(
             await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
@@ -89,7 +90,9 @@ internal sealed class ConversationContextService(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
-                   gl.revision, gl.ledger::text, c.agent_id, c.reasoning_effort, cc.completed_at
+                   gl.revision, gl.ledger::text, c.agent_id, c.reasoning_effort, cc.completed_at,
+                   EXISTS (SELECT 1 FROM subagent_tasks task
+                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id=@scope_id AND scope.kind<>'legacy_unknown'
@@ -180,7 +183,9 @@ internal sealed class ConversationContextService(
             return null;
         }
 
+        var isSubagent = reader.GetBoolean(27);
         var systemPrompt = reader.GetString(0);
+        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
         var provider = ProviderConfig.Read(reader, 1);
         var compaction = ActiveConversationCompaction.Read(reader, 12);
         GoalLedgerProjection? goalLedger = null;
@@ -233,7 +238,7 @@ internal sealed class ConversationContextService(
 
         var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
         return new(
-            systemPrompt, provider, compaction, projected.Messages, projected.Tools, goalLedger, scopeId, agentId, reasoningEffort);
+            systemPrompt, provider, compaction, projected.Messages, projected.Tools, goalLedger, scopeId, agentId, reasoningEffort, isSubagent);
     }
 
     private static List<HarnessMessage> ProjectGoalLedger(
@@ -254,7 +259,7 @@ internal sealed class ConversationContextService(
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
-        GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort);
+        GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent);
 }
 
 internal sealed record ConversationContextEstimate(

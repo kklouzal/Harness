@@ -94,6 +94,8 @@ internal sealed class ConversationCompactionMaintenance(
 
             var hasExactMetrics = providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 contextProvider.Type, out var promptMetrics);
+            if (loaded.IsSubagent && promptMetrics is not null)
+                promptMetrics = new SubagentPromptMetrics(promptMetrics);
             var byteAnalysis = boundaryMeasurement is { UsageUnit: "utf8_bytes", IsExact: false };
             hasExactMetrics &= !byteAnalysis;
             var usesNativeStoragePressure = !hasExactMetrics
@@ -413,7 +415,9 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
                    cc.context_usage_unit,
-                   gl.revision, gl.ledger::text, cc.completed_at
+                   gl.revision, gl.ledger::text, cc.completed_at,
+                   EXISTS (SELECT 1 FROM subagent_tasks task
+                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
@@ -488,7 +492,9 @@ internal sealed class ConversationCompactionMaintenance(
             goalLedgerSettings?.IsActive(ownerUserId, conversationId) == true);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
+        var isSubagent = reader.GetBoolean(14);
         var systemPrompt = reader.GetString(0);
+        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
         var active = ActiveConversationCompaction.Read(reader, 1);
         var compactedAt = reader.IsDBNull(13) ? (DateTime?)null : reader.GetDateTime(13);
         GoalLedgerProjection? goalLedger = null;
@@ -524,7 +530,7 @@ internal sealed class ConversationCompactionMaintenance(
                 reader.GetGuid(8), reader.IsDBNull(9) ? null : reader.GetGuid(9),
                 reader.GetDateTime(10)));
         }
-        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger);
+        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent);
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -881,7 +887,8 @@ internal sealed class ConversationCompactionMaintenance(
         ActiveConversationCompaction? ActiveCompaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
-        GoalLedgerProjection? GoalLedger);
+        GoalLedgerProjection? GoalLedger,
+        bool IsSubagent);
 
     private sealed record PreparedPrefix(
         int GroupCount,

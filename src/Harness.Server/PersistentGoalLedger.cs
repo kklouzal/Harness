@@ -82,7 +82,7 @@ internal static class PersistentGoalLedgerContract
             if (decision == "capacity_exceeded")
             {
                 Shape(root, ["decision", "reason"]);
-                throw Invalid("Goal observer capacity exceeded: " + Text(root, "reason"));
+                throw new GoalLedgerUnavailableException("Goal observer capacity exceeded: " + Text(root, "reason"));
             }
             if (decision == "need_context")
             {
@@ -519,7 +519,7 @@ internal static class PersistentGoalLedgerContract
         else if (element.ValueKind == JsonValueKind.Array)
             foreach (var child in element.EnumerateArray()) CheckDuplicateKeys(child);
     }
-    private static GoalLedgerUnavailableException Invalid(string message, Exception? inner = null) => new(message, inner);
+    private static GoalLedgerUnavailableException Invalid(string message, Exception? inner = null) => new(message, inner) { ProposalRejected = true };
     private static JsonElement BuildSchema()
     {
         object TextSchema(int max = 500) => new { type = "string", minLength = 1, maxLength = max };

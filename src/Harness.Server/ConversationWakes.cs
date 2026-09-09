@@ -38,6 +38,7 @@ internal sealed class ConversationWakeStore(
 {
     internal const int MaximumBatchSize = 16;
     internal const int MaximumContentCharacters = 2_000;
+    internal const int MaximumSubagentContentCharacters = 10_000;
     internal const int MaximumMessageBytes = 1_048_576;
     internal static readonly TimeSpan ExecCompletionGracePeriod = TimeSpan.FromSeconds(1);
     // Requires the query's wake alias. Runtime recovery uses the interrupted
@@ -59,14 +60,30 @@ internal sealed class ConversationWakeStore(
                     AND wake_origin.autonomous_epoch=wake_scope.autonomous_epoch
                     AND wake_origin.id = CASE wake.kind
                         WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=wake.source_id)
-                        WHEN 'exec_job' THEN (SELECT originating_run_id FROM exec_jobs WHERE id=wake.source_id)
+                        WHEN 'exec_job' THEN (SELECT COALESCE(task.parent_run_id, job.originating_run_id)
+                            FROM exec_jobs job LEFT JOIN subagent_tasks task
+                                ON task.id=job.originating_run_id AND task.owner_user_id=job.owner_user_id
+                                AND task.parent_conversation_id=wake.conversation_id
+                                AND task.parent_execution_scope_id=wake.execution_scope_id
+                            WHERE job.id=wake.source_id AND job.owner_user_id=wake.owner_user_id
+                              AND (job.conversation_id=wake.conversation_id OR task.id IS NOT NULL))
                         WHEN 'runtime' THEN wake.source_id
+                        WHEN 'subagent' THEN (SELECT task.parent_run_id FROM subagent_tasks task
+                            WHERE task.id=wake.source_id AND task.owner_user_id=wake.owner_user_id
+                              AND task.parent_conversation_id=wake.conversation_id
+                              AND task.parent_execution_scope_id=wake.execution_scope_id)
                     END)
                   OR (wake.kind='runtime' AND wake_scope.kind='ordinary'
                       AND NOT EXISTS (SELECT 1 FROM runs WHERE id=wake.source_id))))
         """;
     internal const string AutonomousWakeSql = "(" + UnsuppressedWakeSql + " AND " + """
-        (wake.kind = 'timer'
+        (NOT EXISTS (SELECT 1 FROM subagent_tasks child
+            WHERE child.child_conversation_id=wake.conversation_id
+              AND child.owner_user_id=wake.owner_user_id)
+         OR EXISTS (SELECT 1 FROM runs active_child
+            WHERE active_child.conversation_id=wake.conversation_id
+              AND active_child.owner_user_id=wake.owner_user_id AND active_child.status='running'))
+        AND (wake.kind IN ('timer', 'subagent')
          OR (wake.kind = 'exec_job' AND NOT EXISTS (
              SELECT 1 FROM exec_jobs wake_job WHERE wake_job.id=wake.source_id
                AND wake_job.status = 'interrupted'))
@@ -240,22 +257,26 @@ internal sealed class ConversationWakeStore(
         EnsureContent(content);
         await using var insert = new NpgsqlCommand("""
             INSERT INTO conversation_wakes (
-                id, owner_user_id, conversation_id, kind, source_id,
+                id, owner_user_id, conversation_id, execution_scope_id, kind, source_id,
                 content, wake_at, channel_origin_event_id)
-            VALUES (
-                @id, @owner_user_id, @conversation_id, 'exec_job', @source_id,
-                @content, @wake_at,
-                (SELECT origin.channel_origin_event_id
-                 FROM exec_jobs job
-                 INNER JOIN runs origin
-                   ON origin.id=job.originating_run_id
-                  AND origin.owner_user_id=job.owner_user_id
-                  AND origin.conversation_id=job.conversation_id
-                 WHERE job.id=@source_id
-                   AND job.owner_user_id=@owner_user_id
-                   AND job.conversation_id=@conversation_id))
+            SELECT @id, job.owner_user_id, COALESCE(task.parent_conversation_id, job.conversation_id),
+                   COALESCE(task.parent_execution_scope_id, origin.execution_scope_id),
+                   'exec_job', job.id, @content, @wake_at,
+                   CASE WHEN task.id IS NULL THEN origin.channel_origin_event_id
+                        ELSE parent.channel_origin_event_id END
+            FROM exec_jobs job
+            JOIN runs origin ON origin.id=job.originating_run_id AND origin.owner_user_id=job.owner_user_id
+                AND origin.conversation_id=job.conversation_id
+            LEFT JOIN subagent_tasks task ON task.id=origin.id AND task.owner_user_id=job.owner_user_id
+                AND task.child_conversation_id=job.conversation_id
+                AND origin.status NOT IN ('queued','running')
+            LEFT JOIN runs parent ON parent.id=task.parent_run_id AND parent.owner_user_id=task.owner_user_id
+                AND parent.conversation_id=task.parent_conversation_id
+            WHERE job.id=@source_id AND job.owner_user_id=@owner_user_id AND job.conversation_id=@conversation_id
             ON CONFLICT (kind, source_id) DO UPDATE
-            SET content=EXCLUDED.content,
+            SET conversation_id=EXCLUDED.conversation_id,
+                execution_scope_id=EXCLUDED.execution_scope_id,
+                content=EXCLUDED.content,
                 channel_origin_event_id=EXCLUDED.channel_origin_event_id
             WHERE conversation_wakes.delivered_at IS NULL
               AND conversation_wakes.steering_run_id IS NULL;
@@ -269,6 +290,70 @@ internal sealed class ConversationWakeStore(
             "wake_at", NpgsqlDbType.TimestampTz,
             completedAt.Add(ExecCompletionGracePeriod));
         await insert.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // A job can finish just before the child does, or enqueue from an older
+    // snapshot after its report was committed. Reconcile durable pending notices
+    // independently of report state; reserved notices retain their delivery owner.
+    internal static async Task<int> RouteTerminalChildJobWakesAsync(
+        NpgsqlConnection connection, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("""
+            WITH pending AS (
+                SELECT wake.id, task.parent_conversation_id, task.parent_execution_scope_id,
+                       parent.channel_origin_event_id
+                FROM conversation_wakes wake
+                JOIN exec_jobs job ON job.id=wake.source_id AND job.owner_user_id=wake.owner_user_id
+                    AND job.conversation_id=wake.conversation_id
+                JOIN subagent_tasks task ON task.id=job.originating_run_id
+                    AND task.owner_user_id=job.owner_user_id AND task.child_conversation_id=job.conversation_id
+                JOIN runs child ON child.id=task.id AND child.status NOT IN ('queued','running')
+                JOIN runs parent ON parent.id=task.parent_run_id AND parent.owner_user_id=task.owner_user_id
+                    AND parent.conversation_id=task.parent_conversation_id
+                WHERE wake.kind='exec_job' AND wake.delivered_at IS NULL AND wake.steering_run_id IS NULL
+                ORDER BY wake.wake_at,wake.id LIMIT 64 FOR UPDATE OF wake SKIP LOCKED
+            )
+            UPDATE conversation_wakes wake
+            SET conversation_id=pending.parent_conversation_id,
+                execution_scope_id=pending.parent_execution_scope_id,
+                channel_origin_event_id=pending.channel_origin_event_id
+            FROM pending WHERE wake.id=pending.id;
+            """, connection);
+        return await command.ExecuteNonQueryAsync(token);
+    }
+
+    // Called in the transaction that records the child's terminal report. The
+    // durable source identity makes recovery/idempotent completion safe.
+    internal static async Task EnqueueSubagentCompletionAsync(
+        NpgsqlConnection connection,
+        NpgsqlTransaction transaction,
+        Guid taskId,
+        string content,
+        CancellationToken cancellationToken)
+    {
+        if (string.IsNullOrWhiteSpace(content) || content.Length > MaximumSubagentContentCharacters)
+            throw new InvalidOperationException("Subagent completion exceeded its durable wake bound.");
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO conversation_wakes(
+                id, owner_user_id, conversation_id, execution_scope_id,
+                kind, source_id, content, wake_at, channel_origin_event_id)
+            SELECT gen_random_uuid(), task.owner_user_id, task.parent_conversation_id,
+                   task.parent_execution_scope_id, 'subagent', task.id, @content,
+                   clock_timestamp(), parent.channel_origin_event_id
+            FROM subagent_tasks task
+            JOIN runs parent ON parent.id=task.parent_run_id
+                AND parent.owner_user_id=task.owner_user_id
+                AND parent.conversation_id=task.parent_conversation_id
+                AND parent.execution_scope_id=task.parent_execution_scope_id
+            WHERE task.id=@task
+            ON CONFLICT (kind, source_id) DO NOTHING;
+            SELECT EXISTS (SELECT 1 FROM conversation_wakes
+                WHERE kind='subagent' AND source_id=@task);
+            """, connection, transaction);
+        command.Parameters.AddWithValue("task", taskId);
+        command.Parameters.AddWithValue("content", content);
+        if (await command.ExecuteScalarAsync(cancellationToken) is not true)
+            throw new InvalidOperationException("Subagent completion has no valid parent wake target.");
     }
 
     internal async Task<ConversationWakeCandidate?> PeekDueAsync(
@@ -315,7 +400,11 @@ internal sealed class ConversationWakeStore(
                       SELECT 1 FROM exec_jobs job
                       WHERE job.id=wake.source_id
                         AND job.owner_user_id=wake.owner_user_id
-                        AND job.conversation_id=wake.conversation_id
+                        AND (job.conversation_id=wake.conversation_id OR EXISTS (
+                            SELECT 1 FROM subagent_tasks task WHERE task.id=job.originating_run_id
+                              AND task.owner_user_id=wake.owner_user_id
+                              AND task.parent_conversation_id=wake.conversation_id
+                              AND task.parent_execution_scope_id=wake.execution_scope_id))
                         AND job.steer_on_complete))
                 GROUP BY wake.conversation_id, wake.channel_origin_event_id, wake.execution_scope_id
                 ORDER BY MIN(wake.wake_at), wake.conversation_id
@@ -350,7 +439,11 @@ internal sealed class ConversationWakeStore(
                 SELECT 1 FROM exec_jobs job
                 WHERE job.id=wake.source_id
                   AND job.owner_user_id=wake.owner_user_id
-                  AND job.conversation_id=wake.conversation_id
+                  AND (job.conversation_id=wake.conversation_id OR EXISTS (
+                      SELECT 1 FROM subagent_tasks task WHERE task.id=job.originating_run_id
+                        AND task.owner_user_id=wake.owner_user_id
+                        AND task.parent_conversation_id=wake.conversation_id
+                        AND task.parent_execution_scope_id=wake.execution_scope_id))
                   AND job.steer_on_complete))
             ORDER BY wake.wake_at, wake.created_at, wake.id
             LIMIT @limit;
@@ -423,10 +516,15 @@ internal sealed class ConversationWakeStore(
         string content;
         await using (var wake = new NpgsqlCommand($$"""
             SELECT content FROM conversation_wakes wake WHERE id=@wake AND delivered_at IS NULL
-              AND {{UnsuppressedWakeSql}} FOR UPDATE;
+              AND {{UnsuppressedWakeSql}}
+              AND NOT EXISTS (SELECT 1 FROM tool_executions terminal_wait
+                  WHERE terminal_wait.run_id=@run AND terminal_wait.provider_tool_name='subagent_wait'
+                    AND terminal_wait.status='succeeded')
+            FOR UPDATE;
             """, connection, transaction))
         {
             wake.Parameters.AddWithValue("wake", wakeId);
+            wake.Parameters.AddWithValue("run", runId);
             if (await wake.ExecuteScalarAsync(token) is not string value) return null;
             content = value;
         }
@@ -718,6 +816,16 @@ internal sealed class ConversationWakeStore(
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Status observation and native steering take this same run -> wake
+        // lock order. A report is admitted through exactly one durable path.
+        await using (var run = new NpgsqlCommand("""
+            SELECT id FROM runs WHERE id=@run_id AND owner_user_id=@owner_user_id
+                AND conversation_id=@conversation_id AND status='running' FOR UPDATE;
+            """, connection, transaction))
+        {
+            AddRunIdentity(run, claim);
+            if (await run.ExecuteScalarAsync(cancellationToken) is null) return null;
+        }
         var wakes = new List<ConversationWakeRecord>();
         await using (var due = new NpgsqlCommand($$"""
             SELECT wake.id, wake.kind, wake.content, wake.wake_at,
@@ -728,6 +836,9 @@ internal sealed class ConversationWakeStore(
             WHERE wake.owner_user_id=@owner_user_id
               AND wake.conversation_id=@conversation_id
               AND wake.delivered_at IS NULL AND wake.wake_at <= @now
+              AND NOT EXISTS (SELECT 1 FROM tool_executions terminal_wait
+                  WHERE terminal_wait.run_id=@run_id AND terminal_wait.provider_tool_name='subagent_wait'
+                    AND terminal_wait.status='succeeded')
               AND wake.steering_run_id IS NULL
               AND wake.execution_scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run_id)
               AND {{UnsuppressedWakeSql}}

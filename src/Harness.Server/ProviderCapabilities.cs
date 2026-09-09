@@ -405,6 +405,16 @@ internal interface IProviderPromptMetricsCapability
         CountPromptTokensAsync(
             provider, messages, HarnessToolChoice.Auto, cancellationToken);
 
+    Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice toolChoice,
+        IReadOnlyList<HarnessToolDefinition> tools,
+        CancellationToken cancellationToken) =>
+        ReferenceEquals(tools, HarnessToolCatalog.All)
+            ? CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken)
+            : throw new UnsupportedProviderCapabilityException(provider.Type, "Exact counting for selected tools");
+
     Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,

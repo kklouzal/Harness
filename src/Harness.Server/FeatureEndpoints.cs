@@ -1064,7 +1064,9 @@ internal static class FeatureEndpoints
                 UNION ALL
                 SELECT 1 FROM exec_jobs j
                 WHERE j.agent_id = @agent_id AND j.owner_user_id = @owner_user_id
-                  AND j.status IN ('queued', 'running'));
+                  AND j.status IN ('queued', 'running')
+                UNION ALL SELECT 1 FROM subagent_tasks t JOIN conversations c ON c.id=t.child_conversation_id
+                WHERE c.agent_id=@agent_id AND c.owner_user_id=@owner_user_id AND t.settled_at IS NULL);
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -1342,9 +1344,12 @@ internal static class FeatureEndpoints
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             return Results.Json(
-                new { error = exception is ProviderContextDiagnosticException diagnostic
+                new
+                {
+                    error = exception is ProviderContextDiagnosticException diagnostic
                     ? diagnostic.Message
-                    : "Provider context metadata or exact prompt counting is unavailable." },
+                    : "Provider context metadata or exact prompt counting is unavailable."
+                },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }
@@ -1421,7 +1426,12 @@ internal static class FeatureEndpoints
                 WHERE conversation_id = @conversation_id AND status IN ('queued', 'running')
                 UNION ALL
                 SELECT 1 FROM exec_jobs
-                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'));
+                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running')),
+                EXISTS (SELECT 1 FROM subagent_tasks t JOIN runs child ON child.id=t.id
+                WHERE t.child_conversation_id=@conversation_id OR (t.parent_conversation_id=@conversation_id
+                    AND (child.status IN ('queued','running') OR t.settled_at IS NULL OR t.reported_at IS NULL
+                        OR EXISTS(SELECT 1 FROM exec_jobs job WHERE job.conversation_id=t.child_conversation_id
+                            AND job.status IN ('queued','running')))));
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -1448,8 +1458,12 @@ internal static class FeatureEndpoints
         await using (var command = new NpgsqlCommand(activeSql, connection, transaction))
         {
             command.Parameters.AddWithValue("conversation_id", conversationId);
-            if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (reader.GetBoolean(0))
                 return Results.Conflict(new { error = "Cannot delete a conversation while it has a queued or running run or background exec job." });
+            if (reader.GetBoolean(1))
+                return Results.Conflict(new { error = "Delegated task transcripts are retained with their parent. Parent deletion requires all child execution and background jobs to be settled." });
         }
         await using (var command = new NpgsqlCommand("DELETE FROM conversations WHERE id = @conversation_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
@@ -1566,7 +1580,7 @@ internal static class FeatureEndpoints
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
             FROM runs
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
@@ -1624,6 +1638,8 @@ internal static class FeatureEndpoints
             cancellationToken, request.AnswerToQuestionId, request.ResumeRunId);
         switch (outcome.Status)
         {
+            case ConversationTurnAdmissionStatus.SubagentReadOnly:
+                return Results.Conflict(new { error = "This is a delegated task transcript. Continue work through its parent conversation.", code = "subagent_read_only" });
             case ConversationTurnAdmissionStatus.NotFound:
                 return Results.NotFound();
             case ConversationTurnAdmissionStatus.ContentConflict:
@@ -1679,7 +1695,7 @@ internal static class FeatureEndpoints
                    r.id, r.owner_user_id, r.conversation_id, r.status,
                    r.created_at, r.started_at, r.completed_at, r.error,
                    r.prompt_tokens, r.completion_tokens, r.total_tokens, r.cached_prompt_tokens, r.cache_write_prompt_tokens, r.provider_metrics,
-                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort
+                   r.provider_id, r.provider_name, r.provider_model, r.provider_reasoning_effort, r.goal_ledger_error
             FROM runs r
             INNER JOIN messages m
                 ON m.run_id = r.id
@@ -1719,7 +1735,7 @@ internal static class FeatureEndpoints
         const string sql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -1895,7 +1911,7 @@ internal static class FeatureEndpoints
         const string existingSql = """
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
             FROM runs
             WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
@@ -2104,7 +2120,8 @@ internal static class FeatureEndpoints
             reader.IsDBNull(offset + 13) ? null : reader.GetString(offset + 13)),
         reader.GetGuid(offset + 14), reader.GetString(offset + 15),
         reader.GetString(offset + 16),
-        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17));
+        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
+        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
 
     private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
         IConfiguration configuration, Guid ownerUserId, Guid messageId,
@@ -2286,7 +2303,8 @@ internal static class FeatureEndpoints
         Guid ProviderId,
         string ProviderName,
         string ProviderModel,
-        string? ProviderReasoningEffort);
+        string? ProviderReasoningEffort,
+        string? GoalLedgerError);
     private sealed record ToolExecutionResponse(
         Guid Id,
         Guid OwnerUserId,

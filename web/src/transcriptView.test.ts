@@ -134,3 +134,19 @@ test('groups tools from one provider turn without changing timeline position', (
   assert.ok(html.indexOf('data-tool-id="first"') < html.indexOf('data-tool-id="second"'))
   assert.ok(html.indexOf('data-tool-id="second"') < html.indexOf('data-message-id="answer"'))
 })
+
+test('goal-only warnings remain visible while the main run is active or successful', async () => {
+  const { hasRunDiagnostic } = await import('./transcript.ts')
+  const runs = ['running', 'succeeded'].map((status) => ({
+    id: status, status, error: null, goalLedgerError: 'Goal provider unavailable.',
+    createdAt: '2026-01-01T00:00:00Z', completedAt: null,
+  }))
+  assert.equal(runs.filter(hasRunDiagnostic).length, 2)
+  assert.equal(runs.filter(hasTerminalRunError).length, 0)
+  const html = renderToStaticMarkup(transcriptNodes(
+    [], [], () => null, () => null, [], () => null, runs.filter(hasRunDiagnostic),
+    (run) => createElement('article', { 'data-run': run.id, role: 'alert' }, run.goalLedgerError),
+  ))
+  assert.match(html, /data-run="running"/)
+  assert.match(html, /data-run="succeeded"/)
+})

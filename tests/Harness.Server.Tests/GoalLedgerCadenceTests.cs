@@ -104,10 +104,10 @@ public sealed class GoalLedgerCadenceTests
     public Task NativeMalformedReceiptWaitsForGoalObservation() => VerifyNativeRunAsync(malformed: true);
 
     [PostgreSqlFact]
-    public Task NativeFailedToolObservationPreventsProviderContinuation() => VerifyNativeRunAsync(failTool: true);
+    public Task NativeFailedToolObservationPreservesProviderContinuation() => VerifyNativeRunAsync(failTool: true);
 
     [PostgreSqlFact]
-    public Task NativeShadowFailedToolObservationPreventsProviderContinuation() => VerifyNativeRunAsync(shadow: true, failTool: true);
+    public Task NativeShadowFailedToolObservationPreservesProviderContinuation() => VerifyNativeRunAsync(shadow: true, failTool: true);
 
     [PostgreSqlFact]
     public Task NativeTerminalQuestionSurvivesFailedFinalObservation() => VerifyNativeRunAsync(failTool: true, terminal: true);
@@ -235,7 +235,6 @@ public sealed class GoalLedgerCadenceTests
                 }
                 finally { releaseToolObservation.TrySetResult(); }
                 var response = await tool;
-                Assert.False(failTool, "Failed observation must not release a successful native callback.");
                 Assert.Equal(!malformed, response.Success);
                 Assert.Equal(3, plugin.ObserverCalls);
                 return new HarnessTurnResult("native-cadence-thread", "native-cadence-turn",
@@ -267,8 +266,13 @@ public sealed class GoalLedgerCadenceTests
             }
             else if (failTool)
             {
-                await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => execution);
-                Assert.Equal(3, plugin.ObserverCalls);
+                await execution;
+                await using var warning = new NpgsqlCommand("SELECT status,goal_ledger_error FROM runs WHERE id=@run", connection);
+                warning.Parameters.AddWithValue("run", run);
+                await using var reader = await warning.ExecuteReaderAsync(token);
+                Assert.True(await reader.ReadAsync(token));
+                Assert.Equal("succeeded", reader.GetString(0));
+                Assert.False(reader.IsDBNull(1));
             }
             else
             {
@@ -301,7 +305,16 @@ public sealed class GoalLedgerCadenceTests
     [PostgreSqlFact]
     public Task FailedShadowFinalObservationDoesNotFailCompletedMainWork() => VerifyRunAsync(true, shadow: true);
 
-    private static async Task VerifyRunAsync(bool failFinal, bool shadow = false)
+    [PostgreSqlFact]
+    public Task FailedInitialGoalObservationContinuesWithoutProjection() => VerifyRunAsync(false, failedBoundary: 1);
+
+    [PostgreSqlFact]
+    public Task FailedDeferredGoalObservationRemovesPreviousProjection() => VerifyRunAsync(false, failedBoundary: 2);
+
+    [PostgreSqlFact]
+    public Task FailedShadowInitialGoalObservationContinues() => VerifyRunAsync(false, shadow: true, failedBoundary: 1);
+
+    private static async Task VerifyRunAsync(bool failFinal, bool shadow = false, int? failedBoundary = null)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
@@ -342,10 +355,12 @@ public sealed class GoalLedgerCadenceTests
             var plugin = new CadencePlugin(provider.Type, failFinal)
             {
                 Shadow = shadow,
+                FailedBoundary = failedBoundary,
                 BeforeCompletion = async (call, token) =>
                 {
                     entered[call - 1].TrySetResult();
                     await releases[call - 1].Task.WaitAsync(token);
+                    if (call == failedBoundary) throw new InvalidOperationException("Goal boundary observation failed.");
                 }
             };
             using var broadcaster = new AssistantDeltaBroadcaster();
@@ -383,6 +398,12 @@ public sealed class GoalLedgerCadenceTests
             await using var verify = new NpgsqlCommand("SELECT status FROM runs WHERE id=@run", connection);
             verify.Parameters.AddWithValue("run", run);
             Assert.Equal("succeeded", await verify.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+            if (failedBoundary is not null || failFinal)
+            {
+                await using var warning = new NpgsqlCommand("SELECT goal_ledger_error FROM runs WHERE id=@run", connection);
+                warning.Parameters.AddWithValue("run", run);
+                Assert.IsType<string>(await warning.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+            }
         }
         finally
         {
@@ -408,6 +429,7 @@ public sealed class GoalLedgerCadenceTests
             ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         internal int MainCalls { get; private set; }
         internal bool Shadow { get; init; }
+        internal int? FailedBoundary { get; init; }
         internal Func<int, CancellationToken, Task>? BeforeCompletion { get; init; }
         private int observerCalls;
         internal int ObserverCalls => Volatile.Read(ref observerCalls);
@@ -430,16 +452,17 @@ public sealed class GoalLedgerCadenceTests
             HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
             var call = Interlocked.Increment(ref observerCalls);
-            lock (ObserverPayloads) ObserverPayloads.Add(messages.Last().Content!);
+            lock (ObserverPayloads) ObserverPayloads.Add(messages[1].Content!);
             if (call == 1 && FirstCompletionStarted is not null)
             {
                 FirstCompletionStarted.TrySetResult();
                 await ReleaseFirstCompletion!.Task.WaitAsync(cancellationToken);
             }
             if (BeforeCompletion is not null) await BeforeCompletion(call, cancellationToken);
-            var ledger = GoalLedgerTestDelta.FromPrompt(messages[^1].Content!,
+            var ledger = GoalLedgerTestDelta.FromPrompt(messages[1].Content!,
                 $"CADENCE_LEDGER_{call}", "Inspect context");
-            return new HarnessTextCompletion(failFinal && MainCalls == 5 ? "invalid JSON" : ledger,
+            if (failFinal && MainCalls == 5) throw new InvalidOperationException("Final goal provider unavailable.");
+            return new HarnessTextCompletion(ledger,
                 HarnessFinishReason.Completed, new HarnessTextUsage(100, 30, 130));
         }
         public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
@@ -448,7 +471,7 @@ public sealed class GoalLedgerCadenceTests
             MainCalls++;
             Assert.Equal(MainCalls, ObserverCalls);
             var content = string.Join('\n', request.Messages.Select(message => message.Content));
-            if (Shadow) Assert.DoesNotContain("CADENCE_LEDGER_", content, StringComparison.Ordinal);
+            if (Shadow || ObserverCalls == FailedBoundary) Assert.DoesNotContain("CADENCE_LEDGER_", content, StringComparison.Ordinal);
             else
             {
                 Assert.Contains($"CADENCE_LEDGER_{ObserverCalls}", content, StringComparison.Ordinal);

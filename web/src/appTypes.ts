@@ -204,6 +204,7 @@ export type Run = {
   startedAt: string | null
   completedAt: string | null
   error: string | null
+  goalLedgerError?: string | null
   promptTokens: number | null
   completionTokens: number | null
   totalTokens: number | null

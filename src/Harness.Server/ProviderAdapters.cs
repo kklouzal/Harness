@@ -165,16 +165,24 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             : contextService.GetLlamaOrchestrationMetadataAsync(provider, cancellationToken),
         $"{Descriptor.DisplayName} context metadata is unavailable.", cancellationToken);
 
+    public Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice toolChoice,
+        CancellationToken cancellationToken) =>
+        CountPromptTokensAsync(provider, messages, toolChoice, HarnessToolCatalog.All, cancellationToken);
+
     public async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice,
+        IReadOnlyList<HarnessToolDefinition> tools,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => IsVllm
             ? contextService.CountVllmPromptTokensAsync(
-                provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken)
+                provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken, tools)
             : contextService.CountPromptTokensAsync(
-                provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken),
+                provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken, tools),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
     public async Task<bool> ProbeRuntimeSystemMessageAsync(

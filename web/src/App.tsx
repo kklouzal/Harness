@@ -41,7 +41,7 @@ import {
   questionTerminalMessageIds,
 } from './askUser.ts'
 import { transcriptNodes } from './transcriptView.ts'
-import { hasTerminalRunError } from './transcript.ts'
+import { hasRunDiagnostic, hasTerminalRunError } from './transcript.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
 import { SkillsPanel } from './SkillsPanel.tsx'
@@ -4354,14 +4354,21 @@ export function App() {
                     </details>
                   </article>
                 ),
-                runs.filter(hasTerminalRunError),
+                runs.filter(hasRunDiagnostic),
                 (run) => (
                   <article className="run-failure" role="alert">
+                    {hasTerminalRunError(run) && <>
                     <div className="message-header">
                       <strong>{run.status === 'failed' ? 'Run failed' : 'Run cleanup issue'}</strong>
                       {run.completedAt && <time dateTime={run.completedAt}>{new Date(run.completedAt).toLocaleString()}</time>}
                     </div>
                     <p className="plain-message-body">{run.error ?? 'The run failed before it completed.'}</p>
+                    </>}
+                    {run.goalLedgerError && <>
+                      <strong>Goal analysis unavailable</strong>
+                      <p className="plain-message-body">{run.goalLedgerError}</p>
+                      <p className="plain-message-body">Goal guidance was unavailable at this boundary; conversation work can continue.</p>
+                    </>}
                   </article>
                 ),
                 successfulCompactions,

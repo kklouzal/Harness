@@ -1358,7 +1358,10 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS steering_run_id uuid REFERENCES runs(id) ON DELETE SET NULL;
         ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_kind_check;
         ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_kind_check
-            CHECK (kind IN ('exec_job','timer','runtime'));
+            CHECK (kind IN ('exec_job','timer','runtime','subagent'));
+        ALTER TABLE conversation_wakes DROP CONSTRAINT IF EXISTS conversation_wakes_content_check;
+        ALTER TABLE conversation_wakes ADD CONSTRAINT conversation_wakes_content_check CHECK (
+            content=btrim(content) AND char_length(content) BETWEEN 1 AND CASE WHEN kind='subagent' THEN 10000 ELSE 2000 END);
         ALTER TABLE conversation_wakes
             DROP CONSTRAINT IF EXISTS conversation_wakes_delivery_kind_check;
         ALTER TABLE conversation_wakes
@@ -2941,7 +2944,8 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS evidence_version bigint NOT NULL DEFAULT 0,
             ADD COLUMN IF NOT EXISTS execution_scope_id uuid,
             ADD COLUMN IF NOT EXISTS base_progress_revision bigint NOT NULL DEFAULT 0,
-            ADD COLUMN IF NOT EXISTS operations jsonb;
+            ADD COLUMN IF NOT EXISTS operations jsonb,
+            ADD COLUMN IF NOT EXISTS rejected_proposals jsonb NOT NULL DEFAULT '[]'::jsonb;
         ALTER TABLE conversations
             ADD COLUMN IF NOT EXISTS goal_ledger_evidence_version bigint NOT NULL DEFAULT 0;
         ALTER TABLE messages
@@ -5707,7 +5711,24 @@ internal sealed class DatabaseInitializer(
         await reader.DisposeAsync();
         await using (var skillProvider = new NpgsqlCommand(SkillLearningProviderMigrationSql, connection, transaction))
             await skillProvider.ExecuteNonQueryAsync(cancellationToken);
+        await using (var goalWarnings = new NpgsqlCommand(GoalLedgerRunWarnings.SchemaSql, connection, transaction))
+            await goalWarnings.ExecuteNonQueryAsync(cancellationToken);
+        await using (var goalRejections = new NpgsqlCommand(GoalLedgerStore.RejectedProposalConstraintSql, connection, transaction))
+            await goalRejections.ExecuteNonQueryAsync(cancellationToken);
+        await using (var subagents = new NpgsqlCommand(SubagentStore.SchemaSql, connection, transaction))
+            await subagents.ExecuteNonQueryAsync(cancellationToken);
         await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
+        await using (var subagentScopes = new NpgsqlCommand("""
+            DO $subagent_scope$ BEGIN
+                IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='subagent_tasks'::regclass
+                    AND conname='subagent_tasks_parent_scope_fk') THEN
+                    ALTER TABLE subagent_tasks ADD CONSTRAINT subagent_tasks_parent_scope_fk
+                        FOREIGN KEY(parent_execution_scope_id,owner_user_id,parent_conversation_id)
+                        REFERENCES execution_scopes(id,owner_user_id,conversation_id) ON DELETE CASCADE;
+                END IF;
+            END $subagent_scope$;
+            """, connection, transaction))
+            await subagentScopes.ExecuteNonQueryAsync(cancellationToken);
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);
         await PersistentGoalStore.MigrateAsync(connection, transaction, cancellationToken);

@@ -219,8 +219,16 @@ internal static class ExecutionScopes
                 WHERE r.owner_user_id=NEW.owner_user_id AND r.conversation_id=NEW.conversation_id
                     AND r.id=CASE NEW.kind
                         WHEN 'timer' THEN (SELECT run_id FROM tool_executions WHERE id=NEW.source_id)
-                        WHEN 'exec_job' THEN (SELECT originating_run_id FROM exec_jobs WHERE id=NEW.source_id)
-                        WHEN 'runtime' THEN NEW.source_id END;
+                        WHEN 'exec_job' THEN (SELECT COALESCE(task.parent_run_id, job.originating_run_id)
+                            FROM exec_jobs job LEFT JOIN subagent_tasks task
+                                ON task.id=job.originating_run_id AND task.owner_user_id=job.owner_user_id
+                                AND task.parent_conversation_id=NEW.conversation_id
+                            WHERE job.id=NEW.source_id AND job.owner_user_id=NEW.owner_user_id
+                              AND (job.conversation_id=NEW.conversation_id OR task.id IS NOT NULL))
+                        WHEN 'runtime' THEN NEW.source_id
+                        WHEN 'subagent' THEN (SELECT task.parent_run_id FROM subagent_tasks task
+                            WHERE task.id=NEW.source_id AND task.owner_user_id=NEW.owner_user_id
+                              AND task.parent_conversation_id=NEW.conversation_id) END;
                 IF NEW.execution_scope_id IS NULL AND NEW.kind='runtime' THEN
                     SELECT id INTO NEW.execution_scope_id FROM execution_scopes
                         WHERE conversation_id=NEW.conversation_id AND owner_user_id=NEW.owner_user_id AND kind='ordinary';

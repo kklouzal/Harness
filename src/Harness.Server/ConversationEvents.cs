@@ -396,11 +396,11 @@ internal static class ConversationEvents
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                   provider_id, provider_name, provider_model, provider_reasoning_effort
+                   provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
             FROM (
                 SELECT id, owner_user_id, conversation_id, status,
                        created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                       provider_id, provider_name, provider_model, provider_reasoning_effort
+                       provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
                 FROM runs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC
@@ -579,7 +579,8 @@ internal static class ConversationEvents
                 reader.GetGuid(14),
                 reader.GetString(15),
                 reader.GetString(16),
-                reader.IsDBNull(17) ? null : reader.GetString(17)));
+                reader.IsDBNull(17) ? null : reader.GetString(17),
+                reader.IsDBNull(18) ? null : reader.GetString(18)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -778,7 +779,8 @@ internal static class ConversationEvents
         Guid ProviderId,
         string ProviderName,
         string ProviderModel,
-        string? ProviderReasoningEffort);
+        string? ProviderReasoningEffort,
+        string? GoalLedgerError);
 
     private sealed record ToolExecutionState(
         Guid Id,

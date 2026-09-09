@@ -437,4 +437,7 @@ internal static class TransientPromptEnvelope
 internal sealed record GoalLedgerProjection(string Content, long Revision);
 
 internal sealed class GoalLedgerUnavailableException(string message, Exception? inner = null)
-    : Exception(message, inner);
+    : Exception(message, inner)
+{
+    internal bool ProposalRejected { get; init; }
+}

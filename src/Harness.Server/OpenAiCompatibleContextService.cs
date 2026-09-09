@@ -357,10 +357,11 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
-        CancellationToken cancellationToken) => CountVllmPromptTokensAsync(
+        CancellationToken cancellationToken,
+        IReadOnlyList<HarnessToolDefinition>? tools = null) => CountVllmPromptTokensAsync(
             provider,
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
-                provider.Model, messages, toolChoice),
+                provider.Model, messages, toolChoice, tools),
             cancellationToken, MaxContextMeasurementResponseBytes,
             images: messages.Any(message => message.HasVisualInput));
 
@@ -446,11 +447,12 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
-        CancellationToken cancellationToken) => await CountPromptTokensAsync(
+        CancellationToken cancellationToken,
+        IReadOnlyList<HarnessToolDefinition>? tools = null) => await CountPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             toolChoice,
-            cancellationToken);
+            cancellationToken, tools);
 
     internal async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
@@ -472,7 +474,8 @@ internal sealed class OpenAiCompatibleContextService
         OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         if (messages.Any(message => message.HasVisualInput))
             throw new ProviderContextDiagnosticException("llama.cpp visual token measurement is not supported by this adapter.");
@@ -480,7 +483,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             templateTimeout.CancelAfter(provider.RequestTimeout);
-            var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token);
+            var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token, tools);
             return await TokenizeAsync(provider, rendered, templateTimeout.Token,
                 MaxContextMeasurementResponseBytes);
         }
@@ -699,9 +702,10 @@ internal sealed class OpenAiCompatibleContextService
         OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
-        var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, toolChoice);
+        var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, toolChoice, tools);
         using var document = await SendJsonAsync(
             provider,
             HttpMethod.Post,

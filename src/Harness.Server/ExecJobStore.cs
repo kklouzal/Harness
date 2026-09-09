@@ -16,6 +16,32 @@ internal sealed class ExecJobStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
 
+    // Resolve authority without moving the job or its output files. Delegation
+    // adds access only within the parent's current durable execution scope.
+    internal async Task<Guid?> ResolveAccessibleConversationAsync(
+        RunWorker.RunClaim claim, Guid jobId, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT job.conversation_id FROM exec_jobs job
+            WHERE job.id=@job AND job.owner_user_id=@owner
+              AND (job.conversation_id=@conversation OR EXISTS (
+                SELECT 1 FROM subagent_tasks child JOIN runs parent
+                    ON parent.id=@parent_run AND parent.owner_user_id=@owner
+                    AND parent.conversation_id=@conversation
+                    AND parent.execution_scope_id=child.parent_execution_scope_id
+                WHERE child.owner_user_id=job.owner_user_id
+                    AND child.parent_conversation_id=@conversation
+                    AND child.child_conversation_id=job.conversation_id));
+            """, connection);
+        command.Parameters.AddWithValue("job", jobId);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("parent_run", claim.Id);
+        return await command.ExecuteScalarAsync(token) is Guid conversation ? conversation : null;
+    }
+
     internal async Task<Guid> EnqueueAsync(
         RunWorker.RunClaim claim, Guid agentId, Guid toolExecutionId, string command,
         string timeoutPolicy, int timeoutSeconds, bool steerOnComplete,
@@ -190,8 +216,7 @@ internal sealed class ExecJobStore(
                                'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
                     FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id
-                      AND wake.owner_user_id=job.owner_user_id
-                      AND wake.conversation_id=job.conversation_id)
+                      AND wake.owner_user_id=job.owner_user_id)
             FROM exec_jobs job
             WHERE id = @id AND owner_user_id = @owner AND conversation_id = @conversation;
             """, connection);
@@ -242,8 +267,11 @@ internal sealed class ExecJobStore(
         Guid ownerId,
         Guid conversationId,
         ExecHistoryTool.Arguments arguments,
-        CancellationToken token)
+        CancellationToken token,
+        RunWorker.RunClaim? parentClaim = null)
     {
+        if (parentClaim is not null && (parentClaim.OwnerUserId != ownerId || parentClaim.ConversationId != conversationId))
+            throw new ArgumentException("The parent claim must match the requested job owner and conversation.", nameof(parentClaim));
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand($$"""
@@ -255,10 +283,17 @@ internal sealed class ExecJobStore(
                                'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
                     FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id
-                      AND wake.owner_user_id=job.owner_user_id
-                      AND wake.conversation_id=job.conversation_id)
+                      AND wake.owner_user_id=job.owner_user_id),
+                   job.conversation_id
             FROM exec_jobs job
-            WHERE owner_user_id = @owner AND conversation_id = @conversation
+            WHERE owner_user_id = @owner AND (conversation_id = @conversation OR EXISTS (
+                SELECT 1 FROM subagent_tasks child JOIN runs parent
+                    ON parent.id=@parent_run AND parent.owner_user_id=@owner
+                    AND parent.conversation_id=@conversation
+                    AND parent.execution_scope_id=child.parent_execution_scope_id
+                WHERE child.owner_user_id=job.owner_user_id
+                    AND child.parent_conversation_id=@conversation
+                    AND child.child_conversation_id=job.conversation_id))
               AND (@since IS NULL OR created_at >= @since)
               AND (@status IS NULL OR status = @status)
               AND (@contains IS NULL OR position(@contains in command) > 0)
@@ -268,6 +303,7 @@ internal sealed class ExecJobStore(
             """, connection);
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.Add("parent_run", NpgsqlDbType.Uuid).Value = (object?)parentClaim?.Id ?? DBNull.Value;
         command.Parameters.Add("since", NpgsqlDbType.TimestampTz).Value =
             arguments.Since is null ? DBNull.Value : arguments.Since.Value.UtcDateTime;
         command.Parameters.Add("status", NpgsqlDbType.Text).Value =
@@ -292,9 +328,9 @@ internal sealed class ExecJobStore(
                 stdout_bytes = reader.GetInt64(6),
                 stderr_bytes = reader.GetInt64(7),
                 stdout_path = VisibleOutputPath(
-                    conversationId, id, reader.IsDBNull(8) ? null : reader.GetString(8), "stdout.log"),
+                    reader.GetGuid(13), id, reader.IsDBNull(8) ? null : reader.GetString(8), "stdout.log"),
                 stderr_path = VisibleOutputPath(
-                    conversationId, id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log"),
+                    reader.GetGuid(13), id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log"),
                 steer_on_complete = reader.GetBoolean(10),
                 error = reader.IsDBNull(11) ? null : reader.GetString(11),
                 completion_notice_at_read = ReadCompletionNotice(reader, 12)

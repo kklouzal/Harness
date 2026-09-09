@@ -47,23 +47,25 @@ internal static class OpenAiCompatibleRequestBuilder
 
     internal static byte[] SerializeApplyTemplateRequest(
         IReadOnlyList<HarnessMessage> messages,
-        string toolChoice = "auto") =>
+        string toolChoice = "auto",
+        IReadOnlyList<HarnessToolDefinition>? tools = null) =>
         SerializeAndBound(new
         {
             messages = OpenAiChatMessageTranslator.Translate(messages),
-            tools = ToolDefinitions,
+            tools = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
             tool_choice = ValidateToolChoice(toolChoice)
         });
 
     internal static byte[] SerializeVllmTokenizeRequest(
         string model,
         IReadOnlyList<HarnessMessage> messages,
-        string toolChoice) =>
+        string toolChoice,
+        IReadOnlyList<HarnessToolDefinition>? tools = null) =>
         SerializeAndBound(new
         {
             model,
             messages = OpenAiChatMessageTranslator.Translate(messages),
-            tools = ToolDefinitions,
+            tools = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
             tool_choice = ValidateToolChoice(toolChoice),
             add_generation_prompt = true,
             add_special_tokens = false

@@ -15,7 +15,7 @@ internal static class ExecHistoryTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "List this conversation's jobs and notice delivery without acknowledging notices. Use exec_status for output.",
+        "List this conversation's jobs and delegated child jobs in the current parent scope, with notice delivery, without acknowledging notices. Use exec_status for output.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

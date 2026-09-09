@@ -506,6 +506,10 @@ internal sealed class ChannelInboxWorker(
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_conversation_wake", cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.SubagentReadOnly:
+                await FailWithResponseAsync(receipt, "subagent_read_only",
+                    "Continue this delegated task through its parent conversation.", cancellationToken);
+                break;
             case ConversationTurnAdmissionStatus.NotFound:
                 if (await store.FinishAsync(receipt, "ignored", "not_authorized",
                         null, cancellationToken))

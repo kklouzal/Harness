@@ -285,6 +285,14 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        INNER JOIN runs r ON r.id=cr.run_id
                        WHERE cr.cron_job_id=cron_jobs.id
                          AND r.status IN ('queued','running'))
+                   OR EXISTS (
+                       SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
+                       WHERE task.parent_conversation_id=cron_jobs.conversation_id
+                         AND task.owner_user_id=cron_jobs.owner_user_id
+                         AND (child.status IN ('queued','running') OR task.settled_at IS NULL
+                              OR EXISTS (SELECT 1 FROM exec_jobs execution
+                                  WHERE execution.conversation_id=task.child_conversation_id
+                                    AND execution.status IN ('queued','running'))))
             FROM cron_jobs
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -486,6 +494,15 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        WHERE execution.conversation_id=j.conversation_id
                          AND execution.owner_user_id=j.owner_user_id
                          AND execution.status IN ('queued','running'))
+                   AND NOT EXISTS (
+                       SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
+                       WHERE task.parent_conversation_id=j.conversation_id
+                         AND task.owner_user_id=j.owner_user_id
+                         AND (child.status IN ('queued','running') OR task.settled_at IS NULL
+                              OR task.reported_at IS NULL
+                              OR EXISTS (SELECT 1 FROM exec_jobs execution
+                                  WHERE execution.conversation_id=task.child_conversation_id
+                                    AND execution.status IN ('queued','running'))))
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id
