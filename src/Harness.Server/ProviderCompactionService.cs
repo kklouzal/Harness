@@ -79,11 +79,7 @@ internal sealed class ProviderCompactionService
             throw Unavailable("Configured compaction provider was unavailable.");
 
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
-        var requestedCompletionTokens = Math.Min(
-            _settings.ReservedCompletionTokens,
-            MaxSummaryCompletionTokens);
-        return new ConversationSummaryAdmission(
-            contextMaximum, requestedCompletionTokens);
+        return new ConversationSummaryAdmission(contextMaximum);
     }
 
     internal Task<PreparedConversationSummary?> TryPrepareRecentConversationAsync(
@@ -145,10 +141,11 @@ internal sealed class ProviderCompactionService
         {
             throw Unavailable("Compaction exact prompt counting was unavailable.", exception);
         }
-        if (admission.ContextMaximum - (long)promptTokens < admission.RequestedCompletionTokens)
+        var requestedCompletionTokens = ConversationCompletionTokens(targetCharacters);
+        if (admission.ContextMaximum - (long)promptTokens < requestedCompletionTokens)
             return null;
         return new PreparedConversationSummary(
-            messages, promptTokens, admission.RequestedCompletionTokens, targetCharacters);
+            messages, promptTokens, requestedCompletionTokens, targetCharacters);
     }
 
     internal async Task<ConversationSummaryResult> SummarizePreparedConversationAsync(
@@ -174,7 +171,7 @@ internal sealed class ProviderCompactionService
             // Reduce ordered partial summaries, never commit a partially processed run.
             var source = string.Join("\n\n", summaries.Select((summary, index) =>
                 $"CHRONOLOGICAL PART {index + 1}:\n{summary}"));
-            var admission = new ConversationSummaryAdmission(prepared.ContextMaximum, prepared.RequestedCompletionTokens);
+            var admission = new ConversationSummaryAdmission(prepared.ContextMaximum);
             var merged = await PrepareFragmentTreeAsync(provider, source, "", ArchiveConversationSystemContract,
                 admission, prepared.TargetCharacters, prepared.Hint, cancellationToken);
             if (merged is null || (merged.Chunks is { } next && next.Count >= chunks.Count))
@@ -485,7 +482,7 @@ internal sealed class ProviderCompactionService
         }
         if (!await VisitAsync(0, evidence.Length, 0)) return null;
         if (chunks.Count == 1) return chunks[0];
-        return new PreparedConversationSummary([], 0, admission.RequestedCompletionTokens, targetCharacters,
+        return new PreparedConversationSummary([], 0, ConversationCompletionTokens(targetCharacters), targetCharacters,
             chunks, admission.ContextMaximum, hint);
     }
 
@@ -612,7 +609,7 @@ internal sealed class ProviderCompactionService
     {
         if (response.FinishReason != HarnessFinishReason.Completed)
             throw Unavailable(response.FinishReason == HarnessFinishReason.OutputLimit
-                ? "Compaction summary exhausted its output token limit."
+                ? FormattableString.Invariant($"Compaction summary exhausted its output token limit. requested_completion_tokens={requestedCompletionTokens}, completion_tokens={response.Usage?.CompletionTokens}, prompt_tokens={exactPromptTokens}, target_characters={targetCharacters}, output_characters={response.Content.Length}.")
                 : "Compaction provider returned an invalid completion finish reason.");
 
         var summary = response.Content.Trim();
@@ -642,6 +639,13 @@ internal sealed class ProviderCompactionService
 
         return new ConversationSummaryResult(summary, completionTokens);
     }
+
+    // Conversation slots are much larger than six-sentence tool summaries. Reserve one
+    // token per UTF-16 character including spill headroom; this is a bounded allowance,
+    // not a tokenizer guarantee. Exact input admission reserves it before generation;
+    // output-limit responses remain failures and unused output tokens are not generated.
+    internal static int ConversationCompletionTokens(int targetCharacters) =>
+        Math.Max(1_024, SpillCeilingCharacters(targetCharacters));
 
     internal static int SpillCeilingCharacters(int targetCharacters)
     {
@@ -759,6 +763,4 @@ internal sealed record PreparedConversationSummary(
 
 internal sealed record ConversationSummaryResult(string Content, int CompletionTokens);
 
-internal sealed record ConversationSummaryAdmission(
-    int ContextMaximum,
-    int RequestedCompletionTokens);
+internal sealed record ConversationSummaryAdmission(int ContextMaximum);

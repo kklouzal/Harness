@@ -49,6 +49,8 @@ internal sealed record CompactionSettings(
     }
 }
 
+// ReservedCompletionTokens bounds short tool-pair summaries. Conversation summary
+// allowances are derived from their runtime character targets by ProviderCompactionService.
 internal sealed record CompactionPolicySettings(
     int TriggerPercentage = 70,
     int ProtectedSuffixTokens = 32_768,

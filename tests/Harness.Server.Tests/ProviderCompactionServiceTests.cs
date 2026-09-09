@@ -350,15 +350,15 @@ public sealed class ProviderCompactionServiceTests
         var recentSource = new RecentConversationSummarySource(null, null, [HarnessMessage.User("source")]);
         const string hint = "Preserve source identifiers.";
         var admitted = await service.TryPrepareRecentConversationAsync(provider, recentSource,
-            new ConversationSummaryAdmission(20, 16), 512, CancellationToken.None, hint);
+            new ConversationSummaryAdmission(1028), 512, CancellationToken.None, hint);
         Assert.NotNull(admitted);
         Assert.Contains(hint, admitted.Messages[1].Content!, StringComparison.Ordinal);
         Assert.Equal(4, admitted.PromptTokens);
         Assert.Null(await service.TryPrepareRecentConversationAsync(provider, recentSource,
-            new ConversationSummaryAdmission(19, 16), 512, CancellationToken.None, hint));
+            new ConversationSummaryAdmission(1027), 512, CancellationToken.None, hint));
         Assert.Null(await service.TryPrepareArchiveConversationAsync(provider,
             new ArchiveConversationSummarySource("existing source", ""),
-            new ConversationSummaryAdmission(19, 16), 512, CancellationToken.None, hint));
+            new ConversationSummaryAdmission(1027), 512, CancellationToken.None, hint));
         Assert.DoesNotContain(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
@@ -376,7 +376,7 @@ public sealed class ProviderCompactionServiceTests
         var service = new ProviderCompactionService(Policy(), new StaticProviderRegistryReader(provider),
             new CurrentIdentity(new CurrentUser(owner, "Owner")), CreateCatalog(factory));
         var source = new RecentConversationSummarySource(null, null, [HarnessMessage.User("source")]);
-        var admission = new ConversationSummaryAdmission(8192, 1024);
+        var admission = new ConversationSummaryAdmission(8192);
         if (oversized)
         {
             Assert.Null(await service.TryPrepareRecentConversationAsync(
@@ -390,6 +390,90 @@ public sealed class ProviderCompactionServiceTests
                 service.TryPrepareRecentConversationAsync(provider, source, admission, 512, CancellationToken.None));
         }
         Assert.All(factory.Requests, request => Assert.Equal("/tokenize", request.Path));
+    }
+
+    [Theory]
+    [InlineData(512, 1024)]
+    [InlineData(4096, 4711)]
+    [InlineData(8192, 9421)]
+    [InlineData(32768, 37684)]
+    public async Task ConversationCompletionBudgetFollowsTargetForRecentAndArchiveRequests(
+        int targetCharacters, int expectedCompletionTokens)
+    {
+        var factory = SummaryFactory("summary", 4, 1);
+        var service = CreateService(factory);
+        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var recent = new RecentConversationSummarySource(null, null, [HarnessMessage.User("source")]);
+        var archive = new ArchiveConversationSummarySource("existing source", "recent source");
+        var exactFit = new ConversationSummaryAdmission(expectedCompletionTokens + 4);
+        var oneTokenTooSmall = new ConversationSummaryAdmission(expectedCompletionTokens + 3);
+
+        var preparedRecent = Assert.IsType<PreparedConversationSummary>(
+            await service.TryPrepareRecentConversationAsync(
+                provider, recent, exactFit, targetCharacters, CancellationToken.None));
+        var preparedArchive = Assert.IsType<PreparedConversationSummary>(
+            await service.TryPrepareArchiveConversationAsync(
+                provider, archive, exactFit, targetCharacters, CancellationToken.None));
+        foreach (var prepared in new[] { preparedRecent, preparedArchive })
+        {
+            Assert.Equal(expectedCompletionTokens, prepared.RequestedCompletionTokens);
+            Assert.Equal(4, prepared.PromptTokens);
+            Assert.Equal(targetCharacters, prepared.TargetCharacters);
+            Assert.Equal("summary", (await service.SummarizePreparedConversationAsync(
+                provider, prepared, CancellationToken.None)).Content);
+        }
+        Assert.Null(await service.TryPrepareRecentConversationAsync(
+            provider, recent, oneTokenTooSmall, targetCharacters, CancellationToken.None));
+        Assert.Null(await service.TryPrepareArchiveConversationAsync(
+            provider, archive, oneTokenTooSmall, targetCharacters, CancellationToken.None));
+        var completions = factory.Requests.Where(request => request.Path == "/compact/v1/chat/completions").ToArray();
+        Assert.Equal(2, completions.Length);
+        foreach (var completion in completions)
+        {
+            using var body = JsonDocument.Parse(completion.Body!);
+            Assert.Equal(expectedCompletionTokens, body.RootElement.GetProperty("max_tokens").GetInt32());
+        }
+    }
+
+    [Fact]
+    public async Task ConversationAdmissionUsesTheFullProviderWindowForLargeSourcePrompts()
+    {
+        var factory = SummaryFactory("summary", 100000, 1, tokenizedPromptTokens: 100000);
+        var service = CreateService(factory);
+        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var prepared = Assert.IsType<PreparedConversationSummary>(
+            await service.TryPrepareRecentConversationAsync(provider,
+                new RecentConversationSummarySource(null, null, [HarnessMessage.User("large historical source")]),
+                new ConversationSummaryAdmission(131072), 8192, CancellationToken.None));
+
+        Assert.Equal(100000, prepared.PromptTokens);
+        Assert.Equal(9421, prepared.RequestedCompletionTokens);
+        Assert.Equal("summary", (await service.SummarizePreparedConversationAsync(
+            provider, prepared, CancellationToken.None)).Content);
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+    }
+
+    [Fact]
+    public async Task ExhaustedConversationSummaryReportsItsActualBudgetWithoutRepeatingGeneration()
+    {
+        const string privateContent = "PRIVATE_UNFINISHED_SOURCE_CONTENT";
+        var factory = SummaryFactory(privateContent, 4, 9421, finishReason: "length");
+        var service = CreateService(factory);
+        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var prepared = Assert.IsType<PreparedConversationSummary>(
+            await service.TryPrepareRecentConversationAsync(provider,
+                new RecentConversationSummarySource(null, null, [HarnessMessage.User(privateContent)]),
+                new ConversationSummaryAdmission(131072), 8192, CancellationToken.None));
+
+        var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
+
+        Assert.Contains("requested_completion_tokens=9421", error.Message, StringComparison.Ordinal);
+        Assert.Contains("completion_tokens=9421", error.Message, StringComparison.Ordinal);
+        Assert.Contains("prompt_tokens=4", error.Message, StringComparison.Ordinal);
+        Assert.Contains("target_characters=8192", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain(privateContent, error.Message, StringComparison.Ordinal);
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
     [Fact]
@@ -625,7 +709,8 @@ public sealed class ProviderCompactionServiceTests
         int promptTokens,
         int completionTokens,
         string choiceExtra = "",
-        string finishReason = "stop") => new(async request =>
+        string finishReason = "stop",
+        int tokenizedPromptTokens = 4) => new(async request =>
     {
         var path = request.RequestUri!.AbsolutePath;
         return path switch
@@ -634,7 +719,7 @@ public sealed class ProviderCompactionServiceTests
             "/compact/props" => Props(8192),
             "/compact/v1/models" => Models("summary-model", 8192),
             "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
-            "/compact/tokenize" => Json("{\"tokens\":[1,2,3,4]}"),
+            "/compact/tokenize" => Json(JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, tokenizedPromptTokens).ToArray() })),
             "/compact/v1/chat/completions" => Json(
                 "{\"choices\":[{\"index\":0,\"finish_reason\":" + JsonSerializer.Serialize(finishReason) + ",\"message\":{\"role\":\"assistant\",\"content\":"
                 + JsonSerializer.Serialize(summary) + choiceExtra

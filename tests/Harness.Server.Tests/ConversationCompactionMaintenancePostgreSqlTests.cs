@@ -16,13 +16,13 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var owner = new CurrentUser(Guid.NewGuid(), "Chunk owner");
         var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Compactor", ProviderTypes.Vllm,
             new Uri("https://unused.invalid"), "model", TimeSpan.FromSeconds(10), true, 0);
-        var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 300);
+        var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 4995);
         var service = new ProviderCompactionService(new CompactionPolicySettings(30, 10, 16),
             new ChunkRegistry(provider), new CurrentIdentity(owner), new ProviderAdapterCatalog([plugin]));
         var evidence = string.Concat(Enumerable.Repeat("material fact 😀 ", 2000));
         var source = new RecentConversationSummarySource("reference identity", null, [HarnessMessage.User(evidence)]);
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
-        var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission, 512,
+        var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission, 4096,
             CancellationToken.None, "Preserve identifiers");
         Assert.NotNull(prepared);
         Assert.NotNull(prepared.Chunks);
@@ -68,7 +68,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
         }
         var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
-            new ConversationSummaryAdmission(20, 16), 512, CancellationToken.None);
+            new ConversationSummaryAdmission(20), 512, CancellationToken.None);
         Assert.Null(impossible);
     }
 
@@ -94,7 +94,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     private static async Task VerifyManualCompactionAsync(bool changeSource, bool cancelDuringSummary = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"manual-compaction-{Guid.NewGuid():N}", "Manual owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -174,7 +174,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task StartupRecoveryFailsPendingCompactionAndRetainsVerbatimContext()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"compaction-recovery-{Guid.NewGuid():N}", "Recovery owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -234,7 +234,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task MaintenancePublishesAnInspectableCompactionAndInvalidatesContinuationAtomically()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"conversation-maintenance-{Guid.NewGuid():N}", "Compaction owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
 
@@ -349,7 +349,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     private static async Task VerifyAdmissiblePrefixAsync(bool insufficientSavings, bool measurementOverflow = false, bool oversizedRun = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"conversation-capacity-{Guid.NewGuid():N}", "Capacity owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
 
@@ -386,7 +386,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(
                 contextProvider.Type,
                 compactionProviderId,
-                limitedContextMaximum: insufficientSavings ? 150 : 210,
+                limitedContextMaximum: (insufficientSavings ? 150 : 210) + DefaultSummaryReserveIncrease,
                 contextMaximum: 400,
                 measurementLimit: measurementOverflow ? 194 : null);
             var adapters = new ProviderAdapterCatalog([plugin]);
@@ -485,7 +485,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task NextMaintenanceRollsPriorSlotsIntoArchiveAndSummarizesOnlyFreshSuffix()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"dual-slot-maintenance-{Guid.NewGuid():N}", "Dual slot owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -597,7 +597,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task NextMaintenanceBoundsAnUpgradedArchiveOnlySummary()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"legacy-slot-maintenance-{Guid.NewGuid():N}", "Legacy slot owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -688,7 +688,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task ToolPairMaintenanceCountsTheActiveConversationSummary()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"tool-pair-after-conversation-{Guid.NewGuid():N}",
             "Tool-pair owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
@@ -743,7 +743,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task ActiveRunCompactionMeasuresWholeSuffixesWithLogarithmicProviderCalls()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"active-suffix-{Guid.NewGuid():N}", "Suffix owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -811,7 +811,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     private static async Task VerifyBytePressureBatchAsync(bool oversizedContent)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"byte-batch-{Guid.NewGuid():N}", "Byte owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -914,7 +914,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public async Task BoundaryTransientPressureCannotMasqueradeAsDurableCompactionSavings()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var configuration = PostgresTestSupport.Configuration(
+        var configuration = CompactionConfiguration(
             connectionString, $"boundary-savings-{Guid.NewGuid():N}", "Savings owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
         try
@@ -1115,6 +1115,21 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         return (conversationId, toolId);
     }
 
+    // Preserve the original fixture input room when replacing its 16-token reserve.
+    private const int DefaultSummaryReserveIncrease = 9421 - 16;
+
+    private static Microsoft.Extensions.Configuration.IConfiguration CompactionConfiguration(
+        string connectionString, string identityKey, string displayName)
+    {
+        var configuration = PostgresTestSupport.Configuration(connectionString, identityKey, displayName);
+        // Keep foreground pressure fixtures small while supplying a separately identified
+        // summarizer with the new completion allowance and the same historical input room.
+        configuration["Compaction:BaseUrl"] = "http://provider.invalid/";
+        configuration["Compaction:Model"] = "test-summary-model";
+        configuration["Compaction:RequestTimeoutSeconds"] = "120";
+        return configuration;
+    }
+
     private sealed class ExactCompactionPlugin(
         string providerType,
         Guid? limitedProviderId = null,
@@ -1147,7 +1162,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     ProviderContextState.Available,
                     provider.Id == limitedProviderId
                         ? limitedContextMaximum
-                        : contextMaximum),
+                        : contextMaximum + (provider.Model == "test-summary-model" ? DefaultSummaryReserveIncrease : 0)),
                 new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
 
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(
