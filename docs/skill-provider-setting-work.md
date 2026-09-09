@@ -18,8 +18,8 @@ Add an independent provider selection in Settings for hidden skill discovery, ca
 - Backend schema/migration, registry, API, worker and regression tests: implemented; solution build passed with zero warnings/errors.
 - Frontend Settings, badges/paths/capability contract and tests/build: implemented;279 tests passed, final TypeScript/Vite build passed.
 - Integrated build/full isolated PostgreSQL tests and final source review: passed.2,175 backend tests,0 failures,2 opt-in live tests skipped;5m20.861s. Formatting verification exit0 after whitespace-only cleanup; final web build exit0.
-- Commit/push, immutable image build/distribution and canonical rollout: pending.
-- Live health, migrated independent defaults, settings rendering and image identity verification: pending.
+- Commit/push, immutable image build/distribution and canonical rollout: completed; source `d2d6794`, manifests `787e477`, both pushed before apply.
+- Live health, migrated independent defaults, settings rendering and image identity verification: passed.
 
 
 ## Review notes
@@ -36,3 +36,18 @@ Pre-release verification evidence: [backend build](evidence/skill-provider-setti
 Source commit `d2d6794e30bdc9fdada925d4e2f619d2c7e898bc` committed and pushed to `origin/master`. This includes all accumulated private-function implementation, source audits, live retest evidence and independent skill-provider settings. Source/documentation whitespace checks pass. Staging previously untracked raw evidence surfaced trailing whitespace/CR and final blank lines in captured logs/SQL; retained those evidence bytes verbatim rather than rewriting the observations. These are not source formatting failures.
 
 Building immutable `d2d6794` server, execution-runtime and web images with source-revision labels. Kubernetes manifests now reference that source. Distribution, server-side validation and rollout verification remain pending.
+
+
+## Deployment completed
+
+Server, execution runtime and web built from `d2d6794e30bdc9fdada925d4e2f619d2c7e898bc`, labeled with that revision and imported into `k8s.io` on all three schedulable nodes. Image index digests matched across nodes:
+
+- Server: `sha256:e05967831cec71d654f4f2c19222073dde39bf5dacf1f41bbf068d4510bb61f1`.
+- Execution runtime: `sha256:d85e3a0236d49b80643b3f9bd8cbf98bdc9c8174613b199e810c2624a3968a1d`.
+- Web: `sha256:f34742474107be895d8cc4f85acf2f529263c9e8fa7a1035fa393c2a22b092d9`.
+
+Native code-mode host smoke passed protocol negotiation, JavaScript execution, one dynamic-tool callback and shutdown without inference. Server-side dry run passed; pre-apply diff had only intended source/image/version and generation changes. Canonical LAN IP ownership verified before apply. Both rollouts succeeded; server2/2 and web1/1 ready, zero restarts, old pods removed, all three PVCs Bound. Post-apply manifest diff is empty. Readiness verifies PostgreSQL, runtime reports execution available, and the migrated goal and independent skill selections both remain Qwen3.8 27B.
+
+Browser smoke on the live deployment verified separate clear-goal/clear-skill controls for Qwen, enabled skill selection on another eligible provider and no skill control for Codex; no page errors or setting mutations. The initial test harness needed an explicit installed Chromium1234 executable (its package default browser1243 was absent) and an anchored provider-card locator to exclude reorder buttons; the corrected smoke passed. HTML and all nine referenced assets match the built web image byte for byte. One startup HTTPS automation read timed out; a later bounded live `/api/https` check returned200. No persistent readiness failure or unrelated configuration change was needed.
+
+Release logs and verification artifacts are retained under [release evidence](evidence/skill-provider-setting-2026-09-09/). No upstream provider restart or further model evaluation was performed. Current skill mode and other provider defaults were preserved. The earlier Gemma model-quality limitations and unrelated audit findings are not claimed resolved by deployment.

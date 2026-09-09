@@ -115,3 +115,8 @@ Goal result passed the canonical validator and meaningful active-goal/constraint
 Compared with the immediately preceding Gemma run, meaningful goal and skill tests improve from0/2 to2/2, with all four required Qwen calls accepted. Latency and output-token cost are materially higher in this run; different shared-provider load and model execution make this an observed comparison, not an isolated performance benchmark. This small successful fixture set does not close broader production lifecycle, learning-grounding or transfer-quality audits.
 
 [Exact responses, usage and test results](evidence/private-function-submissions-2026-09-09/live-qwen-selected.log). [Verified live selection change](evidence/private-function-submissions-2026-09-09/qwen-shared-selection.json). Qwen remains selected for both hidden systems. No application source deployment or provider restart occurred. Four test calls added to nine earlier documented calls (thirteen across these passes); independently scheduled cluster work is outside this test accounting.
+
+
+## Subsequent release
+
+The audited private-function implementation was committed and deployed as source `d2d6794` with the independent skill-provider setting. The earlier shared-selection contract is superseded: existing selection was copied once at upgrade and goals/skills now have separate Settings defaults. Both initially remain Qwen. See [implementation and verified deployment ledger](skill-provider-setting-work.md). Historical live evaluations above retain their original scope and results.
