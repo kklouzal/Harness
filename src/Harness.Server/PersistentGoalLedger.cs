@@ -54,6 +54,10 @@ internal static class PersistentGoalLedgerContract
         ["release_constraint"] = ["goalRef", "detailRef"],
         ["set_focus"] = ["goalRef", "explanation"]
     };
+    private static readonly HashSet<string> SchemaFields = Fields.Values.SelectMany(fields => fields)
+        .Select(field => field.TrimEnd('?'))
+        .Concat(["decision", "operations", "requests", "reason", "op", "evidenceRefs", "goalRefs", "detailRefs", "query"])
+        .ToHashSet(StringComparer.Ordinal);
     internal static readonly HarnessFunctionDefinition SubmissionFunction = new(
         "submit_goal_delta",
         "Submit one atomic batch of evidence-backed goal changes, request missing context, or report capacity exceeded. Harness validates the entire decision and assigns durable IDs; this does not execute the user's work.",
@@ -84,7 +88,7 @@ internal static class PersistentGoalLedgerContract
             {
                 Shape(root, ["decision", "requests"]);
                 var requests = root.GetProperty("requests");
-                Shape(requests, [], ["goalRefs", "detailRefs", "evidenceRefs", "query"]);
+                Shape(requests, [], ["goalRefs", "detailRefs", "evidenceRefs", "query"], "$.requests");
                 var requestedRefs = new List<string>();
                 foreach (var field in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
                     if (requests.TryGetProperty(field, out var values))
@@ -129,7 +133,7 @@ internal static class PersistentGoalLedgerContract
                 var name = Text(op, "op");
                 if (!Fields.TryGetValue(name, out var fields)) throw Invalid("Unknown goal operation.");
                 Shape(op, fields.Where(f => !f.EndsWith('?')).Concat(["op", "reason", "evidenceRefs"]).ToArray(),
-                    fields.Where(f => f.EndsWith('?')).Select(f => f[..^1]).ToArray());
+                    fields.Where(f => f.EndsWith('?')).Select(f => f[..^1]).ToArray(), "$.operations." + name);
                 _ = Text(op, "reason");
                 var evidence = Strings(op.GetProperty("evidenceRefs"), 32);
                 if (evidence.Count == 0 || evidence.Any(e => !suppliedEvidenceRefs.Contains(e)))
@@ -477,12 +481,19 @@ internal static class PersistentGoalLedgerContract
             throw Invalid("Invalid or duplicate reference.");
         return values;
     }
-    private static void Shape(JsonElement element, string[] required, string[]? optional = null)
+    private static void Shape(JsonElement element, string[] required, string[]? optional = null, string path = "$")
     {
-        if (element.ValueKind != JsonValueKind.Object) throw Invalid("Expected an object.");
+        if (element.ValueKind != JsonValueKind.Object) throw Invalid($"Goal delta {path}: expected an object.");
+        foreach (var field in required)
+            if (!element.TryGetProperty(field, out _))
+                throw Invalid($"Goal delta {path}: missing required property '{field}'.");
         var allowed = required.Concat(optional ?? []).ToHashSet(StringComparer.Ordinal);
-        if (required.Any(p => !element.TryGetProperty(p, out _)) || element.EnumerateObject().Any(p => !allowed.Contains(p.Name)))
-            throw Invalid("Missing or unknown goal delta property.");
+        foreach (var property in element.EnumerateObject())
+            if (!allowed.Contains(property.Name))
+                // Paths and named properties come only from the core schema. An arbitrary
+                // provider key can itself contain sensitive content and must never be echoed.
+                throw Invalid($"Goal delta {path}: " + (SchemaFields.Contains(property.Name)
+                    ? $"unexpected schema property '{property.Name}'." : "unknown property."));
     }
     private static void CheckDuplicateKeys(JsonElement element)
     {

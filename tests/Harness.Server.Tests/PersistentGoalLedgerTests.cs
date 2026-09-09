@@ -20,6 +20,23 @@ public sealed class PersistentGoalLedgerTests
         PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
 
     [Theory]
+    [InlineData("{\"decision\":\"apply\"}", "Goal delta $: missing required property 'operations'.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"reason\":\"PRIVATE_VALUE\"}", "Goal delta $: unexpected schema property 'reason'.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}", "Goal delta $: unknown property.")]
+    [InlineData("{\"decision\":\"need_context\",\"requests\":{\"operations\":[]}}", "Goal delta $.requests: unexpected schema property 'operations'.")]
+    [InlineData("{\"decision\":\"need_context\",\"requests\":{\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}}", "Goal delta $.requests: unknown property.")]
+    [InlineData("{\"decision\":\"need_context\",\"requests\":null}", "Goal delta $.requests: expected an object.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"evidenceRefs\":[\"e1\"]}]}", "Goal delta $.operations.set_focus: missing required property 'reason'.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"reason\":\"PRIVATE_REASON\",\"evidenceRefs\":[\"e1\"],\"state\":\"active\"}]}", "Goal delta $.operations.set_focus: unexpected schema property 'state'.")]
+    public void ShapeDiagnosticsUseOnlySchemaOwnedContextAndNeverResponseContent(string json, string expected)
+    {
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() =>
+            PersistentGoalLedgerContract.Apply(json, Empty, Evidence));
+        Assert.Equal(expected, error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("constraint")]
     [InlineData("acceptance")]
     [InlineData("progress")]

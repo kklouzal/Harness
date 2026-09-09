@@ -1342,7 +1342,9 @@ internal static class FeatureEndpoints
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
             return Results.Json(
-                new { error = "Provider context metadata or exact prompt counting is unavailable." },
+                new { error = exception is ProviderContextDiagnosticException diagnostic
+                    ? diagnostic.Message
+                    : "Provider context metadata or exact prompt counting is unavailable." },
                 statusCode: StatusCodes.Status503ServiceUnavailable);
         }
     }

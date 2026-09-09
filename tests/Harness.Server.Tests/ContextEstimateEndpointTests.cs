@@ -197,7 +197,8 @@ public sealed class ContextEstimateEndpointTests
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(
-            PostgresTestSupport.Configuration(connectionString, $"context-errors-{Guid.NewGuid():N}", "Owner"));
+            PostgresTestSupport.Configuration(connectionString, $"context-errors-{Guid.NewGuid():N}", "Owner",
+                "http://provider.invalid/prefix/", "/models/gemma.gguf"));
         var handler = CountingHandler.UnavailableCounting();
         try
         {
@@ -218,7 +219,8 @@ public sealed class ContextEstimateEndpointTests
                 new { candidateMessage = (string?)null });
             var text = await currentOnly.Content.ReadAsStringAsync();
             Assert.Equal(HttpStatusCode.ServiceUnavailable, currentOnly.StatusCode);
-            Assert.Contains("unavailable", text, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("apply-template", text, StringComparison.Ordinal);
+            Assert.Contains("HTTP 500", text, StringComparison.Ordinal);
             Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
             Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
         }

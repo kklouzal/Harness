@@ -48,3 +48,28 @@ Current provider snapshot shows the user has already disambiguated the compactor
 name to GB10 Qwen 3.6 and selected it for goals/skills/compaction. Preserve these
 choices; live results must identify the actual selected model rather than assume
 the historical Qwen 3.8 role configuration.
+
+## First deployment and live findings
+
+Source `3481b6e` / manifests `5fdbe92` pushed and deployed. All three nodes had
+matching image digests; dry-run, LAN ownership, idle-run/compaction/goal-work
+checks passed. Server and web became ready; post-deploy manifest diff was empty.
+Read-only Beginnings estimate remained exactly 225975 tokens (0.587s idle).
+
+The scripted foreground fixture exposed the precise missing-model error with
+zero foreground generation. Two other cases stopped earlier because the real
+Qwen 3.6 goal observer rejected a delta with the still-generic missing/unknown
+property message. Added safe schema-owned location/field diagnostics without
+changing accepted goal operations. Context-estimate API also discarded typed
+context details; it now preserves only the safe diagnostic subtype, retaining
+generic responses for arbitrary provider exceptions. Focused delta validation:
+110 tests passed. An existing counting-error endpoint fixture used a mismatched
+provider URL/model and only tested missing metadata; corrected it to actually
+exercise HTTP 500 counting failure and response-body redaction.
+
+Audit-runner defects (not Harness defects): Python Request.method access failed
+after agent creation; recovered the exact owned agent. Scripted SSE placed usage
+on a choice frame; Harness correctly rejected it. A retry initially polled the
+oldest run instead of its admitted run; corrected to exact run ID. These cases do
+not count as successful compaction/deadline verification. Owned fixture IDs and
+every API response are retained for teardown and evidence.
