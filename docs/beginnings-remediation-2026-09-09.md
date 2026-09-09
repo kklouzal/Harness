@@ -19,8 +19,8 @@ Implement high-confidence fixes from the overnight incident, rebuild/redeploy ca
 - [x] Compaction response diagnostics, explicit non-thinking options, retry policy and tests.
 - [x] Goal failure review; only proven semantic fixes or targeted diagnostic improvements.
 - [x] Integrated review/build/backend/frontend/format gates for all pending changes.
-- [ ] Source checkpoint, immutable image build/import, manifest preview, deploy and readiness.
-- [ ] Isolated live verification, failure evidence, teardown/accounting and final findings.
+- [x] Source checkpoint, immutable image build/import, manifest preview, deploy and readiness.
+- [x] Isolated live verification, failure evidence, teardown/accounting and final findings.
 
 Evidence will be retained under `docs/evidence/beginnings-remediation-2026-09-09/`. Source incident: [investigation](beginnings-overnight-2026-09-09-investigation.md).
 
@@ -73,3 +73,64 @@ on a choice frame; Harness correctly rejected it. A retry initially polled the
 oldest run instead of its admitted run; corrected to exact run ID. These cases do
 not count as successful compaction/deadline verification. Owned fixture IDs and
 every API response are retained for teardown and evidence.
+
+## Final deployed result
+
+Final application source: `81dd0010e857e06a3ce1430a55f50b6324d5c71b`;
+deployment manifests: `8ed796b`. Both pushed before deployment. All three images
+were built/imported and their digests matched across all three nodes. Server 2/2
+and web 1/1 ready, zero restarts, PostgreSQL readiness healthy, canonical manifest
+diff empty. The execution image also passed the actual live command described
+below. No provider container was restarted.
+
+### Live checks and limits
+
+| Check | Evidence/result |
+| --- | --- |
+| Existing long conversation | Read-only Beginnings estimate retained exactly 225975/262144 real provider tokens. No user transcript edits or real-conversation compaction. |
+| Slow required metadata | Scripted endpoint responded after 3001.9236ms; deployed Harness accepted it and completed the run. `final-live-server.log` records the request/response; `live-state.json` records one foreground stream. |
+| Missing model | Failed before foreground generation with `vLLM configured model was absent from model metadata`. |
+| Malformed count | Failed before foreground generation with `vLLM tokenize response has no valid non-negative integer count.` The context-estimate API returned the same safe cause with HTTP 503; fixture response content was not exposed. |
+| Real compaction | Configured Qwen3.6-35B-A3B-NVFP4-Fast produced a valid plain-text summary and Harness committed it. Summary accurately retained local-only artifacts, checksum success as a user assertion, and deployment pending approval. Scripted foreground resumed after the checkpoint. |
+| Real chat / execution | Qwen3.8-27B invoked exec; actual stdout was `HARNESS_LIVE_OK` and `EXIT_STATUS=0`, with persisted exitCode 0. Initial goal analysis completed before execution. |
+| Required tool boundary | Tool completed 15:25:21.635 UTC; goal analysis began 15:25:21.653 and rejected inactive focus at 15:25:27.467. Run stopped before another foreground generation. The valid persisted goal remained active, proving rejected mutation did not replace authoritative state. |
+| Failed-input hold | Failed goal observations did not repeat against unchanged evidence during the audit. Later attempts on the earlier compaction fixture followed a new user input. |
+
+The scripted foreground provider used deterministic fixture units for its token
+counts; the 10223→6330 compaction comparison is **not** a real-token performance
+claim. Real long-context tokenization and real hidden-provider generation are
+identified separately above. These bounded tests are not a statistical model
+quality benchmark or proof that all future summaries/goal proposals will succeed.
+
+### Remaining model-output findings
+
+Qwen 3.6 goal analysis remains unreliable on some inputs. Across the isolated
+audit it produced two property-shape failures (before the second diagnostics
+release), one output-limit failure at 4096 tokens, and two inactive-focus failures.
+The final release reproduced `Primary focus g1 is not active` both after a terminal
+fixture response and at the real execution boundary. The latter correctly failed
+the run under the requested active/shadow blocking parity. Real chat execution
+passed; the whole real-chat turn did **not** pass.
+
+No evidence justified relaxing goal-state invariants, silently repairing the
+model's proposal, increasing output budgets, or changing the user's provider
+selection. Those model-validity/output-capacity issues remain open. The new
+schema diagnostics are unit-tested; a property-shape failure was not reproduced
+again after their deployment, so its precise earlier field remains unknown.
+
+### Accounting and cleanup
+
+`final-accounting.txt` records 12 real goal calls: 74108 prompt tokens and 12718
+completion tokens, including failed proposals. The real chat call used 6800
+prompt / 115 completion tokens. Scripted foreground usage is explicitly excluded
+from real-model accounting. Compaction completion occurred through the real
+configured summarizer; this table does not invent missing prompt-usage telemetry
+for that call.
+
+All owned runs and goal work were terminal before cleanup; no active exec jobs.
+Removed the exact audit agent, its eight conversations, temporary provider, and
+its workspace (only bootstrap `.gitignore` and empty runtime directories).
+Stopped the local fixture HTTP server. Provider configuration/defaults, goal
+mode, and skill mode compared exactly equal before/after cleanup. Beginnings and
+other user conversations were preserved. Full API responses, goal failure rows,
+summary, timings, release logs, and cleanup state remain in the evidence directory.
