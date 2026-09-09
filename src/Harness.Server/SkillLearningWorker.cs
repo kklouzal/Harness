@@ -12,8 +12,154 @@ internal sealed class SkillLearningWorker(
     SkillProviderActivity activity,
     ILogger<SkillLearningWorker> logger) : BackgroundService
 {
-    private static readonly HarnessJsonSchema DistillationSchema = SkillLearningContract.Schema("skill_distillation", """
-        {"type":"object","additionalProperties":false,"properties":{"candidate":{"anyOf":[{"type":"null"},{"type":"object","additionalProperties":false,"properties":{"title":{"type":"string"},"summary":{"type":"string"},"useWhen":{"type":"string"},"requires":{"type":"array","items":{"type":"string"}},"procedure":{"type":"array","items":{"type":"string"}},"avoid":{"type":"array","items":{"type":"string"}},"verify":{"type":"array","items":{"type":"string"}},"capabilityRequirements":{"type":"array","items":{"type":"string"}}},"required":["title","summary","useWhen","requires","procedure","avoid","verify","capabilityRequirements"]}]},"evidenceRefs":{"type":"array","maxItems":32,"items":{"type":"string"}},"existingSkillId":{"type":["string","null"]},"expectedRevision":{"type":["integer","null"]},"readRequests":{"type":"array","maxItems":2,"items":{"type":"object","additionalProperties":false,"properties":{"sourceRef":{"type":"string"},"offset":{"type":"integer","minimum":0}},"required":["sourceRef","offset"]}}},"required":["candidate","evidenceRefs","existingSkillId","expectedRevision","readRequests"]}
+    internal static readonly HarnessFunctionDefinition DistillationFunction = SkillLearningContract.Function("submit_skill_candidate",
+        "Submit one complete reusable procedure grounded in the supplied evidence, or candidate:null when unsupported or already covered. For a supported refinement, copy existingSkillId and expectedRevision from related skills; for a new skill both are null. Harness validates, renders and versions the candidate before publication.", $$"""
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "candidate": {
+              "anyOf": [
+                {
+                  "type": "null"
+                },
+                {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "properties": {
+                    "title": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumTitleCharacters}}
+                    },
+                    "summary": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumSummaryCharacters}}
+                    },
+                    "useWhen": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumUseWhenCharacters}}
+                    },
+                    "requires": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": {{SkillContract.MaximumItemCharacters}}
+                      },
+                      "minItems": 0,
+                      "maxItems": {{SkillContract.MaximumSectionItems}}
+                    },
+                    "procedure": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": {{SkillContract.MaximumItemCharacters}}
+                      },
+                      "minItems": 1,
+                      "maxItems": {{SkillContract.MaximumSectionItems}}
+                    },
+                    "avoid": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": {{SkillContract.MaximumItemCharacters}}
+                      },
+                      "minItems": 0,
+                      "maxItems": {{SkillContract.MaximumSectionItems}}
+                    },
+                    "verify": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": {{SkillContract.MaximumItemCharacters}}
+                      },
+                      "minItems": 1,
+                      "maxItems": {{SkillContract.MaximumSectionItems}}
+                    },
+                    "capabilityRequirements": {
+                      "type": "array",
+                      "items": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": {{SkillContract.MaximumItemCharacters}}
+                      },
+                      "minItems": 0,
+                      "maxItems": {{SkillContract.MaximumSectionItems}}
+                    }
+                  },
+                  "required": [
+                    "title",
+                    "summary",
+                    "useWhen",
+                    "requires",
+                    "procedure",
+                    "avoid",
+                    "verify",
+                    "capabilityRequirements"
+                  ]
+                }
+              ],
+              "description": "Complete document within 8 KiB when rendered. All text must be nonblank, without outer whitespace or NUL characters."
+            },
+            "evidenceRefs": {
+              "type": "array",
+              "description": "Distinct exact values copied from supplied evidence[].Ref, never IDs inside Content.",
+              "maxItems": 32,
+              "items": {
+                "type": "string"
+              }
+            },
+            "existingSkillId": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "expectedRevision": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "minimum": 1
+            },
+            "readRequests": {
+              "type": "array",
+              "maxItems": 2,
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "sourceRef": {
+                    "type": "string",
+                    "description": "Exact source UUID of a supplied fragment."
+                  },
+                  "offset": {
+                    "type": "integer",
+                    "minimum": 8192,
+                    "description": "Unicode character offset into that source, outside already supplied content."
+                  }
+                },
+                "required": [
+                  "sourceRef",
+                  "offset"
+                ]
+              }
+            }
+          },
+          "required": [
+            "candidate",
+            "evidenceRefs",
+            "existingSkillId",
+            "expectedRevision",
+            "readRequests"
+          ]
+        }
         """);
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -49,11 +195,11 @@ internal sealed class SkillLearningWorker(
                 await store.PublishAsync(job, token);
                 return true;
             }
-            var provider = await providers.GetDefaultGoalLedgerAsync(job.Owner, token);
+            var provider = await providers.GetDefaultSkillLearningAsync(job.Owner, token);
             if (provider is null || !provider.Enabled
                 || !adapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out _)
                 || !adapters.TryResolveCapability<IProviderTextCompletionCapability>(provider.Type, out _)
-                || !adapters.TryResolveCapability<IProviderStructuredOutputCapability>(provider.Type, out _))
+                || !adapters.TryResolveCapability<IProviderFunctionSubmissionCapability>(provider.Type, out _))
             {
                 await store.FailAsync(job, "provider_unavailable", false, token);
                 return true;
@@ -76,7 +222,7 @@ internal sealed class SkillLearningWorker(
                             unresolved = job.State.Unresolved,
                             evidence
                         });
-                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.DiscoverySchema, token);
+                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.DiscoveryFunction, token);
                         if (await ExpandAsync(job, output, token)) break;
                         var discovery = SkillLearningContract.Discovery(output, evidence);
                         var state = job.State with { Routines = discovery.Routines, Unresolved = discovery.Unresolved };
@@ -102,7 +248,7 @@ internal sealed class SkillLearningWorker(
                                 retirementReason = item.RetirementReason
                             })
                         });
-                        var output = await CompleteAsync(job, provider, source, DistillationSchema, token);
+                        var output = await CompleteAsync(job, provider, source, DistillationFunction, token);
                         if (await ExpandAsync(job, output, token)) break;
                         var parsed = ParseCandidate(output, evidence);
                         if (parsed.ExistingSkillId is { } existing && !related.Any(s => s.Id == existing && s.Revision == parsed.ExpectedRevision))
@@ -119,13 +265,22 @@ internal sealed class SkillLearningWorker(
                 case "review":
                     {
                         var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, job.State.Candidate!.Title, token);
+                        // A refined title can stop matching its predecessor; review still needs the exact comparison revision.
+                        if (job.State.ExistingSkillId is { } target && !related.Any(item => item.Id == target && item.Revision == job.State.ExpectedRevision))
+                        {
+                            var previous = await catalog.GetRevisionAsync(job.Owner, job.Agent, target, job.State.ExpectedRevision!.Value, token)
+                                ?? throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement comparison revision is no longer available.");
+                            related = related.Prepend(previous).Take(3).ToArray();
+                        }
                         // Fresh messages contain only the immutable candidate and original sources, not author reasoning or previous review text.
                         var reviewToken = Guid.NewGuid();
                         var source = JsonSerializer.Serialize(new
                         {
-                            instruction = "Independently review this exact candidate against original evidence. Reject claims that an observed choice is necessary or alternatives fail without comparative or explicit authoritative evidence. Reject verification claims stronger than the actual check (including byte identity from string equality), and distinguish proposed checks from executed checks. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
+                            instruction = "Independently review this exact candidate against original evidence. Reject claims that an observed choice is necessary or alternatives fail without comparative or explicit authoritative evidence. Reject verification claims stronger than the actual check (including byte identity from string equality), and distinguish proposed checks from executed checks. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. When existingSkillId and expectedRevision identify a refinement, assess its evidence-supported improvement over that revision; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
                             workToken = reviewToken.ToString("D"),
                             candidate = job.State.Candidate,
+                            existingSkillId = job.State.ExistingSkillId,
+                            expectedRevision = job.State.ExpectedRevision,
                             evidence,
                             related = related.Select(item => new
                             {
@@ -137,7 +292,7 @@ internal sealed class SkillLearningWorker(
                                 retirementReason = item.RetirementReason
                             })
                         });
-                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.ReviewSchema, token);
+                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.ReviewFunction, token);
                         if (await ExpandAsync(job, output, token)) break;
                         if (SkillLearningContract.Review(output, reviewToken, evidence))
                         {
@@ -168,6 +323,7 @@ internal sealed class SkillLearningWorker(
             {
                 ProviderContextUnavailableException => "capacity_unavailable",
                 SkillLearningResponseException response => response.Category,
+                ProviderFunctionSubmissionException submission => "invalid_response:" + submission.FailureCategory,
                 ArgumentException => "invalid_response:invalid_procedure",
                 ProviderProtocolException => "invalid_response:provider_protocol",
                 OperationCanceledException => "provider_timeout",
@@ -198,14 +354,14 @@ internal sealed class SkillLearningWorker(
     }
 
     private async Task<string> CompleteAsync(SkillLearningJob job, ProviderConfig provider,
-        string source, HarnessJsonSchema schema, CancellationToken token)
+        string source, HarnessFunctionDefinition function, CancellationToken token)
     {
         if (Encoding.UTF8.GetByteCount(source) > SkillLearningContract.MaxInputBytes + 32768)
             throw new ProviderContextUnavailableException("Skill learning prompt exceeded its byte limit.");
         HarnessMessage[] messages = [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(source)];
         var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
         var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
-        var options = new HarnessTextCompletionOptions(EnableThinking: false, JsonSchema: schema);
+        var options = new HarnessTextCompletionOptions(EnableThinking: false, Function: function);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(provider.RequestTimeout);
         var callId = await store.BeginCallAsync(job, provider.Id, token)
@@ -242,7 +398,12 @@ internal sealed class SkillLearningWorker(
             success = true;
             return result.Content;
         }
-        catch (Exception exception) { failure = exception; throw; }
+        catch (Exception exception)
+        {
+            if (exception is ProviderFunctionSubmissionException submission) usage = submission.Usage;
+            failure = exception;
+            throw;
+        }
         finally
         {
             using var accounting = new CancellationTokenSource(TimeSpan.FromSeconds(7));

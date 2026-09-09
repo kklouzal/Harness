@@ -129,6 +129,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             {
                 HasNewEvents = false,
                 ScopeId = scopeId,
+                Provider = provider,
                 PersistentState = persisted.State,
                 ProgressRevision = persisted.Progress,
                 EvidenceEpoch = evidenceEpoch,
@@ -192,6 +193,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         {
             HasMoreEvents = HasMore(candidates, selected),
             ScopeId = scopeId,
+            Provider = provider,
             PersistentState = persisted.State,
             ProgressRevision = persisted.Progress,
             EvidenceEpoch = evidenceEpoch,
@@ -380,23 +382,65 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         return projection;
     }
 
-    internal async Task FailAsync(Guid attemptId, Guid ownerUserId, Guid conversationId,
-        string error, CancellationToken cancellationToken, HarnessTextUsage? usage = null)
+    internal async Task FailAsync(GoalLedgerObservationSource source, Guid ownerUserId, Guid conversationId,
+        string error, CancellationToken cancellationToken, HarnessTextUsage? usage = null,
+        bool holdGeneration = true)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        // Failure and the unchanged-work hold share one commit. Only this pending
+        // attempt may settle its snapshot; late failure cannot overwrite success,
+        // suppress a newer generation, or consume accepted evidence/progress.
         await using var command = new NpgsqlCommand("""
-            UPDATE conversation_goal_ledger_updates SET status='failed',completed_at=clock_timestamp(),error=@error,
-              prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total
-            WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation AND status='pending';
-            """, connection);
+            WITH settled AS (
+                UPDATE conversation_goal_ledger_updates SET status='failed',completed_at=clock_timestamp(),error=@error,
+                  prompt_tokens=@prompt,completion_tokens=@completion,total_tokens=@total
+                WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation AND status='pending'
+                  AND execution_scope_id=@scope AND base_progress_revision=@progress
+                RETURNING execution_scope_id
+            )
+            UPDATE goal_ledgers ledger SET failed_generation=@generation
+            FROM settled,execution_scopes scope
+            WHERE @hold AND ledger.scope_id=settled.execution_scope_id AND scope.id=ledger.scope_id
+              AND scope.owner_user_id=@owner AND scope.conversation_id=@conversation AND scope.evidence_epoch=@epoch
+              AND ledger.dirty_generation=@generation AND ledger.observed_generation<@generation
+              AND ledger.progress_revision=@progress
+              AND EXISTS (
+                SELECT 1 FROM provider_defaults defaults
+                LEFT JOIN providers provider ON provider.id=defaults.default_goal_ledger_provider_id
+                WHERE defaults.owner_user_id=@owner
+                  AND defaults.default_goal_ledger_provider_id IS NOT DISTINCT FROM @provider_id
+                  AND (@provider_id IS NULL OR (provider.owner_user_id=@owner
+                    AND (provider.type,provider.base_url,provider.model,provider.request_timeout_seconds,
+                         provider.enabled,provider.configuration)
+                        IS NOT DISTINCT FROM (@provider_type,@provider_url,@provider_model,@provider_timeout,
+                                              @provider_enabled,@provider_configuration::jsonb))));
+            """, connection, transaction);
         Identity(command, ownerUserId, conversationId);
-        command.Parameters.AddWithValue("id", attemptId);
+        command.Parameters.AddWithValue("id", source.AttemptId);
+        command.Parameters.AddWithValue("scope", source.ScopeId);
+        command.Parameters.AddWithValue("progress", source.ProgressRevision);
+        command.Parameters.AddWithValue("generation", source.DirtyGeneration);
+        command.Parameters.AddWithValue("epoch", source.EvidenceEpoch);
+        command.Parameters.AddWithValue("hold", holdGeneration);
+        // Catch-up can retain its originally loaded provider across later batches.
+        // Do not hold a new generation because an obsolete provider snapshot failed.
+        var provider = source.Provider;
+        command.Parameters.Add("provider_id", NpgsqlDbType.Uuid).Value = (object?)provider?.Id ?? DBNull.Value;
+        command.Parameters.Add("provider_type", NpgsqlDbType.Text).Value = (object?)provider?.Type ?? DBNull.Value;
+        command.Parameters.Add("provider_url", NpgsqlDbType.Text).Value = (object?)provider?.BaseUrl?.AbsoluteUri ?? DBNull.Value;
+        command.Parameters.Add("provider_model", NpgsqlDbType.Text).Value = (object?)provider?.Model ?? DBNull.Value;
+        command.Parameters.Add("provider_timeout", NpgsqlDbType.Integer).Value = provider is null ? DBNull.Value : (int)provider.RequestTimeout.TotalSeconds;
+        command.Parameters.Add("provider_enabled", NpgsqlDbType.Boolean).Value = (object?)provider?.Enabled ?? DBNull.Value;
+        command.Parameters.AddWithValue("provider_configuration", provider?.ConfigurationJson ?? "{}");
         command.Parameters.AddWithValue("error", TextBounds.Truncate(error, 1_000));
         command.Parameters.Add(new NpgsqlParameter("prompt", NpgsqlDbType.Integer) { Value = (object?)usage?.PromptTokens ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("completion", NpgsqlDbType.Integer) { Value = (object?)usage?.CompletionTokens ?? DBNull.Value });
         command.Parameters.Add(new NpgsqlParameter("total", NpgsqlDbType.Integer) { Value = (object?)usage?.TotalTokens ?? DBNull.Value });
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     private static List<GoalLedgerObservedEvent> Select(IReadOnlyList<GoalLedgerObservedEvent> candidates,
@@ -480,6 +524,7 @@ internal sealed record GoalLedgerObservationSource(Guid AttemptId, long Revision
     internal GoalLedgerCursor? InputCursor { get; init; }
     internal IReadOnlyList<GoalLedgerObservedEvent> ContextEvidence { get; init; } = [];
     internal Guid ScopeId { get; init; }
+    internal ProviderConfig? Provider { get; init; }
     internal PersistentGoalState? PersistentState { get; init; }
     internal long ProgressRevision { get; init; }
     internal long EvidenceEpoch { get; init; }

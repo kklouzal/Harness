@@ -15,6 +15,7 @@ public sealed class GoalLedgerThinkingTests
     {
         var checkedCounting = false;
         var checkedCompletion = false;
+        JsonElement countedPayload = default;
         using var handler = new Handler(async request =>
         {
             var path = request.RequestUri!.AbsolutePath;
@@ -25,6 +26,8 @@ public sealed class GoalLedgerThinkingTests
                 || type == ProviderTypes.Vllm && path.EndsWith("/tokenize", StringComparison.Ordinal))
             {
                 Assert.Equal(thinking, payload.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+                Assert.Equal("submit_goal_delta", payload.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("name").GetString());
+                countedPayload = payload.RootElement.Clone();
                 checkedCounting = true;
                 return Json(path.EndsWith("/apply-template", StringComparison.Ordinal)
                     ? "{\"prompt\":\"rendered\"}" : "{\"count\":100}");
@@ -32,8 +35,13 @@ public sealed class GoalLedgerThinkingTests
             if (path.EndsWith("/tokenize", StringComparison.Ordinal)) return Json("{\"tokens\":[1]}");
             Assert.EndsWith("/v1/chat/completions", path, StringComparison.Ordinal);
             Assert.Equal(thinking, payload.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            Assert.Equal("submit_goal_delta", payload.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("name").GetString());
+            Assert.False(payload.RootElement.TryGetProperty("response_format", out _));
+            foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
+                Assert.True(JsonElement.DeepEquals(countedPayload.GetProperty(field), payload.RootElement.GetProperty(field)),
+                    $"Prompt measurement and generation differ for {field}.");
             checkedCompletion = true;
-            return Json("{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"{}\"}}]}");
+            return Json(JsonSerializer.Serialize(new { choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new { role = "assistant", tool_calls = new[] { new { id = "goal-submission", type = "function", function = new { name = "submit_goal_delta", arguments = "{\"decision\":\"apply\",\"operations\":[]}" } } } } } } }));
         });
         var factory = new Factory(handler);
         var context = new OpenAiCompatibleContextService(factory);
@@ -45,7 +53,7 @@ public sealed class GoalLedgerThinkingTests
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Ledger", type,
             new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0);
-        var options = new HarnessTextCompletionOptions(thinking, PersistentGoalLedgerContract.JsonSchema);
+        var options = new HarnessTextCompletionOptions(thinking, Function: PersistentGoalLedgerContract.SubmissionFunction);
         HarnessMessage[] messages = [HarnessMessage.Instruction("Maintain goals"), HarnessMessage.User("Continue")];
         await catalog.ResolveCapability<IProviderPromptMetricsCapability>(type)
             .CountPlainPromptTokensAsync(provider, messages, options, CancellationToken.None);

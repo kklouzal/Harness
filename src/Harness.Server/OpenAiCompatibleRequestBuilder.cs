@@ -81,8 +81,11 @@ internal static class OpenAiCompatibleRequestBuilder
         double? temperature = null,
         OpenAiCompatibleCacheOptions cacheOptions = default,
         bool? enableThinking = null,
-        HarnessJsonSchema? jsonSchema = null)
+        HarnessJsonSchema? jsonSchema = null,
+        HarnessFunctionDefinition? function = null)
     {
+        if (jsonSchema is not null && function is not null)
+            throw new ArgumentException("A completion cannot combine JSON output and function submission.");
         var payload = new Dictionary<string, object?>
         {
             ["model"] = model,
@@ -113,7 +116,23 @@ internal static class OpenAiCompatibleRequestBuilder
                 }
             };
         }
+        AddPrivateFunction(payload, function);
         return SerializeAndBound(payload);
+    }
+
+    // Shared by generation and exact prompt measurement so the model sees the same contract.
+    internal static void AddPrivateFunction(Dictionary<string, object?> payload, HarnessFunctionDefinition? function)
+    {
+        if (function is null) return;
+        if (string.IsNullOrEmpty(function.Name) || function.Name.Length > 64
+            || function.Name.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+            || string.IsNullOrWhiteSpace(function.Description)
+            || function.Parameters.ValueKind != JsonValueKind.Object)
+            throw new ArgumentException("A function submission requires a valid name, description and parameter schema.", nameof(function));
+        payload["tools"] = new[] { new { type = "function", function = new
+        { name = function.Name, description = function.Description, parameters = function.Parameters, strict = true } } };
+        payload["tool_choice"] = new { type = "function", function = new { name = function.Name } };
+        payload["parallel_tool_calls"] = false;
     }
 
     private static string ValidateToolChoice(string toolChoice) => toolChoice switch

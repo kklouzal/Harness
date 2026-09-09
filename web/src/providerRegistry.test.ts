@@ -2,6 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   defaultGoalLedgerProviderPath,
+  defaultSkillLearningProviderPath,
   defaultImageGenerationProviderPath,
   defaultMemoryCuratorProviderPath,
   defaultSpeechToTextProviderPath,
@@ -35,13 +36,13 @@ const plugins = decodeProviderPlugins([
   {
     type: 'llama.cpp', displayName: 'llama.cpp', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'goalLedger', 'compaction', 'memoryCurator', 'embedding'],
+    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
     configurationFields: httpConfigurationFields,
   },
   {
     type: 'vllm', displayName: 'vLLM', capabilities: 0,
     capabilityNames: ['health'],
-    supportedPurposes: ['chat', 'goalLedger', 'compaction', 'memoryCurator', 'embedding'],
+    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding'],
     configurationFields: httpConfigurationFields,
   },
   {
@@ -244,6 +245,19 @@ test('goal-ledger role and default actions remain provider driven', () => {
   assert.equal(defaultGoalLedgerProviderPath('../provider/1'),
     '/api/providers/default-goal-ledger/..%2Fprovider%2F1')
   assert.equal(defaultGoalLedgerProviderPath(), '/api/providers/default-goal-ledger')
+})
+
+test('skill-learning selection is independent of the goal-ledger selection', () => {
+  const [provider] = decodeProviders([rawProvider({ isDefaultSkillLearning: true, isDefaultGoalLedger: false })])
+  assert.equal(provider.isDefaultSkillLearning, true)
+  assert.equal(provider.isDefaultGoalLedger, false)
+  assert.equal(decodeProviders([rawProvider()])[0].isDefaultSkillLearning, false)
+  assert.throws(() => decodeProviders([rawProvider({ isDefaultSkillLearning: 'true' })]), /state is invalid/)
+  assert.equal(providerSupportsPurpose(plugins[0], 'skillLearning'), true)
+  assert.equal(providerSupportsPurpose(plugins[2], 'skillLearning'), false)
+  assert.equal(defaultSkillLearningProviderPath('provider-1'), '/api/providers/default-skill-learning/provider-1')
+  assert.equal(defaultSkillLearningProviderPath('../provider/1'), '/api/providers/default-skill-learning/..%2Fprovider%2F1')
+  assert.equal(defaultSkillLearningProviderPath(), '/api/providers/default-skill-learning')
 })
 
 test('memory-curator default actions use the provider registry API routes', () => {

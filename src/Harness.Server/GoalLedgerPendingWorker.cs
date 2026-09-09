@@ -72,7 +72,7 @@ internal sealed class GoalLedgerPendingWorker(
         }
         afterScope = work.Scope;
         await observer.ObserveScopeAsync(work.Owner, work.Conversation, work.Scope, token, failClosed: false);
-        await SuppressUnchangedFailureAsync(connectionString, work, token);
+        await HoldFailedAdmissionAsync(connectionString, work, token);
         return true;
     }
 
@@ -100,12 +100,12 @@ internal sealed class GoalLedgerPendingWorker(
             : null;
     }
 
-    internal static async Task SuppressUnchangedFailureAsync(string connectionString,
+    internal static async Task HoldFailedAdmissionAsync(string connectionString,
         GoalLedgerPendingWork work, CancellationToken token)
     {
-        // Successful partial batches advance progress and remain eligible. A
-        // failed interpretation/provider configuration is retried only after
-        // evidence/configuration changes or an explicit foreground observation.
+        // Persisted attempts settle their own failure atomically. This fallback
+        // also bounds deterministic admission failures before an attempt exists.
+        // Partial progress/new evidence stay eligible; already settled holds do no work.
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
@@ -114,7 +114,7 @@ internal sealed class GoalLedgerPendingWorker(
             WHERE ledger.scope_id=@scope AND scope.id=ledger.scope_id
                 AND scope.owner_user_id=@owner AND scope.conversation_id=@conversation
                 AND ledger.dirty_generation=@generation AND ledger.observed_generation<@generation
-                AND ledger.progress_revision=@progress
+                AND ledger.progress_revision=@progress AND ledger.failed_generation<@generation
                 AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id=scope.conversation_id
                     AND r.status IN ('queued','running'));
             """, connection);

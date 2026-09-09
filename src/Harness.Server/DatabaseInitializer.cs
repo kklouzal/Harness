@@ -9,6 +9,22 @@ internal sealed class DatabaseInitializer(
     internal const string LegacyToolOutputPreviewMarker =
         "\n[legacy inline preview truncated to 65536 UTF-8 bytes]";
 
+    internal const string SkillLearningProviderMigrationSql = """
+        -- Seed the formerly shared selection exactly once. Explicit clearing must survive restarts.
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid='provider_defaults'::regclass
+                AND attname='default_skill_learning_provider_id' AND NOT attisdropped) THEN
+                ALTER TABLE provider_defaults ADD COLUMN default_skill_learning_provider_id uuid;
+                ALTER TABLE provider_defaults ADD CONSTRAINT provider_defaults_skill_learning_fkey
+                    FOREIGN KEY (default_skill_learning_provider_id, owner_user_id)
+                    REFERENCES providers (id, owner_user_id);
+                UPDATE provider_defaults SET default_skill_learning_provider_id=default_goal_ledger_provider_id;
+            END IF;
+        END
+        $migration$;
+        """;
+
     private const string BootstrapSql = """
         CREATE TABLE IF NOT EXISTS users (
             id uuid PRIMARY KEY,
@@ -5685,6 +5701,8 @@ internal sealed class DatabaseInitializer(
 
         var user = new CurrentUser(reader.GetGuid(0), reader.GetString(1));
         await reader.DisposeAsync();
+        await using (var skillProvider = new NpgsqlCommand(SkillLearningProviderMigrationSql, connection, transaction))
+            await skillProvider.ExecuteNonQueryAsync(cancellationToken);
         await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
         await using (var goals = new NpgsqlCommand(PersistentGoalStore.SchemaSql, connection, transaction))
             await goals.ExecuteNonQueryAsync(cancellationToken);

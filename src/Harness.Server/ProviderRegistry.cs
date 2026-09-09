@@ -151,6 +151,7 @@ internal interface IProviderRegistryReader
     Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
+    Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
     Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken);
     Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
         GetDefaultCompactionAsync(ownerUserId, cancellationToken);
@@ -172,6 +173,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     private const string DefaultChatSelector = "d.default_chat_provider_id";
     private const string DefaultCompactionSelector =
         "COALESCE(d.default_compaction_provider_id, d.default_chat_provider_id)";
+    private const string DefaultSkillLearningSelector = "d.default_skill_learning_provider_id";
     private const string DefaultGoalLedgerSelector = "d.default_goal_ledger_provider_id";
     private const string DefaultEmbeddingSelector = "d.default_embedding_provider_id";
     private const string DefaultMemoryCuratorSelector =
@@ -207,6 +209,9 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         Guid ownerUserId,
         CancellationToken cancellationToken)
         => GetDefaultAsync(DefaultCompactionSelector, ownerUserId, cancellationToken);
+
+    internal Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
+        => GetDefaultAsync(DefaultSkillLearningSelector, ownerUserId, cancellationToken);
 
     internal Task<ProviderConfig?> GetDefaultGoalLedgerAsync(
         Guid ownerUserId,
@@ -273,6 +278,9 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultCompactionAsync(
         Guid ownerUserId,
         CancellationToken cancellationToken) => GetDefaultCompactionAsync(ownerUserId, cancellationToken);
+
+    Task<ProviderConfig?> IProviderRegistryReader.GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken)
+        => GetDefaultSkillLearningAsync(ownerUserId, cancellationToken);
 
     Task<ProviderConfig?> IProviderRegistryReader.GetDefaultGoalLedgerAsync(
         Guid ownerUserId,

@@ -16,6 +16,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <Content Include="Fixtures/goal-function-qwen.json" CopyToOutputDirectory="PreserveNewest" />
     <Content Include="Fixtures/video-view.*" CopyToOutputDirectory="PreserveNewest" />
   </ItemGroup>
 

@@ -126,6 +126,7 @@ internal static class ProviderDeletion
                 array_remove(ARRAY[
                     CASE WHEN d.default_chat_provider_id=p.id THEN 'Chat' END,
                     CASE WHEN d.default_goal_ledger_provider_id=p.id THEN 'Goal ledger' END,
+                    CASE WHEN d.default_skill_learning_provider_id=p.id THEN 'Skill learning' END,
                     CASE WHEN d.default_compaction_provider_id=p.id THEN 'Compaction' END,
                     CASE WHEN d.default_memory_curator_provider_id=p.id THEN 'Memory curator' END,
                     CASE WHEN d.default_embedding_provider_id=p.id THEN 'Embeddings' END,

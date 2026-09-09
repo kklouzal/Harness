@@ -315,11 +315,11 @@ public sealed class ConversationEventsTests
             var store = new GoalLedgerStore(configuration);
             var selected = await store.BeginAsync(owner.Id, conversation.Id, isolatedRun, true, null,
                 TestContext.Current.CancellationToken);
-            await store.FailAsync(selected.AttemptId, owner.Id, conversation.Id, "Selected occurrence observation",
+            await store.FailAsync(selected, owner.Id, conversation.Id, "Selected occurrence observation",
                 TestContext.Current.CancellationToken);
             var later = await store.BeginAsync(owner.Id, conversation.Id, ordinaryRun, false, null,
                 TestContext.Current.CancellationToken);
-            await store.FailAsync(later.AttemptId, owner.Id, conversation.Id, "Other scope observation",
+            await store.FailAsync(later, owner.Id, conversation.Id, "Other scope observation",
                 TestContext.Current.CancellationToken);
             Assert.True(later.Revision > selected.Revision);
             using var stream = await OpenStream(client, conversation.Id, null);

@@ -834,7 +834,7 @@ public sealed class ProviderRegistryTests
             await AssertStatusAsync(HttpStatusCode.NoContent,
                 client.PutAsync($"/api/providers/default-chat/{codex.Id}", null));
 
-            foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger" })
+            foreach (var purpose in new[] { "compaction", "memory-curator", "goal-ledger", "skill-learning" })
             {
                 using var response = await client.PutAsync($"/api/providers/default-{purpose}/{codex.Id}", null);
                 Assert.Equal(HttpStatusCode.Conflict, response.StatusCode);
@@ -852,6 +852,86 @@ public sealed class ProviderRegistryTests
         {
             await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
         }
+    }
+
+    [PostgreSqlFact]
+    public async Task SkillDefaultMigrationSeedsOnceAndEnforcesOwner()
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString!);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        // Transaction-local tables shadow production names without altering shared test schema.
+        await using var setup = new NpgsqlCommand("""
+            CREATE TEMP TABLE providers(id uuid, owner_user_id uuid, UNIQUE(id, owner_user_id)) ON COMMIT DROP;
+            CREATE TEMP TABLE provider_defaults(owner_user_id uuid PRIMARY KEY, default_goal_ledger_provider_id uuid) ON COMMIT DROP;
+            INSERT INTO providers VALUES(@provider,@owner);
+            INSERT INTO provider_defaults VALUES(@owner,@provider),(@other,NULL);
+            """, connection, transaction);
+        var owner = Guid.NewGuid();
+        var other = Guid.NewGuid();
+        var provider = Guid.NewGuid();
+        setup.Parameters.AddWithValue("owner", owner);
+        setup.Parameters.AddWithValue("other", other);
+        setup.Parameters.AddWithValue("provider", provider);
+        await setup.ExecuteNonQueryAsync();
+        await using var migrate = new NpgsqlCommand(DatabaseInitializer.SkillLearningProviderMigrationSql, connection, transaction);
+        await migrate.ExecuteNonQueryAsync();
+        await using var selected = new NpgsqlCommand("SELECT default_skill_learning_provider_id FROM provider_defaults WHERE owner_user_id=@owner", connection, transaction);
+        selected.Parameters.AddWithValue("owner", owner);
+        Assert.Equal(provider, await selected.ExecuteScalarAsync());
+        await using var clear = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=NULL", connection, transaction);
+        await clear.ExecuteNonQueryAsync();
+        await migrate.ExecuteNonQueryAsync();
+        Assert.Equal(DBNull.Value, await selected.ExecuteScalarAsync());
+        await using var crossOwner = new NpgsqlCommand("UPDATE provider_defaults SET default_skill_learning_provider_id=@provider WHERE owner_user_id=@other", connection, transaction);
+        crossOwner.Parameters.AddWithValue("provider", provider);
+        crossOwner.Parameters.AddWithValue("other", other);
+        var error = await Assert.ThrowsAsync<PostgresException>(() => crossOwner.ExecuteNonQueryAsync());
+        Assert.Equal(PostgresErrorCodes.ForeignKeyViolation, error.SqlState);
+        await transaction.RollbackAsync();
+    }
+
+    [PostgreSqlFact]
+    public async Task SkillDefaultIsIndependentOwnedGuardedAndClearingSurvivesInitialization()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var identity = $"skill-provider-{Guid.NewGuid():N}";
+        var configuration = Configuration(connectionString, identity, "skill-provider",
+            ("LlamaCpp:BaseUrl", "https://skill-provider.invalid"), ("LlamaCpp:Model", "original"));
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var other = await InitializeConfiguredAsync(connectionString, "skill-provider-other");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = factory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var original = Assert.Single((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var foreign = Assert.Single((await otherClient.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!);
+            var skills = await CreateProviderAsync(client, "Skills", "https://skills.invalid", "skills", true, 1);
+            var disabled = await CreateProviderAsync(client, "Disabled", "https://disabled.invalid", "disabled", false, 2);
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-skill-learning/{foreign.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NotFound, client.PutAsync($"/api/providers/default-skill-learning/{Guid.NewGuid()}", null));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsync($"/api/providers/default-skill-learning/{disabled.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-goal-ledger/{original.Id}", null));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsync($"/api/providers/default-skill-learning/{skills.Id}", null));
+            IProviderRegistryReader registry = new ProviderRegistryStore(configuration);
+            Assert.Equal(skills.Id, (await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
+            var list = (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!;
+            Assert.True(list.Single(p => p.Id == skills.Id).IsDefaultSkillLearning);
+            Assert.False(list.Single(p => p.Id == original.Id).IsDefaultSkillLearning);
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.PutAsJsonAsync($"/api/providers/{skills.Id}", Mutation(skills, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.Conflict, client.DeleteAsync($"/api/providers/{skills.Id}"));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync("/api/providers/default-skill-learning"));
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Null(await registry.GetDefaultSkillLearningAsync(owner.Id, CancellationToken.None));
+            Assert.Equal(original.Id, (await registry.GetDefaultGoalLedgerAsync(owner.Id, CancellationToken.None))!.Id);
+            Assert.DoesNotContain((await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!, p => p.IsDefaultSkillLearning);
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync($"/api/providers/{skills.Id}", Mutation(skills, enabled: false)));
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.DeleteAsync($"/api/providers/{skills.Id}"));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
     }
 
     [PostgreSqlFact]
@@ -1637,7 +1717,8 @@ public sealed class ProviderRegistryTests
         bool IsDefaultSpeechToText,
         bool IsDefaultTextToSpeech,
         bool IsDefaultGoalLedger,
-        bool IsDefaultImageGeneration);
+        bool IsDefaultImageGeneration,
+        bool IsDefaultSkillLearning);
 
     private sealed record ProviderConversationResponse(
         Guid Id,

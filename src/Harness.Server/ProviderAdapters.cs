@@ -69,6 +69,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     IProviderHealthCapability, IProviderPromptMetricsCapability,
     IProviderTextCompletionCapability,
     IProviderStructuredOutputCapability,
+    IProviderFunctionSubmissionCapability,
     IOpenAiCompatibleToolChat,
     IProviderModelCatalogCapability, IProviderEmbeddingCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
@@ -83,7 +84,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
         ProviderCapabilities.Health | ProviderCapabilities.PromptCaching |
-        ProviderCapabilities.StructuredOutput;
+        ProviderCapabilities.StructuredOutput | ProviderCapabilities.FunctionSubmission;
 
     internal static readonly IReadOnlyList<ProviderConfigurationFieldDescriptor> ConfigurationFields =
     [
@@ -203,13 +204,19 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessTextCompletionOptions options,
-        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => IsVllm
-            ? contextService.CountPlainVllmPromptTokensAsync(
-                provider, messages, cancellationToken, options.EnableThinking)
-            : contextService.CountPlainPromptTokensAsync(
-                provider, messages, cancellationToken, options.EnableThinking),
-        $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.JsonSchema is not null && options.Function is not null)
+            throw new ArgumentException("A completion cannot combine JSON output and function submission.", nameof(options));
+        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => IsVllm
+                ? contextService.CountPlainVllmPromptTokensAsync(
+                    provider, messages, cancellationToken, options.EnableThinking, options.Function)
+                : contextService.CountPlainPromptTokensAsync(
+                    provider, messages, cancellationToken, options.EnableThinking, options.Function),
+            $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+    }
 
     public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
@@ -241,7 +248,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
             maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
             enableThinking: options.EnableThinking,
-            jsonSchema: options.JsonSchema),
+            jsonSchema: options.JsonSchema, function: options.Function),
             $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
     }
 
@@ -433,6 +440,7 @@ internal sealed class ProviderAdapterCatalog
         ValidateCapability<IProviderPromptMetricsCapability>(plugin, descriptor, ProviderCapabilities.PromptMetrics);
         ValidateCapability<IProviderTextCompletionCapability>(plugin, descriptor, ProviderCapabilities.TextCompletion);
         ValidateCapability<IProviderStructuredOutputCapability>(plugin, descriptor, ProviderCapabilities.StructuredOutput);
+        ValidateCapability<IProviderFunctionSubmissionCapability>(plugin, descriptor, ProviderCapabilities.FunctionSubmission);
         ValidateCapability<IProviderEmbeddingCapability>(plugin, descriptor, ProviderCapabilities.Embeddings);
         ValidateCapability<IProviderModelCatalogCapability>(plugin, descriptor, ProviderCapabilities.ModelCatalog);
         ValidateCapability<IProviderStreamingChatCapability>(plugin, descriptor, ProviderCapabilities.Streaming);

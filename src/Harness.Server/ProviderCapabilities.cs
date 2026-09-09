@@ -4,6 +4,7 @@ internal enum ProviderPurpose
 {
     Chat,
     GoalLedger,
+    SkillLearning,
     Compaction,
     MemoryCurator,
     Embedding,
@@ -36,7 +37,8 @@ internal enum ProviderCapabilities
     TextToSpeech = 1 << 17,
     RunSteering = 1 << 18,
     StructuredOutput = 1 << 19,
-    ImageGeneration = 1 << 20
+    ImageGeneration = 1 << 20,
+    FunctionSubmission = 1 << 21
 }
 
 internal sealed record ProviderPluginDescriptor(
@@ -66,7 +68,8 @@ internal sealed record ProviderPluginDescriptor(
         ProviderCapabilities.TextToSpeech |
         ProviderCapabilities.RunSteering |
         ProviderCapabilities.StructuredOutput |
-        ProviderCapabilities.ImageGeneration;
+        ProviderCapabilities.ImageGeneration |
+        ProviderCapabilities.FunctionSubmission;
 
     public IReadOnlyList<string> CapabilityNames => CapabilityNamesFor(Capabilities);
 
@@ -92,10 +95,10 @@ internal sealed record ProviderPluginDescriptor(
                      ProviderCapabilities.ModelCatalog)
             && (Supports(ProviderCapabilities.NativeContinuation)
                 || Supports(ProviderCapabilities.PromptMetrics)),
-        ProviderPurpose.GoalLedger =>
+        ProviderPurpose.GoalLedger or ProviderPurpose.SkillLearning =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion |
-                     ProviderCapabilities.StructuredOutput),
+                     ProviderCapabilities.FunctionSubmission),
         ProviderPurpose.Compaction =>
             Supports(ProviderCapabilities.PromptMetrics |
                      ProviderCapabilities.TextCompletion),
@@ -443,11 +446,26 @@ internal interface IProviderTextCompletionCapability
 // non-streaming text completion rather than merely accepting advisory text.
 internal interface IProviderStructuredOutputCapability;
 
+// Marker capability: supports named-function requests for private non-streaming submissions.
+// Harness validates the submission; provider-side constraint enforcement is not implied.
+internal interface IProviderFunctionSubmissionCapability;
+
 internal sealed record HarnessTextCompletionOptions(
     // Null retains provider policy; true/false explicitly select the same template
     // mode for exact prompt counting and generation.
     bool? EnableThinking,
-    HarnessJsonSchema? JsonSchema = null);
+    HarnessJsonSchema? JsonSchema = null,
+    HarnessFunctionDefinition? Function = null);
+
+internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
+
+internal sealed class ProviderFunctionSubmissionException(
+    string providerLabel, string failureCategory, HarnessTextUsage? usage)
+    : ProviderProtocolException($"{providerLabel} returned an invalid function submission ({failureCategory}).")
+{
+    internal string FailureCategory { get; } = failureCategory;
+    internal HarnessTextUsage? Usage { get; } = usage;
+}
 
 internal sealed record HarnessJsonSchema(string Name, JsonElement Schema);
 

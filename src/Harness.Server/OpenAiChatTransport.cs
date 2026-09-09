@@ -102,12 +102,13 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         CancellationToken cancellationToken,
         OpenAiCompatibleCacheOptions cacheOptions = default,
         bool? enableThinking = null,
-        HarnessJsonSchema? jsonSchema = null)
+        HarnessJsonSchema? jsonSchema = null,
+        HarnessFunctionDefinition? function = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             provider.Model, messages, maxCompletionTokens, temperature, cacheOptions,
-            enableThinking, jsonSchema);
+            enableThinking, jsonSchema, function);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
@@ -142,7 +143,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
                 MaxDepth = 32
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
-                document.RootElement, providerLabel);
+                document.RootElement, providerLabel, function);
         }
         catch (JsonException exception)
         {
@@ -155,60 +156,116 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
 
 internal static class OpenAiNonStreamingCompletionParser
 {
-    internal static HarnessTextCompletion Parse(JsonElement root, string providerLabel)
+    internal static HarnessTextCompletion Parse(
+        JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null)
     {
-        if (root.ValueKind != JsonValueKind.Object
-            || !TryGetUnique(root, "choices", out var choices)
-            || choices.ValueKind != JsonValueKind.Array
-            || choices.GetArrayLength() != 1
-            || choices[0].ValueKind != JsonValueKind.Object)
-            throw Invalid(providerLabel);
-
-        var choice = choices[0];
-        if (!TryGetUnique(choice, "index", out var index)
-            || index.ValueKind != JsonValueKind.Number
-            || !index.TryGetInt32(out var choiceIndex)
-            || choiceIndex != 0
-            || !TryGetUnique(choice, "finish_reason", out var finishReason)
-            || finishReason.ValueKind != JsonValueKind.String
-            || !TryGetUnique(choice, "message", out var message)
-            || message.ValueKind != JsonValueKind.Object
-            || !TryGetUnique(message, "role", out var role)
-            || role.ValueKind != JsonValueKind.String
-            || role.GetString() != "assistant"
-            || !TryGetUnique(message, "content", out var content)
-            || content.ValueKind != JsonValueKind.String
-            || HasInvalidOrNonemptyToolCalls(message))
-            throw Invalid(providerLabel);
-
         HarnessTextUsage? usage = null;
-        if (TryGetUnique(root, "usage", out var usageElement))
+        try
         {
-            if (usageElement.ValueKind != JsonValueKind.Object)
+            if (root.ValueKind != JsonValueKind.Object) throw Invalid(providerLabel);
+            usage = ReadUsage(root, providerLabel);
+            if (!TryGetUnique(root, "choices", out var choices)
+                || choices.ValueKind != JsonValueKind.Array
+                || choices.GetArrayLength() != 1
+                || choices[0].ValueKind != JsonValueKind.Object)
                 throw Invalid(providerLabel);
-            if (CountProperties(usageElement, "prompt_tokens") > 1
-                || CountProperties(usageElement, "completion_tokens") > 1
-                || CountProperties(usageElement, "total_tokens") > 1)
+
+            var choice = choices[0];
+            if (!TryGetUnique(choice, "index", out var index)
+                || index.ValueKind != JsonValueKind.Number
+                || !index.TryGetInt32(out var choiceIndex) || choiceIndex != 0
+                || !TryGetUnique(choice, "finish_reason", out var finishReason)
+                || finishReason.ValueKind != JsonValueKind.String
+                || !TryGetUnique(choice, "message", out var message)
+                || message.ValueKind != JsonValueKind.Object
+                || !TryGetUnique(message, "role", out var role)
+                || role.ValueKind != JsonValueKind.String || role.GetString() != "assistant")
                 throw Invalid(providerLabel);
-            if (!TryReadNonnegativeInt(usageElement, "prompt_tokens", out var promptTokens)
-                || !TryReadNonnegativeInt(usageElement, "completion_tokens", out var completionTokens)
-                || !TryReadNonnegativeInt(usageElement, "total_tokens", out var totalTokens)
-                || (long)promptTokens + completionTokens != totalTokens)
+
+            var normalizedFinishReason = finishReason.GetString() switch
+            {
+                "stop" => HarnessFinishReason.Completed,
+                "tool_calls" when function is not null => HarnessFinishReason.Completed,
+                "length" => HarnessFinishReason.OutputLimit,
+                _ => throw Invalid(providerLabel)
+            };
+            if (function is not null)
+                return new(ReadFunctionArguments(message, function.Name, normalizedFinishReason,
+                    providerLabel, usage), normalizedFinishReason, usage);
+
+            if (!TryGetUnique(message, "content", out var content)
+                || content.ValueKind != JsonValueKind.String
+                || HasInvalidOrNonemptyToolCalls(message))
                 throw Invalid(providerLabel);
-            usage = new(promptTokens, completionTokens, totalTokens);
+            return new(content.GetString()!, normalizedFinishReason, usage);
         }
-        else if (CountProperties(root, "usage") > 1)
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
         {
+            // JsonDocument can retain malformed surrogate escapes until a property
+            // name or string is decoded. Keep these provider bytes inside the boundary.
+            if (function is not null)
+                throw new ProviderFunctionSubmissionException(providerLabel, "invalid_call", usage);
             throw Invalid(providerLabel);
         }
-
-        var normalizedFinishReason = finishReason.GetString() switch
+        catch (ProviderProtocolException exception) when (
+            function is not null && exception is not ProviderFunctionSubmissionException)
         {
-            "stop" => HarnessFinishReason.Completed,
-            "length" => HarnessFinishReason.OutputLimit,
-            _ => throw Invalid(providerLabel)
-        };
-        return new(content.GetString()!, normalizedFinishReason, usage);
+            throw new ProviderFunctionSubmissionException(providerLabel, "invalid_call", usage);
+        }
+    }
+
+    private static string ReadFunctionArguments(JsonElement message, string expectedName,
+        HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
+    {
+        ProviderFunctionSubmissionException Failure(string category) => new(providerLabel, category, usage);
+        // Ordinary assistant prose is not a submission; null/absent content is normal for tool calls.
+        if (CountProperties(message, "content") > 1
+            || TryGetUnique(message, "content", out var content)
+                && content.ValueKind is not (JsonValueKind.Null or JsonValueKind.String))
+            throw Failure("invalid_call");
+        if (CountProperties(message, "tool_calls") > 1) throw Failure("invalid_call");
+        if (!TryGetUnique(message, "tool_calls", out var calls) || calls.ValueKind == JsonValueKind.Null
+            || calls.ValueKind == JsonValueKind.Array && calls.GetArrayLength() == 0)
+        {
+            // An exhausted response may end before the call starts. Preserve its finish/usage
+            // so callers hold it as output exhaustion instead of losing billed tokens.
+            if (finishReason == HarnessFinishReason.OutputLimit) return "";
+            throw Failure("missing_call");
+        }
+        if (calls.ValueKind != JsonValueKind.Array) throw Failure("invalid_call");
+        if (calls.GetArrayLength() != 1) throw Failure("multiple_calls");
+        var call = calls[0];
+        if (call.ValueKind != JsonValueKind.Object
+            || !TryGetUnique(call, "id", out var id) || id.ValueKind != JsonValueKind.String
+            || string.IsNullOrWhiteSpace(id.GetString())
+            || !TryGetUnique(call, "type", out var type) || type.ValueKind != JsonValueKind.String
+            || type.GetString() != "function"
+            || !TryGetUnique(call, "function", out var definition) || definition.ValueKind != JsonValueKind.Object
+            || !TryGetUnique(definition, "name", out var name) || name.ValueKind != JsonValueKind.String)
+            throw Failure("invalid_call");
+        if (name.GetString() != expectedName) throw Failure("unexpected_call");
+        if (!TryGetUnique(definition, "arguments", out var arguments)
+            || arguments.ValueKind != JsonValueKind.String)
+            throw Failure("invalid_call");
+        // Domain validators parse the argument schema. Partial JSON on length finishes
+        // must reach their existing output-limit handling without being executed.
+        return arguments.GetString()!;
+    }
+
+    private static HarnessTextUsage? ReadUsage(JsonElement root, string providerLabel)
+    {
+        if (!TryGetUnique(root, "usage", out var usage))
+        {
+            if (CountProperties(root, "usage") > 1) throw Invalid(providerLabel);
+            return null;
+        }
+        if (usage.ValueKind != JsonValueKind.Object
+            || !TryReadNonnegativeInt(usage, "prompt_tokens", out var promptTokens)
+            || !TryReadNonnegativeInt(usage, "completion_tokens", out var completionTokens)
+            || !TryReadNonnegativeInt(usage, "total_tokens", out var totalTokens)
+            || (long)promptTokens + completionTokens != totalTokens)
+            throw Invalid(providerLabel);
+        return new(promptTokens, completionTokens, totalTokens);
     }
 
     private static bool HasInvalidOrNonemptyToolCalls(JsonElement message)

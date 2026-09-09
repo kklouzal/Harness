@@ -8,6 +8,58 @@ namespace Harness.Server.Tests;
 public sealed class PersistentGoalStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task ExecutionConfigurationChangesFenceUnheldPendingWorkWithoutReobservingCleanScopes()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-config-fence-{Guid.NewGuid():N}", "Goal configuration owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var pending = await SeedRunningAsync(cs, owner.Id, token);
+            var clean = await SeedRunningAsync(cs, owner.Id, token);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id=@owner");
+            await Change("""
+                UPDATE goal_ledgers SET observed_generation=dirty_generation,failed_generation=-1
+                WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@clean);
+                """);
+            var before = await Generations();
+            Assert.True(before.Pending > 0);
+            await Change("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            Assert.Equal(before, await Generations());
+            await Change("UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            Assert.Equal((before.Pending + 1, before.Clean), await Generations());
+            await Change("UPDATE providers SET enabled=NOT enabled WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
+            Assert.Equal((before.Pending + 2, before.Clean), await Generations());
+            await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=NULL WHERE owner_user_id=@owner");
+            Assert.Equal((before.Pending + 3, before.Clean), await Generations());
+
+            async Task Change(string sql)
+            {
+                await using var command = new NpgsqlCommand(sql, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("clean", clean.Run);
+                await command.ExecuteNonQueryAsync(token);
+            }
+            async Task<(long Pending, long Clean)> Generations()
+            {
+                await using var command = new NpgsqlCommand("""
+                    SELECT (SELECT dirty_generation FROM goal_ledgers WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@pending)),
+                        (SELECT dirty_generation FROM goal_ledgers WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@clean));
+                    """, connection);
+                command.Parameters.AddWithValue("pending", pending.Run);
+                command.Parameters.AddWithValue("clean", clean.Run);
+                await using var reader = await command.ExecuteReaderAsync(token);
+                Assert.True(await reader.ReadAsync(token));
+                return (reader.GetInt64(0), reader.GetInt64(1));
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task StartupImportsIdleLegacyGoalsOnceAndOnlyKeepsProvenCoverage()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

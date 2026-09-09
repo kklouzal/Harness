@@ -54,7 +54,15 @@ internal static class PersistentGoalLedgerContract
         ["release_constraint"] = ["goalRef", "detailRef"],
         ["set_focus"] = ["goalRef", "explanation"]
     };
-    internal static readonly HarnessJsonSchema JsonSchema = new("harness_goal_delta", BuildSchema());
+    internal static readonly HarnessFunctionDefinition SubmissionFunction = new(
+        "submit_goal_delta",
+        "Submit one atomic batch of evidence-backed goal changes, request missing context, or report capacity exceeded. Harness validates the entire decision and assigns durable IDs; this does not execute the user's work.",
+        BuildSchema());
+    internal static readonly string OperationInstructions =
+        "For decision=apply, supply operations (empty only when no justified change). Each operation requires op, reason and evidenceRefs plus these fields (? means optional): "
+        + string.Join("; ", Fields.Select(entry => entry.Key + "(" + string.Join(",", entry.Value) + ")"))
+        + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites; clear or reassign it in the same batch when changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied event evidenceRef fields, not IDs mentioned inside content; use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
+
 
     internal static PersistentGoalState Apply(string json, PersistentGoalState state,
         IReadOnlySet<string> suppliedEvidenceRefs)
@@ -182,7 +190,7 @@ internal static class PersistentGoalLedgerContract
                 var kind = Text(op, "kind");
                 if (!Kinds.Contains(kind)) throw Invalid("Invalid detail kind.");
                 var related = op.TryGetProperty("relatedGoalRef", out _) ? NullableRef(op, "relatedGoalRef", "goal") : null;
-                if (kind != "dependency" && op.TryGetProperty("relatedGoalRef", out _))
+                if (kind != "dependency" && related is not null)
                     throw Invalid("Only dependency details accept relatedGoalRef.");
                 details.Add(id, new(id, newAliases[id], kind, Text(op, "text"), related, false, 1)
                 { EvidenceRefs = Strings(op.GetProperty("evidenceRefs"), 32) });
@@ -213,8 +221,9 @@ internal static class PersistentGoalLedgerContract
                         var related = detail.RelatedGoalId;
                         if (op.TryGetProperty("relatedGoalRef", out _))
                         {
-                            if (detail.Kind != "dependency") throw Invalid("Only dependencies accept relatedGoalRef.");
                             related = NullableRef(op, "relatedGoalRef", "goal");
+                            if (detail.Kind != "dependency" && related is not null)
+                                throw Invalid("Only dependencies accept relatedGoalRef.");
                         }
                         detail = detail with { Text = Text(op, "text"), RelatedGoalId = related };
                     }
@@ -479,8 +488,16 @@ internal static class PersistentGoalLedgerContract
     private static JsonElement BuildSchema()
     {
         object TextSchema(int max = 500) => new { type = "string", minLength = 1, maxLength = max };
-        object RefSchema(bool nullable = false) => nullable
-            ? new { anyOf = new object[] { TextSchema(64), new { type = "null" } } } : TextSchema(64);
+        object RefSchema(bool nullable = false, string pattern = "^(g[1-9][0-9]*|d[1-9][0-9]*|new:[a-z][a-z0-9_-]{0,39})$") => new
+        {
+            type = nullable ? new[] { "string", "null" } : new[] { "string" },
+            minLength = 1,
+            maxLength = 64,
+            pattern,
+            description = nullable
+                ? "Use a supplied typed alias or a new reference in this batch; absent relationship is JSON null, never the string null."
+                : "Use a supplied typed alias or a new reference defined in this batch."
+        };
         // Generation grammars do not all support uniqueItems; Strings enforces uniqueness on receipt.
         var variants = new List<object>();
         foreach (var (name, fields) in Fields)
@@ -496,11 +513,13 @@ internal static class PersistentGoalLedgerContract
                 var key = field.TrimEnd('?');
                 properties[key] = key switch
                 {
-                    "state" => new { type = "string", @enum = States.ToArray() },
+                    "state" => new { type = "string", @enum = States.ToArray(), description = "Honor explicit active intent even when execution is deferred. satisfied needs completion evidence; cancelled needs abandonment." },
                     "kind" => new { type = "string", @enum = Kinds.ToArray() },
                     "origin" => new { type = "string", @enum = new[] { "user_explicit", "inferred_subgoal" } },
-                    "parentRef" or "relatedGoalRef" => RefSchema(true),
-                    "goalRef" when name == "set_focus" => RefSchema(true),
+                    "newRef" => RefSchema(pattern: "^new:[a-z][a-z0-9_-]{0,39}$"),
+                    "parentRef" or "relatedGoalRef" => RefSchema(true, "^(g[1-9][0-9]*|new:[a-z][a-z0-9_-]{0,39})$"),
+                    "goalRef" => RefSchema(name == "set_focus", "^(g[1-9][0-9]*|new:[a-z][a-z0-9_-]{0,39})$"),
+                    "detailRef" => RefSchema(pattern: "^(d[1-9][0-9]*|new:[a-z][a-z0-9_-]{0,39})$"),
                     _ when key.EndsWith("Ref", StringComparison.Ordinal) => RefSchema(),
                     _ => TextSchema()
                 };
@@ -515,25 +534,31 @@ internal static class PersistentGoalLedgerContract
         }
         var requests = new Dictionary<string, object>();
         foreach (var key in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
-            requests[key] = new { type = "array", minItems = 0, maxItems = 32, items = TextSchema(128) };
+            requests[key] = new
+            {
+                type = "array",
+                minItems = 0,
+                maxItems = 32,
+                items = key switch
+                {
+                    "goalRefs" => RefSchema(pattern: "^g[1-9][0-9]*$"),
+                    "detailRefs" => RefSchema(pattern: "^d[1-9][0-9]*$"),
+                    _ => TextSchema(128)
+                }
+            };
         requests["query"] = TextSchema(1024);
         return JsonSerializer.SerializeToElement(new
         {
-            anyOf = new object[]
-        {
-            new { type = "object", additionalProperties = false, required = new[] { "decision", "operations" }, properties = new
+            type = "object",
+            additionalProperties = false,
+            required = new[] { "decision" },
+            properties = new
             {
-                decision = new { @const = "apply" }, operations = new { type = "array", minItems = 0, maxItems = MaximumOperations, items = new { anyOf = variants } }
-            } },
-            new { type = "object", additionalProperties = false, required = new[] { "decision", "requests" }, properties = new
-            {
-                decision = new { @const = "need_context" }, requests = new { type = "object", additionalProperties = false, properties = requests }
-            } },
-            new { type = "object", additionalProperties = false, required = new[] { "decision", "reason" }, properties = new
-            {
-                decision = new { @const = "capacity_exceeded" }, reason = TextSchema()
-            } }
-        }
+                decision = new { type = "string", @enum = new[] { "apply", "need_context", "capacity_exceeded" }, description = "Choose apply for a batch of justified changes (including no changes), need_context for missing evidence or identity, or capacity_exceeded when safe representation cannot fit." },
+                operations = new { type = "array", minItems = 0, maxItems = MaximumOperations, items = new { anyOf = variants }, description = "Required only for apply; omit for other decisions. Each item is one typed operation; the entire batch is validated and applied atomically." },
+                requests = new { type = "object", additionalProperties = false, properties = requests, description = "Required only for need_context; omit for other decisions. Supply at least one nonempty reference list or specific query." },
+                reason = new { type = "string", minLength = 1, maxLength = 500, description = "Required only for capacity_exceeded; omit for other decisions." }
+            }
         });
     }
 }

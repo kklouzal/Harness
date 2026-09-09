@@ -83,7 +83,9 @@ internal static class PersistentGoalStore
             END IF;
             UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
             FROM execution_scopes scope WHERE ledger.scope_id=scope.id
-                AND scope.owner_user_id=NEW.owner_user_id AND ledger.failed_generation>=ledger.observed_generation;
+                AND scope.owner_user_id=NEW.owner_user_id
+                AND (ledger.dirty_generation>ledger.observed_generation
+                    OR ledger.failed_generation>=ledger.observed_generation);
             RETURN NEW;
         END $retry$;
         DROP TRIGGER IF EXISTS harness_goal_default_retry ON provider_defaults;

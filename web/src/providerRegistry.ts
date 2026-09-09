@@ -17,6 +17,7 @@ export type ProviderRecord = {
   isDefaultTextToSpeech: boolean
   isDefaultImageGeneration: boolean
   isDefaultGoalLedger: boolean
+  isDefaultSkillLearning: boolean
 }
 
 export type ProviderDraft = {
@@ -55,7 +56,7 @@ export type ProviderPluginDescriptor = {
   configurationFields: ProviderConfigurationFieldDescriptor[]
 }
 
-type ProviderPurpose = 'chat' | 'goalLedger' | 'compaction' | 'memoryCurator' | 'embedding'
+type ProviderPurpose = 'chat' | 'goalLedger' | 'skillLearning' | 'compaction' | 'memoryCurator' | 'embedding'
   | 'speechToText' | 'textToSpeech' | 'imageGeneration'
 type ProviderCapabilityName =
   | 'health'
@@ -193,6 +194,12 @@ export function defaultGoalLedgerProviderPath(providerId?: string): string {
     : '/api/providers/default-goal-ledger'
 }
 
+export function defaultSkillLearningProviderPath(providerId?: string): string {
+  return providerId
+    ? `/api/providers/default-skill-learning/${encodeURIComponent(providerId)}`
+    : '/api/providers/default-skill-learning'
+}
+
 export function defaultSpeechToTextProviderPath(providerId?: string): string {
   return providerId
     ? `/api/providers/default-speech-to-text/${encodeURIComponent(providerId)}`
@@ -304,6 +311,7 @@ export function decodeProviders(
     const isDefaultTextToSpeech = record.isDefaultTextToSpeech ?? false
     const isDefaultImageGeneration = record.isDefaultImageGeneration ?? false
     const isDefaultGoalLedger = record.isDefaultGoalLedger ?? false
+    const isDefaultSkillLearning = record.isDefaultSkillLearning ?? false
     if (embeddingDimensions !== null && (!Number.isInteger(embeddingDimensions)
         || (embeddingDimensions as number) < 1 || (embeddingDimensions as number) > 4096)) {
       throw new Error('Provider embedding dimensions are invalid.')
@@ -326,7 +334,8 @@ export function decodeProviders(
         || typeof isDefaultSpeechToText !== 'boolean'
         || typeof isDefaultTextToSpeech !== 'boolean'
         || typeof isDefaultImageGeneration !== 'boolean'
-        || typeof isDefaultGoalLedger !== 'boolean') {
+        || typeof isDefaultGoalLedger !== 'boolean'
+        || typeof isDefaultSkillLearning !== 'boolean') {
       throw new Error('Provider state is invalid.')
     }
     return {
@@ -348,6 +357,7 @@ export function decodeProviders(
       isDefaultTextToSpeech,
       isDefaultImageGeneration,
       isDefaultGoalLedger,
+      isDefaultSkillLearning,
     }
   })
   if (new Set(providers.map((provider) => provider.id)).size !== providers.length) {
@@ -481,7 +491,7 @@ function uniqueBoundedStrings(value: unknown[], label: string): string[] {
 
 function decodePurposes(value: unknown[]): ProviderPurpose[] {
   const allowed = new Set<ProviderPurpose>([
-    'chat', 'goalLedger', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
+    'chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator', 'embedding', 'speechToText', 'textToSpeech',
     'imageGeneration',
   ])
   const purposes = uniqueBoundedStrings(value, 'supported purpose')

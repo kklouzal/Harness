@@ -21,6 +21,11 @@ internal sealed record StoredSkill(Guid Id, int Revision, string ContentHash,
 internal static class SkillContract
 {
     internal const int MaximumBodyBytes = 8192;
+    internal const int MaximumTitleCharacters = 160;
+    internal const int MaximumSummaryCharacters = 600;
+    internal const int MaximumUseWhenCharacters = 1000;
+    internal const int MaximumSectionItems = 24;
+    internal const int MaximumItemCharacters = 2000;
     internal const int MaximumQueryScalars = 1024;
     internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web)
     { UnmappedMemberHandling = JsonUnmappedMemberHandling.Disallow };
@@ -28,9 +33,9 @@ internal static class SkillContract
     internal static string Render(SkillDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
-        Text(document.Title, 160);
-        Text(document.Summary, 600);
-        Text(document.UseWhen, 1000);
+        Text(document.Title, MaximumTitleCharacters);
+        Text(document.Summary, MaximumSummaryCharacters);
+        Text(document.UseWhen, MaximumUseWhenCharacters);
         Items(document.Requires, false);
         Items(document.Procedure, true);
         Items(document.Avoid, false);
@@ -70,9 +75,9 @@ internal static class SkillContract
 
     private static void Items(string[]? items, bool required)
     {
-        if (items is null || items.Length > 24 || required && items.Length == 0)
+        if (items is null || items.Length > MaximumSectionItems || required && items.Length == 0)
             throw new ArgumentException("Skill sections require at most 24 items and procedure/verify must be nonempty.");
-        foreach (var item in items) Text(item, 2000);
+        foreach (var item in items) Text(item, MaximumItemCharacters);
     }
 
     private static void Text(string? text, int maximum)

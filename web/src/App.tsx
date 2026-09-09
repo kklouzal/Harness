@@ -143,6 +143,7 @@ import {
   decodeProviders,
   decodeProviderPlugins,
   defaultGoalLedgerProviderPath,
+  defaultSkillLearningProviderPath,
   defaultImageGenerationProviderPath,
   defaultMemoryCuratorProviderPath,
   defaultSpeechToTextProviderPath,
@@ -3615,6 +3616,7 @@ export function App() {
                       {provider.isDefaultEmbedding && <span>Embedding default</span>}
                       {provider.isDefaultImageGeneration && <span>Image default</span>}
                       {provider.isDefaultGoalLedger && <span>Goal ledger</span>}
+                      {provider.isDefaultSkillLearning && <span>Skill learning</span>}
                     </div>
                     <div className="provider-row-actions">
                       <button aria-label={`Move ${provider.name} up`} disabled={index === 0 || providerMutation !== null} onClick={() => void reorderProvider(provider.id, -1)} type="button">↑</button>
@@ -3733,6 +3735,7 @@ export function App() {
                 const hasHealth = providerSupports(plugin, 'health')
                 const supportsChat = providerSupportsPurpose(plugin, 'chat')
                 const supportsGoalLedger = providerSupportsPurpose(plugin, 'goalLedger')
+                const supportsSkillLearning = providerSupportsPurpose(plugin, 'skillLearning')
                 const supportsCompaction = providerSupportsPurpose(plugin, 'compaction')
                 const supportsMemoryCurator = providerSupportsPurpose(plugin, 'memoryCurator')
                 const supportsEmbeddings = providerSupportsPurpose(plugin, 'embedding')
@@ -3755,6 +3758,7 @@ export function App() {
                     {provider.isDefaultTextToSpeech && <span>Default text to speech</span>}
                     {provider.isDefaultImageGeneration && <span>Default image generation</span>}
                     {provider.isDefaultGoalLedger && <span>Goal ledger observer</span>}
+                    {provider.isDefaultSkillLearning && <span>Skill learning</span>}
                   </div>
                   <div className="provider-live-status" aria-live="polite">
                     <strong>Live status</strong>
@@ -3768,6 +3772,9 @@ export function App() {
                     {supportsGoalLedger && (provider.isDefaultGoalLedger
                       ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultGoalLedgerProviderPath(), 'DELETE', 'clear-goal-ledger', 'Goal-ledger observer provider cleared.')} type="button">Clear goal ledger</button>
                       : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultGoalLedgerProviderPath(provider.id), 'PUT', `default-goal-ledger:${provider.id}`, 'Goal-ledger observer provider saved.')} type="button">Set goal ledger</button>)}
+                    {supportsSkillLearning && (provider.isDefaultSkillLearning
+                      ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultSkillLearningProviderPath(), 'DELETE', 'clear-skill-learning', 'Skill-learning provider cleared.')} type="button">Clear skill learning</button>
+                      : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultSkillLearningProviderPath(provider.id), 'PUT', `default-skill-learning:${provider.id}`, 'Skill-learning provider saved.')} type="button">Set skill learning</button>)}
                     {supportsCompaction && (provider.isDefaultCompaction
                       ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Compaction now follows the chat default.')} type="button">Use chat fallback</button>
                       : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>)}
@@ -3861,7 +3868,7 @@ export function App() {
                       ? `Shadow for ordinary conversations; active for ${goalLedgerDeployment.canaryConversationCount} selected conversation${goalLedgerDeployment.canaryConversationCount === 1 ? '' : 's'} and ${goalLedgerDeployment.canaryOwnerCount} selected owner${goalLedgerDeployment.canaryOwnerCount === 1 ? '' : 's'}.`
                       : 'Every run requires a successful observation and receives the current ledger before its first main-provider call.'}</p>
                 <small>{goalLedgerDeployment.providerConfigured
-                  ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · structured-output eligible' : ' · not eligible for structured observation'}`
+                  ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · eligible' : ' · not eligible for goal observation'}`
                   : 'No explicit observer provider is configured. Select one from the Providers registry.'}</small>
               </section>}
               {settingsLoading && <p className="muted" role="status">Loading settings…</p>}

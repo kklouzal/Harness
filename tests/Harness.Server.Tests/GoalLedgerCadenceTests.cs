@@ -284,11 +284,11 @@ public sealed class GoalLedgerCadenceTests
 
     private sealed class CadencePlugin(string type, bool failFinal) : IProviderPlugin,
         IProviderPromptMetricsCapability, IProviderTextCompletionCapability,
-        IProviderStructuredOutputCapability, IProviderTurnExecutor
+        IProviderFunctionSubmissionCapability, IProviderTurnExecutor
     {
         public string ProviderType => type;
         public ProviderPluginDescriptor Descriptor { get; } = new(type, "Ledger cadence",
-            ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.StructuredOutput, []);
+            ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         internal int MainCalls { get; private set; }
         private int observerCalls;
         internal int ObserverCalls => Volatile.Read(ref observerCalls);

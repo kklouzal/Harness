@@ -8,6 +8,63 @@ public sealed class SkillLearningTests
     private static readonly Guid Source = Guid.Parse("12345678-1234-1234-1234-123456789abc");
     private static readonly SkillLearningEvidence[] Evidence = [new(Source.ToString("D"), "tool", "Verified output", false)];
 
+    [Fact]
+    public void PrivateStageContractsRequireGroundedUnresolvedEvidenceAndBoundedReads()
+    {
+        var functions = new[] { SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction };
+        Assert.Equal(new[] { "submit_skill_discovery", "submit_skill_candidate", "submit_skill_review" }, functions.Select(f => f.Name));
+        foreach (var function in functions)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(function.Description));
+            var parameters = function.Parameters;
+            Assert.Equal("object", parameters.GetProperty("type").GetString());
+            Assert.False(parameters.GetProperty("additionalProperties").GetBoolean());
+            var reads = parameters.GetProperty("properties").GetProperty("readRequests");
+            Assert.Equal(2, reads.GetProperty("maxItems").GetInt32());
+            Assert.Equal(SkillLearningContract.MaxSourceCharacters, reads.GetProperty("items").GetProperty("properties").GetProperty("offset").GetProperty("minimum").GetInt32());
+        }
+        var unresolved = functions[0].Parameters.GetProperty("properties").GetProperty("unresolved");
+        Assert.Equal(1, unresolved.GetProperty("items").GetProperty("properties").GetProperty("evidenceRefs").GetProperty("minItems").GetInt32());
+        var invalid = """
+            {"routines":[],"unresolved":[{"operation":"Inspect archive","evidenceRefs":[],"missingEvidence":"Await output"}],"capacityExceeded":false,"readRequests":[]}
+            """;
+        Assert.Equal("invalid_response:invalid_evidence", Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(invalid, Evidence)).Category);
+    }
+
+    [Fact]
+    public void CandidateParametersExposeCanonicalBoundsAndEvidenceLimit()
+    {
+        var properties = SkillLearningWorker.DistillationFunction.Parameters.GetProperty("properties");
+        var document = properties.GetProperty("candidate").GetProperty("anyOf")[1].GetProperty("properties");
+        foreach (var (name, maximum) in new[] { ("title", SkillContract.MaximumTitleCharacters), ("summary", SkillContract.MaximumSummaryCharacters), ("useWhen", SkillContract.MaximumUseWhenCharacters) })
+        {
+            Assert.Equal(1, document.GetProperty(name).GetProperty("minLength").GetInt32());
+            Assert.Equal(maximum, document.GetProperty(name).GetProperty("maxLength").GetInt32());
+        }
+        foreach (var name in new[] { "requires", "procedure", "avoid", "verify", "capabilityRequirements" })
+        {
+            var section = document.GetProperty(name);
+            Assert.Equal(name is "procedure" or "verify" ? 1 : 0, section.GetProperty("minItems").GetInt32());
+            Assert.Equal(SkillContract.MaximumSectionItems, section.GetProperty("maxItems").GetInt32());
+            Assert.Equal(1, section.GetProperty("items").GetProperty("minLength").GetInt32());
+            Assert.Equal(SkillContract.MaximumItemCharacters, section.GetProperty("items").GetProperty("maxLength").GetInt32());
+        }
+        Assert.Equal(1, properties.GetProperty("expectedRevision").GetProperty("minimum").GetInt32());
+        var refs = new[]
+        {
+            properties.GetProperty("evidenceRefs"),
+            SkillLearningContract.ReviewFunction.Parameters.GetProperty("properties").GetProperty("evidenceRefs"),
+            SkillLearningContract.DiscoveryFunction.Parameters.GetProperty("properties").GetProperty("routines").GetProperty("items").GetProperty("properties").GetProperty("evidenceRefs")
+        };
+        Assert.All(refs, item => Assert.Equal(SkillLearningContract.MaxEvidenceRefs, item.GetProperty("maxItems").GetInt32()));
+        var sources = Enumerable.Range(0, SkillLearningContract.MaxEvidenceRefs + 1)
+            .Select(_ => new SkillLearningEvidence(Guid.NewGuid().ToString("D"), "tool", "Verified", false)).ToArray();
+        var within = JsonSerializer.SerializeToElement(sources.Take(SkillLearningContract.MaxEvidenceRefs).Select(item => item.Ref));
+        Assert.Equal(SkillLearningContract.MaxEvidenceRefs, SkillLearningContract.Refs(within, sources, true).Length);
+        var overflow = JsonSerializer.SerializeToElement(sources.Select(item => item.Ref));
+        Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Refs(overflow, sources, true));
+    }
+
     [Theory]
     [InlineData("{", "invalid_response:invalid_json")]
     [InlineData("{\"routines\":[],\"routines\":[]}", "invalid_response:invalid_schema")]

@@ -358,9 +358,10 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken,
-        bool? enableThinking = null) => CountVllmPromptTokensAsync(
+        bool? enableThinking = null,
+        HarnessFunctionDefinition? function = null) => CountVllmPromptTokensAsync(
             provider,
-            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking),
+            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function),
             cancellationToken);
 
     private async Task<int> CountVllmPromptTokensAsync(
@@ -445,10 +446,11 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken,
-        bool? enableThinking = null) => await CountPlainPromptTokensAsync(
+        bool? enableThinking = null,
+        HarnessFunctionDefinition? function = null) => await CountPlainPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
-            cancellationToken, enableThinking);
+            cancellationToken, enableThinking, function);
 
     private async Task<int> CountPromptTokensAsync(
         OpenAiCompatibleEndpoint provider,
@@ -496,7 +498,8 @@ internal sealed class OpenAiCompatibleContextService
         OpenAiCompatibleEndpoint provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken,
-        bool? enableThinking = null)
+        bool? enableThinking = null,
+        HarnessFunctionDefinition? function = null)
     {
         try
         {
@@ -510,6 +513,7 @@ internal sealed class OpenAiCompatibleContextService
             };
             if (enableThinking is bool thinking)
                 payload["chat_template_kwargs"] = new { enable_thinking = thinking };
+            OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             using var applied = await SendJsonAsync(
                 provider,
@@ -547,7 +551,8 @@ internal sealed class OpenAiCompatibleContextService
     private static byte[] SerializePlainVllmTokenizeRequest(
         string model,
         IReadOnlyList<HarnessMessage> messages,
-        bool? enableThinking)
+        bool? enableThinking,
+        HarnessFunctionDefinition? function)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -558,6 +563,7 @@ internal sealed class OpenAiCompatibleContextService
         };
         if (enableThinking is bool thinking)
             payload["chat_template_kwargs"] = new { enable_thinking = thinking };
+        OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {

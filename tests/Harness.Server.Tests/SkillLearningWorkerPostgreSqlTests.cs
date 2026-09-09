@@ -28,7 +28,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     [PostgreSqlFact]
     public Task NullJsonOutputIsHeldWithoutCrashingWorkerOrRetrying() => RunLearningAsync(false, 1, nullOutput: true);
 
-    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false)
+    [PostgreSqlFact]
+    public Task MissingFunctionCallPersistsUsageAndHoldsWithoutRetry() => RunLearningAsync(false, 1, missingCall: true);
+
+    [PostgreSqlFact]
+    public Task RefinementReviewReceivesExactTargetEvenWhenRenamed() => RunLearningAsync(true, 3, refine: true);
+
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
@@ -51,9 +57,18 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             }
             var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            StoredSkill? predecessor = null;
+            if (refine)
+            {
+                await using var transaction = await connection.BeginTransactionAsync(ct);
+                predecessor = await catalog.PublishAsync(connection, transaction, owner.Id, agent, SkillContractTests.Example,
+                    [new("message", message, SkillContract.HashContent("The archive member validation and extraction passed an independent readback."))], true, ct);
+                Assert.NotNull(predecessor);
+                await transaction.CommitAsync(ct);
+            }
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Mock learner", "skill-test", null, "mock", TimeSpan.FromSeconds(5), true, 0);
-            var plugin = new LearningPlugin(candidate, message, incomplete, nullOutput);
+            var plugin = new LearningPlugin(candidate, message, incomplete, nullOutput, missingCall, predecessor);
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
@@ -105,11 +120,11 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(expectedCalls, plugin.Calls);
             if (switchMode) Assert.Null(await store.NextAsync(ct));
             var status = await store.GetStatusAsync(owner.Id, agent, ct);
-            Assert.Equal(switchMode || incomplete || nullOutput ? 0 : 1, status.Completed);
-            Assert.Equal(switchMode || incomplete || nullOutput ? 1 : 0, status.Failed);
-            if (incomplete || nullOutput)
+            Assert.Equal(switchMode || incomplete || nullOutput || missingCall ? 0 : 1, status.Completed);
+            Assert.Equal(switchMode || incomplete || nullOutput || missingCall ? 1 : 0, status.Failed);
+            if (incomplete || nullOutput || missingCall)
             {
-                Assert.Equal(incomplete ? "invalid_response:incomplete:output_limit" : "invalid_response:invalid_schema", status.LastFailure);
+                Assert.Equal(missingCall ? "invalid_response:missing_call" : incomplete ? "invalid_response:incomplete:output_limit" : "invalid_response:invalid_schema", status.LastFailure);
                 Assert.Equal(30, status.CompletionTokens);
                 Assert.Equal(0, status.UnknownUsageCalls);
                 Assert.False(await worker.ProcessOneAsync(ct));
@@ -121,6 +136,13 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Empty(await catalog.LookupAsync(owner.Id, agent, "zebra archive", ct));
             var related = await catalog.SearchForLearningAsync(owner.Id, agent, "zebra archive", ct);
             Assert.Equal(candidate && !switchMode ? 1 : 0, related.Count);
+            if (refine)
+            {
+                var revised = Assert.Single(related);
+                Assert.Equal(predecessor!.Id, revised.Id);
+                Assert.Equal(2, revised.Revision);
+                Assert.Equal(plugin.ReviewedBody, revised.Body);
+            }
             await using var verify = new NpgsqlCommand("SELECT state->'Candidate',published_count FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
             verify.Parameters.AddWithValue("conversation", conversation);
             await using (var reader = await verify.ExecuteReaderAsync(ct))
@@ -179,39 +201,62 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(null);
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
-        public Task<ProviderConfig?> GetDefaultGoalLedgerAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-    private sealed class LearningPlugin(bool candidate, Guid source, bool incomplete, bool nullOutput) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderStructuredOutputCapability
+    private sealed class LearningPlugin(bool candidate, Guid source, bool incomplete, bool nullOutput, bool missingCall, StoredSkill? predecessor) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
     {
-        public ProviderPluginDescriptor Descriptor { get; } = new("skill-test", "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.StructuredOutput, []);
+        public ProviderPluginDescriptor Descriptor { get; } = new("skill-test", "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         public int Calls { get; private set; }
         public Action? OnCount { get; set; }
         public string? ReviewedBody { get; private set; }
+        private HarnessFunctionDefinition? countedFunction;
         public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => GetOrchestrationMetadataAsync(provider, cancellationToken);
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => Task.FromResult(new ProviderMetadata(new ProviderContextCapability(ProviderContextState.Available, 32768), new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessToolChoice toolChoice, CancellationToken cancellationToken) => Task.FromResult(100);
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken)
-        { OnCount?.Invoke(); return Task.FromResult(100); }
-        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken) => throw new InvalidOperationException("Structured output is required.");
+        => throw new InvalidOperationException("Private function parameters must be counted.");
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Assert.Null(options.JsonSchema);
+            countedFunction = Assert.IsType<HarnessFunctionDefinition>(options.Function);
+            OnCount?.Invoke();
+            return Task.FromResult(100);
+        }
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken) => throw new InvalidOperationException("Private function submission is required.");
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
             Calls++;
-            Assert.NotNull(options.JsonSchema);
+            Assert.Null(options.JsonSchema);
+            Assert.NotNull(options.Function);
+            Assert.Same(countedFunction, options.Function);
             Assert.False(options.EnableThinking);
             Assert.Equal(SkillLearningContract.CompletionTokens, maxCompletionTokens);
+            if (missingCall) throw new ProviderFunctionSubmissionException("Mock learner", "missing_call", new(100, 30, 130));
             if (nullOutput) return Task.FromResult(new HarnessTextCompletion("null", HarnessFinishReason.Completed, new(100, 30, 130)));
             if (incomplete) return Task.FromResult(new HarnessTextCompletion("{\"routines\":[]   ", HarnessFinishReason.OutputLimit, new(100, 30, 130)));
             string text;
-            switch (options.JsonSchema.Name)
+            switch (options.Function.Name)
             {
-                case "skill_discovery":
+                case "submit_skill_discovery":
                     text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded = false, readRequests = Array.Empty<SkillLearningRead>() });
                     break;
-                case "skill_distillation":
-                    text = JsonSerializer.Serialize(new { candidate = SkillContractTests.Example, evidenceRefs = new[] { source.ToString("D") }, existingSkillId = (Guid?)null, expectedRevision = (int?)null, readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
+                case "submit_skill_candidate":
+                    text = JsonSerializer.Serialize(new { candidate = predecessor is null ? SkillContractTests.Example : SkillContractTests.Example with { Title = "Inspect package containment" }, evidenceRefs = new[] { source.ToString("D") }, existingSkillId = predecessor?.Id, expectedRevision = predecessor?.Revision, readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
                     break;
-                case "skill_review":
+                case "submit_skill_review":
                     var payload = JsonSerializer.Deserialize<JsonElement>(messages[^1].Content!);
+                    if (predecessor is null)
+                    {
+                        Assert.Equal(JsonValueKind.Null, payload.GetProperty("existingSkillId").ValueKind);
+                        Assert.Equal(JsonValueKind.Null, payload.GetProperty("expectedRevision").ValueKind);
+                    }
+                    else
+                    {
+                        Assert.Equal(predecessor.Id, payload.GetProperty("existingSkillId").GetGuid());
+                        Assert.Equal(predecessor.Revision, payload.GetProperty("expectedRevision").GetInt32());
+                        var comparison = Assert.Single(payload.GetProperty("related").EnumerateArray(), item => item.GetProperty("id").GetGuid() == predecessor.Id);
+                        Assert.Equal(predecessor.Body, comparison.GetProperty("body").GetString());
+                    }
                     ReviewedBody = SkillContract.Render(payload.GetProperty("candidate").Deserialize<SkillDocument>(SkillContract.Json)!);
                     text = JsonSerializer.Serialize(new { workToken = payload.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = "", readRequests = Array.Empty<SkillLearningRead>() });
                     break;
