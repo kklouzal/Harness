@@ -29,3 +29,10 @@ The migration is one atomic column/FK/backfill operation under the existing init
 Source review confirmed response ordinals, all provider-purpose switches, public API documentation and Settings controls align. The runtime goal status label no longer calls function eligibility a structured-output guarantee. The first format check found four whitespace-only issues in the previously audited goal-schema initializer; corrected without changing schema output or behavior. No model calls were needed in this implementation pass.
 
 Pre-release verification evidence: [backend build](evidence/skill-provider-setting-2026-09-09/build.log), [full PostgreSQL suite](evidence/skill-provider-setting-2026-09-09/full-postgres-tests.log), [web tests](evidence/skill-provider-setting-2026-09-09/web-tests.log), [web build](evidence/skill-provider-setting-2026-09-09/web-build.log). `git diff --check` passed.
+
+
+## Release checkpoint
+
+Source commit `d2d6794e30bdc9fdada925d4e2f619d2c7e898bc` committed and pushed to `origin/master`. This includes all accumulated private-function implementation, source audits, live retest evidence and independent skill-provider settings. Source/documentation whitespace checks pass. Staging previously untracked raw evidence surfaced trailing whitespace/CR and final blank lines in captured logs/SQL; retained those evidence bytes verbatim rather than rewriting the observations. These are not source formatting failures.
+
+Building immutable `d2d6794` server, execution-runtime and web images with source-revision labels. Kubernetes manifests now reference that source. Distribution, server-side validation and rollout verification remain pending.
