@@ -216,7 +216,7 @@ internal sealed class SkillLearningWorker(
             {
                 case "discovery":
                     {
-                        var source = JsonSerializer.Serialize(new
+                        var source = ModelInputJson.Serialize(new
                         {
                             instruction = "Discover up to four independently useful routines. Return no routines if none are established. Carry up to four concise unresolved evidence needs for later new evidence; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
                             unresolved = job.State.Unresolved,
@@ -233,7 +233,7 @@ internal sealed class SkillLearningWorker(
                     {
                         var routine = job.State.Routines[job.State.RoutineIndex];
                         var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, token);
-                        var source = JsonSerializer.Serialize(new
+                        var source = ModelInputJson.Serialize(new
                         {
                             instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidate:null if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply existingSkillId and expectedRevision copied from related skills; for a new method both fields are null. Include all essential operations and verification within an 8 KiB rendered body. Use placeholders for private values only where their replacement preserves the demonstrated technique.",
                             routine,
@@ -274,7 +274,7 @@ internal sealed class SkillLearningWorker(
                         }
                         // Fresh messages contain only the immutable candidate and original sources, not author reasoning or previous review text.
                         var reviewToken = Guid.NewGuid();
-                        var source = JsonSerializer.Serialize(new
+                        var source = ModelInputJson.Serialize(new
                         {
                             instruction = "Independently review this exact candidate against original evidence. Reject claims that an observed choice is necessary or alternatives fail without comparative or explicit authoritative evidence. Reject verification claims stronger than the actual check (including byte identity from string equality), and distinguish proposed checks from executed checks. Reject unsupported steps, overbroad claims, missing prerequisites, leaked secrets/private values, unverified outcomes, or a redundant/retired method. When existingSkillId and expectedRevision identify a refinement, assess its evidence-supported improvement over that revision; shared steps alone do not make a refinement redundant. The author is not trusted. Evidence refs must specifically support the procedure; review approval does not establish execution or transfer testing.",
                             workToken = reviewToken.ToString("D"),

@@ -85,7 +85,8 @@ public sealed class GoalLedgerTests
 
     [Theory]
     [InlineData(8192, 1000, 4096, 3096)]
-    [InlineData(8192, 1000, 1, 4096)]
+    [InlineData(8192, 1000, 1, 7191)]
+    [InlineData(131072, 1000, 4096, 16384)]
     [InlineData(8192, 4096, 4096, 0)]
     [InlineData(8192, 8000, 4096, 0)]
     [InlineData(int.MaxValue, int.MaxValue, int.MaxValue, 0)]

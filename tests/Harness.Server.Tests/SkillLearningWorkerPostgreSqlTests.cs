@@ -263,7 +263,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                         Assert.Equal(predecessor.Body, comparison.GetProperty("body").GetString());
                     }
                     ReviewedBody = SkillContract.Render(payload.GetProperty("candidate").Deserialize<SkillDocument>(SkillContract.Json)!);
-                    text = JsonSerializer.Serialize(new { workToken = payload.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = "", readRequests = Array.Empty<SkillLearningRead>() });
+                    text = JsonSerializer.Serialize(new { workToken = payload.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { source.ToString("D") }, issues = Array.Empty<string>(), readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 default: throw new InvalidOperationException("Unexpected model stage.");
             }

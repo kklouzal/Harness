@@ -20,14 +20,14 @@ internal sealed record GoalLedgerSettings(
     // while MaxLedgerBytes applies only to the ledger JSON carried inside that envelope.
     // The envelope may also contain bounded provider reasoning; it is never
     // injected into the main conversation or persisted as ledger contents.
-    internal const int MaxProviderResponseBytes = 65_536;
+    internal const int MaxProviderResponseBytes = 262_144;
     internal const int MaxObserverInputBytes = 65_536;
     internal const int MaxGoals = 32;
     internal const int MaxDetailsPerGoal = 8;
     internal const int MaxFocusCharacters = 500;
     internal const int MaxOutcomeCharacters = 500;
     internal const int MaxDetailCharacters = 500;
-    internal const int MaxCompletionTokens = 4_096;
+    internal const int MaxCompletionTokens = 16_384;
     internal const int MaxBatchesPerObservation = 8;
     internal const int MinimumCompletionTokens = 256;
 

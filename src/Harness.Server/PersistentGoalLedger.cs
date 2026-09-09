@@ -58,14 +58,14 @@ internal static class PersistentGoalLedgerContract
         .Select(field => field.TrimEnd('?'))
         .Concat(["decision", "operations", "requests", "reason", "op", "evidenceRefs", "goalRefs", "detailRefs", "query"])
         .ToHashSet(StringComparer.Ordinal);
-    internal static readonly HarnessFunctionDefinition SubmissionFunction = new(
+    internal static readonly HarnessFunctionDefinition SubmissionFunction = ProviderFunctionSchema.Create(
         "submit_goal_delta",
         "Submit one atomic batch of evidence-backed goal changes, request missing context, or report capacity exceeded. Harness validates the entire decision and assigns durable IDs; this does not execute the user's work.",
         BuildSchema());
     internal static readonly string OperationInstructions =
         "For decision=apply, supply operations (empty only when no justified change). Each operation requires op, reason and evidenceRefs plus these fields (? means optional): "
         + string.Join("; ", Fields.Select(entry => entry.Key + "(" + string.Join(",", entry.Value) + ")"))
-        + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites; clear or reassign it in the same batch when changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied event evidenceRef fields, not IDs mentioned inside content; use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
+        + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites. Harness automatically clears existing focus when its goal changes to paused, satisfied or cancelled, unless this batch explicitly sets focus. Set focus only to an eligible active goal; clear or reassign it in the same batch when other changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied event evidenceRef fields, not IDs mentioned inside content; use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
 
 
     internal static PersistentGoalState Apply(string json, PersistentGoalState state,
@@ -106,7 +106,9 @@ internal static class PersistentGoalLedgerContract
             if (decision != "apply") throw Invalid("Unknown goal delta decision.");
             Shape(root, ["decision", "operations"]);
             var array = root.GetProperty("operations");
-            if (array.ValueKind != JsonValueKind.Array || array.GetArrayLength() > MaximumOperations)
+            if (array.ValueKind != JsonValueKind.Array)
+                throw Invalid("Goal delta operations must be an array.");
+            if (array.GetArrayLength() > MaximumOperations)
                 throw Invalid("Goal delta operation bound exceeded.");
             var operations = array.EnumerateArray().ToArray();
             if (operations.Length == 0) return state;
@@ -386,6 +388,14 @@ internal static class PersistentGoalLedgerContract
                 visiting.Remove(id); visited.Add(id);
             }
             foreach (var id in goals.Keys) Visit(id);
+            // Lifecycle changes invalidate the old focus deterministically. An explicit
+            // selection is still validated below; never silently repair a requested focus.
+            if (focusId is Guid previousFocus && explicitStates.Contains(previousFocus)
+                && !changedFields.Contains((Guid.Empty, "focus")) && goals[previousFocus].State != "active")
+            {
+                focusId = null;
+                focus = "No primary goal selected.";
+            }
             if (focusId is Guid selected)
             {
                 var selectedGoal = goals[selected];
@@ -557,32 +567,58 @@ internal static class PersistentGoalLedgerContract
                 required = fields.Where(f => !f.EndsWith('?')).Concat(["op", "reason", "evidenceRefs"]).ToArray()
             });
         }
+        object RequestList(string key, int minimum) => new
+        {
+            type = "array",
+            minItems = minimum,
+            maxItems = 32,
+            items = key switch
+            {
+                "goalRefs" => RefSchema(pattern: "^g[1-9][0-9]*$"),
+                "detailRefs" => RefSchema(pattern: "^d[1-9][0-9]*$"),
+                _ => TextSchema(128)
+            }
+        };
         var requests = new Dictionary<string, object>();
         foreach (var key in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
-            requests[key] = new
-            {
-                type = "array",
-                minItems = 0,
-                maxItems = 32,
-                items = key switch
-                {
-                    "goalRefs" => RefSchema(pattern: "^g[1-9][0-9]*$"),
-                    "detailRefs" => RefSchema(pattern: "^d[1-9][0-9]*$"),
-                    _ => TextSchema(128)
-                }
-            };
+            requests[key] = RequestList(key, 0);
         requests["query"] = TextSchema(1024);
-        return JsonSerializer.SerializeToElement(new
+        // Keep each alternative self-contained: generation backends may not intersect
+        // sibling properties with anyOf when compiling the grammar.
+        var requestVariants = requests.Keys.Select(key =>
+        {
+            var properties = new Dictionary<string, object>(requests);
+            if (key != "query") properties[key] = RequestList(key, 1);
+            return new { type = "object", additionalProperties = false, required = new[] { key }, properties };
+        }).ToArray();
+        object Decision(string decision, string field, object schema) => new
         {
             type = "object",
             additionalProperties = false,
-            required = new[] { "decision" },
+            required = new[] { "decision", field },
+            properties = new Dictionary<string, object>
+            {
+                ["decision"] = new { type = "string", @const = decision },
+                [field] = schema
+            }
+        };
+        return JsonSerializer.SerializeToElement(new
+        {
+            type = "object",
+            // XML tool parsers inspect root properties to recover JSON argument types.
+            // Keep only type hints here; the disjoint branches own all constraints.
             properties = new
             {
-                decision = new { type = "string", @enum = new[] { "apply", "need_context", "capacity_exceeded" }, description = "Choose apply for a batch of justified changes (including no changes), need_context for missing evidence or identity, or capacity_exceeded when safe representation cannot fit." },
-                operations = new { type = "array", minItems = 0, maxItems = MaximumOperations, items = new { anyOf = variants }, description = "Required only for apply; omit for other decisions. Each item is one typed operation; the entire batch is validated and applied atomically." },
-                requests = new { type = "object", additionalProperties = false, properties = requests, description = "Required only for need_context; omit for other decisions. Supply at least one nonempty reference list or specific query." },
-                reason = new { type = "string", minLength = 1, maxLength = 500, description = "Required only for capacity_exceeded; omit for other decisions." }
+                decision = new { type = "string" },
+                operations = new { type = "array" },
+                requests = new { type = "object" },
+                reason = new { type = "string" }
+            },
+            anyOf = new[]
+            {
+                Decision("apply", "operations", new { type = "array", minItems = 0, maxItems = MaximumOperations, items = new { anyOf = variants }, description = "An atomic batch of justified changes; empty when no change is justified." }),
+                Decision("need_context", "requests", new { type = "object", anyOf = requestVariants }),
+                Decision("capacity_exceeded", "reason", TextSchema(500))
             }
         });
     }

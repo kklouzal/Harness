@@ -20,6 +20,7 @@ public sealed class PersistentGoalLedgerTests
         PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
 
     [Theory]
+    [InlineData("{\"decision\":\"apply\",\"operations\":\"PRIVATE_VALUE\"}", "Goal delta operations must be an array.")]
     [InlineData("{\"decision\":\"apply\"}", "Goal delta $: missing required property 'operations'.")]
     [InlineData("{\"decision\":\"apply\",\"operations\":[],\"reason\":\"PRIVATE_VALUE\"}", "Goal delta $: unexpected schema property 'reason'.")]
     [InlineData("{\"decision\":\"apply\",\"operations\":[],\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}", "Goal delta $: unknown property.")]
@@ -55,6 +56,44 @@ public sealed class PersistentGoalLedgerTests
         Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, Add("a", "A"),
             Op("add_detail", ("newRef", "new:detail"), ("goalRef", "new:a"),
                 ("kind", kind), ("text", "Bad relation"), ("relatedGoalRef", "new:a"))));
+    }
+
+    [Theory]
+    [InlineData("apply", "operations")]
+    [InlineData("need_context", "requests")]
+    [InlineData("capacity_exceeded", "reason")]
+    public void DecisionSchemaRequiresOnlyItsOwnPayload(string decision, string payload)
+    {
+        var variants = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("anyOf");
+        var branch = Assert.Single(variants.EnumerateArray(), branch =>
+            branch.GetProperty("properties").GetProperty("decision").GetProperty("const").GetString() == decision);
+        Assert.False(branch.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(new[] { "decision", payload }, branch.GetProperty("required").EnumerateArray().Select(x => x.GetString()));
+        Assert.Equal(new[] { "decision", payload }, branch.GetProperty("properties").EnumerateObject().Select(x => x.Name));
+        var hints = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("properties");
+        foreach (var field in branch.GetProperty("properties").EnumerateObject())
+            Assert.Equal(field.Value.GetProperty("type").GetString(), hints.GetProperty(field.Name).GetProperty("type").GetString());
+    }
+
+    [Fact]
+    public void ContextRequestAlternativesRequireEvidenceOrBoundedQueryGuidance()
+    {
+        var alternatives = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("anyOf")[1]
+            .GetProperty("properties").GetProperty("requests").GetProperty("anyOf");
+        Assert.Equal(4, alternatives.GetArrayLength());
+        foreach (var branch in alternatives.EnumerateArray())
+        {
+            Assert.False(branch.GetProperty("additionalProperties").GetBoolean());
+            var field = Assert.Single(branch.GetProperty("required").EnumerateArray()).GetString()!;
+            var property = branch.GetProperty("properties").GetProperty(field);
+            if (field == "query")
+            {
+                Assert.Contains("1 to 1024", property.GetProperty("description").GetString());
+                Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+                    "{\"decision\":\"need_context\",\"requests\":{\"query\":\"\"}}", Empty, Evidence));
+            }
+            else Assert.Equal(1, property.GetProperty("minItems").GetInt32());
+        }
     }
 
     [Fact]
@@ -480,7 +519,7 @@ public sealed class PersistentGoalLedgerTests
         var function = PersistentGoalLedgerContract.SubmissionFunction;
         Assert.Equal("submit_goal_delta", function.Name);
         Assert.Equal("object", function.Parameters.GetProperty("type").GetString());
-        var operations = function.Parameters.GetProperty("properties")
+        var operations = function.Parameters.GetProperty("anyOf")[0].GetProperty("properties")
             .GetProperty("operations").GetProperty("items").GetProperty("anyOf");
         foreach (var operation in operations.EnumerateArray())
         {
@@ -508,11 +547,11 @@ public sealed class PersistentGoalLedgerTests
         var state = Apply(Empty, Add("a", "A"),
             Op("set_focus", ("goalRef", "new:a"), ("explanation", "Work on A")));
         var change = Op("set_state", ("goalRef", "g1"), ("state", lifecycle));
-        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, change));
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, change,
+            Op("set_focus", ("goalRef", "g1"), ("explanation", "Invalid explicit selection"))));
         Assert.Equal("Primary focus g1 is not active.", error.Message);
         Assert.Equal("active", Assert.Single(state.Goals).State);
-        var updated = Apply(state, change,
-            Op("set_focus", ("goalRef", null), ("explanation", "No active work selected")));
+        var updated = Apply(state, change);
         Assert.Null(updated.FocusGoalId);
         Assert.Equal(lifecycle, Assert.Single(updated.Goals).State);
         var reopened = Apply(updated,
@@ -520,7 +559,23 @@ public sealed class PersistentGoalLedgerTests
             Op("set_focus", ("goalRef", "g1"), ("explanation", "Resume A")));
         Assert.Equal(state.FocusGoalId, reopened.FocusGoalId);
         Assert.Equal(state.Goals[0].Id, Assert.Single(reopened.Goals).Id);
-        Assert.Contains("clear or reassign it in the same batch", GoalLedgerObserver.SystemPrompt);
+        Assert.Contains("automatically clears existing focus", GoalLedgerObserver.SystemPrompt);
+    }
+
+    [Fact]
+    public void LifecycleCleanupPreservesExplicitFocusReassignmentRegardlessOfOrder()
+    {
+        var state = Apply(Empty, Add("a", "A"), Add("b", "B"),
+            Op("set_focus", ("goalRef", "new:a"), ("explanation", "Work on A")));
+        var complete = Op("set_state", ("goalRef", "g1"), ("state", "satisfied"));
+        var focus = Op("set_focus", ("goalRef", "g2"), ("explanation", "Work on B"));
+        foreach (var batch in new[] { new[] { complete, focus }, new[] { focus, complete } })
+        {
+            var result = Apply(state, batch);
+            Assert.Equal(state.Goals.Single(g => g.Alias == 2).Id, result.FocusGoalId);
+            Assert.Equal("Work on B", result.Focus);
+        }
+        Assert.Equal("active", state.Goals.Single(g => g.Alias == 1).State);
     }
 
     [Theory]
@@ -528,8 +583,8 @@ public sealed class PersistentGoalLedgerTests
     [InlineData("detailRefs", "d99", "g99")]
     public void ContextFunctionParametersExposeExistingTypedAliases(string field, string valid, string wrongKind)
     {
-        var item = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("properties")
-            .GetProperty("requests").GetProperty("properties").GetProperty(field).GetProperty("items");
+        var item = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("anyOf")[1].GetProperty("properties")
+            .GetProperty("requests").GetProperty("anyOf")[0].GetProperty("properties").GetProperty(field).GetProperty("items");
         var pattern = item.GetProperty("pattern").GetString()!;
         Assert.Matches(pattern, valid);
         foreach (var invalid in new[] { wrongKind, "new:future", "0", "g0", "d0" })

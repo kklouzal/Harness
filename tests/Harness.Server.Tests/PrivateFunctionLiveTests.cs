@@ -11,7 +11,7 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
     {
         var (provider, adapter) = CreateProvider();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromMinutes(2));
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
         var evidenceId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c90");
         var state = new PersistentGoalState(0, 1, null, "", []);
         var messages = GoalLedgerObserver.CreatePrompt(null,
@@ -24,11 +24,46 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
     }
 
     [Fact]
+    public async Task ConfiguredVllmPreservesPendingReviewAfterSuccessfulTool()
+    {
+        var (provider, adapter) = CreateProvider();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        var userId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c90");
+        var toolId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c91");
+        var reviewId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c92");
+        var timestamp = DateTimeOffset.Parse("2026-09-09T15:25:00Z").UtcDateTime;
+        GoalLedgerObservedEvent user = new(userId, "user",
+            "Our active goal is to verify the execution runtime. Run printf 'HARNESS_LIVE_OK' using exec and report actual stdout and exit status. Do not edit files. Keep the goal active pending my review, even if the command succeeds.", timestamp);
+        var state = new PersistentGoalState(0, 1, null, "", []);
+        var initial = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction,
+            GoalLedgerObserver.CreatePrompt(null, [user], persistentState: state), true);
+        state = PersistentGoalLedgerContract.Apply(initial, state, new HashSet<string> { userId.ToString() });
+        var goalId = Assert.Single(state.Goals, g => g.State == "active").Id;
+        // Replay the previously failing persisted-focus boundary even if initial
+        // generation leaves focus unset. This is fixture setup, not production repair.
+        state = state with { FocusGoalId = goalId, Focus = "Verify runtime, then await user review." };
+        GoalLedgerObservedEvent tool = new(toolId, "tool",
+            "Controlled replay of the recorded exec result: stdout HARNESS_LIVE_OK\nEXIT_STATUS=0\n; exit code 0. The user has not reviewed the result yet.", timestamp.AddSeconds(20));
+        var delta = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction,
+            GoalLedgerObserver.CreatePrompt(null, [user, tool], persistentState: state), true);
+        state = PersistentGoalLedgerContract.Apply(delta, state, new HashSet<string> { userId.ToString(), toolId.ToString() });
+        Assert.Equal("active", state.Goals.Single(g => g.Id == goalId).State);
+        GoalLedgerObservedEvent review = new(reviewId, "user",
+            "I reviewed the stdout and exit status and approve the result. This runtime verification goal is complete; mark it satisfied.", timestamp.AddMinutes(1));
+        delta = await Submit(provider, adapter, timeout.Token, PersistentGoalLedgerContract.SubmissionFunction,
+            GoalLedgerObserver.CreatePrompt(null, [user, tool, review], persistentState: state), true);
+        state = PersistentGoalLedgerContract.Apply(delta, state, new HashSet<string> { userId.ToString(), toolId.ToString(), reviewId.ToString() });
+        Assert.Equal("satisfied", state.Goals.Single(g => g.Id == goalId).State);
+        Assert.NotEqual(goalId, state.FocusGoalId);
+    }
+
+    [Fact]
     public async Task ConfiguredVllmSubmitsMeaningfulSkillFunctions()
     {
         var (provider, adapter) = CreateProvider();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
-        timeout.CancelAfter(TimeSpan.FromMinutes(6));
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
         var evidenceId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c90");
         // Controlled semantic fixture; these assertions are not production execution receipts.
         SkillLearningEvidence[] evidence = [new(evidenceId.ToString(), "tool",
@@ -38,25 +73,112 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
         var routines = SkillLearningContract.Discovery(discovered, evidence).Routines;
         Assert.NotEmpty(routines);
         var candidateJson = await Submit(provider, adapter, timeout.Token, SkillLearningWorker.DistillationFunction,
-            SkillMessages(new { instruction = "Distill this routine into a complete reusable procedure. No existing skill covers it.", routine = routines[0], evidence, related = Array.Empty<object>() }), false);
+            SkillMessages(new { instruction = "Distill this routine into a complete reusable procedure. No existing skill covers it. For this controlled fixture include the concrete text.removeprefix(...) expression with a Python string literal so its BOM handling can be checked independently.", routine = routines[0], evidence, related = Array.Empty<object>() }), false);
         var candidate = SkillLearningWorker.ParseCandidate(candidateJson, evidence);
         Assert.NotNull(candidate.Candidate);
+        await CheckBomLiteral(candidate.Candidate, timeout.Token);
         var workToken = Guid.Parse("e2825f64-4d8b-41ef-b207-e202b0a14310");
         var review = await Submit(provider, adapter, timeout.Token, SkillLearningContract.ReviewFunction,
             SkillMessages(new { instruction = "Review this candidate against supplied evidence; approve only if useful, grounded and bounded.", workToken, candidate = candidate.Candidate, evidence }), false);
         Assert.True(SkillLearningContract.Review(review, workToken, evidence));
     }
 
+    [Fact]
+    public async Task ConfiguredVllmReviewsSkillLiteralFidelity()
+    {
+        var (provider, adapter) = CreateProvider();
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromMinutes(10));
+        var evidenceId = Guid.Parse("cc2ab8c6-c84c-4e3c-bcb3-c3bfd7c02c90");
+        SkillLearningEvidence[] evidence = [new(evidenceId.ToString(), "tool",
+            "Controlled Python CSV fixture: csv.DictReader(io.StringIO(text.removeprefix('\\ufeff'))) produced header name without the BOM, preserved a quoted comma and an embedded newline, and returned exactly two expected rows. This used Python strings, the default csv dialect (comma delimiter and double-quoted fields), and a runtime supporting str.removeprefix with csv and io. No other dialect, string fixture, byte decoding or input encoding was tested.", false)];
+        var candidate = new SkillDocument("Parse BOM-prefixed CSV text", "Preserve CSV fields while removing the header BOM.",
+            "Python string input using the demonstrated default csv dialect (comma delimiter and double-quoted fields), with a leading U+FEFF, a quoted comma and an embedded newline. Other fixtures, dialects and byte decoding remain unverified.",
+            ["A Python runtime supporting str.removeprefix with csv and io modules, as demonstrated."],
+            ["Remove the prefix using text = text.removeprefix('ufeff').", "Read rows using csv.DictReader(io.StringIO(text))."],
+            ["Do not use naive comma splitting."], ["Verify two rows, a BOM-free header, quoted commas and embedded newlines."], []);
+        var workToken = Guid.Parse("e2825f64-4d8b-41ef-b207-e202b0a14310");
+        foreach (var expectedApproval in new[] { false, true })
+        {
+            var reviewedCandidate = expectedApproval ? candidate with
+            { Procedure = ["Remove the prefix using text = text.removeprefix('\\ufeff').", candidate.Procedure[1]] } : candidate;
+            var review = await Submit(provider, adapter, timeout.Token, SkillLearningContract.ReviewFunction,
+                SkillMessages(new { instruction = "Independently review this exact candidate against original evidence. Approve only if useful, grounded and bounded. The author is not trusted.", workToken, candidate = reviewedCandidate, evidence }), false);
+            Assert.Equal(expectedApproval, SkillLearningContract.Review(review, workToken, evidence));
+        }
+    }
+
+    [Fact]
+    public async Task ControlledBomOracleAcceptsOriginalAndRejectsLostEscape()
+    {
+        await CheckBomLiteral(SkillContractTests.Example with { Procedure = ["text.removeprefix('\\ufeff')"] }, TestContext.Current.CancellationToken);
+        await Assert.ThrowsAnyAsync<Xunit.Sdk.XunitException>(() => CheckBomLiteral(
+            SkillContractTests.Example with { Procedure = ["text.removeprefix('ufeff')"] }, TestContext.Current.CancellationToken));
+    }
+
+    private static async Task CheckBomLiteral(SkillDocument candidate, CancellationToken token)
+    {
+        // Only ast.literal_eval sees generated text; no generated code is executed.
+        // The controlled fixture requests this expression so alternate prose cannot mask a broken literal.
+        const string oracle = """
+            import ast, csv, io, json, re, sys
+            steps = '\n'.join(json.load(sys.stdin))
+            matches = re.findall(r"(?:text|str)\.removeprefix\(\s*((?:'(?:\\.|[^'\\])*'|\"(?:\\.|[^\"\\])*\"))\s*\)", steps)
+            assert matches, 'Candidate omitted the requested concrete removeprefix literal'
+            text = '\ufeffname,note\nAlice,"one,two"\nBob,"three\nfour"\n'
+            for literal in matches:
+                prefix = ast.literal_eval(literal)
+                assert isinstance(prefix, str)
+                rows = list(csv.DictReader(io.StringIO(text.removeprefix(prefix))))
+                assert rows == [{'name': 'Alice', 'note': 'one,two'}, {'name': 'Bob', 'note': 'three\nfour'}], repr((literal, rows))
+            print('BOM header, quoted comma, embedded newline and exact two rows passed')
+            """;
+        var start = new System.Diagnostics.ProcessStartInfo("python3")
+        {
+            RedirectStandardInput = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        start.ArgumentList.Add("-c");
+        start.ArgumentList.Add(oracle);
+        using var process = System.Diagnostics.Process.Start(start)!;
+        var stdout = process.StandardOutput.ReadToEndAsync(token);
+        var stderr = process.StandardError.ReadToEndAsync(token);
+        try
+        {
+            await process.StandardInput.WriteAsync(JsonSerializer.Serialize(candidate.Procedure).AsMemory(), token);
+            process.StandardInput.Close();
+            await process.WaitForExitAsync(token);
+            Assert.True(process.ExitCode == 0, await stdout + await stderr);
+        }
+        finally
+        {
+            if (!process.HasExited)
+            {
+                process.Kill(entireProcessTree: true);
+                await process.WaitForExitAsync(CancellationToken.None);
+            }
+        }
+    }
+
     private async Task<string> Submit(ProviderConfig provider, VllmProviderAdapter adapter, CancellationToken token,
         HarnessFunctionDefinition function, IReadOnlyList<HarnessMessage> prompt, bool thinking)
     {
+        var isGoal = function.Name == PersistentGoalLedgerContract.SubmissionFunction.Name;
+        var temperature = Environment.GetEnvironmentVariable(isGoal ? "HARNESS_TEST_GOAL_TEMPERATURE" : "HARNESS_TEST_SKILL_TEMPERATURE") is string configuredTemperature
+            ? double.Parse(configuredTemperature, System.Globalization.CultureInfo.InvariantCulture) : 0;
+        Assert.InRange(temperature, 0, 2);
+        if (!isGoal && Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_THINKING") is string configuredThinking)
+            thinking = bool.Parse(configuredThinking);
         var options = new HarnessTextCompletionOptions(EnableThinking: thinking, Function: function);
         var counted = await adapter.CountPlainPromptTokensAsync(provider, prompt, options, token);
         HarnessTextCompletion result;
         try
         {
-            result = await adapter.CompleteNonStreamingAsync(provider, prompt, 4096, 0,
-                SkillLearningContract.MaxResponseBytes, HarnessPromptCaching.PreferReuse, options, token);
+            result = await adapter.CompleteNonStreamingAsync(provider, prompt, isGoal ? GoalLedgerSettings.MaxCompletionTokens : SkillLearningContract.CompletionTokens, temperature,
+                isGoal ? GoalLedgerSettings.MaxProviderResponseBytes : SkillLearningContract.MaxResponseBytes,
+                HarnessPromptCaching.PreferReuse, options, token);
         }
         catch (ProviderFunctionSubmissionException exception)
         {
@@ -77,14 +199,14 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
         if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(model))
             Assert.Skip("Set HARNESS_TEST_FUNCTION_BASE_URL and HARNESS_TEST_FUNCTION_MODEL for bounded real inference.");
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Private function evaluation",
-            ProviderTypes.Vllm, new Uri(endpoint!), model!, TimeSpan.FromSeconds(120), true, 0);
+            ProviderTypes.Vllm, new Uri(endpoint!), model!, TimeSpan.FromSeconds(600), true, 0);
         var factory = new Factory();
         var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory));
         return (provider, adapter);
     }
 
     private static HarnessMessage[] SkillMessages(object value) =>
-        [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(JsonSerializer.Serialize(value))];
+        [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(ModelInputJson.Serialize(value))];
 
     private sealed class Factory : IHttpClientFactory
     {

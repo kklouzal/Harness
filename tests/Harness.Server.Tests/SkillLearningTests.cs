@@ -62,16 +62,18 @@ public sealed class SkillLearningTests
         var document = properties.GetProperty("candidate").GetProperty("anyOf")[1].GetProperty("properties");
         foreach (var (name, maximum) in new[] { ("title", SkillContract.MaximumTitleCharacters), ("summary", SkillContract.MaximumSummaryCharacters), ("useWhen", SkillContract.MaximumUseWhenCharacters) })
         {
-            Assert.Equal(1, document.GetProperty(name).GetProperty("minLength").GetInt32());
-            Assert.Equal(maximum, document.GetProperty(name).GetProperty("maxLength").GetInt32());
+            Assert.False(document.GetProperty(name).TryGetProperty("minLength", out _));
+            Assert.False(document.GetProperty(name).TryGetProperty("maxLength", out _));
+            Assert.Contains($"Length: 1 to {maximum} Unicode characters.", document.GetProperty(name).GetProperty("description").GetString());
         }
         foreach (var name in new[] { "requires", "procedure", "avoid", "verify", "capabilityRequirements" })
         {
             var section = document.GetProperty(name);
             Assert.Equal(name is "procedure" or "verify" ? 1 : 0, section.GetProperty("minItems").GetInt32());
             Assert.Equal(SkillContract.MaximumSectionItems, section.GetProperty("maxItems").GetInt32());
-            Assert.Equal(1, section.GetProperty("items").GetProperty("minLength").GetInt32());
-            Assert.Equal(SkillContract.MaximumItemCharacters, section.GetProperty("items").GetProperty("maxLength").GetInt32());
+            Assert.False(section.GetProperty("items").TryGetProperty("minLength", out _));
+            Assert.False(section.GetProperty("items").TryGetProperty("maxLength", out _));
+            Assert.Contains($"Length: 1 to {SkillContract.MaximumItemCharacters} Unicode characters.", section.GetProperty("items").GetProperty("description").GetString());
         }
         Assert.Equal(1, properties.GetProperty("expectedRevision").GetProperty("minimum").GetInt32());
         var refs = new[]
@@ -146,6 +148,53 @@ public sealed class SkillLearningTests
     }
 
     [Fact]
+    public void CandidatePreservesExecutableEscapesThroughParsingAndRendering()
+    {
+        const string procedure = "Parse with csv.DictReader(io.StringIO(text.removeprefix('\\ufeff'))).";
+        var candidate = SkillContractTests.Example with { Procedure = [procedure] };
+        var json = JsonSerializer.Serialize(new
+        {
+            candidate,
+            evidenceRefs = new[] { Source.ToString("D") },
+            existingSkillId = (Guid?)null,
+            expectedRevision = (int?)null,
+            readRequests = Array.Empty<SkillLearningRead>()
+        }, SkillContract.Json);
+        var parsed = SkillLearningWorker.ParseCandidate(json, Evidence);
+        Assert.Equal(procedure, Assert.Single(Assert.IsType<SkillDocument>(parsed.Candidate).Procedure));
+        Assert.Contains(procedure, SkillContract.Render(parsed.Candidate!));
+    }
+
+    [Theory]
+    [InlineData("title", SkillContract.MaximumTitleCharacters, false)]
+    [InlineData("summary", SkillContract.MaximumSummaryCharacters, false)]
+    [InlineData("useWhen", SkillContract.MaximumUseWhenCharacters, false)]
+    [InlineData("requires", SkillContract.MaximumItemCharacters, true)]
+    [InlineData("procedure", SkillContract.MaximumItemCharacters, true)]
+    [InlineData("avoid", SkillContract.MaximumItemCharacters, true)]
+    [InlineData("verify", SkillContract.MaximumItemCharacters, true)]
+    [InlineData("capabilityRequirements", SkillContract.MaximumItemCharacters, true)]
+    public void ReceiptStillEnforcesStringBoundsOmittedFromProviderGrammar(string field, int maximum, bool array)
+    {
+        foreach (var length in new[] { 0, maximum, maximum + 1 })
+        {
+            var candidate = JsonSerializer.SerializeToNode(SkillContractTests.Example, SkillContract.Json)!;
+            var text = new string('x', length);
+            candidate[field] = array ? JsonSerializer.SerializeToNode(new[] { text }) : JsonSerializer.SerializeToNode(text);
+            var json = JsonSerializer.Serialize(new
+            {
+                candidate,
+                evidenceRefs = new[] { Source.ToString("D") },
+                existingSkillId = (Guid?)null,
+                expectedRevision = (int?)null,
+                readRequests = Array.Empty<SkillLearningRead>()
+            }, SkillContract.Json);
+            if (length == maximum) Assert.NotNull(SkillLearningWorker.ParseCandidate(json, Evidence).Candidate);
+            else Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(json, Evidence));
+        }
+    }
+
+    [Fact]
     public void CandidateRequiresCompleteProcedureAndSuppliedEvidence()
     {
         var json = JsonSerializer.Serialize(new
@@ -194,9 +243,10 @@ public sealed class SkillLearningTests
     }
 
     [Theory]
-    [InlineData(true, true)]
-    [InlineData(false, false)]
-    public void IndependentReviewRequiresEveryCheckAndCurrentToken(bool privacy, bool expected)
+    [InlineData(true, "", true)]
+    [InlineData(false, "", false)]
+    [InlineData(true, "Executable literal differs from the evidence.", false)]
+    public void IndependentReviewRequiresEveryCheckNoIssuesAndCurrentToken(bool privacy, string issues, bool expected)
     {
         var token = Guid.NewGuid();
         var json = JsonSerializer.Serialize(new
@@ -208,11 +258,35 @@ public sealed class SkillLearningTests
             privacySafe = privacy,
             boundedApplicability = true,
             evidenceRefs = new[] { Source.ToString("D") },
-            issues = "",
+            issues = issues.Length == 0 ? Array.Empty<string>() : new[] { issues },
             readRequests = Array.Empty<SkillLearningRead>()
         });
         Assert.Equal(expected, SkillLearningContract.Review(json, token, Evidence));
         Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Review(json, Guid.NewGuid(), Evidence));
+    }
+
+    [Fact]
+    public void ReviewIssuesRequireBoundedNonemptyStrings()
+    {
+        var token = Guid.NewGuid();
+        string Response(object issues) => JsonSerializer.Serialize(new
+        {
+            workToken = token.ToString("D"),
+            approved = true,
+            sourceFidelity = true,
+            outcomeSupported = true,
+            privacySafe = true,
+            boundedApplicability = true,
+            evidenceRefs = new[] { Source.ToString("D") },
+            issues,
+            readRequests = Array.Empty<SkillLearningRead>()
+        });
+        foreach (var invalid in new object[] { "", new[] { "" }, new[] { " " }, new string?[] { null },
+            Enumerable.Repeat("Defect", SkillLearningContract.MaxReviewIssues + 1).ToArray(),
+            new[] { new string('x', SkillLearningContract.MaxReviewIssueCharacters + 1) } })
+            Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(Response(invalid), token, Evidence));
+        var maximum = Enumerable.Repeat(new string('x', SkillLearningContract.MaxReviewIssueCharacters), SkillLearningContract.MaxReviewIssues).ToArray();
+        Assert.False(SkillLearningContract.Review(Response(maximum), token, Evidence));
     }
 
     [Fact]

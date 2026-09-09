@@ -1,5 +1,7 @@
 # Private goal and skill function submissions — 2026-09-09
 
+Current contract update (2026-09-09): see [Qwen remediation and final evidence](qwen36-remediation-2026-09-09.md). Private schemas now preserve JSON escapes by exporting string bounds as guidance while enforcing them in Harness. Goal decisions have exclusive payload shapes and root type hints; valid lifecycle transitions clear implicit stale focus. Skill review `issues` is a bounded array, generated before verdicts, and any finding blocks approval. The earlier scalar-commentary convention below is historical. The following original audit entries are retained as evidence.
+
 Status: implementation and automated verification complete. Live Gemma quality checks failed; do not describe this as a successful model-quality remediation or deploy it as proven ready.
 
 ## Scope and decisions

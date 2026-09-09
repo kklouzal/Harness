@@ -51,8 +51,13 @@ internal sealed class GoalLedgerObserver(
         internal int References;
     }
 
-    internal const int PromptVersion = 8;
-    internal const int SchemaVersion = 3;
+    internal const int PromptVersion = 9;
+    internal const int SchemaVersion = 4;
+    private static readonly JsonSerializerOptions PayloadOptions = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = ModelInputJson.Options.Encoder,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
     internal static readonly string SystemPrompt = """
         Maintain persistent user-authorized goals from the supplied ledger view and chronological evidence. Call submit_goal_delta exactly once with your decision; do not respond with prose. You cannot perform work or answer the user. No hidden conversation continues between observations.
         Return apply with operations only for justified changes; an empty operations array acknowledges evidence without changing goals. Omitted goals and details remain unchanged. Preserve identity for the same intended outcome, including refinement and reopening. Create independently useful subgoals only when they advance authorized work; never create a goal per command or manufacture tasks for casual conversation. No actionable work permits null focus.
@@ -368,8 +373,7 @@ internal sealed class GoalLedgerObserver(
                     totalCharacters = item.TotalCharacters
                 } : null
             })
-        }, new JsonSerializerOptions(JsonSerializerDefaults.Web)
-        { DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull });
+        }, PayloadOptions);
 
     private static void ValidateUsage(HarnessTextUsage? usage)
     {
