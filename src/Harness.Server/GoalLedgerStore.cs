@@ -18,17 +18,37 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        if (!await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken, allowMissing: true))
+            return new(Guid.Empty, 0, Guid.Empty, default, null, [], false) { HasNewEvents = false };
+        await using (var admission = new NpgsqlCommand($$"""
+            SELECT EXISTS (SELECT 1 FROM cron_jobs j
+                WHERE j.conversation_id=@conversation AND j.owner_user_id=@owner
+                    AND {{CronJobStore.FinishedOneShotSql}}),
+                EXISTS (SELECT 1 FROM runs WHERE conversation_id=@conversation
+                    AND owner_user_id=@owner AND status IN ('queued','running'));
+            """, connection, transaction))
+        {
+            Identity(admission, ownerUserId, conversationId);
+            await using var reader = await admission.ExecuteReaderAsync(cancellationToken);
+            await reader.ReadAsync(cancellationToken);
+            if (reader.GetBoolean(0))
+                return new(Guid.Empty, 0, Guid.Empty, default, null, [], false) { HasNewEvents = false };
+            if (runId == Guid.Empty && executionScopeId is not null && reader.GetBoolean(1))
+                throw new GoalLedgerAdmissionDeferredException();
+        }
         Guid sourceId;
         DateTime sourceTime;
         byte[] sourceHash;
         Guid scopeId;
         long evidenceEpoch;
         await using (var command = new NpgsqlCommand("""
-            SELECT m.id,m.created_at,sha256(convert_to(m.content,'UTF8')),s.id,s.evidence_epoch,s.kind
+            SELECT m.id,m.created_at,sha256(convert_to(m.content,'UTF8')),s.id,s.evidence_epoch,s.kind,
+                COALESCE(ledger.failed_generation>=ledger.dirty_generation
+                    AND ledger.dirty_generation>ledger.observed_generation,FALSE)
             FROM messages m LEFT JOIN runs r ON r.id=m.run_id AND r.owner_user_id=m.owner_user_id
               AND r.conversation_id=m.conversation_id
             JOIN execution_scopes s ON s.id=m.execution_scope_id
+            LEFT JOIN goal_ledgers ledger ON ledger.scope_id=s.id
             WHERE ((@scope::uuid IS NOT NULL AND s.id=@scope) OR (@scope::uuid IS NULL AND r.id=@run))
               AND m.owner_user_id=@owner AND m.conversation_id=@conversation
               AND m.role='user'
@@ -41,6 +61,9 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 throw new InvalidOperationException("Goal-ledger observation requires the run's canonical user message.");
+            // Selection before a semaphore/row-lock wait is advisory. Failure and
+            // this authoritative check serialize on the same conversation lock.
+            if (reader.GetBoolean(6)) throw new GoalLedgerAdmissionHeldException();
             sourceId = reader.GetGuid(0);
             sourceTime = reader.GetDateTime(1);
             sourceHash = reader.GetFieldValue<byte[]>(2);
@@ -296,11 +319,29 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (evidence.Count > 32) throw new GoalLedgerUnavailableException("Goal evidence expansion exceeds its bound.");
         if (persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
             && evidence.Count == source.ContextEvidence.Count)
-            throw new GoalLedgerUnavailableException("Goal context request returned no additional available information.");
+            throw new GoalLedgerUnavailableException(NoAdditionalContextReason(source, request));
         await transaction.CommitAsync(token);
         var expanded = source with { PersistentState = persisted.State, ContextEvidence = evidence };
         var resized = await ResizeAsync(expanded, owner, conversation, GoalLedgerSettings.MaxObserverInputBytes, token);
         return resized;
+    }
+
+    internal static string NoAdditionalContextReason(GoalLedgerObservationSource source,
+        PersistentGoalContextRequestException request)
+    {
+        // Only classify facts available at this scope/frontier. Never echo model-supplied
+        // refs/query or distinguish absent evidence from another scope's private evidence.
+        var suppliedGoals = source.PersistentState!.Goals.Select(goal => $"g{goal.Alias}")
+            .Concat(source.PersistentState.Goals.SelectMany(goal => goal.Details).Select(detail => $"d{detail.Alias}"))
+            .ToHashSet(StringComparer.Ordinal);
+        var suppliedEvidence = source.Events.Concat(source.ContextEvidence).Select(item => item.Id).ToHashSet();
+        var allSupplied = request.Refs.All(reference => suppliedGoals.Contains(reference)
+            || Guid.TryParse(reference, out var id) && suppliedEvidence.Contains(id));
+        var reason = !allSupplied ? "requested_references_unavailable_at_frontier"
+            : request.Query is not null ? "query_returned_no_additional_context"
+            : request.Refs.Count > 0 ? "requested_references_already_supplied"
+            : "no_references_or_query";
+        return $"Goal context request returned no additional available information: {reason}.";
     }
 
     internal async Task<GoalLedger> ApplyAsync(GoalLedgerObservationSource source, Guid ownerUserId,
@@ -498,13 +539,42 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         new(item.CreatedAt, item.Kind, item.Id, item.Offset + item.Content.EnumerateRunes().Count(),
             item.TotalCharacters, item.ContentSha256);
 
-    private static async Task LockAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
-        Guid owner, Guid conversation, CancellationToken cancellationToken)
+    private static async Task<bool> LockAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid conversation, CancellationToken cancellationToken, bool allowMissing = false)
     {
         await using var command = new NpgsqlCommand("SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction);
         Identity(command, owner, conversation);
-        if (await command.ExecuteScalarAsync(cancellationToken) is null)
-            throw new InvalidOperationException("Goal-ledger conversation was unavailable.");
+        if (await command.ExecuteScalarAsync(cancellationToken) is not null) return true;
+        if (allowMissing) return false;
+        throw new InvalidOperationException("Goal-ledger conversation was unavailable.");
+    }
+
+    internal async Task HoldFailedAdmissionAsync(GoalLedgerPendingWork work, CancellationToken token)
+    {
+        // Persisted attempts settle their own failure atomically. This fallback
+        // also bounds deterministic admission failures before an attempt exists.
+        // Partial progress/new evidence stay eligible; already settled holds do no work.
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (!await LockAsync(connection, transaction, work.Owner, work.Conversation, token, allowMissing: true)) return;
+        await using var command = new NpgsqlCommand("""
+            UPDATE goal_ledgers ledger SET failed_generation=@generation
+            FROM execution_scopes scope
+            WHERE ledger.scope_id=@scope AND scope.id=ledger.scope_id
+                AND scope.owner_user_id=@owner AND scope.conversation_id=@conversation
+                AND ledger.dirty_generation=@generation AND ledger.observed_generation<@generation
+                AND ledger.progress_revision=@progress AND ledger.failed_generation<@generation
+                AND NOT EXISTS(SELECT 1 FROM runs r WHERE r.conversation_id=scope.conversation_id
+                    AND r.status IN ('queued','running'));
+            """, connection, transaction);
+        command.Parameters.AddWithValue("scope", work.Scope);
+        command.Parameters.AddWithValue("owner", work.Owner);
+        command.Parameters.AddWithValue("conversation", work.Conversation);
+        command.Parameters.AddWithValue("generation", work.Generation);
+        command.Parameters.AddWithValue("progress", work.Progress);
+        await command.ExecuteNonQueryAsync(token);
+        await transaction.CommitAsync(token);
     }
 
     private static void Identity(NpgsqlCommand command, Guid owner, Guid conversation)
@@ -513,6 +583,11 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         command.Parameters.AddWithValue("conversation", conversation);
     }
 }
+
+internal sealed class GoalLedgerAdmissionHeldException()
+    : Exception("Goal analysis is held after a failure on unchanged evidence. New evidence or a goal-provider configuration change is required before retrying.");
+
+internal sealed class GoalLedgerAdmissionDeferredException : Exception;
 
 internal sealed record GoalLedgerCursor(DateTime At, int Kind, Guid Id, int Offset,
     int TotalCharacters = 0, string? ContentSha256 = null);

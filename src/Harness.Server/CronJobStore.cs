@@ -469,25 +469,10 @@ internal sealed class CronJobStore(IConfiguration configuration)
             OwnerUserId: ownerUserId, ConversationId: conversationId);
     }
 
-    internal async Task<CronSchedulerAction> ProcessOneAsync(
-        DateTime utcNow,
-        CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockScheduleAsync(connection, transaction, cancellationToken);
-        await using var candidate = new NpgsqlCommand($$"""
-            SELECT j.id, j.owner_user_id, j.agent_id, j.conversation_id,
-                   j.prompt, j.interval_seconds, j.max_run_duration_seconds,
-                   j.isolated, j.one_shot, j.one_shot_run_id,
-                   j.next_run_at, j.pending_due_at
-            FROM cron_jobs j
-            INNER JOIN conversations c
-                ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
-            INNER JOIN providers p
-                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
-            WHERE (j.one_shot_run_id IS NOT NULL AND EXISTS (
+    // Alias j is a cron job. This is also the goal-observation admission fence:
+    // terminal history with no resumable work has no further interpretation consumer.
+    internal static readonly string FinishedOneShotSql = $$"""
+        j.one_shot_run_id IS NOT NULL AND EXISTS (
                     SELECT 1 FROM runs terminal_run
                     WHERE terminal_run.id=j.one_shot_run_id
                       AND terminal_run.status IN ('succeeded','failed','cancelled'))
@@ -506,7 +491,33 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        WHERE wake.conversation_id=j.conversation_id
                          AND wake.owner_user_id=j.owner_user_id
                          AND wake.delivered_at IS NULL
-                         AND {{ConversationWakeStore.HoldsOneShotHistorySql}}))
+                         AND {{ConversationWakeStore.HoldsOneShotHistorySql}})
+        """;
+
+    internal const string NoPendingGoalObservationSql = """
+        NOT EXISTS (SELECT 1 FROM conversation_goal_ledger_updates u
+            WHERE u.conversation_id=j.conversation_id AND u.status='pending')
+        """;
+
+    internal async Task<CronSchedulerAction> ProcessOneAsync(
+        DateTime utcNow,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockScheduleAsync(connection, transaction, cancellationToken);
+        await using var candidate = new NpgsqlCommand($$"""
+            SELECT j.id, j.owner_user_id, j.agent_id, j.conversation_id,
+                   j.prompt, j.interval_seconds, j.max_run_duration_seconds,
+                   j.isolated, j.one_shot, j.one_shot_run_id,
+                   j.next_run_at, j.pending_due_at
+            FROM cron_jobs j
+            INNER JOIN conversations c
+                ON c.id=j.conversation_id AND c.owner_user_id=j.owner_user_id
+            INNER JOIN providers p
+                ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE ({{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}})
                OR EXISTS (
                     SELECT 1
                     FROM cron_job_runs cr
@@ -628,6 +639,28 @@ internal sealed class CronJobStore(IConfiguration configuration)
 
         if (oneShotRunId is not null)
         {
+            // BeginAsync takes this same row lock before admitting an attempt.
+            // Recheck after locking: wakes/runs may have changed since selection.
+            await using (var fence = new NpgsqlCommand("""
+                SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE;
+                """, connection, transaction))
+            {
+                fence.Parameters.AddWithValue("conversation", conversationId);
+                fence.Parameters.AddWithValue("owner", ownerUserId);
+                await fence.ExecuteScalarAsync(cancellationToken);
+            }
+            await using (var ready = new NpgsqlCommand($$"""
+                SELECT {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
+                FROM cron_jobs j WHERE j.id=@job;
+                """, connection, transaction))
+            {
+                ready.Parameters.AddWithValue("job", jobId);
+                if (await ready.ExecuteScalarAsync(cancellationToken) is not true)
+                {
+                    await transaction.CommitAsync(cancellationToken);
+                    return new(false);
+                }
+            }
             await using (var command = new NpgsqlCommand(
                 "DELETE FROM conversations WHERE id=@id AND owner_user_id=@owner_user_id",
                 connection, transaction))
@@ -770,23 +803,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
                 SELECT r.completed_at AS wake_at
                 FROM cron_jobs j
                 INNER JOIN runs r ON r.id=j.one_shot_run_id
-                WHERE r.status IN ('succeeded','failed','cancelled')
-                  AND NOT EXISTS (
-                      SELECT 1 FROM cron_job_runs continuation
-                      INNER JOIN runs active_run ON active_run.id=continuation.run_id
-                      WHERE continuation.cron_job_id=j.id
-                        AND active_run.status IN ('queued','running'))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM exec_jobs execution
-                      WHERE execution.conversation_id=j.conversation_id
-                        AND execution.owner_user_id=j.owner_user_id
-                        AND execution.status IN ('queued','running'))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM conversation_wakes wake
-                      WHERE wake.conversation_id=j.conversation_id
-                        AND wake.owner_user_id=j.owner_user_id
-                        AND wake.delivered_at IS NULL
-                        AND {{ConversationWakeStore.HoldsOneShotHistorySql}})
+                WHERE {{FinishedOneShotSql}} AND {{NoPendingGoalObservationSql}}
                 UNION ALL
                 SELECT r.started_at
                     + make_interval(secs => j.max_run_duration_seconds) AS wake_at

@@ -186,6 +186,18 @@ in the `context_status` tool response.
 
 ### Preservation
 
+Required metadata discovery and exact token counting use the configured provider
+request timeout, bounded by caller cancellation. Informational capability probes
+retain their short deadline. Compaction uses the required path and requests
+non-thinking summaries with matching tokenization options. It retries an explicit
+HTTP 429 or 503 rejection once with bounded backoff; malformed summaries,
+transport timeouts, and gateway errors are not automatically replayed.
+
+Failed compaction retains the authoritative projection. Its receipt reports a
+safe failure cause, including failures before a summary attempt could be stored.
+Completion-shape diagnostics include the finish reason and validated usage when
+available, but exclude provider content and private reasoning.
+
 Summaries are not lossless backups. These tools do not add original-history
 retrieval, extend retention, or guarantee that every historical tool payload
 remains available. Exact identifiers and unresolved requirements deserve concise

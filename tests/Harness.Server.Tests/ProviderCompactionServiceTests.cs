@@ -9,6 +9,19 @@ namespace Harness.Server.Tests;
 public sealed class ProviderCompactionServiceTests
 {
     [Fact]
+    public void FailureDiagnosticsRetainTypedCausesWithoutExternalMessages()
+    {
+        Assert.Equal("provider_transport_failure", ProviderCompactionService.FailureReason(
+            new ProviderUnavailableException("PRIVATE_RESPONSE", new HttpRequestException("PRIVATE_URL"))));
+        Assert.Equal("provider_timeout", ProviderCompactionService.FailureReason(
+            new ProviderUnavailableException("PRIVATE_RESPONSE", new TaskCanceledException("PRIVATE_URL"))));
+        Assert.Equal("invalid_provider_response", ProviderCompactionService.FailureReason(
+            new ProviderProtocolException("PRIVATE_RESPONSE")));
+        Assert.Equal("metadata: provider_timeout", ProviderCompactionService.FailureReason(
+            new ProviderContextDiagnosticException("metadata: provider_timeout")));
+    }
+
+    [Fact]
     public async Task SkillPairCompactionUsesDeterministicReceiptWithoutProviderRequests()
     {
         var factory = new RecordingFactory((HttpRequestMessage _, CancellationToken _) => throw new InvalidOperationException("No provider requests expected."));
@@ -149,6 +162,9 @@ public sealed class ProviderCompactionServiceTests
         using var completion = JsonDocument.Parse(factory.Requests[^1].Body!);
         Assert.Equal("vllm-model", completion.RootElement.GetProperty("model").GetString());
         Assert.False(completion.RootElement.GetProperty("stream").GetBoolean());
+        Assert.False(completion.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        using var tokenization = JsonDocument.Parse(factory.Requests.Single(request => request.Path == "/vllm/tokenize").Body!);
+        Assert.False(tokenization.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
         Assert.False(completion.RootElement.TryGetProperty("tools", out _));
     }
 
@@ -401,7 +417,7 @@ public sealed class ProviderCompactionServiceTests
     }
 
     [Fact]
-    public async Task SummarizationRetriesOneHardFailureAndNoMore()
+    public async Task SummarizationRetriesOneExplicitTransientRejectionAndNoMore()
     {
         var completions = 0;
         var factory = new RecordingFactory(request => request.RequestUri!.AbsolutePath switch
@@ -412,7 +428,7 @@ public sealed class ProviderCompactionServiceTests
             "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
             "/compact/tokenize" => Json("{\"tokens\":[1,2,3,4]}"),
             "/compact/v1/chat/completions" when ++completions == 1 =>
-                new HttpResponseMessage(HttpStatusCode.BadGateway),
+                new HttpResponseMessage(HttpStatusCode.ServiceUnavailable),
             "/compact/v1/chat/completions" => Json(
                 "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"recovered\"}}]," +
                 "\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":1,\"total_tokens\":5}}"),
@@ -429,7 +445,7 @@ public sealed class ProviderCompactionServiceTests
             if (request.RequestUri!.AbsolutePath == "/compact/v1/chat/completions")
             {
                 failures++;
-                return new HttpResponseMessage(HttpStatusCode.BadGateway);
+                return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
             }
             return request.RequestUri.AbsolutePath switch
             {
@@ -444,6 +460,36 @@ public sealed class ProviderCompactionServiceTests
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(failedFactory).SummarizeToolPairAsync(Source(), CancellationToken.None));
         Assert.Equal(2, failures);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.BadGateway)]
+    [InlineData(HttpStatusCode.GatewayTimeout)]
+    public async Task AmbiguousGatewayFailureDoesNotRepeatGeneration(HttpStatusCode status)
+    {
+        var factory = new RecordingFactory(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/compact/props" => Props(8192),
+            "/compact/v1/models" => Models("summary-model", 8192),
+            "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+            "/compact/tokenize" => Json("{\"tokens\":[1,2,3,4]}"),
+            "/compact/v1/chat/completions" => new HttpResponseMessage(status),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+        await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
+    }
+
+    [Theory]
+    [InlineData("", "stop")]
+    [InlineData("summary", "length")]
+    public async Task InvalidSummaryDoesNotRepeatGeneration(string summary, string finishReason)
+    {
+        var factory = SummaryFactory(summary, 4, 1, finishReason: finishReason);
+        await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
     [Theory]
@@ -472,6 +518,7 @@ public sealed class ProviderCompactionServiceTests
             choiceExtra: ",\"tool_calls\":[{\"id\":\"bad\"}]");
         await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
             CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
+        Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
     [Fact]
@@ -577,7 +624,8 @@ public sealed class ProviderCompactionServiceTests
         string summary,
         int promptTokens,
         int completionTokens,
-        string choiceExtra = "") => new(async request =>
+        string choiceExtra = "",
+        string finishReason = "stop") => new(async request =>
     {
         var path = request.RequestUri!.AbsolutePath;
         return path switch
@@ -588,7 +636,7 @@ public sealed class ProviderCompactionServiceTests
             "/compact/apply-template" => Json("{\"prompt\":\"rendered\"}"),
             "/compact/tokenize" => Json("{\"tokens\":[1,2,3,4]}"),
             "/compact/v1/chat/completions" => Json(
-                "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":"
+                "{\"choices\":[{\"index\":0,\"finish_reason\":" + JsonSerializer.Serialize(finishReason) + ",\"message\":{\"role\":\"assistant\",\"content\":"
                 + JsonSerializer.Serialize(summary) + choiceExtra
                 + "}}],\"usage\":{\"prompt_tokens\":" + promptTokens
                 + ",\"completion_tokens\":" + completionTokens

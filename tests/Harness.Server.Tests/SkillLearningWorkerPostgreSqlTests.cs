@@ -29,12 +29,15 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task NullJsonOutputIsHeldWithoutCrashingWorkerOrRetrying() => RunLearningAsync(false, 1, nullOutput: true);
 
     [PostgreSqlFact]
+    public Task CapacityDeclinePreservesFrozenWorkAndUsageWithoutRetry() => RunLearningAsync(false, 1, capacityExceeded: true);
+
+    [PostgreSqlFact]
     public Task MissingFunctionCallPersistsUsageAndHoldsWithoutRetry() => RunLearningAsync(false, 1, missingCall: true);
 
     [PostgreSqlFact]
     public Task RefinementReviewReceivesExactTargetEvenWhenRenamed() => RunLearningAsync(true, 3, refine: true);
 
-    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false)
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
@@ -68,7 +71,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             }
             await store.RequestHistoryAsync(owner.Id, agent, ct);
             var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Mock learner", "skill-test", null, "mock", TimeSpan.FromSeconds(5), true, 0);
-            var plugin = new LearningPlugin(candidate, message, incomplete, nullOutput, missingCall, predecessor);
+            var plugin = new LearningPlugin(candidate, message, incomplete, nullOutput, missingCall, predecessor, capacityExceeded);
             var activity = new SkillProviderActivity();
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
                 new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
@@ -120,11 +123,12 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             Assert.Equal(expectedCalls, plugin.Calls);
             if (switchMode) Assert.Null(await store.NextAsync(ct));
             var status = await store.GetStatusAsync(owner.Id, agent, ct);
-            Assert.Equal(switchMode || incomplete || nullOutput || missingCall ? 0 : 1, status.Completed);
-            Assert.Equal(switchMode || incomplete || nullOutput || missingCall ? 1 : 0, status.Failed);
-            if (incomplete || nullOutput || missingCall)
+            Assert.Equal(switchMode || incomplete || nullOutput || missingCall || capacityExceeded ? 0 : 1, status.Completed);
+            Assert.Equal(incomplete || nullOutput || missingCall || capacityExceeded ? 1 : 0, status.Failed);
+            Assert.Equal(switchMode ? 1 : 0, status.Stale);
+            if (incomplete || nullOutput || missingCall || capacityExceeded)
             {
-                Assert.Equal(missingCall ? "invalid_response:missing_call" : incomplete ? "invalid_response:incomplete:output_limit" : "invalid_response:invalid_schema", status.LastFailure);
+                Assert.Equal(capacityExceeded ? "capacity_exceeded; stage=discovery; path=$.capacityExceeded; reason=capacity_exceeded" : missingCall ? "invalid_response:missing_call" : incomplete ? "invalid_response:incomplete:output_limit; stage=discovery; path=$; reason=contract_violation" : "invalid_response:invalid_schema; stage=discovery; path=$; reason=expected_object", status.LastFailure);
                 Assert.Equal(30, status.CompletionTokens);
                 Assert.Equal(0, status.UnknownUsageCalls);
                 Assert.False(await worker.ProcessOneAsync(ct));
@@ -143,13 +147,14 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 Assert.Equal(2, revised.Revision);
                 Assert.Equal(plugin.ReviewedBody, revised.Body);
             }
-            await using var verify = new NpgsqlCommand("SELECT state->'Candidate',published_count FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
+            await using var verify = new NpgsqlCommand("SELECT state->'Candidate',published_count,jsonb_array_length(state->'Sources') FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection);
             verify.Parameters.AddWithValue("conversation", conversation);
             await using (var reader = await verify.ExecuteReaderAsync(ct))
             {
                 Assert.True(await reader.ReadAsync(ct));
                 Assert.Equal("null", reader.GetString(0));
                 Assert.Equal(candidate && !switchMode ? 1 : 0, reader.GetInt32(1));
+                if (capacityExceeded) Assert.Equal(1, reader.GetInt32(2));
             }
             if (deliver)
             {
@@ -203,7 +208,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
         public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-    private sealed class LearningPlugin(bool candidate, Guid source, bool incomplete, bool nullOutput, bool missingCall, StoredSkill? predecessor) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
+    private sealed class LearningPlugin(bool candidate, Guid source, bool incomplete, bool nullOutput, bool missingCall, StoredSkill? predecessor, bool capacityExceeded) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
     {
         public ProviderPluginDescriptor Descriptor { get; } = new("skill-test", "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         public int Calls { get; private set; }
@@ -238,7 +243,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             switch (options.Function.Name)
             {
                 case "submit_skill_discovery":
-                    text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded = false, readRequests = Array.Empty<SkillLearningRead>() });
+                    text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded, readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 case "submit_skill_candidate":
                     text = JsonSerializer.Serialize(new { candidate = predecessor is null ? SkillContractTests.Example : SkillContractTests.Example with { Title = "Inspect package containment" }, evidenceRefs = new[] { source.ToString("D") }, existingSkillId = predecessor?.Id, expectedRevision = predecessor?.Revision, readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);

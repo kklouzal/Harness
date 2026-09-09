@@ -347,10 +347,10 @@ public sealed class RunWorkerFailureTextTests
     public void GoalLedgerAdmissionFailuresRemainActionable()
     {
         var failure = RunWorker.FailureText(new GoalLedgerUnavailableException(
-            "Goal-ledger observation failed before the main provider was called."));
+            "Goal-ledger observation failed at a required conversation boundary."));
 
         Assert.Equal(
-            "Goal-ledger observation failed before the main provider was called.", failure);
+            "Goal-ledger observation failed at a required conversation boundary.", failure);
     }
 
     private static OpenAiChatStreamParser.ProviderStreamCanceledException ProviderTimeout(
@@ -2077,6 +2077,31 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(["python3", "exec_interactive"], executions.Select(item => item.Command));
             Assert.Equal(["prompt> ", "done\r\n"], executions.Select(item => item.Stdout));
             Assert.All(executions, item => Assert.Equal("succeeded", item.Status));
+            Assert.Equal([null, 0], executions.Select(item => item.ExitCode));
+
+            // Successful interactive lifecycle operations may report a terminated
+            // process's nonzero code; ordinary command-success invariants remain.
+            await using var receiptConnection = new NpgsqlConnection(fixture.ConnectionString);
+            await receiptConnection.OpenAsync(TestContext.Current.CancellationToken);
+            await using var receipt = new NpgsqlCommand("""
+                UPDATE tool_executions SET provider_tool_name='exec'
+                WHERE run_id=@run AND provider_call_id='interactive_start';
+                """, receiptConnection);
+            receipt.Parameters.AddWithValue("run", fixture.RunId);
+            Assert.Equal("tool_executions_exit_code_terminal_status_check",
+                (await Assert.ThrowsAsync<PostgresException>(() => receipt.ExecuteNonQueryAsync(
+                    TestContext.Current.CancellationToken))).ConstraintName);
+            receipt.CommandText = """
+                UPDATE tool_executions SET exit_code=143
+                WHERE run_id=@run AND provider_call_id='interactive_start';
+                """;
+            Assert.Equal(1, await receipt.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+            receipt.CommandText = """
+                UPDATE tool_executions SET provider_tool_name='exec'
+                WHERE run_id=@run AND provider_call_id='interactive_start';
+                """;
+            Assert.Equal("tool_executions_succeeded_exit_zero_check", (await Assert.ThrowsAsync<PostgresException>(
+                () => receipt.ExecuteNonQueryAsync(TestContext.Current.CancellationToken))).ConstraintName);
         }
         finally
         {

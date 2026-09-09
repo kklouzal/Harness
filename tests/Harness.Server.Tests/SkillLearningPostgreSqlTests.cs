@@ -61,12 +61,28 @@ public sealed class SkillLearningPostgreSqlTests
             await store.SaveAsync(resumed, "review", state with { Candidate = SkillContractTests.Example }, ct);
             var status = await store.GetStatusAsync(owner.Id, agent, ct);
             Assert.Equal(0, status.Pending);
-            Assert.Equal(1, status.Failed);
+            Assert.Equal(0, status.Failed);
+            Assert.Equal(1, status.Stale);
+            Assert.Null(status.LastFailure);
             Assert.Equal(1, status.Calls);
             Assert.Equal(20, status.PromptTokens);
             Assert.Equal(10, status.CompletionTokens);
             Assert.Equal(0, status.UnknownUsageCalls);
             Assert.Equal(0, await store.RetryAsync(owner.Id, agent, ct));
+            // A newer invalidation must not displace an older actual failure or make stale work retryable.
+            await using (var mixed = new NpgsqlCommand("""
+                INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state,failure_category,updated_at)
+                SELECT gen_random_uuid(),scope_id,evidence_epoch,mode,'failed',state,'controlled_failure',updated_at-interval '1 minute'
+                FROM skill_learning_jobs WHERE id=@id;
+                """, connection))
+            {
+                mixed.Parameters.AddWithValue("id", job.Id);
+                await mixed.ExecuteNonQueryAsync(ct);
+            }
+            var mixedStatus = await store.GetStatusAsync(owner.Id, agent, ct);
+            Assert.Equal(1, mixedStatus.Failed);
+            Assert.Equal(1, mixedStatus.Stale);
+            Assert.Equal("controlled_failure", mixedStatus.LastFailure);
             Assert.Equal(0, (await store.GetStatusAsync(Guid.NewGuid(), agent, ct)).Calls);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }

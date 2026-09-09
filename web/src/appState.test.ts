@@ -861,6 +861,14 @@ test('successful exec receipts describe process completion without certifying te
   assert.equal(result.open, false)
 })
 
+test('interactive receipts show an exit code only when the process reports one', () => {
+  for (const exitCode of [null, 0, 143]) {
+    const result = toolBubblePresentation({ status: 'succeeded', exitCode, providerToolName: 'exec_interactive', command: null })
+    if (exitCode === null) assert.doesNotMatch(result.summary, /exit /)
+    else assert.ok(result.summary.includes(`exit ${exitCode}`))
+  }
+})
+
 
 test('queued background exec success does not claim the command exited', () => {
   const result = toolBubblePresentation({ status: 'succeeded', exitCode: 0, providerToolName: 'exec', command: 'python3 -m http.server' })

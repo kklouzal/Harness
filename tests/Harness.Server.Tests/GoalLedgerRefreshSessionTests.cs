@@ -14,8 +14,8 @@ public sealed class GoalLedgerRefreshSessionTests
         {
             Interlocked.Increment(ref calls);
             observed.TrySetResult();
-            return Task.FromResult<GoalLedgerProjection?>(new("ledger", 2));
-        }, new("original", 1), TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
         Assert.Null(time.Due);
         session.Request();
         time.Advance(TimeSpan.FromSeconds(1));
@@ -26,7 +26,6 @@ public sealed class GoalLedgerRefreshSessionTests
         await observed.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await session.DisposeAsync();
         Assert.Equal(1, calls);
-        Assert.Equal(2, session.LatestProjection!.Revision);
         Assert.Null(time.Due);
     }
 
@@ -38,8 +37,8 @@ public sealed class GoalLedgerRefreshSessionTests
         await using var session = new GoalLedgerRefreshSession(_ =>
         {
             observed.TrySetResult();
-            return Task.FromResult<GoalLedgerProjection?>(null);
-        }, null, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
         session.Request();
         for (var second = 1; second < 10; second++)
         {
@@ -59,8 +58,8 @@ public sealed class GoalLedgerRefreshSessionTests
         await using var session = new GoalLedgerRefreshSession(_ =>
         {
             observed.TrySetResult();
-            return Task.FromResult<GoalLedgerProjection?>(null);
-        }, null, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
         session.Request();
         session.SetToolComposition(true);
         time.Advance(TimeSpan.FromHours(1));
@@ -89,8 +88,7 @@ public sealed class GoalLedgerRefreshSessionTests
                 await release.Task.WaitAsync(token);
             }
             else second.TrySetResult();
-            return new("ledger", calls);
-        }, null, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
+        }, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
         session.Request();
         time.Advance(TimeSpan.FromSeconds(2));
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
@@ -104,7 +102,7 @@ public sealed class GoalLedgerRefreshSessionTests
     }
 
     [Fact]
-    public async Task FailurePreservesProjectionDoesNotRetryAndLaterRequestRecovers()
+    public async Task FailureDoesNotRetryAndLaterRequestRecovers()
     {
         var time = new ManualTimeProvider();
         var failure = new TaskCompletionSource<Exception>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -115,24 +113,22 @@ public sealed class GoalLedgerRefreshSessionTests
         {
             if (Interlocked.Increment(ref calls) == 1) throw expected;
             recovered.TrySetResult();
-            return Task.FromResult<GoalLedgerProjection?>(null);
-        }, new("preserved", 7), TestContext.Current.CancellationToken,
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken,
             exception => failure.TrySetResult(exception), time);
         session.Request();
         time.Advance(TimeSpan.FromSeconds(2));
         Assert.Same(expected, await failure.Task.WaitAsync(TimeSpan.FromSeconds(10)));
         Assert.Null(time.Due);
-        Assert.Equal(7, session.LatestProjection!.Revision);
         session.Request();
         time.Advance(TimeSpan.FromSeconds(2));
         await recovered.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await session.DisposeAsync();
-        Assert.Equal(7, session.LatestProjection!.Revision);
         Assert.Equal(2, calls);
     }
 
     [Fact]
-    public async Task SourceInvalidationRejectsInFlightProjectionAndPublishesFreshReplacement()
+    public async Task SourceInvalidationAdvancesGenerationAndRequestsFreshObservation()
     {
         var time = new ManualTimeProvider();
         var started = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -146,35 +142,33 @@ public sealed class GoalLedgerRefreshSessionTests
             {
                 started.TrySetResult();
                 await release.Task.WaitAsync(token);
-                return new("stale", 2);
+                return;
             }
             freshStarted.TrySetResult();
             await releaseFresh.Task;
-            return new("fresh", 3);
-        }, new("original", 1), TestContext.Current.CancellationToken,
+        }, TestContext.Current.CancellationToken,
             exception => Assert.Fail(exception.ToString()), time);
         session.Request();
         time.Advance(TimeSpan.FromSeconds(2));
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10));
+        Assert.Equal(0, session.ProjectionGeneration);
         session.InvalidateProjection();
-        Assert.Null(session.LatestProjection);
-        Assert.True(session.ProjectionInvalidated);
+        Assert.Equal(1, session.ProjectionGeneration);
         time.Advance(TimeSpan.FromSeconds(2));
         release.TrySetResult();
         await freshStarted.Task.WaitAsync(TimeSpan.FromSeconds(10));
-        // Starting the second call proves the first result has been processed.
-        Assert.Null(session.LatestProjection);
-        Assert.True(session.ProjectionInvalidated);
+        // A completed observation never clears the edit fence.
+        Assert.Equal(1, session.ProjectionGeneration);
         releaseFresh.TrySetResult();
         await session.DisposeAsync();
-        Assert.Equal(3, session.LatestProjection!.Revision);
-        Assert.False(session.ProjectionInvalidated);
+        Assert.Equal(2, calls);
+        Assert.Equal(1, session.ProjectionGeneration);
     }
 
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public async Task FailedRegenerationDoesNotRestoreInvalidatedProjection(bool throws)
+    public async Task ObservationOutcomeDoesNotClearInvalidationGeneration(bool throws)
     {
         var time = new ManualTimeProvider();
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -182,15 +176,14 @@ public sealed class GoalLedgerRefreshSessionTests
         {
             if (throws) throw new InvalidOperationException("Regeneration failed");
             completed.TrySetResult();
-            return Task.FromResult<GoalLedgerProjection?>(null);
-        }, new("invalid", 1), TestContext.Current.CancellationToken,
+            return Task.CompletedTask;
+        }, TestContext.Current.CancellationToken,
             _ => completed.TrySetResult(), time);
         session.InvalidateProjection();
         time.Advance(TimeSpan.FromSeconds(2));
         await completed.Task.WaitAsync(TimeSpan.FromSeconds(10));
         await session.DisposeAsync();
-        Assert.Null(session.LatestProjection);
-        Assert.True(session.ProjectionInvalidated);
+        Assert.Equal(1, session.ProjectionGeneration);
     }
 
     [Fact]
@@ -209,8 +202,7 @@ public sealed class GoalLedgerRefreshSessionTests
                 cancelled.TrySetResult();
                 await releaseCleanup.Task;
             }
-            return null;
-        }, null, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
+        }, TestContext.Current.CancellationToken, exception => Assert.Fail(exception.ToString()), time);
         session.Request();
         time.Advance(TimeSpan.FromSeconds(2));
         await started.Task.WaitAsync(TimeSpan.FromSeconds(10));

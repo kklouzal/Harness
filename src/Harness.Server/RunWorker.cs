@@ -501,7 +501,7 @@ internal sealed class RunWorker(
             ? new GoalLedgerRefreshSession(
                 token => goalLedgerObserver.ObserveAsync(claim.OwnerUserId, claim.ConversationId,
                     claim.Id, claim.Isolated, token, failClosed: false),
-                null, cancellationToken,
+                cancellationToken,
                 exception => logger?.LogWarning(exception,
                     "Background goal-ledger refresh failed for run {RunId}", claim.Id), timeProvider)
             : null;
@@ -851,6 +851,7 @@ internal sealed class RunWorker(
                     await PersistReasoningAsync(
                         connectionString, claim, runSequence++, turn.ReasoningContent, cancellationToken);
                 }
+                if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
                     null, cancellationToken);
@@ -971,6 +972,7 @@ internal sealed class RunWorker(
                     toolContext, parsedCall, cancellationToken);
                 if (result.TerminalContent is not null)
                 {
+                    if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
                     await PersistSuccessAsync(
                         connectionString, claim, runSequence,
                         result.TerminalContent,
@@ -1002,7 +1004,8 @@ internal sealed class RunWorker(
                 }
             }
             if (contextTools.Pending is null) contextTools.PreviousNoOp = null;
-            ledgerRefresh?.Request(); // The complete tool group (and any boundary input) is durable.
+            // The complete tool group and any boundary input are durable. Observe
+            // them before the next model request in both active and shadow modes.
             var previousGoalLedgerProjection = goalLedgerProjection;
             var projectionGeneration = ledgerRefresh?.ProjectionGeneration ?? 0;
             if (projectionGeneration != appliedProjectionGeneration)
@@ -1010,12 +1013,12 @@ internal sealed class RunWorker(
                 appliedProjectionGeneration = projectionGeneration;
                 goalLedgerProjection = null;
             }
-            if (goalLedgerObserver is not null && contextTools.Pending is not null)
-                goalLedgerProjection = await goalLedgerObserver!.ObserveAsync(
+            if (goalLedgerObserver is not null)
+                goalLedgerProjection = await goalLedgerObserver.ObserveAsync(
                     claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated, cancellationToken);
-            else if (ledgerRefresh?.LatestProjection is { } latestProjection
-                && latestProjection.Revision > (goalLedgerProjection?.Revision ?? 0))
-                goalLedgerProjection = latestProjection;
+            if ((ledgerRefresh?.ProjectionGeneration ?? 0) != projectionGeneration)
+                throw new GoalLedgerUnavailableException(
+                    "Conversation input changed while updating its goal ledger at a tool boundary.");
             if (contextTools.Pending is not null)
             {
                 context = await CompleteContextCheckpointAsync(connectionString, claim, provider,
@@ -1268,6 +1271,19 @@ internal sealed class RunWorker(
                 ArgumentNullException.ThrowIfNull(invocation);
                 ProviderResultContract.ValidateToolCall(invocation.Call);
                 ProviderResultContract.ValidateOrderedOutput(invocation.PrecedingOutput);
+                async Task ObserveCompletedToolAsync()
+                {
+                    // Terminal tools have no next model decision: the canonical answer
+                    // is persisted and observed by the terminal path below instead.
+                    if (goalLedgerObserver is null || pendingTerminalContent is not null) return;
+                    var generation = ledgerRefresh?.ProjectionGeneration ?? 0;
+                    goalLedgerProjection = await goalLedgerObserver.ObserveAsync(
+                        claim.OwnerUserId, claim.ConversationId, claim.Id, claim.Isolated,
+                        callbackCancellationToken);
+                    if ((ledgerRefresh?.ProjectionGeneration ?? 0) != generation)
+                        throw new GoalLedgerUnavailableException(
+                            "Conversation input changed while observing a completed native tool.");
+                }
                 ParsedToolCall parsedCall;
                 await callbackGate.WaitAsync(callbackCancellationToken);
                 try
@@ -1337,14 +1353,13 @@ internal sealed class RunWorker(
 
                     if (parsedCall.ArgumentError is not null)
                     {
-                        ledgerRefresh?.Request();
+                        await ObserveCompletedToolAsync();
                         return new HarnessToolResult(
                             MalformedToolResultContent(parsedCall.ArgumentError),
                             Success: false);
                     }
                     var toolResult = await ExecuteAcceptedToolAsync(
                         toolContext, parsedCall, callbackCancellationToken);
-                    ledgerRefresh?.Request();
                     if (toolResult.TerminalContent is not null)
                     {
                         pendingTerminalContent = toolResult.TerminalContent;
@@ -1354,6 +1369,10 @@ internal sealed class RunWorker(
                     }
                     activityTracker?.ProviderProgress(claim.Id);
                     if (parsedCall.ContextCompact is null) contextTools.PreviousNoOp = null;
+                    // Returning this callback releases the native provider to continue.
+                    // Observe the durable receipt first; projection changes enter its
+                    // context only at a supported checkpoint or subsequent turn.
+                    await ObserveCompletedToolAsync();
                     return new HarnessToolResult(
                         toolResult.Content, toolResult.Success,
                         ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
@@ -1618,6 +1637,7 @@ internal sealed class RunWorker(
                 deltaBroadcaster?.ResetProviderTurn(
                     claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
+            if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
             await PersistInlineSuccessAsync(
                 connectionString, claim, continuationId, nativeTurnId,
                 runSequence,
@@ -2741,7 +2761,7 @@ internal sealed class RunWorker(
         result.Status switch
         {
             "running" or "succeeded" or "terminated" =>
-                new("succeeded", result.Output, "", 0, null),
+                new("succeeded", result.Output, "", result.ExitCode, null),
             "failed" when result.ExitCode is not null and not 0 =>
                 new("failed", result.Output, "", result.ExitCode, null),
             "timed_out" =>

@@ -2434,9 +2434,11 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT tool_executions_command_status_check
                 CHECK ((status = 'malformed_arguments') = (command IS NULL)),
             CONSTRAINT tool_executions_exit_code_terminal_status_check
-                CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL)),
+                CHECK ((provider_tool_name IS NOT DISTINCT FROM 'exec_interactive' AND status = 'succeeded')
+                    OR ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL))),
             CONSTRAINT tool_executions_succeeded_exit_zero_check
-                CHECK (status <> 'succeeded' OR exit_code = 0),
+                CHECK (status <> 'succeeded' OR provider_tool_name IS NOT DISTINCT FROM 'exec_interactive'
+                    OR exit_code = 0),
             CONSTRAINT tool_executions_failed_exit_nonzero_check
                 CHECK (status <> 'failed' OR exit_code <> 0),
             CONSTRAINT tool_executions_error_terminal_status_check CHECK (
@@ -2667,9 +2669,11 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT tool_executions_command_status_check CHECK (
                 (status = 'malformed_arguments') = (command IS NULL)),
             CONSTRAINT tool_executions_exit_code_terminal_status_check
-                CHECK ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL)),
+                CHECK ((provider_tool_name IS NOT DISTINCT FROM 'exec_interactive' AND status = 'succeeded')
+                    OR ((status IN ('succeeded', 'failed')) = (exit_code IS NOT NULL))),
             CONSTRAINT tool_executions_succeeded_exit_zero_check
-                CHECK (status <> 'succeeded' OR exit_code = 0),
+                CHECK (status <> 'succeeded' OR provider_tool_name IS NOT DISTINCT FROM 'exec_interactive'
+                    OR exit_code = 0),
             CONSTRAINT tool_executions_failed_exit_nonzero_check
                 CHECK (status <> 'failed' OR exit_code <> 0),
             CONSTRAINT tool_executions_error_terminal_status_check CHECK (

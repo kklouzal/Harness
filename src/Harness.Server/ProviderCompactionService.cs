@@ -20,6 +20,8 @@ internal sealed class ProviderCompactionService
         _providerAdapters = providerAdapters;
     }
 
+    private static readonly HarnessTextCompletionOptions CompletionOptions = new(EnableThinking: false);
+
     internal const int MaxProviderResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     internal const int MaxSourceTranscriptBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
     internal const int MaxSummaryContentBytes = 32_768;
@@ -131,7 +133,7 @@ internal sealed class ProviderCompactionService
         {
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await promptMetrics.CountPlainPromptTokensAsync(
-                    provider, messages, cancellationToken));
+                    provider, messages, CompletionOptions, cancellationToken));
         }
         catch (ProviderPromptMeasurementTooLargeException)
         {
@@ -196,7 +198,7 @@ internal sealed class ProviderCompactionService
                     await ResolveTextCompletion(provider).CompleteNonStreamingAsync(
                         provider, prepared.Messages, prepared.RequestedCompletionTokens, null,
                         MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
-                        cancellationToken),
+                        CompletionOptions, cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseConversationCompletion(
                     response, prepared.PromptTokens, prepared.RequestedCompletionTokens,
@@ -257,7 +259,7 @@ internal sealed class ProviderCompactionService
         {
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await promptMetrics.CountPlainPromptTokensAsync(
-                    provider, messages, cancellationToken));
+                    provider, messages, CompletionOptions, cancellationToken));
         }
         catch (Exception exception) when (IsProviderFailure(exception, cancellationToken))
         {
@@ -280,7 +282,7 @@ internal sealed class ProviderCompactionService
                     await completionAdapter.CompleteNonStreamingAsync(
                         provider, messages, requestedCompletionTokens, null,
                         MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
-                        cancellationToken),
+                        CompletionOptions, cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseToolPairCompletion(
                     response, promptTokens, requestedCompletionTokens, source.ResultContent);
@@ -609,7 +611,9 @@ internal sealed class ProviderCompactionService
         int? targetCharacters)
     {
         if (response.FinishReason != HarnessFinishReason.Completed)
-            throw Unavailable("Compaction provider returned an invalid completion.");
+            throw Unavailable(response.FinishReason == HarnessFinishReason.OutputLimit
+                ? "Compaction summary exhausted its output token limit."
+                : "Compaction provider returned an invalid completion finish reason.");
 
         var summary = response.Content.Trim();
         if (string.IsNullOrWhiteSpace(summary)
@@ -667,10 +671,13 @@ internal sealed class ProviderCompactionService
             {
                 return await operation();
             }
-            catch (CompactionProviderUnavailableException) when (
-                attempt == 0 && !cancellationToken.IsCancellationRequested)
+            catch (CompactionProviderUnavailableException exception) when (
+                attempt == 0 && exception.InnerException is ProviderTransientCompletionException
+                && !cancellationToken.IsCancellationRequested)
             {
-                // One immediate retry keeps transient provider failures cheap and bounded.
+                // Only an explicit temporary rejection permits replay; protocol failures and
+                // ambiguous transport timeouts must not duplicate expensive generation.
+                await Task.Delay(TimeSpan.FromMilliseconds(250), cancellationToken);
             }
         }
     }
@@ -703,7 +710,20 @@ internal sealed class ProviderCompactionService
 
     private static CompactionProviderUnavailableException Unavailable(
         string message,
-        Exception? inner = null) => new(message, inner);
+        Exception? inner = null) => new(message + (inner is null ? "" : $" Cause: {FailureReason(inner)}."), inner);
+
+    internal static string FailureReason(Exception exception) => exception switch
+    {
+        ProviderTextCompletionException shape => shape.Diagnostic,
+        ProviderContextDiagnosticException context => context.Message,
+        CompactionProviderUnavailableException compaction => compaction.Message,
+        OperationCanceledException => "provider_timeout",
+        ProviderProtocolException => "invalid_provider_response",
+        ProviderUnavailableException { InnerException: { } inner } => FailureReason(inner),
+        ProviderUnavailableException => "provider_unavailable",
+        HttpRequestException => "provider_transport_failure",
+        _ => "internal_failure"
+    };
 }
 
 internal sealed class CompactionProviderUnavailableException(string message, Exception? inner = null)

@@ -173,14 +173,14 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                   count(*) FILTER(WHERE prompt_tokens IS NULL OR completion_tokens IS NULL) AS unknown
                 FROM skill_learning_calls WHERE job_id IN (SELECT id FROM jobs)
             ) SELECT (SELECT count(*) FROM jobs WHERE stage IN ('discovery','distill','review','publish')),
-                (SELECT count(*) FROM jobs WHERE stage='done'),(SELECT count(*) FROM jobs WHERE stage IN ('failed','stale')),
-                calls,prompt,completion,unknown,(SELECT failure_category FROM jobs WHERE stage IN ('failed','stale') ORDER BY updated_at DESC,id DESC LIMIT 1) FROM calls;
+                (SELECT count(*) FROM jobs WHERE stage='done'),(SELECT count(*) FROM jobs WHERE stage='failed'),(SELECT count(*) FROM jobs WHERE stage='stale'),
+                calls,prompt,completion,unknown,(SELECT failure_category FROM jobs WHERE stage='failed' ORDER BY updated_at DESC,id DESC LIMIT 1) FROM calls;
             """, connection);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         await using var reader = await command.ExecuteReaderAsync(token);
         await reader.ReadAsync(token);
         return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),
-            reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.IsDBNull(7) ? null : reader.GetString(7));
+            reader.GetInt64(4), reader.GetInt64(5), reader.GetInt64(6), reader.GetInt64(7), reader.IsDBNull(8) ? null : reader.GetString(8));
     }
 
     private const string ExhaustedAttemptsSql = """
@@ -782,6 +782,6 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         JsonSerializer.Deserialize<SkillLearningState>(reader.GetString(8))!, reader.GetString(9));
 }
 
-internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure);
+internal sealed record SkillLearningStatus(long Pending, long Completed, long Failed, long Stale, long Calls, long PromptTokens, long CompletionTokens, long UnknownUsageCalls, string? LastFailure);
 
 internal sealed record SkillLearningSelection(SkillLearningJob? Job, bool MadeProgress);

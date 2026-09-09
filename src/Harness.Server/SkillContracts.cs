@@ -33,14 +33,14 @@ internal static class SkillContract
     internal static string Render(SkillDocument document)
     {
         ArgumentNullException.ThrowIfNull(document);
-        Text(document.Title, MaximumTitleCharacters);
-        Text(document.Summary, MaximumSummaryCharacters);
-        Text(document.UseWhen, MaximumUseWhenCharacters);
-        Items(document.Requires, false);
-        Items(document.Procedure, true);
-        Items(document.Avoid, false);
-        Items(document.Verify, true);
-        Items(document.CapabilityRequirements, false);
+        Text(document.Title, MaximumTitleCharacters, "$.title");
+        Text(document.Summary, MaximumSummaryCharacters, "$.summary");
+        Text(document.UseWhen, MaximumUseWhenCharacters, "$.useWhen");
+        Items(document.Requires, false, "$.requires");
+        Items(document.Procedure, true, "$.procedure");
+        Items(document.Avoid, false, "$.avoid");
+        Items(document.Verify, true, "$.verify");
+        Items(document.CapabilityRequirements, false, "$.capabilityRequirements");
         var body = new StringBuilder().Append("# ").AppendLine(document.Title)
             .AppendLine().AppendLine(document.Summary).AppendLine()
             .AppendLine("## Use when").AppendLine(document.UseWhen);
@@ -73,23 +73,27 @@ internal static class SkillContract
         return normalized;
     }
 
-    private static void Items(string[]? items, bool required)
+    private static void Items(string[]? items, bool required, string path)
     {
         if (items is null || items.Length > MaximumSectionItems || required && items.Length == 0)
-            throw new ArgumentException("Skill sections require at most 24 items and procedure/verify must be nonempty.");
-        foreach (var item in items) Text(item, MaximumItemCharacters);
+            throw new ArgumentException("Skill sections require at most 24 items and procedure/verify must be nonempty.", path);
+        for (var index = 0; index < items.Length; index++)
+        {
+            try { Text(items[index], MaximumItemCharacters); }
+            catch (ArgumentException exception) { throw new ArgumentException(exception.Message, $"{path}[{index}]", exception); }
+        }
     }
 
-    private static void Text(string? text, int maximum)
+    private static void Text(string? text, int maximum, string? path = null)
     {
         if (string.IsNullOrWhiteSpace(text) || text != text.Trim() || text.Contains('\0')
             || text.EnumerateRunes().Count() > maximum)
-            throw new ArgumentException($"Skill text must contain 1 to {maximum} Unicode scalar values without outer whitespace.");
+            throw new ArgumentException($"Skill text must contain 1 to {maximum} Unicode scalar values without outer whitespace.", path);
         for (var index = 0; index < text.Length; index++)
         {
             if (!char.IsSurrogate(text[index])) continue;
             if (!char.IsHighSurrogate(text[index]) || index + 1 == text.Length || !char.IsLowSurrogate(text[++index]))
-                throw new ArgumentException("Skill text contains invalid Unicode.");
+                throw new ArgumentException("Skill text contains invalid Unicode.", path);
         }
     }
 }

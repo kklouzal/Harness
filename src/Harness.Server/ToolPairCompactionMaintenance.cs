@@ -51,7 +51,7 @@ internal sealed class ToolPairCompactionMaintenance(
         {
             promptMetricsAdapter = providerAdapter;
             var metadata = ProviderResultContract.Validate(
-                await providerAdapter!.GetMetadataAsync(
+                await providerAdapter!.GetOrchestrationMetadataAsync(
                     loaded.Provider, cancellationToken));
             if (metadata.Capability.ContextMaximum is not int maximum) return;
             contextMaximum = maximum;

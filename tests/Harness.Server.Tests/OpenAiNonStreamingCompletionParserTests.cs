@@ -27,6 +27,22 @@ public sealed class OpenAiNonStreamingCompletionParserTests
         Assert.Equal(new HarnessTextUsage(3, 2, 5), completion.Usage);
     }
 
+    [Theory]
+    [InlineData("null", "null_content", "length")]
+    [InlineData("false", "invalid_content_type", "stop")]
+    public void InvalidTextShapeRetainsOnlySafeDiagnostics(string content, string category, string finish)
+    {
+        using var document = JsonDocument.Parse("{\"choices\":[{\"index\":0,\"finish_reason\":\"" + finish
+            + "\",\"message\":{\"role\":\"assistant\",\"content\":" + content
+            + ",\"reasoning_content\":\"PRIVATE_REASONING\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":2,\"total_tokens\":5}}");
+        var error = Assert.Throws<ProviderTextCompletionException>(() =>
+            OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "test"));
+        Assert.Contains(category, error.Message);
+        Assert.Contains("completion_tokens=2", error.Message);
+        Assert.Contains(finish == "length" ? "OutputLimit" : "Completed", error.Message);
+        Assert.DoesNotContain("PRIVATE_REASONING", error.Message);
+    }
+
     public static TheoryData<string> InvalidEnvelopes => new()
     {
         "{}",
@@ -52,7 +68,7 @@ public sealed class OpenAiNonStreamingCompletionParserTests
             "{\"choices\":[{\"index\":" + index
             + ",\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"answer\"}}]}");
 
-        Assert.Throws<ProviderProtocolException>(() =>
+        Assert.ThrowsAny<ProviderProtocolException>(() =>
             OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "test provider"));
     }
 
@@ -62,7 +78,7 @@ public sealed class OpenAiNonStreamingCompletionParserTests
     {
         using var document = JsonDocument.Parse(json);
 
-        Assert.Throws<ProviderProtocolException>(() =>
+        Assert.ThrowsAny<ProviderProtocolException>(() =>
             OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "test provider"));
     }
 }

@@ -7,7 +7,7 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
     private static readonly TimeSpan QuietWindow = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan MaximumWindow = TimeSpan.FromSeconds(10);
     private readonly object gate = new();
-    private readonly Func<CancellationToken, Task<GoalLedgerProjection?>> observe;
+    private readonly Func<CancellationToken, Task> observe;
     private readonly Action<Exception> onError;
     private readonly TimeProvider time;
     private readonly CancellationTokenSource lifetime;
@@ -18,9 +18,7 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
     });
     private readonly ITimer timer;
     private readonly Task worker;
-    private GoalLedgerProjection? latestProjection;
     private long projectionGeneration;
-    private bool projectionInvalidated;
     private bool pending;
     private bool composing;
     private long firstRequest;
@@ -28,8 +26,7 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
     private int disposed;
 
     internal GoalLedgerRefreshSession(
-        Func<CancellationToken, Task<GoalLedgerProjection?>> observe,
-        GoalLedgerProjection? initialProjection,
+        Func<CancellationToken, Task> observe,
         CancellationToken lifetime,
         Action<Exception> onError,
         TimeProvider? timeProvider = null)
@@ -38,20 +35,9 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
         this.onError = onError;
         time = timeProvider ?? TimeProvider.System;
         this.lifetime = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
-        latestProjection = initialProjection;
         timer = time.CreateTimer(_ => wake.Writer.TryWrite(0), null,
             Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
         worker = RunAsync();
-    }
-
-    internal GoalLedgerProjection? LatestProjection
-    {
-        get { lock (gate) return latestProjection; }
-    }
-
-    internal bool ProjectionInvalidated
-    {
-        get { lock (gate) return projectionInvalidated; }
     }
 
     internal long ProjectionGeneration
@@ -65,8 +51,6 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
         {
             if (disposed != 0 || lifetime.IsCancellationRequested) return;
             projectionGeneration = checked(projectionGeneration + 1);
-            latestProjection = null;
-            projectionInvalidated = true;
         }
         Request();
     }
@@ -122,7 +106,6 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
             while (await wake.Reader.WaitToReadAsync(lifetime.Token))
             {
                 wake.Reader.TryRead(out _);
-                long observedGeneration;
                 lock (gate)
                 {
                     if (disposed != 0) return;
@@ -133,25 +116,11 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
                         continue;
                     }
                     pending = false;
-                    observedGeneration = projectionGeneration;
                     timer.Change(Timeout.InfiniteTimeSpan, Timeout.InfiniteTimeSpan);
                 }
                 try
                 {
-                    var projection = await observe(lifetime.Token);
-                    if (projection is not null)
-                    {
-                        lock (gate)
-                        {
-                            // A source edit may invalidate a snapshot while its
-                            // observation is awaiting the provider or commit.
-                            if (observedGeneration == projectionGeneration)
-                            {
-                                latestProjection = projection;
-                                projectionInvalidated = false;
-                            }
-                        }
-                    }
+                    await observe(lifetime.Token);
                 }
                 catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
                 {
@@ -160,7 +129,7 @@ internal sealed class GoalLedgerRefreshSession : IAsyncDisposable
                 catch (Exception exception)
                 {
                     // A later evidence notification can request another observation;
-                    // failure itself never schedules a retry or discards the prior ledger.
+                    // failure itself never schedules a retry.
                     onError(exception);
                 }
             }

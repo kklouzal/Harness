@@ -71,7 +71,7 @@ internal sealed class OpenAiCompatibleContextService
                 if (!detokenized.RootElement.TryGetProperty("prompt", out var detokenizedPrompt)
                     || detokenizedPrompt.ValueKind != JsonValueKind.String)
                 {
-                    throw new ProviderContextUnavailableException(
+                    throw new ProviderContextDiagnosticException(
                         "vLLM returned invalid runtime-system-message capability data.");
                 }
                 return ContainsOrderedProbeInstructions(detokenizedPrompt.GetString()!);
@@ -80,7 +80,7 @@ internal sealed class OpenAiCompatibleContextService
             if (!document.RootElement.TryGetProperty("prompt", out var prompt)
                 || prompt.ValueKind != JsonValueKind.String)
             {
-                throw new ProviderContextUnavailableException(
+                throw new ProviderContextDiagnosticException(
                     "llama.cpp returned invalid runtime-system-message capability data.");
             }
             return ContainsOrderedProbeInstructions(prompt.GetString()!);
@@ -93,7 +93,7 @@ internal sealed class OpenAiCompatibleContextService
             exception is HttpRequestException or JsonException or ResponseTooLargeException
             || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
         {
-            throw new ProviderContextUnavailableException(
+            throw new ProviderContextDiagnosticException(
                 $"{providerLabel} runtime-system-message capability was unavailable.", exception);
         }
     }
@@ -113,7 +113,7 @@ internal sealed class OpenAiCompatibleContextService
         if (!response.IsSuccessStatusCode)
         {
             if (IsDefinitiveTemplateRejection(response.StatusCode)) return null;
-            throw new ProviderContextUnavailableException(
+            throw new ProviderContextDiagnosticException(
                 $"{providerLabel} runtime-system-message capability was unavailable.");
         }
         if (!string.Equals(
@@ -121,13 +121,13 @@ internal sealed class OpenAiCompatibleContextService
                 "application/json",
                 StringComparison.OrdinalIgnoreCase))
         {
-            throw new ProviderContextUnavailableException(
+            throw new ProviderContextDiagnosticException(
                 $"{providerLabel} returned invalid runtime-system-message capability data.");
         }
         if (response.Content.Headers.ContentLength is long length
             && length > MaxTemplateResponseBytes)
         {
-            throw new ProviderContextUnavailableException(
+            throw new ProviderContextDiagnosticException(
                 $"{providerLabel} runtime-system-message capability response exceeded its limit.");
         }
 
@@ -151,7 +151,7 @@ internal sealed class OpenAiCompatibleContextService
             || !root.TryGetProperty("tokens", out var tokensElement)
             || tokensElement.ValueKind != JsonValueKind.Array)
         {
-            throw new ProviderContextUnavailableException(
+            throw new ProviderContextDiagnosticException(
                 "vLLM returned invalid runtime-system-message capability data.");
         }
 
@@ -164,14 +164,14 @@ internal sealed class OpenAiCompatibleContextService
                 || !token.TryGetInt64(out var tokenId)
                 || tokenId < 0)
             {
-                throw new ProviderContextUnavailableException(
+                throw new ProviderContextDiagnosticException(
                     "vLLM returned invalid runtime-system-message capability data.");
             }
             tokens.Add(tokenId);
         }
         if (tokens.Count != tokenCount)
         {
-            throw new ProviderContextUnavailableException(
+            throw new ProviderContextDiagnosticException(
                 "vLLM returned invalid runtime-system-message capability data.");
         }
         return tokens;
@@ -211,7 +211,7 @@ internal sealed class OpenAiCompatibleContextService
     {
         var resolved = await GetLlamaMetadataAsync(new OpenAiCompatibleEndpoint(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
-            cancellationToken);
+            cancellationToken, required: true);
         return resolved.CompletionCapable
             ? resolved.Metadata
             : resolved.Metadata with
@@ -239,7 +239,7 @@ internal sealed class OpenAiCompatibleContextService
             providerLabel);
         var root = document.RootElement;
         if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array)
-            throw new ProviderContextUnavailableException("Provider returned invalid model catalog data.");
+            throw new ProviderContextDiagnosticException("Provider returned invalid model catalog data.");
 
         var result = new List<HttpProviderModel>();
         var ids = new HashSet<string>(StringComparer.Ordinal);
@@ -253,7 +253,7 @@ internal sealed class OpenAiCompatibleContextService
                 || idElement.GetString()!.Length > ProviderConfig.MaxModelLength
                 || idElement.GetString() != idElement.GetString()!.Trim()
                 || !ids.Add(idElement.GetString()!))
-                throw new ProviderContextUnavailableException("Provider returned invalid or oversized model catalog data.");
+                throw new ProviderContextDiagnosticException("Provider returned invalid or oversized model catalog data.");
 
             result.Add(new(idElement.GetString()!,
                 TryGetRuntimeContext(item, out var context) ? context : null));
@@ -263,10 +263,11 @@ internal sealed class OpenAiCompatibleContextService
 
     private async Task<LlamaMetadata> GetLlamaMetadataAsync(
         OpenAiCompatibleEndpoint provider,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool required = false)
     {
-        var propsTask = TryGetPropsMetadataAsync(provider, cancellationToken);
-        var modelsTask = TryGetModelMetadataAsync(provider, cancellationToken);
+        var propsTask = TryGetPropsMetadataAsync(provider, cancellationToken, required);
+        var modelsTask = TryGetModelMetadataAsync(provider, cancellationToken, required: required);
         await Task.WhenAll(propsTask, modelsTask);
         var props = await propsTask;
         var model = await modelsTask;
@@ -301,14 +302,23 @@ internal sealed class OpenAiCompatibleContextService
 
         try
         {
+            using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            probeTimeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
             await CountVllmPromptTokensAsync(
                 provider,
                 [HarnessMessage.Instruction(string.Empty)],
                 "auto",
-                cancellationToken);
+                probeTimeout.Token);
             return new(
                 new ProviderContextCapability(ProviderContextState.Available, context),
                 new ProviderCompatibility(ProviderCompatibilityState.Compatible, null));
+        }
+        catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return new(
+                new ProviderContextCapability(ProviderContextState.Available, context),
+                new ProviderCompatibility(ProviderCompatibilityState.Unavailable,
+                    "vLLM compatibility probe timed out."));
         }
         catch (ProviderContextUnavailableException exception)
         {
@@ -326,7 +336,7 @@ internal sealed class OpenAiCompatibleContextService
         var settings = new OpenAiCompatibleEndpoint(
             provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
         var context = (await TryGetModelMetadataAsync(
-            settings, cancellationToken, "vLLM"))?.ContextMaximum;
+            settings, cancellationToken, "vLLM", required: true))?.ContextMaximum;
         if (context is null)
         {
             return new(
@@ -376,7 +386,7 @@ internal sealed class OpenAiCompatibleContextService
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            timeout.CancelAfter(provider.RequestTimeout);
             if (images)
             {
                 // Older /tokenize implementations returned text placeholders rather
@@ -386,7 +396,7 @@ internal sealed class OpenAiCompatibleContextService
                 if (!version.RootElement.TryGetProperty("version", out var value)
                     || value.ValueKind != JsonValueKind.String
                     || !SupportsVllmImageCounting(value.GetString()))
-                    throw new ProviderContextUnavailableException(
+                    throw new ProviderContextDiagnosticException(
                         "Visual tools require vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
             }
             var requestBytes = serializeRequest();
@@ -404,7 +414,7 @@ internal sealed class OpenAiCompatibleContextService
                 || !count.TryGetInt32(out var tokenCount)
                 || tokenCount < 0)
             {
-                throw new ProviderContextUnavailableException("vLLM token counting was unavailable.");
+                throw new ProviderContextDiagnosticException("vLLM tokenize response has no valid non-negative integer count.");
             }
             return tokenCount;
         }
@@ -416,8 +426,8 @@ internal sealed class OpenAiCompatibleContextService
             exception is HttpRequestException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            throw new ProviderContextUnavailableException(
-                "vLLM exact prompt counting was unavailable.", exception);
+            throw new ProviderContextDiagnosticException(
+                ContextFailureMessage("vLLM", "exact prompt counting", exception), exception);
         }
     }
 
@@ -465,17 +475,13 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken)
     {
         if (messages.Any(message => message.HasVisualInput))
-            throw new ProviderContextUnavailableException("llama.cpp visual token measurement is not supported by this adapter.");
+            throw new ProviderContextDiagnosticException("llama.cpp visual token measurement is not supported by this adapter.");
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            templateTimeout.CancelAfter(MinimumTimeout(
-                CapabilityTimeout, provider.RequestTimeout));
+            templateTimeout.CancelAfter(provider.RequestTimeout);
             var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token);
-            using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            tokenizeTimeout.CancelAfter(MinimumTimeout(
-                CapabilityTimeout, provider.RequestTimeout));
-            return await TokenizeAsync(provider, rendered, tokenizeTimeout.Token,
+            return await TokenizeAsync(provider, rendered, templateTimeout.Token,
                 MaxContextMeasurementResponseBytes);
         }
         catch (ProviderContextUnavailableException)
@@ -489,8 +495,8 @@ internal sealed class OpenAiCompatibleContextService
                 or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            throw new ProviderContextUnavailableException(
-                "llama.cpp exact prompt counting was unavailable.", exception);
+            throw new ProviderContextDiagnosticException(
+                ContextFailureMessage("llama.cpp", "exact prompt counting", exception), exception);
         }
     }
 
@@ -504,8 +510,7 @@ internal sealed class OpenAiCompatibleContextService
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            templateTimeout.CancelAfter(MinimumTimeout(
-                CapabilityTimeout, provider.RequestTimeout));
+            templateTimeout.CancelAfter(provider.RequestTimeout);
             var payload = new Dictionary<string, object?>
             {
                 ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
@@ -526,14 +531,11 @@ internal sealed class OpenAiCompatibleContextService
             if (!applied.RootElement.TryGetProperty("prompt", out var prompt)
                 || prompt.ValueKind != JsonValueKind.String)
             {
-                throw new ProviderContextUnavailableException(
+                throw new ProviderContextDiagnosticException(
                     "llama.cpp template rendering was unavailable.");
             }
 
-            using var tokenizeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            tokenizeTimeout.CancelAfter(MinimumTimeout(
-                CapabilityTimeout, provider.RequestTimeout));
-            return await TokenizeAsync(provider, prompt.GetString()!, tokenizeTimeout.Token);
+            return await TokenizeAsync(provider, prompt.GetString()!, templateTimeout.Token);
         }
         catch (ProviderContextUnavailableException)
         {
@@ -543,8 +545,8 @@ internal sealed class OpenAiCompatibleContextService
             exception is HttpRequestException or TimeoutException or JsonException or OverflowException
             || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested))
         {
-            throw new ProviderContextUnavailableException(
-                "llama.cpp exact prompt counting was unavailable.", exception);
+            throw new ProviderContextDiagnosticException(
+                ContextFailureMessage("llama.cpp", "exact prompt counting", exception), exception);
         }
     }
 
@@ -573,12 +575,12 @@ internal sealed class OpenAiCompatibleContextService
         return bytes;
     }
 
-    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(OpenAiCompatibleEndpoint provider, CancellationToken cancellationToken)
+    private async Task<PropsMetadata?> TryGetPropsMetadataAsync(OpenAiCompatibleEndpoint provider, CancellationToken cancellationToken, bool required = false)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            timeout.CancelAfter(required ? provider.RequestTimeout : MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
             using var document = await GetJsonAsync(provider, "props", MaxMetadataResponseBytes, timeout.Token);
             var root = document.RootElement;
             int? context = null;
@@ -602,6 +604,9 @@ internal sealed class OpenAiCompatibleContextService
         }
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
+            if (required)
+                throw new ProviderContextDiagnosticException(
+                    ContextFailureMessage("llama.cpp", "props metadata discovery", exception), exception);
             return null;
         }
     }
@@ -609,16 +614,18 @@ internal sealed class OpenAiCompatibleContextService
     private async Task<ModelMetadata?> TryGetModelMetadataAsync(
         OpenAiCompatibleEndpoint provider,
         CancellationToken cancellationToken,
-        string providerLabel = "llama.cpp")
+        string providerLabel = "llama.cpp",
+        bool required = false)
     {
         try
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-            timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
+            timeout.CancelAfter(required ? provider.RequestTimeout : MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
             using var document = await GetJsonAsync(
                 provider, "v1/models", MaxMetadataResponseBytes, timeout.Token, providerLabel);
             var root = document.RootElement;
             int? context = null;
+            var matchedModel = false;
             if (root.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
             {
                 foreach (var item in data.EnumerateArray())
@@ -626,13 +633,23 @@ internal sealed class OpenAiCompatibleContextService
                     if (item.ValueKind == JsonValueKind.Object
                         && item.TryGetProperty("id", out var id)
                         && id.ValueKind == JsonValueKind.String
-                        && string.Equals(id.GetString(), provider.Model, StringComparison.Ordinal)
-                        && TryGetRuntimeContext(item, out var runtimeContext))
+                        && string.Equals(id.GetString(), provider.Model, StringComparison.Ordinal))
                     {
-                        context = runtimeContext;
+                        matchedModel = true;
+                        context = TryGetRuntimeContext(item, out var runtimeContext) ? runtimeContext : null;
                         break;
                     }
                 }
+            }
+
+            if (required && providerLabel == "vLLM")
+            {
+                if (data.ValueKind != JsonValueKind.Array)
+                    throw new ProviderContextDiagnosticException("vLLM model metadata has no valid data array.");
+                if (!matchedModel)
+                    throw new ProviderContextDiagnosticException("vLLM configured model was absent from model metadata.");
+                if (context is null)
+                    throw new ProviderContextDiagnosticException("vLLM configured model metadata has no valid context maximum.");
             }
 
             var completionCapable = false;
@@ -656,6 +673,9 @@ internal sealed class OpenAiCompatibleContextService
         }
         catch (Exception exception) when (IsProviderUnavailable(exception, cancellationToken))
         {
+            if (required)
+                throw new ProviderContextDiagnosticException(
+                    ContextFailureMessage(providerLabel, "model metadata discovery", exception), exception);
             return null;
         }
     }
@@ -693,7 +713,7 @@ internal sealed class OpenAiCompatibleContextService
         if (!document.RootElement.TryGetProperty("prompt", out var prompt)
             || prompt.ValueKind != JsonValueKind.String)
         {
-            throw new ProviderContextUnavailableException("llama.cpp template rendering was unavailable.");
+            throw new ProviderContextDiagnosticException("llama.cpp template rendering was unavailable.");
         }
 
         return prompt.GetString()!;
@@ -719,7 +739,7 @@ internal sealed class OpenAiCompatibleContextService
         if (!document.RootElement.TryGetProperty("tokens", out var tokens)
             || tokens.ValueKind != JsonValueKind.Array)
         {
-            throw new ProviderContextUnavailableException("llama.cpp token counting was unavailable.");
+            throw new ProviderContextDiagnosticException("llama.cpp token counting was unavailable.");
         }
 
         var count = 0;
@@ -727,7 +747,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             if (token.ValueKind != JsonValueKind.Number || !token.TryGetInt64(out _))
             {
-                throw new ProviderContextUnavailableException("llama.cpp returned invalid token data.");
+                throw new ProviderContextDiagnosticException("llama.cpp returned invalid token data.");
             }
 
             count = checked(count + 1);
@@ -771,16 +791,16 @@ internal sealed class OpenAiCompatibleContextService
         if (!response.IsSuccessStatusCode)
         {
             if (visualInput)
-                throw new ProviderContextUnavailableException(
+                throw new ProviderContextDiagnosticException(
                     $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
                     "The live provider validates model support, image count, dimensions and context capacity; its configured limits are not advertised by the standard model API.");
-            throw new ProviderContextUnavailableException($"{providerLabel} context capability was unavailable.");
+            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).");
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
         if (!string.Equals(mediaType, "application/json", StringComparison.OrdinalIgnoreCase))
         {
-            throw new ProviderContextUnavailableException($"{providerLabel} returned invalid context capability data.");
+            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} returned invalid context JSON data.");
         }
 
         if (response.Content.Headers.ContentLength is long length && length > maxBytes)
@@ -788,7 +808,7 @@ internal sealed class OpenAiCompatibleContextService
             if (promptMeasurement)
                 throw new ProviderPromptMeasurementTooLargeException(
                     $"{providerLabel} {endpoint} token-count response exceeded the {maxBytes}-byte measurement limit.");
-            throw new ProviderContextUnavailableException($"{providerLabel} context capability response exceeded its limit.");
+            throw new ProviderContextDiagnosticException($"{providerLabel} context capability response exceeded its limit.");
         }
 
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
@@ -796,12 +816,19 @@ internal sealed class OpenAiCompatibleContextService
             stream, maxBytes, static () => new ResponseTooLargeException());
         try
         {
-            return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
+            var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 32
             }, cancellationToken);
+            if (document.RootElement.ValueKind != JsonValueKind.Object)
+            {
+                document.Dispose();
+                throw new ProviderContextDiagnosticException(
+                    $"{providerLabel} {endpoint} response must be a JSON object.");
+            }
+            return document;
         }
         catch (ResponseTooLargeException exception) when (promptMeasurement)
         {
@@ -810,8 +837,8 @@ internal sealed class OpenAiCompatibleContextService
         }
         catch (Exception exception) when (exception is JsonException or ResponseTooLargeException)
         {
-            throw new ProviderContextUnavailableException(
-                $"{providerLabel} returned invalid context capability data.", exception);
+            throw new ProviderContextDiagnosticException(
+                $"{providerLabel} {endpoint} returned invalid context JSON data.", exception);
         }
     }
 
@@ -858,6 +885,15 @@ internal sealed class OpenAiCompatibleContextService
         return false;
     }
 
+    private static string ContextFailureMessage(string provider, string stage, Exception exception) =>
+        exception switch
+        {
+            OperationCanceledException or TimeoutException => $"{provider} {stage} timed out.",
+            HttpRequestException => $"{provider} {stage} failed during HTTP transport.",
+            ProviderContextUnavailableException => $"{provider} {stage} failed: {exception.Message}",
+            _ => $"{provider} {stage} returned invalid data."
+        };
+
     private static bool IsProviderUnavailable(Exception exception, CancellationToken callerToken) =>
         exception is HttpRequestException
             or TimeoutException
@@ -872,3 +908,8 @@ internal sealed class OpenAiCompatibleContextService
 }
 
 internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
+
+// Only project-owned context diagnostic text belongs in this exception. HTTP bodies,
+// model output and transport exception messages must never become its message.
+internal sealed class ProviderContextDiagnosticException(string message, Exception? inner = null)
+    : ProviderContextUnavailableException(message, inner);

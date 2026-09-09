@@ -31,6 +31,30 @@ public sealed class SkillLearningTests
         Assert.Equal("invalid_response:invalid_evidence", Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(invalid, Evidence)).Category);
     }
 
+    [Theory]
+    [InlineData("true", "capacity_exceeded", "capacity_exceeded")]
+    [InlineData("\"secret-value\"", "invalid_response:invalid_schema", "expected_boolean")]
+    public void CapacityDeclineIsDistinctFromMalformedFlag(string flag, string category, string reason)
+    {
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(
+            "{\"routines\":[],\"unresolved\":[],\"capacityExceeded\":" + flag + ",\"readRequests\":[]}", Evidence));
+        Assert.Equal(category, failure.Category);
+        Assert.Equal($"{category}; stage=discovery; path=$.capacityExceeded; reason={reason}", failure.Diagnostic("discovery"));
+        Assert.DoesNotContain("secret-value", failure.Diagnostic("discovery"));
+    }
+
+    [Theory]
+    [InlineData("{\"secret-field\":\"secret-value\"}", "unknown_field", "$")]
+    [InlineData("{\"routines\":[{\"operation\":false,\"avoidedDiscovery\":\"x\",\"evidenceRefs\":[],\"unknowns\":\"\"}],\"unresolved\":[],\"capacityExceeded\":false,\"readRequests\":[]}", "invalid_string", "$.routines[0].operation")]
+    [InlineData("{\"routines\":null,\"unresolved\":[],\"capacityExceeded\":true,\"readRequests\":[]}", "array_count_or_type", "$.routines")]
+    public void DiagnosticsUseOnlySchemaPathsAndFixedReasons(string text, string reason, string path)
+    {
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(text, Evidence));
+        Assert.Equal("invalid_response:invalid_schema", failure.Category);
+        Assert.Equal($"invalid_response:invalid_schema; stage=discovery; path={path}; reason={reason}", failure.Diagnostic("discovery"));
+        Assert.DoesNotContain("secret", failure.Diagnostic("discovery"));
+    }
+
     [Fact]
     public void CandidateParametersExposeCanonicalBoundsAndEvidenceLimit()
     {
@@ -145,7 +169,28 @@ public sealed class SkillLearningTests
             expectedRevision = (int?)null,
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
-        Assert.Throws<ArgumentException>(() => SkillLearningWorker.ParseCandidate(incomplete, Evidence));
+        var invalid = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(incomplete, Evidence));
+        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidate.verify; reason=invalid_procedure", invalid.Diagnostic("distill"));
+    }
+
+    [Theory]
+    [InlineData("title", "false", "$.candidate.title")]
+    [InlineData("procedure", "[{\"secret-field\":\"secret-value\"}]", "$.candidate.procedure[0]")]
+    [InlineData("verify", "[null]", "$.candidate.verify[0]")]
+    public void CandidateDiagnosticsPreserveOnlyValidatedSchemaPaths(string field, string value, string path)
+    {
+        var payload = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(new
+        {
+            candidate = SkillContractTests.Example,
+            evidenceRefs = new[] { Source.ToString("D") },
+            existingSkillId = (Guid?)null,
+            expectedRevision = (int?)null,
+            readRequests = Array.Empty<SkillLearningRead>()
+        }, SkillContract.Json))!;
+        payload["candidate"]![field] = System.Text.Json.Nodes.JsonNode.Parse(value);
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(payload.ToJsonString(), Evidence));
+        Assert.Equal($"invalid_response:invalid_schema; stage=distill; path={path}; reason=invalid_procedure", failure.Diagnostic("distill"));
+        Assert.DoesNotContain("secret", failure.Diagnostic("distill"));
     }
 
     [Theory]

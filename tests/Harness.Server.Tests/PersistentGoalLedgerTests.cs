@@ -152,6 +152,36 @@ public sealed class PersistentGoalLedgerTests
     }
 
     [Theory]
+    [InlineData("active", false, "not satisfied")]
+    [InlineData("paused", false, "not satisfied")]
+    [InlineData("cancelled", false, "not satisfied")]
+    [InlineData("satisfied", true, "pending evidence support")]
+    public void FocusDiagnosticsIdentifyUnresolvedPrerequisiteWithoutLeakingContent(string lifecycle, bool pending, string reason)
+    {
+        var state = Apply(Empty, Add("a", "PRIVATE_PREREQUISITE", lifecycle), Add("b", "PRIVATE_FOCUS"),
+            Op("add_detail", ("newRef", "new:wait"), ("goalRef", "new:b"), ("kind", "dependency"),
+                ("text", "PRIVATE_DEPENDENCY"), ("relatedGoalRef", "new:a")));
+        state = state with { Goals = state.Goals.Select(goal => goal.Alias == 1 ? goal with { SupportPending = pending } : goal).ToArray() };
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("set_focus", ("goalRef", "g2"), ("explanation", "PRIVATE_EXPLANATION"))));
+        Assert.Equal($"Primary focus g2 has unresolved prerequisite d3 on g1 ({reason}).", error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
+        Assert.Null(state.FocusGoalId);
+    }
+
+    [Fact]
+    public void FocusDiagnosticsDistinguishPendingSupportFromInactiveLifecycle()
+    {
+        var state = Apply(Empty, Add("a", "PRIVATE_GOAL"));
+        var pending = state with { Goals = [state.Goals[0] with { SupportPending = true }] };
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(pending,
+            Op("set_focus", ("goalRef", "g1"), ("explanation", "PRIVATE_REASON"))));
+        Assert.Equal("Primary focus g1 has pending evidence support.", error.Message);
+        Assert.True(pending.Goals[0].SupportPending);
+        Assert.Null(pending.FocusGoalId);
+    }
+
+    [Theory]
     [InlineData("active", false)]
     [InlineData("cancelled", false)]
     [InlineData("satisfied", true)]
@@ -461,7 +491,8 @@ public sealed class PersistentGoalLedgerTests
         var state = Apply(Empty, Add("a", "A"),
             Op("set_focus", ("goalRef", "new:a"), ("explanation", "Work on A")));
         var change = Op("set_state", ("goalRef", "g1"), ("state", lifecycle));
-        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, change));
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, change));
+        Assert.Equal("Primary focus g1 is not active.", error.Message);
         Assert.Equal("active", Assert.Single(state.Goals).State);
         var updated = Apply(state, change,
             Op("set_focus", ("goalRef", null), ("explanation", "No active work selected")));

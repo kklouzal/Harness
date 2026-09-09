@@ -28,7 +28,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         if (supported)
             Assert.Equal(1123, await service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(), "auto", CancellationToken.None));
         else
-            await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => service.CountVllmPromptTokensAsync(
+            await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountVllmPromptTokensAsync(
                 Provider(), VllmImageViewTests.Messages(), "auto", CancellationToken.None));
         Assert.Equal(supported, tokenized);
     }
@@ -53,7 +53,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         if (supported)
             Assert.Equal(1123, await service.CountVllmPromptTokensAsync(Provider(), VllmVideoViewTests.Messages(includeImage: false), "auto", CancellationToken.None));
         else
-            await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => service.CountVllmPromptTokensAsync(
+            await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountVllmPromptTokensAsync(
                 Provider(), VllmVideoViewTests.Messages(includeImage: false), "auto", CancellationToken.None));
         Assert.Equal(supported, tokenized);
     }
@@ -74,7 +74,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         var service = CreateService(handler);
         Assert.Equal(2048, await service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(image), "auto", CancellationToken.None));
         reject = true;
-        var error = await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
+        var error = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
             service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(image), "auto", CancellationToken.None));
         Assert.Contains("HTTP 400", error.Message);
         Assert.Contains("no generation request", error.Message);
@@ -577,7 +577,7 @@ public sealed class OpenAiCompatibleContextServiceTests
     public async Task VllmMalformedCountIsNotClassifiedAsOversized()
     {
         var handler = new RecordingHandler(_ => Json("{\"count\":\"invalid\"}"));
-        await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
             CreateService(handler).CountPlainVllmPromptTokensAsync(
                 Provider(), [HarnessMessage.User("source")], CancellationToken.None));
     }
@@ -682,7 +682,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         var service = CreateService(new RecordingHandler((_, _) => Task.FromResult(
             new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))));
 
-        await Assert.ThrowsAsync<ProviderContextUnavailableException>(() =>
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
             service.ProbeRuntimeSystemMessageAsync(
                 Provider(), isVllm: false, "llama.cpp", CancellationToken.None));
     }
@@ -776,6 +776,123 @@ public sealed class OpenAiCompatibleContextServiceTests
             CreateService(handler).CountPlainPromptTokensAsync(Provider(),
                 [HarnessMessage.User("source")], CancellationToken.None));
         Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task LlamaOrchestrationAllowsContextAdvertisedOnlyByProps()
+    {
+        var service = CreateService(new RecordingHandler(request =>
+            request.RequestUri!.AbsolutePath.EndsWith("props", StringComparison.Ordinal)
+                ? Json("""
+                    {"default_generation_settings":{"n_ctx":8192},"chat_template_caps":{
+                      "supports_tools":true,"supports_tool_calls":true,"supports_system_role":true}}
+                    """)
+                : Json("""
+                    {"data":[{"id":"selected"}],"models":[{"model":"selected","capabilities":["completion"]}]}
+                    """)));
+        var metadata = await service.GetLlamaOrchestrationMetadataAsync(Provider(), CancellationToken.None);
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
+    }
+
+    [Theory]
+    [InlineData("metadata")]
+    [InlineData("vllm-count")]
+    [InlineData("llama-count")]
+    public async Task RequiredContextOperationsAllowValidResponsesBeyondProbeDeadline(string operation)
+    {
+        var handler = new RecordingHandler(async (request, cancellationToken) =>
+        {
+            if (!request.RequestUri!.AbsolutePath.EndsWith("apply-template", StringComparison.Ordinal))
+                await Task.Delay(TimeSpan.FromMilliseconds(2200), cancellationToken);
+            return request.RequestUri.AbsolutePath switch
+            {
+                "/prefix/v1/models" => Json("{\"data\":[{\"id\":\"selected\",\"max_model_len\":262144}]}"),
+                "/prefix/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+                _ => Json("{\"count\":3,\"tokens\":[1,2,3]}")
+            };
+        });
+        var service = CreateService(handler);
+        if (operation == "metadata")
+            Assert.Equal(262144, (await service.GetVllmOrchestrationMetadataAsync(
+                Provider(), CancellationToken.None)).Capability.ContextMaximum);
+        else if (operation == "vllm-count")
+            Assert.Equal(3, await service.CountPlainVllmPromptTokensAsync(
+                Provider(), [HarnessMessage.User("input")], CancellationToken.None));
+        else
+            Assert.Equal(3, await service.CountPlainPromptTokensAsync(
+                Provider(), [HarnessMessage.User("input")], CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("{}", "data array")]
+    [InlineData("[]", "JSON object")]
+    [InlineData("{\"data\":[]}", "absent")]
+    [InlineData("{\"data\":[{\"id\":\"selected\"}]}", "context maximum")]
+    public async Task RequiredMetadataReportsSafeSpecificFailure(string body, string expected)
+    {
+        var service = CreateService(new RecordingHandler(_ => Json(body)));
+        var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            service.GetVllmOrchestrationMetadataAsync(Provider(), CancellationToken.None));
+        Assert.Contains(expected, exception.Message);
+        Assert.Contains("model metadata discovery", exception.Message);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RequiredMetadataDistinguishesCallerCancellationFromProviderTimeout(bool callerCancels)
+    {
+        var service = CreateService(new RecordingHandler(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return Json("{}");
+        }));
+        using var caller = new CancellationTokenSource();
+        var provider = Provider() with { RequestTimeout = TimeSpan.FromMilliseconds(100) };
+        if (callerCancels)
+        {
+            provider = provider with { RequestTimeout = TimeSpan.FromSeconds(10) };
+            caller.CancelAfter(TimeSpan.FromMilliseconds(100));
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+                service.GetVllmOrchestrationMetadataAsync(provider, caller.Token));
+        }
+        else
+        {
+            var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+                service.GetVllmOrchestrationMetadataAsync(provider, caller.Token));
+            Assert.Contains("model metadata discovery timed out", exception.Message);
+        }
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task ExactCountingReportsOperationalTimeout(bool vllm)
+    {
+        var service = CreateService(new RecordingHandler(async (_, token) =>
+        {
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            return Json("{}");
+        }));
+        var provider = Provider() with { RequestTimeout = TimeSpan.FromMilliseconds(100) };
+        var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => vllm
+            ? service.CountVllmPromptTokensAsync(provider, [HarnessMessage.User("input")], "auto", CancellationToken.None)
+            : service.CountPromptTokensAsync(provider, [HarnessMessage.User("input")], CancellationToken.None));
+        Assert.Contains("exact prompt counting timed out", exception.Message);
+    }
+
+    [Fact]
+    public async Task RequiredMetadataReportsHttpStatusWithoutProviderBody()
+    {
+        var service = CreateService(new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+        {
+            Content = new StringContent("sensitive provider diagnostic")
+        }));
+        var exception = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            service.GetVllmOrchestrationMetadataAsync(Provider(), CancellationToken.None));
+        Assert.Contains("HTTP 503", exception.Message);
+        Assert.DoesNotContain("sensitive", exception.ToString());
     }
 
     private static ProviderConfig Provider(string model = "selected") => new(

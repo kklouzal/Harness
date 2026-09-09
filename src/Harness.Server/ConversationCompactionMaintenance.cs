@@ -120,7 +120,7 @@ internal sealed class ConversationCompactionMaintenance(
                 else
                 {
                     var metadata = ProviderResultContract.Validate(
-                        await promptMetrics!.GetMetadataAsync(contextProvider, cancellationToken));
+                        await promptMetrics!.GetOrchestrationMetadataAsync(contextProvider, cancellationToken));
                     if (metadata.Capability.ContextMaximum is not int maximum)
                         return new("not_needed", "The provider context capacity is unavailable.");
                     contextMaximum = maximum;
@@ -388,13 +388,14 @@ internal sealed class ConversationCompactionMaintenance(
                 exception,
                 "Conversation {ConversationId} could not be compacted; verbatim context was retained",
                 conversationId);
+            var failure = "Conversation compaction failed; verbatim context was retained. "
+                + ProviderCompactionService.FailureReason(exception);
             if (pendingId.HasValue)
             {
                 await TryFailAsync(
-                    pendingId.Value, ownerUserId, conversationId,
-                    "Conversation compaction failed; verbatim context was retained.");
+                    pendingId.Value, ownerUserId, conversationId, failure);
             }
-            return new("failed", "Compaction could not complete; the prior context projection remains authoritative.", pendingId);
+            return new("failed", failure, pendingId);
         }
     }
 

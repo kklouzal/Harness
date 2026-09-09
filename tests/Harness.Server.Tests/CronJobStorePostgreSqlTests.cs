@@ -255,10 +255,33 @@ public sealed class CronJobStorePostgreSqlTests
                 now, TestContext.Current.CancellationToken)).Progressed);
             Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
                 now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
-            await SetRunTerminal(connectionString, continuation.RunId);
+            var goals = new GoalLedgerStore(configuration);
+            var admitted = await goals.BeginAsync(owner.Id, queued.ConversationId.Value,
+                continuation.RunId, true, provider, TestContext.Current.CancellationToken);
+            Assert.True(admitted.HasNewEvents);
+            await CompleteWhileGoalAdmissionWaits(connectionString, owner.Id,
+                queued.ConversationId.Value, continuation.RunId, provider);
+
+            // An already admitted observer owns its history until it settles.
+            Assert.False((await store.ProcessOneAsync(
+                now, TestContext.Current.CancellationToken)).Progressed);
+            Assert.Equal(TimeSpan.FromSeconds(30), await store.NextWakeDelayAsync(
+                now, TimeSpan.FromSeconds(30), TestContext.Current.CancellationToken));
+            // A waiting observer reaches admission after terminal persistence and
+            // cannot create another attempt, including after a process restart.
+            var late = await new GoalLedgerStore(configuration).BeginAsync(owner.Id,
+                queued.ConversationId.Value, continuation.RunId, true, provider,
+                TestContext.Current.CancellationToken);
+            Assert.False(late.HasNewEvents);
+            await goals.FailAsync(admitted, owner.Id, queued.ConversationId.Value,
+                "Expected held test failure.", TestContext.Current.CancellationToken);
 
             Assert.True((await store.ProcessOneAsync(
                 now, TestContext.Current.CancellationToken)).Progressed);
+
+            var deleted = await goals.BeginAsync(owner.Id, queued.ConversationId.Value,
+                continuation.RunId, true, provider, TestContext.Current.CancellationToken);
+            Assert.False(deleted.HasNewEvents);
 
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync(TestContext.Current.CancellationToken);
@@ -544,6 +567,57 @@ public sealed class CronJobStorePostgreSqlTests
         command.Parameters.AddWithValue("job_id", jobId);
         command.Parameters.AddWithValue("run_id", runId);
         await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+    }
+
+    private static async Task CompleteWhileGoalAdmissionWaits(string connectionString,
+        Guid owner, Guid conversation, Guid run, ProviderConfig provider)
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(10));
+        await using var blocker = new NpgsqlConnection(connectionString);
+        await blocker.OpenAsync(timeout.Token);
+        await using var transaction = await blocker.BeginTransactionAsync(timeout.Token);
+        await using (var locked = new NpgsqlCommand(
+            "SELECT id FROM conversations WHERE id=@id FOR UPDATE", blocker, transaction))
+        {
+            locked.Parameters.AddWithValue("id", conversation);
+            Assert.Equal(conversation, await locked.ExecuteScalarAsync(timeout.Token));
+        }
+        var application = $"cron-goal-waiter-{Guid.NewGuid():N}";
+        var waiterConnection = new NpgsqlConnectionStringBuilder(connectionString)
+        { ApplicationName = application }.ConnectionString;
+        var waiterStore = new GoalLedgerStore(PostgresTestSupport.Configuration(
+            waiterConnection, application, "Cron goal waiter"));
+        var admission = waiterStore.BeginAsync(owner, conversation, run, true, provider, timeout.Token);
+        try
+        {
+            await using var monitor = new NpgsqlConnection(connectionString);
+            await monitor.OpenAsync(timeout.Token);
+            await using var waiting = new NpgsqlCommand("""
+                SELECT EXISTS(SELECT 1 FROM pg_stat_activity
+                    WHERE application_name=@application AND wait_event_type='Lock'
+                        AND @blocker=ANY(pg_blocking_pids(pid)));
+                """, monitor);
+            waiting.Parameters.AddWithValue("application", application);
+            waiting.Parameters.AddWithValue("blocker", blocker.ProcessID);
+            while (await waiting.ExecuteScalarAsync(timeout.Token) is not true)
+                await Task.Delay(10, timeout.Token);
+            Assert.False(admission.IsCompleted);
+            await using var complete = new NpgsqlCommand("""
+                UPDATE runs SET status='succeeded', started_at=created_at,
+                    completed_at=clock_timestamp() WHERE id=@run;
+                """, blocker, transaction);
+            complete.Parameters.AddWithValue("run", run);
+            Assert.Equal(1, await complete.ExecuteNonQueryAsync(timeout.Token));
+            await transaction.CommitAsync(timeout.Token);
+            Assert.False((await admission).HasNewEvents);
+        }
+        finally
+        {
+            await timeout.CancelAsync();
+            try { await admission; }
+            catch (OperationCanceledException) when (timeout.IsCancellationRequested) { }
+        }
     }
 
     private static async Task SetRunTerminal(string connectionString, Guid runId)

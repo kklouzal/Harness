@@ -5,7 +5,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 type SkillMode = 'disabled' | 'shadow' | 'active'
 type SkillSummary = { id: string; title: string; status: string; revision: number; retirementReason: string | null }
 type SkillPage = { skills: SkillSummary[]; hasMore: boolean; nextCursor: string | null }
-type MiningStatus = { pending: number; completed: number; failed: number; calls: number; promptTokens: number | null; completionTokens: number | null; unknownUsageCalls: number; lastFailure?: string | null }
+type MiningStatus = { pending: number; completed: number; failed: number; stale: number; calls: number; promptTokens: number | null; completionTokens: number | null; unknownUsageCalls: number; lastFailure?: string | null }
 type SkillDetail = { id: string; revision: number; status: string; body: string; validation: string }
 
 export function SkillsPanel({ agentId }: { agentId: string }) {
@@ -91,7 +91,7 @@ export function SkillsPanel({ agentId }: { agentId: string }) {
       </div>
       <p className="muted">Mining uses provider resources and may take time. Previously delivered guidance remains until normal context compaction; deleting a skill withdraws it.</p>
       {mining && <p role="status">
-        Mining: {mining.pending.toLocaleString()} pending · {mining.completed.toLocaleString()} completed · {mining.failed.toLocaleString()} failed.
+        Mining: {mining.pending.toLocaleString()} pending · {mining.completed.toLocaleString()} completed · {mining.failed.toLocaleString()} failed · {mining.stale.toLocaleString()} invalidated/superseded.
         {' '}Learning call attempts: {mining.calls.toLocaleString()}.
         {mining.promptTokens != null && <> Input tokens: {mining.promptTokens.toLocaleString()}.</>}
         {mining.completionTokens != null && <> Output tokens: {mining.completionTokens.toLocaleString()}.</>}

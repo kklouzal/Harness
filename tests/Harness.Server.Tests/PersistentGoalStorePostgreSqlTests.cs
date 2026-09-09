@@ -388,10 +388,12 @@ public sealed class PersistentGoalStorePostgreSqlTests
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
             await using (var old = new NpgsqlCommand("""
+                UPDATE runs SET status='succeeded',completed_at=clock_timestamp() WHERE id=@run;
                 INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
                 VALUES(gen_random_uuid(),@owner,@conversation,'user','Earlier standalone request',clock_timestamp()-interval '1 day');
                 """, connection))
             {
+                old.Parameters.AddWithValue("run", run);
                 old.Parameters.AddWithValue("owner", owner.Id);
                 old.Parameters.AddWithValue("conversation", conversation);
                 await old.ExecuteNonQueryAsync(token);

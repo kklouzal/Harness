@@ -1005,9 +1005,10 @@ public sealed class ExecInteractiveToolTests
     }
 
     [Theory]
-    [InlineData("running", null, null, "succeeded", 0, null)]
+    [InlineData("running", null, null, "succeeded", null, null)]
     [InlineData("succeeded", 0, null, "succeeded", 0, null)]
-    [InlineData("terminated", null, null, "succeeded", 0, null)]
+    [InlineData("terminated", null, null, "succeeded", null, null)]
+    [InlineData("terminated", 143, null, "succeeded", 143, null)]
     [InlineData("failed", 7, null, "failed", 7, null)]
     [InlineData("timed_out", null, "expired", "timed_out", null, "expired")]
     [InlineData("output_limit_exceeded", null, "too much", "execution_failed", null, "too much")]

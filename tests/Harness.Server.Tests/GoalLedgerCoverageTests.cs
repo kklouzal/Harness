@@ -85,7 +85,7 @@ public sealed class GoalLedgerCoverageTests
         first = await fixture.Store.ResizeAsync(first, fixture.Owner, fixture.Conversation,
             12_000, CancellationToken.None);
         await fixture.Store.FailAsync(first, fixture.Owner, fixture.Conversation,
-            "Synthetic interruption", CancellationToken.None);
+            "Synthetic interruption", CancellationToken.None, holdGeneration: false);
         var replay = await fixture.BeginAsync();
         Assert.Equal(0, replay.Events[0].Offset);
         var assembled = new StringBuilder();

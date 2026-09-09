@@ -117,6 +117,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         using var client = httpClientFactory.CreateClient(HttpClientName);
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
+        if (response.StatusCode is System.Net.HttpStatusCode.TooManyRequests
+            or System.Net.HttpStatusCode.ServiceUnavailable)
+            throw new ProviderTransientCompletionException((int)response.StatusCode);
         if (!response.IsSuccessStatusCode)
             throw new ProviderUnavailableException(
                 $"{providerLabel} returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
@@ -193,10 +196,13 @@ internal static class OpenAiNonStreamingCompletionParser
                 return new(ReadFunctionArguments(message, function.Name, normalizedFinishReason,
                     providerLabel, usage), normalizedFinishReason, usage);
 
-            if (!TryGetUnique(message, "content", out var content)
-                || content.ValueKind != JsonValueKind.String
-                || HasInvalidOrNonemptyToolCalls(message))
-                throw Invalid(providerLabel);
+            if (!TryGetUnique(message, "content", out var content))
+                throw new ProviderTextCompletionException("missing_or_duplicate_content", normalizedFinishReason, usage);
+            if (content.ValueKind != JsonValueKind.String)
+                throw new ProviderTextCompletionException(content.ValueKind == JsonValueKind.Null
+                    ? "null_content" : "invalid_content_type", normalizedFinishReason, usage);
+            if (HasInvalidOrNonemptyToolCalls(message))
+                throw new ProviderTextCompletionException("unexpected_tool_calls", normalizedFinishReason, usage);
             return new(content.GetString()!, normalizedFinishReason, usage);
         }
         catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
@@ -310,3 +316,14 @@ internal static class OpenAiNonStreamingCompletionParser
     private static ProviderProtocolException Invalid(string providerLabel) =>
         new($"{providerLabel} returned an invalid completion envelope.");
 }
+
+// Fixed categories and validated usage only: never retain provider content or reasoning.
+internal sealed class ProviderTextCompletionException(
+    string category, HarnessFinishReason finishReason, HarnessTextUsage? usage)
+    : ProviderProtocolException($"Provider completion rejected: {category}; finish={finishReason}; prompt_tokens={usage?.PromptTokens}; completion_tokens={usage?.CompletionTokens}.")
+{
+    internal string Diagnostic => Message;
+}
+
+internal sealed class ProviderTransientCompletionException(int statusCode)
+    : ProviderUnavailableException($"Provider temporarily rejected completion (HTTP {statusCode}).");

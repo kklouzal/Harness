@@ -382,10 +382,24 @@ internal static class PersistentGoalLedgerContract
                 visiting.Remove(id); visited.Add(id);
             }
             foreach (var id in goals.Keys) Visit(id);
-            if (focusId is Guid selected && (goals[selected].State != "active" || pendingSupport[selected]
-                || goals[selected].Details.Any(d => !d.Retracted && d.Kind == "dependency"
-                    && d.RelatedGoalId is Guid predecessor && (goals[predecessor].State != "satisfied" || pendingSupport[predecessor]))))
-                throw Invalid("Primary focus must be active and have resolved explicit prerequisites.");
+            if (focusId is Guid selected)
+            {
+                var selectedGoal = goals[selected];
+                // Only bounded, core-assigned aliases and fixed reasons enter diagnostics.
+                if (selectedGoal.State != "active")
+                    throw Invalid($"Primary focus g{selectedGoal.Alias} is not active.");
+                if (pendingSupport[selected])
+                    throw Invalid($"Primary focus g{selectedGoal.Alias} has pending evidence support.");
+                var unresolved = selectedGoal.Details.FirstOrDefault(d => !d.Retracted && d.Kind == "dependency"
+                    && d.RelatedGoalId is Guid predecessor && (goals[predecessor].State != "satisfied" || pendingSupport[predecessor]));
+                if (unresolved?.RelatedGoalId is Guid prerequisite)
+                {
+                    var predecessor = goals[prerequisite];
+                    throw Invalid($"Primary focus g{selectedGoal.Alias} has unresolved prerequisite d{unresolved.Alias} " +
+                        $"on g{predecessor.Alias} (" +
+                        (predecessor.State != "satisfied" ? "not satisfied" : "pending evidence support") + ").");
+                }
+            }
             // Presentation uses stable creation aliases within each parent. Moving
             // an outcome never renumbers omitted historical siblings.
             var result = goals.Values.OrderBy(g => g.ParentId).ThenBy(g => g.Alias).ToArray();

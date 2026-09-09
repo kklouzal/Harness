@@ -7,6 +7,29 @@ namespace Harness.Server.Tests;
 
 public sealed class GoalLedgerTests
 {
+    [Theory]
+    [InlineData("g1", null, "requested_references_already_supplied")]
+    [InlineData("d2", null, "requested_references_already_supplied")]
+    [InlineData("00000000-0000-0000-0000-000000000001", null, "requested_references_already_supplied")]
+    [InlineData("g99", null, "requested_references_unavailable_at_frontier")]
+    [InlineData("sensitive-invalid-reference", null, "requested_references_unavailable_at_frontier")]
+    [InlineData(null, "sensitive query", "query_returned_no_additional_context")]
+    [InlineData("g1", "sensitive query", "query_returned_no_additional_context")]
+    [InlineData(null, null, "no_references_or_query")]
+    public void UnavailableContextDiagnosticsUseOnlyKnownFactsAndNeverEchoRequestContent(
+        string? reference, string? query, string expectedReason)
+    {
+        var source = new GoalLedgerObservationSource(Guid.NewGuid(), 0, Guid.NewGuid(), default, null,
+            [new(Guid.Parse("00000000-0000-0000-0000-000000000001"), "user", "private evidence", default)], false)
+        {
+            PersistentState = new(0, 3, null, "", [new(Guid.NewGuid(), 1, null, "private goal", "active", 0,
+                [new(Guid.NewGuid(), 2, "constraint", "private detail", null, false, 0)], [])])
+        };
+        Assert.Equal($"Goal context request returned no additional available information: {expectedReason}.",
+            GoalLedgerStore.NoAdditionalContextReason(source,
+                new PersistentGoalContextRequestException(reference is null ? [] : [reference], query)));
+    }
+
     [Fact]
     public async Task BackgroundStorageOutageRemainsRetryableInsteadOfHoldingTheEvidenceGeneration()
     {

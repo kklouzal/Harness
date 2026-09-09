@@ -33,7 +33,7 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const requests = [], errors = []
   let mode = 'disabled', status = 'shadow', deleted = false, failDetail = false, failActivation = false, slowDetail = false
-  const mining = { pending: 0, completed: 2, failed: 1, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold' }
+  const mining = { pending: 0, completed: 2, failed: 1, stale: 2, calls: 4, promptTokens: 120, completionTokens: 30, unknownUsageCalls: 1, lastFailure: 'Controlled capacity hold' }
   page.on('pageerror', error => errors.push(error.message))
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url())
@@ -87,8 +87,12 @@ try {
   await page.waitForFunction(() => !document.querySelector('select').disabled)
   await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
   await page.getByText('2 conversation scopes queued for mining.', { exact: false }).waitFor()
+  await page.getByText('2 invalidated/superseded.', { exact: false }).waitFor()
   await page.getByRole('button', { name: 'Retry held mining', exact: true }).click()
   await page.getByText('1 held mining packets queued for another attempt.', { exact: true }).waitFor()
+  await page.getByText('0 failed · 2 invalidated/superseded.', { exact: false }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Retry held mining', exact: true }).count(), 0)
+  assert.equal(await page.getByText('Last mining failure:', { exact: false }).count(), 0)
   await page.getByRole('button', { name: 'Read skill', exact: true }).click()
   await page.getByText('ARCHIVE_PROCEDURE_BODY', { exact: true }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Activate reviewed skill', exact: true }).count(), 0)

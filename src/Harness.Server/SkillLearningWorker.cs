@@ -322,7 +322,7 @@ internal sealed class SkillLearningWorker(
             var category = exception switch
             {
                 ProviderContextUnavailableException => "capacity_unavailable",
-                SkillLearningResponseException response => response.Category,
+                SkillLearningResponseException response => response.Diagnostic(job.Stage),
                 ProviderFunctionSubmissionException submission => "invalid_response:" + submission.FailureCategory,
                 ArgumentException => "invalid_response:invalid_procedure",
                 ProviderProtocolException => "invalid_response:provider_protocol",
@@ -452,15 +452,36 @@ internal sealed class SkillLearningWorker(
         var document = root.GetProperty("candidate");
         if (document.ValueKind == JsonValueKind.Null)
         {
-            SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, false);
+            SkillLearningContract.At("$.evidenceRefs", () => SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, false));
             return (null, [], null, null);
         }
-        SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements");
+        SkillLearningContract.At("$.candidate", () => { SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"); return true; });
         SkillDocument candidate;
         try { candidate = document.Deserialize<SkillDocument>(SkillContract.Json)!; }
-        catch (JsonException e) { throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure.", e); }
-        SkillContract.Render(candidate);
-        return (candidate, SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, true), existing, revision);
+        catch (JsonException exception)
+        {
+            var path = "$.candidate";
+            // Shape already proved these field names belong to the schema. Never retain an arbitrary JSON exception path.
+            foreach (var property in document.EnumerateObject())
+            {
+                var field = "$." + property.Name;
+                if (exception.Path == field) path += "." + property.Name;
+                else if (exception.Path is { } reported && reported.StartsWith(field + "[", StringComparison.Ordinal)
+                    && reported.EndsWith(']') && reported.Length <= field.Length + 4
+                    && int.TryParse(reported.AsSpan(field.Length + 1, reported.Length - field.Length - 2),
+                        System.Globalization.NumberStyles.None, System.Globalization.CultureInfo.InvariantCulture, out var index)
+                    && index < SkillContract.MaximumSectionItems)
+                    path += $".{property.Name}[{index}]";
+            }
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure.", reason: "invalid_procedure") { SchemaPath = path };
+        }
+        try { SkillContract.Render(candidate); }
+        catch (ArgumentException exception)
+        {
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure.", reason: "invalid_procedure")
+            { SchemaPath = "$.candidate" + (exception.ParamName is { } path ? path[1..] : "") };
+        }
+        return (candidate, SkillLearningContract.At("$.evidenceRefs", () => SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, true)), existing, revision);
     }
 }
 

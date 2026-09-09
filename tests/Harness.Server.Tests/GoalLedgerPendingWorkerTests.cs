@@ -45,6 +45,67 @@ public sealed class GoalLedgerPendingWorkerTests
     }
 
     [PostgreSqlFact]
+    public async Task SelectedBackgroundWorkDefersWhenForegroundQueuesBeforeAdmission()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"goal-defer-{Guid.NewGuid():N}", "Goal defer owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            using var message = await client.PostAsJsonAsync($"/api/conversations/{conversation.Id}/messages",
+                new { content = "Keep this goal while foreground work starts." }, token);
+            message.EnsureSuccessStatusCode();
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            Guid scope;
+            await using (var query = new NpgsqlCommand("SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'", connection))
+            {
+                query.Parameters.AddWithValue("conversation", conversation.Id);
+                scope = (Guid)(await query.ExecuteScalarAsync(token))!;
+            }
+            var after = Guid.Empty;
+            GoalLedgerPendingWork? selected = null;
+            while (await GoalLedgerPendingWorker.ReadPendingAsync(cs, after, token) is { } pending)
+            {
+                if (pending.Scope == scope) { selected = pending; break; }
+                after = pending.Scope;
+            }
+            Assert.NotNull(selected);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await using (var queue = new NpgsqlCommand("""
+                SELECT id FROM conversations WHERE id=@conversation FOR UPDATE;
+                INSERT INTO runs (id,owner_user_id,conversation_id,status)
+                VALUES (gen_random_uuid(),@owner,@conversation,'queued');
+                """, connection, transaction))
+            {
+                queue.Parameters.AddWithValue("conversation", conversation.Id);
+                queue.Parameters.AddWithValue("owner", owner.Id);
+                await queue.ExecuteNonQueryAsync(token);
+            }
+            var admission = new GoalLedgerStore(configuration).BeginAsync(owner.Id, conversation.Id,
+                Guid.Empty, false, null, token, executionScopeId: scope);
+            Assert.False(admission.IsCompleted);
+            await transaction.CommitAsync(token);
+            await Assert.ThrowsAsync<GoalLedgerAdmissionDeferredException>(() => admission);
+            await using var verify = new NpgsqlCommand("""
+                SELECT failed_generation,(SELECT count(*) FROM conversation_goal_ledger_updates WHERE conversation_id=@conversation)
+                FROM goal_ledgers WHERE scope_id=@scope;
+                """, connection);
+            verify.Parameters.AddWithValue("conversation", conversation.Id);
+            verify.Parameters.AddWithValue("scope", scope);
+            await using var reader = await verify.ExecuteReaderAsync(token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal(-1, reader.GetInt64(0));
+            Assert.Equal(0, reader.GetInt64(1));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task FailureSettlementIsAtomicAndDoesNotHoldCancelledOrChangedWork()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
@@ -70,14 +131,14 @@ public sealed class GoalLedgerPendingWorkerTests
             // Admission failures have no persisted attempt; hold only unchanged work.
             var admission = new GoalLedgerPendingWork(owner.Id, conversation.Id, scope,
                 await Read("dirty_generation"), await Read("progress_revision"));
-            await GoalLedgerPendingWorker.HoldFailedAdmissionAsync(cs, admission, token);
+            await new GoalLedgerStore(configuration).HoldFailedAdmissionAsync(admission, token);
             Assert.Equal(admission.Generation, await Read("failed_generation"));
             await Mutate("UPDATE goal_ledgers SET failed_generation=-1,progress_revision=progress_revision+1 WHERE scope_id=@scope");
-            await GoalLedgerPendingWorker.HoldFailedAdmissionAsync(cs, admission, token);
+            await new GoalLedgerStore(configuration).HoldFailedAdmissionAsync(admission, token);
             Assert.Equal(-1, await Read("failed_generation"));
             admission = admission with { Progress = await Read("progress_revision") };
             await Mutate("UPDATE goal_ledgers SET dirty_generation=dirty_generation+1 WHERE scope_id=@scope");
-            await GoalLedgerPendingWorker.HoldFailedAdmissionAsync(cs, admission, token);
+            await new GoalLedgerStore(configuration).HoldFailedAdmissionAsync(admission, token);
             Assert.Equal(-1, await Read("failed_generation"));
 
             var store = new GoalLedgerStore(configuration);
@@ -88,7 +149,9 @@ public sealed class GoalLedgerPendingWorkerTests
             Assert.Equal(source.DirtyGeneration, await Read("failed_generation"));
             Assert.Equal(source.ProgressRevision, await Read("progress_revision"));
 
-            // Explicit observation is still possible while automatic work is held.
+            // Explicit observation cannot bypass an unchanged failure hold.
+            await Assert.ThrowsAsync<GoalLedgerAdmissionHeldException>(() => Begin());
+            await Mutate("UPDATE goal_ledgers SET dirty_generation=dirty_generation+1 WHERE scope_id=@scope");
             var cancelled = await Begin();
             await Mutate("UPDATE goal_ledgers SET failed_generation=-1 WHERE scope_id=@scope");
             await store.FailAsync(cancelled, owner.Id, conversation.Id, "cancelled", token, holdGeneration: false);
@@ -132,7 +195,8 @@ public sealed class GoalLedgerPendingWorkerTests
             await store.FailAsync(source, owner.Id, conversation.Id, "retry settlement", token);
             Assert.Equal(source.DirtyGeneration, await Read("failed_generation"));
 
-            // A successful retry cannot be overwritten or re-held by a late failure.
+            // Changed evidence admits a retry; late failure cannot overwrite its success.
+            await Mutate("UPDATE goal_ledgers SET dirty_generation=dirty_generation+1 WHERE scope_id=@scope");
             source = await Begin();
             await store.ApplyAsync(source, owner.Id, conversation.Id,
                 "{\"decision\":\"apply\",\"operations\":[]}", null, token);
@@ -144,13 +208,17 @@ public sealed class GoalLedgerPendingWorkerTests
             }
 
             // Presentation changes do not justify another provider request; execution changes do.
+            await Mutate("UPDATE goal_ledgers SET dirty_generation=dirty_generation+1 WHERE scope_id=@scope");
             await Mutate("UPDATE provider_defaults SET default_goal_ledger_provider_id=default_chat_provider_id WHERE owner_user_id=@owner");
             await Mutate("UPDATE goal_ledgers SET failed_generation=dirty_generation WHERE scope_id=@scope");
             var held = await Read("failed_generation");
             await Mutate("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
             Assert.Equal(held, await Read("dirty_generation"));
+            await Assert.ThrowsAsync<GoalLedgerAdmissionHeldException>(() => Begin());
             await Mutate("UPDATE providers SET model=model||'-changed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
             Assert.Equal(held + 1, await Read("dirty_generation"));
+            source = await Begin();
+            await store.FailAsync(source, owner.Id, conversation.Id, "cancelled after provider change", token, holdGeneration: false);
 
             Task<GoalLedgerObservationSource> Begin() => store.BeginAsync(owner.Id, conversation.Id,
                 Guid.Empty, false, null, token, executionScopeId: scope);
