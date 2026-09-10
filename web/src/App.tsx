@@ -1,3 +1,4 @@
+import { TurnTimer } from './TurnTimer.tsx'
 import {
   FormEvent,
   KeyboardEvent,
@@ -124,6 +125,7 @@ import {
   validateExecTimeoutSeconds,
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
+  validateGoalLedgerMaxTokens,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 import {
@@ -333,6 +335,7 @@ export function App() {
   const [settingsInteractiveSessionLimit, setSettingsInteractiveSessionLimit] = useState('')
   const [settingsArchiveSummaryCharacters, setSettingsArchiveSummaryCharacters] = useState('')
   const [settingsRecentSummaryCharacters, setSettingsRecentSummaryCharacters] = useState('')
+  const [settingsGoalLedgerMaxTokens, setSettingsGoalLedgerMaxTokens] = useState('')
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
@@ -578,12 +581,14 @@ export function App() {
     ?? (Number(settingsRecentSummaryCharacters) < Number(settingsArchiveSummaryCharacters)
       ? 'The recent summary target must be greater than or equal to the archive target.'
       : null)
+  const settingsGoalLedgerError = validateGoalLedgerMaxTokens(Number(settingsGoalLedgerMaxTokens))
   const settingsValidation = settingsTokenError
     ?? settingsForegroundError
     ?? settingsBackgroundError
     ?? settingsInteractiveError
     ?? settingsArchiveError
     ?? settingsRecentError
+    ?? settingsGoalLedgerError
   const settingsValidationTarget = settingsTokenError
     ? 'settings-reserve-tokens'
     : settingsForegroundError
@@ -596,7 +601,9 @@ export function App() {
             ? 'settings-archive-summary-characters'
             : settingsRecentError
               ? 'settings-recent-summary-characters'
-              : null
+              : settingsGoalLedgerError
+                ? 'settings-goal-ledger-max-tokens'
+                : null
   const latestToast = toasts.at(-1)
   const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
@@ -608,6 +615,7 @@ export function App() {
     : null
   const latestCompaction = compactions.length > 0 ? compactions[compactions.length - 1] : null
   const latestRun = runs.at(-1) ?? null
+  const timerRun = activeRun ?? latestRun
   const latestFailedCompaction = latestCompaction?.status === 'failed'
     && latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id)
     ? latestCompaction
@@ -2730,6 +2738,7 @@ export function App() {
       setSettingsInteractiveSessionLimit(String(loaded.interactiveSessionLimit))
       setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
+      setSettingsGoalLedgerMaxTokens(String(loaded.goalLedgerMaxTokens))
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
       setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
     } catch (error) {
@@ -2868,6 +2877,7 @@ export function App() {
         interactiveSessionLimit: Number(settingsInteractiveSessionLimit),
         archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
         recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
+        goalLedgerMaxTokens: Number(settingsGoalLedgerMaxTokens),
         expectedRevision: runtimeSettings.revision,
       }, 'PUT'))
       setRuntimeSettings(saved)
@@ -2877,6 +2887,7 @@ export function App() {
       setSettingsInteractiveSessionLimit(String(saved.interactiveSessionLimit))
       setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
+      setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
       setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
       const status = await api<ProviderStatus>('/api/provider/status')
       setProviderStatus(status)
@@ -3905,6 +3916,13 @@ export function App() {
                   {settingsInteractiveError && <small className="field-error" id="settings-interactive-session-limit-error">{settingsInteractiveError}</small>}
                   <small>Maximum active interactive terminals in one run. Default: 3. Lower values affect new starts without stopping existing terminals.</small>
                 </fieldset>
+                <fieldset className="settings-timeouts">
+                  <legend>Goal ledger</legend>
+                  <label htmlFor="settings-goal-ledger-max-tokens">Maximum goal ledger tokens</label>
+                  <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
+                  <small id="settings-goal-ledger-max-tokens-help">Budget for the ledger injected into the main model. The goal observer is prompted to consolidate progress as usage approaches this maximum; entries are not automatically truncated or rejected.</small>
+                  {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
+                </fieldset>
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
                 <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}
@@ -4160,7 +4178,11 @@ export function App() {
         <WorkspaceContent labelledBy="messages-title">
           <WorkspaceHeader
             eyebrow="Messages"
-            title={selectedConversation?.title ?? 'No conversation selected'}
+            title={<span className="conversation-title-with-timer">
+              <span>{selectedConversation?.title ?? 'No conversation selected'}</span>
+              {selectedConversation && timerRun?.conversationId === selectedConversation.id
+                && <TurnTimer key={timerRun.id} run={timerRun} />}
+            </span>}
             titleId="messages-title"
             actions={selectedConversation ? (<>
               <label className="conversation-selection-field" htmlFor="conversation-provider">

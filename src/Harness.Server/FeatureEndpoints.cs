@@ -1168,7 +1168,7 @@ internal static class FeatureEndpoints
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
+            SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id AND c.owner_user_id = @owner_user_id
@@ -1208,7 +1208,7 @@ internal static class FeatureEndpoints
                 reader.IsDBNull(3) ? null : reader.GetInt32(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetDateTime(6), []));
+                reader.GetDateTime(6), [], reader.IsDBNull(7) ? null : reader.GetInt64(7)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -2273,7 +2273,7 @@ internal static class FeatureEndpoints
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
     private sealed record MessageResponse(
         Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
-        string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments);
+        string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments, long? CompletionTokens = null);
     private sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
     private sealed record ConversationCompactionResponse(
         Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,

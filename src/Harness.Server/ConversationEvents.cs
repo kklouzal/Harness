@@ -358,9 +358,9 @@ internal static class ConversationEvents
             SELECT agent_id FROM conversations
             WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
-            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at
+            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens
             FROM (
-                SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at
+                SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens
                 FROM messages m
                 WHERE m.conversation_id = @conversation_id
                   AND EXISTS (
@@ -532,7 +532,7 @@ internal static class ConversationEvents
                 reader.IsDBNull(3) ? null : reader.GetInt32(3),
                 reader.GetString(4),
                 reader.GetString(5),
-                reader.GetDateTime(6), []));
+                reader.GetDateTime(6), [], reader.IsDBNull(7) ? null : reader.GetInt64(7)));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -751,7 +751,8 @@ internal static class ConversationEvents
         string Role,
         string Content,
         DateTime CreatedAt,
-        IReadOnlyList<AttachmentMetadata> Attachments);
+        IReadOnlyList<AttachmentMetadata> Attachments,
+        long? CompletionTokens = null);
 
     private sealed record ReasoningMessageState(
         Guid Id,

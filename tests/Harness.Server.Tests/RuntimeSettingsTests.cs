@@ -55,6 +55,16 @@ public sealed class RuntimeSettingsTests
             RuntimeSettingsStore.ValidateSummaryTargetCharacters(32_769));
     }
 
+    [Fact]
+    public void GoalLedgerBudgetHasBoundedTokenDomainAndDefault()
+    {
+        Assert.Equal(16384, new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0).GoalLedgerMaxTokens);
+        RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(1);
+        RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(131072);
+        Assert.Throws<ArgumentOutOfRangeException>(() => RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(0));
+        Assert.Throws<ArgumentOutOfRangeException>(() => RuntimeSettingsStore.ValidateGoalLedgerMaxTokens(131073));
+    }
+
     [PostgreSqlFact]
     public async Task SettingsRoundTripPersistsAndRejectsStaleRevision()
     {
@@ -64,16 +74,17 @@ public sealed class RuntimeSettingsTests
         var store = new RuntimeSettingsStore(configuration, new RuntimeSettingsDefaults(4096));
         var original = await store.GetAsync();
         var value = original.ReservedCompletionTokens == 2048 ? 2049 : 2048;
-        var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, original.Revision);
+        var updated = await store.UpdateAsync(value, 1200, 7200, 5, 2048, 4096, 12000, original.Revision);
         Assert.NotNull(updated);
         var persisted = await store.GetAsync();
         Assert.Equal(value, persisted.ReservedCompletionTokens);
+        Assert.Equal(12000, persisted.GoalLedgerMaxTokens);
         Assert.Equal(1200, persisted.ForegroundExecTimeoutSeconds);
         Assert.Equal(7200, persisted.BackgroundExecTimeoutSeconds);
         Assert.Equal(5, persisted.InteractiveSessionLimit);
         Assert.Equal(2048, persisted.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, persisted.RecentSummaryTargetCharacters);
-        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4, 4096, 8192, original.Revision));
+        Assert.Null(await store.UpdateAsync(value + 1, 1201, 7201, 4, 4096, 8192, 14000, original.Revision));
         Assert.NotNull(await store.UpdateAsync(
             original.ReservedCompletionTokens,
             original.ForegroundExecTimeoutSeconds,
@@ -81,6 +92,7 @@ public sealed class RuntimeSettingsTests
             original.InteractiveSessionLimit,
             original.ArchiveSummaryTargetCharacters,
             original.RecentSummaryTargetCharacters,
+            original.GoalLedgerMaxTokens,
             updated!.Revision));
     }
 
@@ -105,6 +117,7 @@ public sealed class RuntimeSettingsTests
                 revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
                 updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
             );
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_max_tokens integer NOT NULL DEFAULT 16384 CHECK (goal_ledger_max_tokens BETWEEN 1 AND 131072);
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer NOT NULL DEFAULT 3600;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS interactive_session_limit integer NOT NULL DEFAULT 3;

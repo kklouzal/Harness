@@ -855,3 +855,6 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
   .storage-metrics { grid-template-columns: 1fr; }
   .conversation-selection-field { grid-template-columns: minmax(4.75rem, 6.5rem); }
 }
+
+.conversation-title-with-timer { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 0.65rem; }
+.turn-timer { color: var(--color-muted); font-size: 0.8rem; font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }

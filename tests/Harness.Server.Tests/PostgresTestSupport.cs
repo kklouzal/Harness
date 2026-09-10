@@ -146,7 +146,7 @@ internal sealed record AttachmentResponse(
 internal sealed record MessageResponse(
     Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
     string Content, DateTime CreatedAt,
-    IReadOnlyList<AttachmentResponse>? Attachments = null);
+    IReadOnlyList<AttachmentResponse>? Attachments = null, long? CompletionTokens = null);
 internal sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
 internal sealed record RunResponse(
     Guid Id,

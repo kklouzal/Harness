@@ -386,7 +386,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var plugin = new ExactCompactionPlugin(
                 contextProvider.Type,
                 compactionProviderId,
-                limitedContextMaximum: (insufficientSavings ? 150 : 210) + DefaultSummaryReserveIncrease,
+                // Receipt savings is the boundary in this branch, not summarizer
+                // admission. Leave room for the real prompt as its instructions evolve.
+                limitedContextMaximum: insufficientSavings ? 16_384 : 210 + DefaultSummaryReserveIncrease,
                 contextMaximum: 400,
                 measurementLimit: measurementOverflow ? 194 : null);
             var adapters = new ProviderAdapterCatalog([plugin]);

@@ -2950,11 +2950,13 @@ internal sealed class RunWorker(
         }
 
         var runSequence = firstOutputRunSequence;
+        int? lastAssistantSequence = null;
         if (orderedOutput is not null)
         {
             foreach (var item in orderedOutput.Where(item =>
                          !string.IsNullOrWhiteSpace(item.Content)))
             {
+                if (!item.Reasoning) lastAssistantSequence = runSequence;
                 await InsertNativeOutputAsync(
                     connection, transaction, claim, runSequence++, item.Content,
                     item.Reasoning, cancellationToken);
@@ -2968,10 +2970,14 @@ internal sealed class RunWorker(
         }
         if (orderedOutput is null)
         {
+            lastAssistantSequence = runSequence;
             await InsertNativeOutputAsync(
                 connection, transaction, claim, runSequence, assistantContent,
                 reasoning: false, cancellationToken);
         }
+
+        if (lastAssistantSequence is int usageSequence)
+            await CaptureAssistantUsageAsync(connection, transaction, claim, usageSequence, cancellationToken);
 
         await PersistPendingQuestionAsync(
             connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);
@@ -2988,6 +2994,34 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Provider run was no longer active while completing it.");
         }
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    // A completed provider call supplies a cumulative boundary; intermediate inline
+    // output and partial failures do not. Never bridge an unknown previous boundary.
+    internal static async Task CaptureAssistantUsageAsync(
+        NpgsqlConnection connection, NpgsqlTransaction transaction, RunClaim claim,
+        int runSequence, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand("""
+            UPDATE messages m
+            SET cumulative_completion_tokens = r.completion_tokens,
+                completion_tokens = r.completion_tokens - CASE
+                    WHEN previous.id IS NULL THEN 0 ELSE previous.cumulative_completion_tokens END
+            FROM runs r
+            LEFT JOIN LATERAL (
+                SELECT p.id, p.cumulative_completion_tokens
+                FROM messages p
+                WHERE p.run_id = r.id AND p.role = 'assistant' AND p.run_sequence < @sequence
+                ORDER BY p.run_sequence DESC LIMIT 1
+            ) previous ON TRUE
+            WHERE r.id = @run_id AND r.owner_user_id = @owner_user_id
+              AND r.conversation_id = @conversation_id AND r.status = 'running'
+              AND m.run_id = r.id AND m.run_sequence = @sequence AND m.role = 'assistant';
+            """, connection, transaction);
+        AddActiveRunParameters(command, claim);
+        command.Parameters.AddWithValue("sequence", runSequence);
+        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Assistant usage boundary could not be saved for the active run.");
     }
 
     internal static async Task InsertNativeOutputAsync(
@@ -3695,6 +3729,7 @@ internal sealed class RunWorker(
             await AttachPendingAssistantFilesAsync(
                 connection, transaction, claim, assistantMessageId.Value,
                 assistantAt, cancellationToken);
+            await CaptureAssistantUsageAsync(connection, transaction, claim, assistantAt, cancellationToken);
         }
 
         for (var index = 0; index < calls.Count; index++)
@@ -4121,6 +4156,7 @@ internal sealed class RunWorker(
         await AttachPendingAssistantFilesAsync(
             connection, transaction, claim, messageId, runSequence,
             cancellationToken);
+        await CaptureAssistantUsageAsync(connection, transaction, claim, runSequence, cancellationToken);
 
         await PersistPendingQuestionAsync(
             connection, transaction, claim, pendingQuestionExecutionId, cancellationToken);

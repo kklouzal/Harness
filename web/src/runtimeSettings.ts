@@ -57,3 +57,10 @@ export function validateSummaryTargetCharacters(
   }
   return null
 }
+
+export function validateGoalLedgerMaxTokens(tokens: number): string | null {
+  if (!Number.isInteger(tokens) || tokens < 1 || tokens > 131_072) {
+    return 'Enter maximum goal ledger tokens as a whole number from 1 to 131,072.'
+  }
+  return null
+}

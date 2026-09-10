@@ -54,6 +54,8 @@ internal sealed class DatabaseInitializer(
             updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
         );
 
+        ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_max_tokens integer NOT NULL DEFAULT 16384
+            CONSTRAINT runtime_settings_goal_ledger_max_tokens_check CHECK (goal_ledger_max_tokens BETWEEN 1 AND 131072);
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer;
         ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS interactive_session_limit integer;
@@ -1749,6 +1751,10 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS run_id uuid;
         ALTER TABLE messages ADD COLUMN IF NOT EXISTS run_sequence integer;
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS completion_tokens bigint
+            CHECK (completion_tokens >= 0);
+        ALTER TABLE messages ADD COLUMN IF NOT EXISTS cumulative_completion_tokens bigint
+            CHECK (cumulative_completion_tokens >= 0);
 
         DO $migration$
         DECLARE

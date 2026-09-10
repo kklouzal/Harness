@@ -144,6 +144,8 @@ public sealed class ConversationEventsTests
             Assert.Equal(
                 fixture.ActiveRunId,
                 updated.GetProperty("messages")[2].GetProperty("runId").GetGuid());
+            Assert.Equal(215, updated.GetProperty("messages")[2].GetProperty("completionTokens").GetInt64());
+            Assert.Equal(JsonValueKind.Null, initial.GetProperty("messages")[0].GetProperty("completionTokens").ValueKind);
             Assert.Equal(
                 ["initial reasoning", "final reasoning"],
                 updated.GetProperty("reasoningMessages").EnumerateArray()
@@ -1079,8 +1081,8 @@ public sealed class ConversationEventsTests
             SELECT gen_random_uuid(), owner_user_id, conversation_id, id, 4, 'final reasoning'
             FROM runs
             WHERE id = @run_id AND conversation_id = @conversation_id;
-            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
-            SELECT @message_id, owner_user_id, conversation_id, id, 5, 'assistant', 'assistant done'
+            INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, completion_tokens)
+            SELECT @message_id, owner_user_id, conversation_id, id, 5, 'assistant', 'assistant done', 215
             FROM runs
             WHERE id = @run_id AND conversation_id = @conversation_id;
             UPDATE runs

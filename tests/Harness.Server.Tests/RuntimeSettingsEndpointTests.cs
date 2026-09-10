@@ -38,6 +38,7 @@ public sealed class RuntimeSettingsEndpointTests
             interactiveSessionLimit = 3,
             archiveSummaryTargetCharacters = 2048,
             recentSummaryTargetCharacters = 4096,
+            goalLedgerMaxTokens = 12000,
             expectedRevision = 0
         });
 
@@ -47,6 +48,7 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal(8192, saved?.ReservedCompletionTokens);
         Assert.Equal(2048, saved?.ArchiveSummaryTargetCharacters);
         Assert.Equal(4096, saved?.RecentSummaryTargetCharacters);
+        Assert.Equal(12000, saved?.GoalLedgerMaxTokens);
     }
 
     [Fact]
@@ -68,6 +70,7 @@ public sealed class RuntimeSettingsEndpointTests
             interactiveSessionLimit = 5,
             archiveSummaryTargetCharacters = 2048,
             recentSummaryTargetCharacters = 4096,
+            goalLedgerMaxTokens = 12000,
             expectedRevision = 0
         });
         Assert.Equal(HttpStatusCode.OK, update.StatusCode);
@@ -105,6 +108,18 @@ public sealed class RuntimeSettingsEndpointTests
         });
         Assert.Equal(HttpStatusCode.BadRequest, impossible.StatusCode);
         Assert.Equal(updated, await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+        using var olderClientUpdate = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 2048,
+            foregroundExecTimeoutSeconds = 1200,
+            backgroundExecTimeoutSeconds = 7200,
+            interactiveSessionLimit = 3,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
+            expectedRevision = 1
+        });
+        Assert.Equal(HttpStatusCode.OK, olderClientUpdate.StatusCode);
+        Assert.Equal(12000, (await olderClientUpdate.Content.ReadFromJsonAsync<RuntimeSettings>())?.GoalLedgerMaxTokens);
         Assert.NotEmpty(handler.Requests);
         Assert.All(handler.Requests, request =>
             Assert.StartsWith("http://durable-provider.invalid/current/", request.AbsoluteUri, StringComparison.Ordinal));
@@ -279,6 +294,29 @@ public sealed class RuntimeSettingsEndpointTests
             CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(_provider);
     }
 
+    [Theory]
+    [InlineData(0)]
+    [InlineData(131073)]
+    public async Task PutRejectsInvalidGoalLedgerBudgetBeforeProviderLookup(int tokens)
+    {
+        var handler = new MetadataHandler();
+        await using var factory = new SettingsFactory(new MemoryRuntimeSettingsStore(), handler);
+        using var client = factory.CreateClient();
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 4096,
+            foregroundExecTimeoutSeconds = 900,
+            backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
+            goalLedgerMaxTokens = tokens,
+            expectedRevision = 0
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, handler.RequestCount);
+    }
+
     private sealed class MemoryRuntimeSettingsStore : IRuntimeSettingsStore
     {
         private RuntimeSettings _value = new(4096, 900, 3600, 3, 4096, 8192, 0);
@@ -292,6 +330,7 @@ public sealed class RuntimeSettingsEndpointTests
             int interactiveSessionLimit,
             int archiveSummaryTargetCharacters,
             int recentSummaryTargetCharacters,
+            int goalLedgerMaxTokens,
             long expectedRevision,
             CancellationToken cancellationToken = default)
         {
@@ -303,7 +342,8 @@ public sealed class RuntimeSettingsEndpointTests
                 interactiveSessionLimit,
                 archiveSummaryTargetCharacters,
                 recentSummaryTargetCharacters,
-                expectedRevision + 1);
+                expectedRevision + 1,
+                goalLedgerMaxTokens);
             return Task.FromResult<RuntimeSettings?>(_value);
         }
     }

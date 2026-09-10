@@ -7,6 +7,48 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task LedgerBudgetUsesRunSnapshotOrCurrentConversationModelWithinOwnerScope()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"ledger-budget-{Guid.NewGuid():N}", "Ledger budget test");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
+                .GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, "Canonical user content");
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    UPDATE conversations SET provider_id=@provider,selected_model='conversation-model'
+                    WHERE id=@conversation;
+                    UPDATE runs SET provider_id=p.id,provider_name=p.name,provider_type=p.type,
+                        provider_base_url=p.base_url,provider_model='run-model',provider_configuration=p.configuration,
+                        provider_request_timeout_seconds=p.request_timeout_seconds
+                    FROM providers p WHERE runs.id=@run AND p.id=@provider;
+                    """, connection);
+                command.Parameters.AddWithValue("provider", provider.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("run", run);
+                await command.ExecuteNonQueryAsync();
+            }
+            var store = new GoalLedgerStore(configuration);
+            var snapshot = Assert.IsType<ProviderConfig>(await store.ReadMainProviderAsync(owner.Id, conversation, run, CancellationToken.None));
+            Assert.Equal(provider.Id, snapshot.Id);
+            Assert.Equal("run-model", snapshot.Model);
+            Assert.Equal(provider.ConfigurationJson, snapshot.ConfigurationJson);
+            var current = Assert.IsType<ProviderConfig>(await store.ReadMainProviderAsync(owner.Id, conversation, Guid.Empty, CancellationToken.None));
+            Assert.Equal("conversation-model", current.Model);
+            Assert.Null(await store.ReadMainProviderAsync(Guid.NewGuid(), conversation, run, CancellationToken.None));
+            Assert.Null(await store.ReadMainProviderAsync(owner.Id, Guid.NewGuid(), run, CancellationToken.None));
+            var source = await store.BeginAsync(owner.Id, conversation, run, false, provider, CancellationToken.None);
+            Assert.Equal("Canonical user content", source.SourceUserContent);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task TokenFittingShrinksEvidenceWithoutDroppingItOrRepeatingGenerations()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

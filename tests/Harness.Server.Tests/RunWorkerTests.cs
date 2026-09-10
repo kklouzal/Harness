@@ -807,7 +807,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     "Before the tool.\nAfter the tool.",
                     null,
                     [],
-                    new HarnessTurnUsage(null, null, null),
+                    new HarnessTurnUsage(20, 10, null),
                     HarnessFinishReason.Completed,
                     [new HarnessOutputItem(false, "After the tool.")]);
             });
@@ -848,14 +848,20 @@ public sealed partial class RunWorkerPostgreSqlTests
             await using var connection = new NpgsqlConnection(fixture.ConnectionString);
             await connection.OpenAsync();
             await using var command = new NpgsqlCommand("""
-                SELECT content FROM messages
+                SELECT content, completion_tokens, cumulative_completion_tokens FROM messages
                 WHERE run_id = @run_id AND role = 'assistant'
                 ORDER BY run_sequence;
                 """, connection);
             command.Parameters.AddWithValue("run_id", fixture.RunId);
             await using var reader = await command.ExecuteReaderAsync();
             var durable = new List<string>();
-            while (await reader.ReadAsync()) durable.Add(reader.GetString(0));
+            while (await reader.ReadAsync())
+            {
+                durable.Add(reader.GetString(0));
+                Assert.True(reader.IsDBNull(1));
+                if (durable.Count == 1) Assert.True(reader.IsDBNull(2));
+                else Assert.Equal(10, reader.GetInt64(2));
+            }
             Assert.Equal(["Before the tool.", "After the tool."], durable);
         }
         finally
@@ -1448,6 +1454,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                     FROM messages WHERE run_id = @run_id AND role = 'assistant'
                 ) transcript
                 ORDER BY run_sequence;
+                SELECT completion_tokens, cumulative_completion_tokens FROM messages
+                WHERE run_id=@run_id AND role='assistant';
                 """, connection);
             command.Parameters.AddWithValue("run_id", fixture.RunId);
             await using var reader = await command.ExecuteReaderAsync();
@@ -1458,6 +1466,10 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(
                 [("reasoning", 1, "unfinished thought"), ("message", 2, "unfinished answer")],
                 transcript);
+            Assert.True(await reader.NextResultAsync());
+            Assert.True(await reader.ReadAsync());
+            Assert.True(reader.IsDBNull(0));
+            Assert.True(reader.IsDBNull(1));
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
             Assert.Equal(
@@ -3158,6 +3170,93 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task AssistantUsageDeltasIncludeToolOnlyCallsAndRemainFixed()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var calls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(Sse(HttpStatusCode.OK,
+                ++calls switch
+                {
+                    1 => ToolStream("call_1", "exec", "{\"command\":\"true\",\"background\":false}", 10, 2),
+                    2 => ToolStream("call_2", "exec", "{\"command\":\"true\",\"background\":false}", 20, 3,
+                        assistantContent: "First update."),
+                    3 => ToolStream("call_3", "exec", "{\"command\":\"true\",\"background\":false}", 30, 7),
+                    _ => TextStream("Finished.", 40, 11)
+                }))));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService());
+
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var query = new NpgsqlCommand("""
+                SELECT completion_tokens, cumulative_completion_tokens FROM messages
+                WHERE run_id = @run AND role = 'assistant' ORDER BY run_sequence;
+                """, connection);
+            query.Parameters.AddWithValue("run", fixture.RunId);
+            await using var reader = await query.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(5, reader.GetInt64(0));
+            Assert.Equal(5, reader.GetInt64(1));
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(18, reader.GetInt64(0));
+            Assert.Equal(23, reader.GetInt64(1));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task AssistantUsageDoesNotBridgeUnknownBoundariesAndPreservesZero()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using var transaction = await connection.BeginTransactionAsync();
+            await using (var usage = new NpgsqlCommand("""
+                UPDATE runs SET prompt_tokens=1, completion_tokens=10, total_tokens=11 WHERE id=@run;
+                """, connection, transaction))
+            {
+                usage.Parameters.AddWithValue("run", fixture.RunId);
+                await usage.ExecuteNonQueryAsync();
+            }
+            // Intermediate native output or a historical message lacks a usage checkpoint.
+            await RunWorker.InsertNativeOutputAsync(connection, transaction, claim, 1, "Unknown boundary", false, CancellationToken.None);
+            await RunWorker.InsertNativeOutputAsync(connection, transaction, claim, 2, "Known boundary", false, CancellationToken.None);
+            await RunWorker.CaptureAssistantUsageAsync(connection, transaction, claim, 2, CancellationToken.None);
+            await RunWorker.InsertNativeOutputAsync(connection, transaction, claim, 3, "No further generation", false, CancellationToken.None);
+            await RunWorker.CaptureAssistantUsageAsync(connection, transaction, claim, 3, CancellationToken.None);
+            await using var query = new NpgsqlCommand("""
+                SELECT completion_tokens, cumulative_completion_tokens FROM messages
+                WHERE run_id=@run AND role='assistant' ORDER BY run_sequence;
+                """, connection, transaction);
+            query.Parameters.AddWithValue("run", fixture.RunId);
+            await using (var reader = await query.ExecuteReaderAsync())
+            {
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.IsDBNull(0));
+                Assert.True(reader.IsDBNull(1));
+                Assert.True(await reader.ReadAsync());
+                Assert.True(reader.IsDBNull(0));
+                Assert.Equal(10, reader.GetInt64(1));
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(0, reader.GetInt64(0));
+                Assert.Equal(10, reader.GetInt64(1));
+                Assert.False(await reader.ReadAsync());
+            }
+            await transaction.CommitAsync();
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
     public async Task MissingUsageOnAnyCompletedProviderCallLeavesTotalsUnknown()
     {
         var fixture = await CreateFixture();
@@ -3263,7 +3362,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                         AskUserTool.Name,
                         """
                         {"prompt":"Where should this deploy?","choices":[{"label":"Staging"},{"label":"Production"}],"allow_custom_response":true}
-                        """))
+                        """, 20, 10, assistantContent: "I need a deployment target."))
                     : throw new InvalidOperationException(
                         "ask_user made an unnecessary follow-up provider request."))));
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
@@ -3278,6 +3377,22 @@ public sealed partial class RunWorkerPostgreSqlTests
                 providerContextService: CreateProviderContextService());
 
             Assert.Equal(1, providerCalls);
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var query = new NpgsqlCommand("""
+                    SELECT completion_tokens FROM messages
+                    WHERE run_id=@run AND role='assistant' ORDER BY run_sequence;
+                    """, connection);
+                query.Parameters.AddWithValue("run", fixture.RunId);
+                await using var reader = await query.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(10, reader.GetInt64(0));
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal(0, reader.GetInt64(0));
+                Assert.False(await reader.ReadAsync());
+            }
+
             var execution = Assert.Single(
                 await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
             Assert.Equal(AskUserTool.Name, execution.Command);

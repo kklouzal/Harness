@@ -335,6 +335,11 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Recent summary target characters must be greater than or equal to the archive target." });
     }
+    if (request.GoalLedgerMaxTokens is int goalLedgerMaxTokens
+        && !RuntimeSettingsDefaults.IsValidGoalLedgerMaxTokens(goalLedgerMaxTokens))
+    {
+        return Results.BadRequest(new { error = "Maximum goal ledger tokens must be from 1 to 131072." });
+    }
     if (request.ExpectedRevision < 0)
     {
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
@@ -381,6 +386,7 @@ app.MapPut("/api/settings", async (
         request.InteractiveSessionLimit,
         request.ArchiveSummaryTargetCharacters,
         request.RecentSummaryTargetCharacters,
+        request.GoalLedgerMaxTokens ?? (await store.GetAsync(cancellationToken)).GoalLedgerMaxTokens,
         request.ExpectedRevision,
         cancellationToken);
     return updated is null
@@ -410,4 +416,5 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int InteractiveSessionLimit,
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
-    long ExpectedRevision);
+    long ExpectedRevision,
+    int? GoalLedgerMaxTokens = null);

@@ -21,6 +21,7 @@ export type RuntimeSettings = {
   backgroundExecTimeoutSeconds: number
   interactiveSessionLimit: number
   archiveSummaryTargetCharacters: number
+  goalLedgerMaxTokens: number
   recentSummaryTargetCharacters: number
   revision: number
 }
@@ -184,6 +185,7 @@ export type Message = {
   content: string
   createdAt: string
   attachments?: Attachment[]
+  completionTokens?: number | null
 }
 
 export type ReasoningMessage = {

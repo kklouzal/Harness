@@ -503,9 +503,9 @@ public sealed class FeatureEndpointTests
                     INSERT INTO runs (id, owner_user_id, conversation_id, status)
                     VALUES (@run_id, @owner_user_id, @conversation_id, 'succeeded');
                     INSERT INTO messages (
-                        id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                        id, owner_user_id, conversation_id, run_id, run_sequence, role, content, completion_tokens)
                     VALUES (
-                        gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 1, 'assistant', 'Run result');
+                        gen_random_uuid(), @owner_user_id, @conversation_id, @run_id, 1, 'assistant', 'Run result', 215);
                     """, connection);
                 command.Parameters.AddWithValue("run_id", runId);
                 command.Parameters.AddWithValue("owner_user_id", owner.Id);
@@ -521,6 +521,7 @@ public sealed class FeatureEndpointTests
             Assert.Equal("Run result", message.Content);
             Assert.Equal(runId, message.RunId);
             Assert.Equal(1, message.RunSequence);
+            Assert.Equal(215, message.CompletionTokens);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

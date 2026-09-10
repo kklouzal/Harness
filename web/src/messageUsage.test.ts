@@ -9,7 +9,7 @@ test('maps provider prompt usage to the triggering user message with the semanti
 })
 
 test('maps provider completion usage to the assistant message with the semantic UI wording', () => {
-  assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a' }, runs), '1,115 TOKENS OUT')
+  assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a', completionTokens: 215 }, runs), '215 TOKENS OUT')
 })
 
 test('omits unknown, unlinked, and stale usage', () => {
@@ -17,4 +17,16 @@ test('omits unknown, unlinked, and stale usage', () => {
   assert.equal(messageUsageLabel({ role: 'user', runId: 'missing' }, runs), null)
   assert.equal(messageUsageLabel({ role: 'user', runId: 'run-a' }, [{ ...runs[0], promptTokens: null }]), null)
   assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a' }, [{ ...runs[0], completionTokens: null }]), null)
+})
+
+test('assistant interval usage stays fixed as cumulative run usage grows', () => {
+  const message = { role: 'assistant' as const, runId: 'run-a', completionTokens: 215 }
+  assert.equal(messageUsageLabel(message, runs), '215 TOKENS OUT')
+  assert.equal(messageUsageLabel(message, [{ ...runs[0], completionTokens: 2000 }]), '215 TOKENS OUT')
+  assert.equal(messageUsageLabel(message, []), '215 TOKENS OUT')
+  assert.equal(messageUsageLabel({ ...message, completionTokens: 0 }, runs), '0 TOKENS OUT')
+})
+test('legacy and unknown assistant usage never falls back to run totals', () => {
+  assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a' }, runs), null)
+  assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a', completionTokens: null }, runs), null)
 })

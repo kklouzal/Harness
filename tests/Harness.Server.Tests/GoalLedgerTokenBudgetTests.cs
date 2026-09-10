@@ -1,0 +1,85 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class GoalLedgerTokenBudgetTests
+{
+    private static ProviderConfig Provider => new(Guid.NewGuid(), Guid.NewGuid(), "Main", ProviderTypes.Vllm,
+        new Uri("http://unused.invalid"), "selected-main-model", TimeSpan.FromSeconds(30), true, 0);
+
+    [Fact]
+    public async Task MeasuresActualRenderedPrefixWithSelectedMainModelAndReusesUnchangedCounts()
+    {
+        var provider = Provider;
+        var metrics = new Metrics();
+        var meter = new GoalLedgerTokenBudget(provider, metrics, 100, NullLogger.Instance);
+        var budget = await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken);
+        Assert.Equal(8, budget.CurrentTokens); // prefix plus the two injected newlines; chat overhead cancels
+        Assert.Equal(new[] { "user", "ledger\n\nuser" }, metrics.Requests.Select(request => request.Content));
+        Assert.All(metrics.Requests, request => Assert.Same(provider, request.Provider));
+        Assert.Same(budget, await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken));
+        Assert.Equal(2, metrics.Requests.Count);
+        Assert.Equal(9, (await meter.MeasureAsync("updated", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Equal(3, metrics.Requests.Count); // unchanged user baseline reused
+        await meter.MeasureAsync("updated", "steering", TestContext.Current.CancellationToken);
+        Assert.Equal(5, metrics.Requests.Count);
+    }
+
+    [Theory]
+    [InlineData(0, "used=0.0%; free=100.0%")]
+    [InlineData(80, "used=80.0%; free=20.0%")]
+    [InlineData(100, "used=100.0%; free=0.0%")]
+    [InlineData(125, "used=125.0%; free=-25.0%")]
+    public void BudgetStatisticsRemainTruthfulAboveTheAdvisoryMaximum(int current, string expected)
+    {
+        var budget = new GoalLedgerBudget(100, current, "measured");
+        Assert.Contains(expected, budget.Instruction);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(budget.Instruction) <= GoalLedgerTokenBudget.MaximumInstructionBytes);
+        var prompt = GoalLedgerObserver.CreatePrompt(null, [], budget: budget);
+        Assert.Contains(budget.Instruction, prompt[0].Content);
+        Assert.Contains("preserve", prompt[0].Content!, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task UnsupportedOrFailedCountingReportsUnknownWithoutRetryingOrGuessing()
+    {
+        var unavailable = await new GoalLedgerTokenBudget(Provider, null, 16384, NullLogger.Instance)
+            .MeasureAsync("ledger", "user", TestContext.Current.CancellationToken);
+        Assert.Null(unavailable.CurrentTokens);
+        Assert.Contains("maximum=16384", unavailable.Instruction);
+        var metrics = new Metrics { Fail = true };
+        var meter = new GoalLedgerTokenBudget(Provider, metrics, 16384, NullLogger.Instance);
+        Assert.Null((await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Null((await meter.MeasureAsync("changed", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Single(metrics.Requests);
+    }
+
+    [Fact]
+    public async Task CallerCancellationIsNotTurnedIntoAnUnknownSuccess()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new GoalLedgerTokenBudget(Provider, new Metrics(), 16384, NullLogger.Instance)
+                .MeasureAsync("ledger", "user", cancellation.Token));
+    }
+
+    private sealed class Metrics : IProviderPromptMetricsCapability
+    {
+        internal readonly List<(ProviderConfig Provider, string Content)> Requests = [];
+        internal bool Fail;
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            var content = Assert.Single(messages).Content!;
+            Requests.Add((provider, content));
+            if (Fail) throw new ProviderUnavailableException("Fixture unavailable");
+            return Task.FromResult(10 + content.Length);
+        }
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, CancellationToken token) => throw new NotSupportedException();
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) => throw new NotSupportedException();
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken token) => throw new NotSupportedException();
+    }
+}

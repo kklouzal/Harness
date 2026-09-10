@@ -53,12 +53,13 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         Guid sourceId;
         DateTime sourceTime;
         byte[] sourceHash;
+        string sourceContent;
         Guid scopeId;
         long evidenceEpoch;
         await using (var command = new NpgsqlCommand("""
             SELECT m.id,m.created_at,sha256(convert_to(m.content,'UTF8')),s.id,s.evidence_epoch,s.kind,
                 COALESCE(ledger.failed_generation>=ledger.dirty_generation
-                    AND ledger.dirty_generation>ledger.observed_generation,FALSE)
+                    AND ledger.dirty_generation>ledger.observed_generation,FALSE),m.content
             FROM messages m LEFT JOIN runs r ON r.id=m.run_id AND r.owner_user_id=m.owner_user_id
               AND r.conversation_id=m.conversation_id
             JOIN execution_scopes s ON s.id=m.execution_scope_id
@@ -78,6 +79,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             // Selection before a semaphore/row-lock wait is advisory. Failure and
             // this authoritative check serialize on the same conversation lock.
             if (reader.GetBoolean(6)) throw new GoalLedgerAdmissionHeldException();
+            sourceContent = reader.GetString(7);
             sourceId = reader.GetGuid(0);
             sourceTime = reader.GetDateTime(1);
             sourceHash = reader.GetFieldValue<byte[]>(2);
@@ -228,6 +230,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         await transaction.CommitAsync(cancellationToken);
         return new(attemptId, revision, sourceId, sourceTime, previousLedger, selected, false)
         {
+            SourceUserContent = sourceContent,
             HasMoreEvents = HasMore(candidates, selected),
             ScopeId = scopeId,
             Provider = provider,
@@ -237,6 +240,32 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             DirtyGeneration = persisted.Generation,
             InputCursor = selected.Count > 0 ? Cursor(selected[^1]) : cursor
         };
+    }
+
+    internal async Task<ProviderConfig?> ReadMainProviderAsync(
+        Guid owner, Guid conversation, Guid run, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT provider_id,provider_name,provider_type,provider_base_url,provider_model,
+                provider_request_timeout_seconds,COALESCE(provider_configuration::text,'{}'),TRUE
+            FROM runs WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation
+            UNION ALL
+            SELECT p.id,p.name,p.type,p.base_url,COALESCE(c.selected_model,p.model),
+                p.request_timeout_seconds,p.configuration::text,p.enabled
+            FROM conversations c JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE @run='00000000-0000-0000-0000-000000000000'::uuid
+                AND c.id=@conversation AND c.owner_user_id=@owner;
+            """, connection);
+        Identity(command, owner, conversation);
+        command.Parameters.AddWithValue("run", run);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        if (!await reader.ReadAsync(token) || reader.IsDBNull(0)) return null;
+        return new(reader.GetGuid(0), owner, reader.GetString(1), reader.GetString(2),
+            reader.IsDBNull(3) ? null : new Uri(reader.GetString(3)), reader.GetString(4),
+            TimeSpan.FromSeconds(reader.GetInt32(5)), reader.GetBoolean(7), 0,
+            ConfigurationJson: reader.GetString(6));
     }
 
     internal async Task<GoalLedgerObservationSource> ResizeAsync(GoalLedgerObservationSource source,
@@ -543,7 +572,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (budget <= 0 || budget > GoalLedgerSettings.MaxObserverInputBytes)
             throw new ArgumentOutOfRangeException(nameof(budget));
         var selected = new List<GoalLedgerObservedEvent>();
-        int Size() => Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
+        int Size() => GoalLedgerTokenBudget.MaximumInstructionBytes + Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
             + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, selected, false, state, contextEvidence));
         if (Size() > budget)
             throw new GoalLedgerUnavailableException("Goal context exceeds configured observer headroom; progress was preserved.");
@@ -648,6 +677,7 @@ internal sealed record GoalLedgerObservationSource(Guid AttemptId, long Revision
     DateTime SourceMessageCreatedAt, GoalLedger? PreviousLedger,
     IReadOnlyList<GoalLedgerObservedEvent> Events, bool EarlierEventsOmitted)
 {
+    internal string SourceUserContent { get; init; } = "";
     internal GoalLedgerCursor? InputCursor { get; init; }
     internal IReadOnlyList<GoalLedgerObservedEvent> ContextEvidence { get; init; } = [];
     internal Guid ScopeId { get; init; }

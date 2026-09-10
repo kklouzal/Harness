@@ -334,6 +334,41 @@ public sealed class PersistentGoalLedgerTests
     }
 
     [Fact]
+    public void ProgressConsolidationPreservesIdentityEvidenceAndUnfinishedRequirements()
+    {
+        var initial = Apply(Empty, Add("fix", "Fix viewport alignment"),
+            Op("add_detail", ("newRef", "new:read"), ("goalRef", "new:fix"), ("kind", "progress"), ("text", "Inspected coordinate conversion.")),
+            Op("add_detail", ("newRef", "new:cause"), ("goalRef", "new:fix"), ("kind", "progress"), ("text", "Identified coordinate mismatch.")),
+            Op("add_detail", ("newRef", "new:independent"), ("goalRef", "new:fix"), ("kind", "progress"), ("text", "Keyboard navigation verified separately.")),
+            Op("add_detail", ("newRef", "new:constraint"), ("goalRef", "new:fix"), ("kind", "constraint"), ("text", "Keep keyboard navigation working.")),
+            Op("add_detail", ("newRef", "new:acceptance"), ("goalRef", "new:fix"), ("kind", "acceptance"), ("text", "Verify alignment in the viewport.")),
+            Op("add_detail", ("newRef", "new:blocker"), ("goalRef", "new:fix"), ("kind", "blocker"), ("text", "Viewport access unavailable.")));
+        var before = Assert.Single(initial.Goals);
+        const string summary = "Coordinate mismatch identified; fix applied; viewport verification pending.";
+        var revision = Op("revise_detail", ("detailRef", "d2"), ("text", summary));
+        revision["evidenceRefs"] = new[] { "e1", "e2" };
+        var result = PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new
+        {
+            decision = "apply",
+            operations = new[] { revision, Op("retract_detail", ("detailRef", "d3")) }
+        }), initial, new HashSet<string> { "e1", "e2" });
+
+        var after = Assert.Single(result.Goals);
+        Assert.Equal(before.Id, after.Id);
+        Assert.Equal("active", after.State);
+        var consolidated = Assert.Single(after.Details, detail => detail.Alias == 2);
+        Assert.Equal(before.Details.Single(detail => detail.Alias == 2).Id, consolidated.Id);
+        Assert.Equal(summary, consolidated.Text);
+        Assert.Equal(new[] { "e1", "e2" }, consolidated.EvidenceRefs);
+        Assert.True(after.Details.Single(detail => detail.Alias == 3).Retracted);
+        Assert.All(before.Details.Where(detail => detail.Alias >= 4), detail =>
+            Assert.Equal(detail, after.Details.Single(updated => updated.Id == detail.Id)));
+        Assert.Equal(5, Assert.Single(PersistentGoalProjection.Create(Guid.NewGuid(), result, 1).Goals).Details.Count);
+        Assert.All(before.Details, detail => Assert.False(detail.Retracted));
+        Assert.Equal("Inspected coordinate conversion.", before.Details.Single(detail => detail.Alias == 2).Text);
+    }
+
+    [Fact]
     public void RetractedDependencyDoesNotRequireItsHistoricalTargetInTheWorkingView()
     {
         var initial = Apply(Empty, Add("a", "Current work"));

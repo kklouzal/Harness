@@ -6,6 +6,7 @@ import {
   validateExecTimeoutSeconds,
   validateInteractiveSessionLimit,
   validateReservedCompletionTokens,
+  validateGoalLedgerMaxTokens,
   validateSummaryTargetCharacters,
 } from './runtimeSettings.ts'
 
@@ -42,4 +43,11 @@ test('summary character targets use the durable server bounds', () => {
   assert.equal(validateSummaryTargetCharacters(4_096, 'archive'), null)
   assert.equal(validateSummaryTargetCharacters(8_192, 'recent'), null)
   assert.match(validateSummaryTargetCharacters(32_769, 'recent')!, /32,768/)
+})
+
+test('goal ledger token budget accepts only bounded whole tokens', () => {
+  for (const value of [1, 16384, 131072]) assert.equal(validateGoalLedgerMaxTokens(value), null)
+  for (const value of [0, -1, 131073, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.match(validateGoalLedgerMaxTokens(value)!, /whole number/)
+  }
 })

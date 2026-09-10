@@ -875,3 +875,12 @@ test('queued background exec success does not claim the command exited', () => {
   assert.match(result.phaseNote!, /background-job results/)
   assert.doesNotMatch(result.phaseNote!, /exited successfully/)
 })
+
+test('conversation-state validates persisted assistant interval token counts', () => {
+  for (const value of [undefined, null, 0, 215]) {
+    assert.equal(isConversationState(withMessage('completionTokens', value), 'conversation-a'), true)
+  }
+  for (const value of [-1, 1.5, '215', Number.MAX_SAFE_INTEGER + 1, {}, NaN, Infinity]) {
+    assert.equal(isConversationState(withMessage('completionTokens', value), 'conversation-a'), false)
+  }
+})

@@ -493,6 +493,9 @@ export function isConversationState(
     ((message.runId === null && message.runSequence === null) ||
       (message.runId !== null && typeof message.runSequence === 'number' && message.runSequence >= 0)) &&
     (message.role === 'user' || message.role === 'assistant') &&
+    (message.completionTokens === undefined || message.completionTokens === null ||
+      typeof message.completionTokens === 'number' && Number.isSafeInteger(message.completionTokens) &&
+      message.completionTokens >= 0) &&
     typeof message.content === 'string' && typeof message.createdAt === 'string' &&
     (message.attachments === undefined || Array.isArray(message.attachments) &&
       message.attachments.every((attachment) => isRecord(attachment) &&
