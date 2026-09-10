@@ -57,6 +57,28 @@ public sealed class AskUserToolTests
         Assert.False(string.IsNullOrWhiteSpace(error));
     }
 
+    [Theory]
+    [InlineData("{\"prompt\":\"bad\\u0000question\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\\u0000x\"},{\"label\":\"B\"}]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"description\":\"bad\\u0000description\"},{\"label\":\"B\"}]}")]
+    public void RejectsUnpersistableQuestionText(string json)
+    {
+        Assert.False(AskUserTool.TryParseArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    [Fact]
+    public void PresentationContractRejectsDecodedNulWithoutChangingValidText()
+    {
+        var value = new ChannelMessagePresentation(ChannelPresentationKind.Notice, "Title", "Summary",
+            [new(ChannelPresentationSectionKind.Detail, "Detail", "café 中文 😀")]);
+        Assert.Equal(value.Sections[0].Content, ChannelPresentationContract.Validate(value).Sections[0].Content);
+        Assert.Throws<ChannelProtocolException>(() => ChannelPresentationContract.Validate(value with { Title = "bad\0title" }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelPresentationContract.Validate(value with
+        { Sections = [new(ChannelPresentationSectionKind.Detail, "Detail", "bad\0content")] }));
+    }
+
     [Fact]
     public void ProjectsOnlySuccessfulAskUserExecutionsWithoutExposingRawArguments()
     {

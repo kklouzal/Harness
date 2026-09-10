@@ -707,12 +707,12 @@ internal static class FeatureEndpoints
     {
         if (request.ProviderId == Guid.Empty) return Invalid("Provider ID is required.");
         if (string.IsNullOrWhiteSpace(request.Model)
-            || request.Model.Length > 500
+            || !TextBounds.IsPersistable(request.Model) || request.Model.Length > 500
             || request.Model != request.Model.Trim())
             return Invalid("Model must contain 1 to 500 characters without leading or trailing whitespace.");
         if (request.ReasoningEffort is not null
             && (string.IsNullOrWhiteSpace(request.ReasoningEffort)
-                || request.ReasoningEffort.Length > 100
+                || !TextBounds.IsPersistable(request.ReasoningEffort) || request.ReasoningEffort.Length > 100
                 || request.ReasoningEffort != request.ReasoningEffort.Trim()))
             return Invalid("Reasoning effort must be null or contain 1 to 100 characters without leading or trailing whitespace.");
 
@@ -905,12 +905,12 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var name = request.Name?.Trim();
-        if (string.IsNullOrEmpty(name) || name.Length > MaxAgentNameLength)
+        if (string.IsNullOrEmpty(name) || !TextBounds.IsPersistable(name) || name.Length > MaxAgentNameLength)
         {
             return Invalid($"Name must contain 1 to {MaxAgentNameLength} characters after trimming.");
         }
 
-        if (request.SystemPrompt is null || request.SystemPrompt.Length > MaxSystemPromptLength)
+        if (request.SystemPrompt is null || !TextBounds.IsPersistable(request.SystemPrompt) || request.SystemPrompt.Length > MaxSystemPromptLength)
         {
             return Invalid($"System prompt is required and must not exceed {MaxSystemPromptLength} characters.");
         }
@@ -947,12 +947,12 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var name = request.Name?.Trim();
-        if (string.IsNullOrEmpty(name) || name.Length > MaxAgentNameLength)
+        if (string.IsNullOrEmpty(name) || !TextBounds.IsPersistable(name) || name.Length > MaxAgentNameLength)
         {
             return Invalid($"Name must contain 1 to {MaxAgentNameLength} characters after trimming.");
         }
 
-        if (request.SystemPrompt is null || request.SystemPrompt.Length > MaxSystemPromptLength)
+        if (request.SystemPrompt is null || !TextBounds.IsPersistable(request.SystemPrompt) || request.SystemPrompt.Length > MaxSystemPromptLength)
         {
             return Invalid($"System prompt is required and must not exceed {MaxSystemPromptLength} characters.");
         }
@@ -1120,7 +1120,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var title = request.Title?.Trim();
-        if (string.IsNullOrEmpty(title) || title.Length > MaxConversationTitleLength)
+        if (string.IsNullOrEmpty(title) || !TextBounds.IsPersistable(title) || title.Length > MaxConversationTitleLength)
         {
             return Invalid($"Title must contain 1 to {MaxConversationTitleLength} characters after trimming.");
         }
@@ -1322,7 +1322,7 @@ internal static class FeatureEndpoints
     {
         if (request.CandidateMessage is not null
             && (string.IsNullOrWhiteSpace(request.CandidateMessage)
-                || request.CandidateMessage.Length > MaxMessageLength))
+                || !TextBounds.IsPersistable(request.CandidateMessage) || request.CandidateMessage.Length > MaxMessageLength))
         {
             return Invalid(
                 $"Candidate message must contain 1 to {MaxMessageLength} characters when provided.");
@@ -1364,7 +1364,7 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         var title = request.Title?.Trim();
-        if (string.IsNullOrEmpty(title) || title.Length > MaxConversationTitleLength)
+        if (string.IsNullOrEmpty(title) || !TextBounds.IsPersistable(title) || title.Length > MaxConversationTitleLength)
         {
             return Invalid($"Title must contain 1 to {MaxConversationTitleLength} characters after trimming.");
         }
@@ -1486,7 +1486,7 @@ internal static class FeatureEndpoints
         UserNotificationBroadcaster notificationBroadcaster,
         CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(request.Content) || request.Content.Length > MaxMessageLength)
+        if (string.IsNullOrWhiteSpace(request.Content) || !TextBounds.IsPersistable(request.Content) || request.Content.Length > MaxMessageLength)
         {
             return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
         }
@@ -1620,13 +1620,13 @@ internal static class FeatureEndpoints
         var content = string.IsNullOrWhiteSpace(request.Content) && attachmentIds.Length > 0
             ? "Attached file(s) for review."
             : request.Content;
-        if (string.IsNullOrWhiteSpace(content) || content.Length > MaxMessageLength)
+        if (string.IsNullOrWhiteSpace(content) || !TextBounds.IsPersistable(content) || content.Length > MaxMessageLength)
         {
             return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
         }
         if (request.RequestId is not null &&
             (string.IsNullOrWhiteSpace(request.RequestId) ||
-             request.RequestId.Length > MaxTurnRequestIdLength ||
+             !TextBounds.IsPersistable(request.RequestId) || request.RequestId.Length > MaxTurnRequestIdLength ||
              request.RequestId != request.RequestId.Trim()))
         {
             return Invalid($"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");
@@ -1962,10 +1962,10 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Content)
-            || request.Content.Length > MaxMessageLength)
+            || !TextBounds.IsPersistable(request.Content) || request.Content.Length > MaxMessageLength)
             return Invalid($"Content must contain 1 to {MaxMessageLength} characters.");
         if (string.IsNullOrWhiteSpace(request.RequestId)
-            || request.RequestId.Length > MaxTurnRequestIdLength
+            || !TextBounds.IsPersistable(request.RequestId) || request.RequestId.Length > MaxTurnRequestIdLength
             || request.RequestId != request.RequestId.Trim())
             return Invalid(
                 $"Request ID must contain 1 to {MaxTurnRequestIdLength} characters without leading or trailing whitespace.");

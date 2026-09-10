@@ -1,3 +1,4 @@
+import { compareTimestamps } from './timestampOrder.ts'
 import { validGoalReferences } from './goalReferences.ts'
 import type {
   ConversationCompaction as SnapshotConversationCompaction,
@@ -82,7 +83,7 @@ export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'i
     if (!existing || phase(update) >= phase(existing)) merged.set(update.id, update)
   }
   return [...merged.values()].sort((left, right) =>
-    left.requestedAt.localeCompare(right.requestedAt) || left.id.localeCompare(right.id))
+    compareTimestamps(left.requestedAt, right.requestedAt) || left.id.localeCompare(right.id))
 }
 
 export const toolGroupPresentation = (tools: readonly { status: string }[]) => {

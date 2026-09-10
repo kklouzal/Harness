@@ -22,6 +22,36 @@ public sealed class TextBoundsTests
         _ = new UTF8Encoding(false, true).GetBytes(result);
     }
 
+    [Theory]
+    [InlineData(null, false)]
+    [InlineData("", true)]
+    [InlineData("line\nnext\tcolumn", true)]
+    [InlineData("café 中文 😀", true)]
+    [InlineData("\0", false)]
+    [InlineData("before\0after", false)]
+    [InlineData("\ud83d\ude00", true)]
+    public void PersistableTextRejectsOnlyUnrepresentableContent(string? value, bool expected) =>
+        Assert.Equal(expected, TextBounds.IsPersistable(value));
+
+    [Theory]
+    [InlineData("native\0id")]
+    public void ChannelIdentifiersRejectUnpersistableText(string value) =>
+        Assert.Throws<ChannelManagementValidationException>(() =>
+            ChannelManagementValidation.ValidateNativeIdentifier(value, "ID"));
+
+    [Fact]
+    public void UnpairedSurrogatesAreRejectedWithoutAttributeEncoding()
+    {
+        // Construct malformed UTF-16 at runtime: attribute strings themselves
+        // are encoded in metadata and must not repair the input under test.
+        foreach (var value in new[] { new string((char)0xd800, 1), new string((char)0xdc00, 1), new string((char)0xd800, 1) + "x" })
+        {
+            Assert.False(TextBounds.IsPersistable(value));
+            Assert.Throws<ChannelManagementValidationException>(() =>
+                ChannelManagementValidation.ValidateNativeIdentifier(value, "ID"));
+        }
+    }
+
     [Fact]
     public void NegativeBoundsAreRejected() =>
         Assert.Throws<ArgumentOutOfRangeException>(() => TextBounds.Truncate("text", -1));

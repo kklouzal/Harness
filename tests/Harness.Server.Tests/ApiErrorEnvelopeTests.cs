@@ -92,6 +92,33 @@ public sealed class ApiErrorEnvelopeTests : IClassFixture<ApiErrorFactory>
             body.RootElement.GetProperty("error").GetString());
     }
 
+    [Theory]
+    [InlineData("POST", "/api/agents", "{\"name\":\"bad\\u0000name\",\"systemPrompt\":\"\"}")]
+    [InlineData("POST", "/api/agents", "{\"name\":\"valid\",\"systemPrompt\":\"bad\\u0000prompt\"}")]
+    [InlineData("PUT", "/api/agents/11111111-1111-1111-1111-111111111111", "{\"name\":\"bad\\u0000name\",\"systemPrompt\":\"\"}")]
+    [InlineData("POST", "/api/agents/11111111-1111-1111-1111-111111111111/conversations", "{\"title\":\"bad\\u0000title\"}")]
+    [InlineData("PUT", "/api/conversations/11111111-1111-1111-1111-111111111111", "{\"title\":\"bad\\u0000title\"}")]
+    [InlineData("POST", "/api/conversations/11111111-1111-1111-1111-111111111111/messages", "{\"content\":\"bad\\u0000input\"}")]
+    [InlineData("POST", "/api/conversations/11111111-1111-1111-1111-111111111111/turns", "{\"content\":\"bad\\u0000input\"}")]
+    [InlineData("POST", "/api/conversations/11111111-1111-1111-1111-111111111111/turns", "{\"content\":\"valid\",\"requestId\":\"bad\\u0000id\"}")]
+    [InlineData("POST", "/api/conversations/11111111-1111-1111-1111-111111111111/context-estimate", "{\"candidateMessage\":\"bad\\u0000input\"}")]
+    [InlineData("POST", "/api/runs/11111111-1111-1111-1111-111111111111/steer", "{\"content\":\"bad\\u0000input\",\"requestId\":\"valid\"}")]
+    [InlineData("POST", "/api/runs/11111111-1111-1111-1111-111111111111/steer", "{\"content\":\"valid\",\"requestId\":\"bad\\u0000id\"}")]
+    public async Task UnpersistableRequestTextIsRejectedBeforeDatabaseAccess(string method, string path, string json)
+    {
+        // Endpoint dependencies require a configured connection string at construction.
+        // An unreachable database proves validation runs before any database access.
+        await using var factory = _factory.WithWebHostBuilder(builder => builder.UseSetting(
+            "ConnectionStrings:Postgres", "Host=127.0.0.1;Port=1;Database=validation_only;Username=validation_only;Timeout=1"));
+        using var client = factory.CreateClient();
+        using var request = new HttpRequestMessage(new HttpMethod(method), path)
+        { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+        using var response = await client.SendAsync(request);
+        using var body = await ReadEnvelopeAsync(response);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.False(string.IsNullOrWhiteSpace(body.RootElement.GetProperty("error").GetString()));
+    }
+
     [Fact]
     public async Task SseFailureBeforeOpening_ReturnsEnvelope()
     {

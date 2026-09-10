@@ -378,7 +378,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 SELECT t.run_id,COALESCE(t.provider_turn_id,t.id) FROM tool_executions t
                 JOIN runs r ON r.id=t.run_id
                 WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
-                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact')
+                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')
                   AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
                   AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
                   AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
@@ -413,7 +413,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 (SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1
                 FROM tool_executions t JOIN runs r ON r.id=t.run_id
                 WHERE r.execution_scope_id=@scope AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
-                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact')
+                  AND COALESCE(t.provider_tool_name,'exec') NOT IN ('skill_lookup','goal_status','goal_update','timer_status','memory_search','memory_get','memory_list','memory_edit','context_status','context_compact','subagent_create','subagent_status','subagent_cancel','subagent_wait')
                   AND COALESCE(t.goal_ledger_changed_at,t.completed_at)<@through
                   AND (NOT @historical OR COALESCE(t.goal_ledger_changed_at,t.completed_at)<@before)
                   AND (COALESCE(t.goal_ledger_changed_at,t.completed_at),1,t.id)>(@at,@kind,@id)
@@ -470,7 +470,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             var content = await ReadSourceAsync(connection, transaction, scope, open, token, project: false);
             if (content is null || content.Value.Hash != open.Hash) continue;
             carried.Add(open);
-            var size = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(open, content.Value.Content)).Length + 1;
+            var size = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(open, content.Value.Content, content.Value.Origin)).Length + 1;
             carriedBytes[open.Id] = size;
             usedBytes += size;
         }
@@ -481,7 +481,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             var content = await ReadSourceAsync(connection, transaction, scope, descriptor, token, project: false);
             if (content is null) throw new InvalidOperationException("Frozen skill source disappeared under the conversation fence.");
             var source = descriptor with { Hash = content.Value.Hash, Length = content.Value.Length };
-            var bytes = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(source, content.Value.Content)).Length + 1;
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(InitialEvidence(source, content.Value.Content, content.Value.Origin)).Length + 1;
             var increment = bytes - carriedBytes.GetValueOrDefault(source.Id);
             // Leave 32 KiB for bounded source expansion. Stop before, never skip,
             // the first source that belongs to the next frozen packet.
@@ -526,10 +526,10 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return new(sources.Count == 0 ? null : new(jobId, owner, agent, conversation, scope, epoch, "discovery", 0, state, mode), true);
     }
 
-    private static SkillLearningEvidence InitialEvidence(SkillLearningSource source, string content) => new(
+    private static SkillLearningEvidence InitialEvidence(SkillLearningSource source, string content, string origin) => new(
         source.Id.ToString("D"), source.Kind,
         (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content,
-        source.Length > SkillLearningContract.MaxSourceCharacters);
+        source.Length > SkillLearningContract.MaxSourceCharacters, origin);
 
     internal async Task<IReadOnlyList<SkillLearningEvidence>?> LoadEvidenceAsync(SkillLearningJob job, CancellationToken token)
     {
@@ -553,7 +553,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 if (read.Offset <= covered) covered = Math.Max(covered, read.Offset + SkillLearningContract.MaxSourceCharacters);
             }
             var evidence = new SkillLearningEvidence(source.Id.ToString("D"), source.Kind,
-                (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content, covered < source.Length);
+                (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content, covered < source.Length, loaded.Value.Origin);
             bytes += JsonSerializer.SerializeToUtf8Bytes(evidence).Length + 1;
             if (bytes > SkillLearningContract.MaxInputBytes)
                 throw new ProviderContextUnavailableException("Skill evidence window exceeds its byte bound; work remains held.");
@@ -563,23 +563,36 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         return result;
     }
 
-    private static async Task<(string Content, string Hash, bool Fragment, int Length)?> ReadSourceAsync(
+    internal static async Task<(string Content, string Hash, bool Fragment, int Length, string Origin)?> ReadSourceAsync(
         NpgsqlConnection connection, NpgsqlTransaction transaction, Guid scope, SkillLearningSource source, CancellationToken token, int offset = 0, bool project = true)
     {
         var sql = source.Kind == "message" ? """
             SELECT substring(m.content FROM @offset+1 FOR 8192),encode(sha256(convert_to(m.content,'UTF8')),'hex'),char_length(m.content)>8192,
               COALESCE((SELECT jsonb_agg(jsonb_build_object('start',a.start_offset,'end',a.end_offset,'origin',a.origin))
-                FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends WHERE message_id=m.id ORDER BY start_offset LIMIT 1025) a),'[]'::jsonb)::text,m.role,char_length(m.content)
-            FROM messages m WHERE m.id=@id AND m.execution_scope_id=@scope
+                FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends WHERE message_id=m.id ORDER BY start_offset LIMIT 1025) a),'[]'::jsonb)::text,
+              CASE
+                WHEN child.id=m.run_id AND m.role='user' THEN 'delegated_instruction'
+                WHEN m.role='user' AND EXISTS(SELECT 1 FROM conversation_wakes wake
+                    WHERE wake.delivered_run_id=m.run_id AND wake.delivery_kind='turn') THEN 'internal_continuation'
+                WHEN m.role='user' AND EXISTS(SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=m.run_id) THEN 'scheduled_request'
+                WHEN m.role='user' THEN 'user_request'
+                WHEN child.id IS NOT NULL THEN 'delegated_assistant_report'
+                ELSE 'assistant_report' END,
+              char_length(m.content)
+            FROM messages m LEFT JOIN subagent_tasks child ON child.child_conversation_id=m.conversation_id
+                AND child.owner_user_id=m.owner_user_id
+            WHERE m.id=@id AND m.execution_scope_id=@scope
             """ : source.Kind == "job" ? """
             SELECT substring(j.learning_evidence::text FROM @offset+1 FOR 8192),
               encode(sha256(convert_to(j.learning_evidence::text,'UTF8')),'hex'),char_length(j.learning_evidence::text)>8192,
-              '[]','job',char_length(j.learning_evidence::text)
+              '[]','execution_job',char_length(j.learning_evidence::text)
             FROM exec_jobs j JOIN runs r ON r.id=j.originating_run_id
             WHERE j.id=@id AND r.execution_scope_id=@scope AND j.learning_evidence IS NOT NULL AND j.learning_evidence_at IS NOT NULL
             """ : $$"""
             SELECT substring(({{SkillStore.ToolEvidenceSql}}) FROM @offset+1 FOR 8192),encode(sha256(convert_to(({{SkillStore.ToolEvidenceSql}}),'UTF8')),'hex'),
-              char_length(({{SkillStore.ToolEvidenceSql}}))>8192,'[]','tool',char_length(({{SkillStore.ToolEvidenceSql}}))
+              char_length(({{SkillStore.ToolEvidenceSql}}))>8192,'[]',
+              CASE WHEN t.provider_tool_name IN ('subagent_create','subagent_status','subagent_cancel','subagent_wait')
+                THEN 'delegation_control' ELSE 'tool_result' END,char_length(({{SkillStore.ToolEvidenceSql}}))
             FROM tool_executions t WHERE t.id=@id AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL AND t.raw_payload_retired_at IS NULL
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
@@ -597,7 +610,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             }
             content = reader.GetString(4) + ": " + content;
         }
-        return (content, reader.GetString(1), reader.GetBoolean(2), reader.GetInt32(5));
+        return (content, reader.GetString(1), reader.GetBoolean(2), reader.GetInt32(5), reader.GetString(4));
     }
 
     internal static string ExcludeInternalAppends(string content, IReadOnlyList<GoalLedgerInputSpan> spans)

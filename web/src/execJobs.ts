@@ -21,13 +21,7 @@ export function canCancelExecJob(status: ExecJobStatus): boolean {
   return status === 'queued' || status === 'running'
 }
 
-export function reconcileExecJobs(current: ExecJob[], updates: ExecJob[]): ExecJob[] {
-  const reconciled = new Map(current.map((job) => [job.id, job]))
-  for (const job of updates) reconciled.set(job.id, job)
-  return [...reconciled.values()].sort(
-    (left, right) => right.createdAt.localeCompare(left.createdAt) || right.id.localeCompare(left.id),
-  )
-}
+export { reconcileExecJobs } from './execJobState.ts'
 
 export function execJobDetailRequestMatches(
   request: ExecJobDetailRequest,

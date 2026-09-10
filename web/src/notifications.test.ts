@@ -47,7 +47,7 @@ function pushBrowser(context: TestContext, permission: NotificationPermission = 
     },
   }
   const serviceWorker = {
-    async register() { calls.push('register'); return { pushManager } },
+    async register() { calls.push('register'); return { pushManager, active: { state: 'activated' } } },
   }
   const globals = {
     window: { isSecureContext: true, Notification: notification, PushManager: {} },
@@ -171,4 +171,51 @@ test('notification controls settle when the service-worker registration disappea
     /Desktop notifications are not enabled/)
   await disablePush()
   assert.deepEqual(removed, ['harness-push-subscription-id-v1'])
+})
+
+test('successful push registration is not undone by blocked optional storage', async (context) => {
+  const browser = pushBrowser(context)
+  context.mock.method(globalThis.localStorage, 'setItem', () => { throw new DOMException('Storage blocked', 'SecurityError') })
+  await enablePush(pushConfiguration, defaultPushPreferences)
+  assert.ok(browser.calls.includes('save'))
+})
+
+test('browser unsubscribe happens despite blocked storage and precedes server cleanup', async (context) => {
+  const browser = pushBrowser(context)
+  let unsubscribed = false
+  Object.assign(browser.serviceWorker, { async getRegistration() {
+    return { pushManager: { async getSubscription() { return { async unsubscribe() { unsubscribed = true; return true } } } } }
+  } })
+  context.mock.method(globalThis.localStorage, 'getItem', () => { throw new DOMException('Storage blocked', 'SecurityError') })
+  context.mock.method(globalThis.localStorage, 'removeItem', () => { throw new DOMException('Storage blocked', 'SecurityError') })
+  await disablePush()
+  assert.equal(unsubscribed, true)
+  assert.equal(browser.calls.includes('save'), false)
+})
+
+test('failed server cleanup cannot prevent successful browser unsubscribe', async (context) => {
+  const browser = pushBrowser(context)
+  const calls: string[] = []
+  Object.assign(browser.serviceWorker, { async getRegistration() {
+    return { pushManager: { async getSubscription() { return { async unsubscribe() { calls.push('unsubscribe'); return true } } } } }
+  } })
+  context.mock.method(globalThis.localStorage, 'getItem', () => '12345678-1234-1234-1234-123456789abc')
+  context.mock.method(globalThis.localStorage, 'removeItem', () => { calls.push('cache') })
+  context.mock.method(globalThis, 'fetch', async () => { calls.push('server'); throw new Error('Offline') })
+  await disablePush()
+  assert.deepEqual(calls, ['unsubscribe', 'cache', 'server'])
+})
+
+test('browser unsubscribe failure remains visible and does not delete the saved subscription', async (context) => {
+  const browser = pushBrowser(context)
+  const failure = new Error('Browser unsubscribe failed')
+  Object.assign(browser.serviceWorker, { async getRegistration() {
+    return { pushManager: { async getSubscription() { return { async unsubscribe() { throw failure } } } } }
+  } })
+  let cacheRemoved = false
+  context.mock.method(globalThis.localStorage, 'getItem', () => '12345678-1234-1234-1234-123456789abc')
+  context.mock.method(globalThis.localStorage, 'removeItem', () => { cacheRemoved = true })
+  await assert.rejects(disablePush(), (error) => error === failure)
+  assert.equal(cacheRemoved, false)
+  assert.equal(browser.calls.includes('save'), false)
 })

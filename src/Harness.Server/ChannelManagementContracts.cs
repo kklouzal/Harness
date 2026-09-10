@@ -160,7 +160,7 @@ internal static class ChannelManagementValidation
         int maximum)
     {
         var normalized = value?.Trim();
-        if (string.IsNullOrEmpty(normalized) || normalized.Length > maximum)
+        if (string.IsNullOrEmpty(normalized) || !TextBounds.IsPersistable(normalized) || normalized.Length > maximum)
             throw new ChannelManagementValidationException(
                 $"{label} must contain 1 to {maximum} characters after trimming.");
         return normalized;

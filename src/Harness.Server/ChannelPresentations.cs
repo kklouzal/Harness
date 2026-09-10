@@ -180,7 +180,7 @@ internal static class ChannelPresentationContract
     }
 
     private static bool Valid(string? value, int maximum) =>
-        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum
+        !string.IsNullOrWhiteSpace(value) && TextBounds.IsPersistable(value) && value.Length <= maximum
         && value == value.Trim();
 
     private static ChannelProtocolException Invalid() =>

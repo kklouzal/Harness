@@ -181,7 +181,7 @@ internal static class AskUserTool
         if (!value.TryGetProperty(name, out var property)
             || property.ValueKind != JsonValueKind.String) return false;
         result = property.GetString();
-        return !string.IsNullOrWhiteSpace(result) && result.Length <= maximum
+        return !string.IsNullOrWhiteSpace(result) && TextBounds.IsPersistable(result) && result.Length <= maximum
             && result == result.Trim();
     }
 

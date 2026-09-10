@@ -42,6 +42,26 @@ public sealed class ProviderRegistryTests
             true, 0, null, VllmProviderAdapter.PluginDescriptor, out _, out _));
     }
 
+    [Theory]
+    [InlineData("bad\0name", "model")]
+    [InlineData("provider", "bad\0model")]
+    public void ProviderFieldsRejectUnpersistableText(string name, string model)
+    {
+        Assert.False(ProviderConfig.TryNormalize(name, "codex", null, model, 30,
+            true, 0, null, CodexProviderAdapter.PluginDescriptor, out var input, out _));
+        Assert.Null(input);
+    }
+
+    [Fact]
+    public void DescriptorStringConfigurationCannotIntroduceNulIntoJsonb()
+    {
+        var descriptor = new ProviderPluginDescriptor("custom", "Custom", ProviderCapabilities.None,
+            [new("label", "Label", ProviderConfigurationFieldType.String)]);
+        using var json = JsonDocument.Parse("{\"label\":\"bad\\u0000label\"}");
+        Assert.False(ProviderConfiguration.TryNormalize(descriptor, json.RootElement, out var normalized, out _));
+        Assert.Null(normalized);
+    }
+
     [Fact]
     public void ProviderConfig_NormalizesDescriptorDefinedConfigurationWithoutProviderBranches()
     {

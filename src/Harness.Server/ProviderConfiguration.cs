@@ -58,7 +58,7 @@ internal static partial class ProviderConfiguration
                         if (raw.ValueKind != JsonValueKind.String)
                             return InvalidField(field, out normalized, out error);
                         var text = raw.GetString()!;
-                        if (string.IsNullOrWhiteSpace(text) || text != text.Trim()
+                        if (string.IsNullOrWhiteSpace(text) || !TextBounds.IsPersistable(text) || text != text.Trim()
                             || text.Length > (field.MaximumLength ?? 4_096))
                             return InvalidField(field, out normalized, out error);
                         value = text;

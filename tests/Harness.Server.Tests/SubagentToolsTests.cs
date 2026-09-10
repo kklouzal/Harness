@@ -142,4 +142,35 @@ public sealed class SubagentToolsTests
         Assert.Null(args);
         Assert.False(string.IsNullOrWhiteSpace(error));
     }
+
+    [Theory]
+    [InlineData("title")]
+    [InlineData("prompt")]
+    public void CreateRejectsDecodedNul(string field)
+    {
+        var arguments = new Dictionary<string, string> { ["title"] = "Title", ["prompt"] = "Work" };
+        arguments[field] = "before\0after";
+        Reject(SubagentTools.CreateName, JsonSerializer.Serialize(arguments));
+    }
+
+    [Theory]
+    [InlineData(null, "No final summary was produced.")]
+    [InlineData(" \r\n", "No final summary was produced.")]
+    [InlineData("  indented code\r\n\t ", "  indented code")]
+    [InlineData("done😀\n", "done😀")]
+    public void ForwardedReportHasTrimStableEndWithoutDestroyingIndentation(string? input, string expected)
+    {
+        Assert.Equal(expected, SubagentStore.ReportSummary(input));
+    }
+
+    [Fact]
+    public void ForwardedReportRemainsBoundedAtSupplementaryUnicodeCut()
+    {
+        var value = new string('x', SubagentStore.MaximumSummaryCharacters - 101) + "😀" + new string('y', 300);
+        var result = SubagentStore.ReportSummary(value);
+        Assert.True(result.Length <= SubagentStore.MaximumSummaryCharacters);
+        Assert.EndsWith("[Report truncated; full output remains in the child conversation.]", result);
+        _ = new System.Text.UTF8Encoding(false, true).GetBytes(result);
+    }
+
 }

@@ -2373,7 +2373,7 @@ export function App() {
       if (conflict) {
         const wakePending = reason.code === 'conversation_wake_pending'
         const conflictedRunId = latestRun?.id ?? null
-        void api<Run[]>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`).then((observedRuns) => {
+        return api<Run[]>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`).then((observedRuns) => {
           const observedLatest = observedRuns.at(-1) ?? null
           const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
           if (selectedConversationIdRef.current === conversationId) {
@@ -2394,11 +2394,11 @@ export function App() {
                     item,
                     disposition.wait
                       ? 'waiting-for-terminal'
-                      : observedLatest?.id !== conflictedRunId
+                      : (observedLatest?.id ?? null) !== conflictedRunId
                         ? 'pending'
                         : 'failed',
                     disposition.wait ? disposition.retryAfterRunId : undefined,
-                    disposition.wait || observedLatest?.id !== conflictedRunId
+                    disposition.wait || (observedLatest?.id ?? null) !== conflictedRunId
                       ? undefined
                       : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
                   ),
@@ -2420,10 +2420,7 @@ export function App() {
               ),
             ),
           }))
-        }).finally(() => {
-          dispatchingConversationIdsRef.current.delete(conversationId)
         })
-        return
       }
       setQueuedTurnsByConversation((current) => ({
         ...current,
@@ -2439,6 +2436,7 @@ export function App() {
       if (selectedConversationIdRef.current === conversationId) {
         setChannelError('mutation', null)
       }
+      return undefined
     }).finally(() => {
       if (!dispatchingConversationIdsRef.current.has(conversationId)) return
       dispatchingConversationIdsRef.current.delete(conversationId)

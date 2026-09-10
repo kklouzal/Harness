@@ -361,11 +361,7 @@ internal sealed class SubagentStore(
         }
         foreach (var item in completed)
         {
-            var summary = item.Summary;
-            if (string.IsNullOrWhiteSpace(summary)) summary = "No final summary was produced.";
-            if (summary.Length > MaximumSummaryCharacters)
-                summary = TextBounds.Truncate(summary, MaximumSummaryCharacters - 100)
-                    + "\n[Report truncated; full output remains in the child conversation.]";
+            var summary = ReportSummary(item.Summary);
             var jobNotice = item.Jobs.Length == 0 ? "" : "\nDetached jobs to inspect: " + string.Join(", ", item.Jobs)
                 + ". Manage these with exec_status/exec_cancel; exec_history lists delegated jobs.\n";
             var content = $"[Harness subagent result]\nSubagent: {item.Id:D}\nStatus: {item.Status}\n"
@@ -379,6 +375,17 @@ internal sealed class SubagentStore(
         }
         await tx.CommitAsync(token);
         if (completed.Count > 0) conversationWake.Signal();
+    }
+
+    internal static string ReportSummary(string? value)
+    {
+        // Normalize the forwarded report, not the canonical child transcript.
+        // The wake contract requires trim-stable text; preserve leading code indentation.
+        if (string.IsNullOrWhiteSpace(value)) return "No final summary was produced.";
+        var summary = value.TrimEnd();
+        return summary.Length <= MaximumSummaryCharacters ? summary
+            : TextBounds.Truncate(summary, MaximumSummaryCharacters - 100)
+                + "\n[Report truncated; full output remains in the child conversation.]";
     }
 
     private static async Task LockParentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,

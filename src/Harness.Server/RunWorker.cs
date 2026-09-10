@@ -213,19 +213,20 @@ internal sealed class RunWorker(
                     if (await TryRecordCleanupFailureAsync(_connectionString, claim.Id, logger, diagnostic.Token))
                         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     if (claim.IsSubagent && subagents is not null)
-                        await subagents.RecordCleanupFailureAsync(claim.Id, diagnostic.Token);
+                        await CleanupDiagnostic.TryPersistAsync(
+                            token => subagents.RecordCleanupFailureAsync(claim.Id, token),
+                            claim.Id, logger, diagnostic.Token);
                 }
             }
         }
     }
 
-    internal static async Task<bool> TryRecordCleanupFailureAsync(
-        string connectionString, Guid runId, ILogger logger, CancellationToken cancellationToken = default)
-    {
-        try
+    internal static Task<bool> TryRecordCleanupFailureAsync(
+        string connectionString, Guid runId, ILogger logger, CancellationToken cancellationToken = default) =>
+        CleanupDiagnostic.TryPersistAsync(async token =>
         {
             await using var connection = new NpgsqlConnection(connectionString);
-            await connection.OpenAsync(cancellationToken);
+            await connection.OpenAsync(token);
             await using var command = new NpgsqlCommand("""
                 UPDATE runs
                 SET error = LEFT(@error || COALESCE(E'\n' || error, ''), 1000)
@@ -235,18 +236,8 @@ internal sealed class RunWorker(
             command.Parameters.AddWithValue("error",
                 "Harness could not confirm foreground session cleanup. This conversation is blocked " +
                 "until the server restarts and confirms execution-runtime recovery; queued work remains queued.");
-            await command.ExecuteNonQueryAsync(cancellationToken);
-            return true;
-        }
-        catch (Exception exception) when (exception is NpgsqlException { IsTransient: true }
-            or TimeoutException || exception is OperationCanceledException && cancellationToken.IsCancellationRequested)
-        {
-            // Quarantine is already authoritative in memory. A failed diagnostic
-            // must not interrupt unrelated executions or release this conversation.
-            logger.LogError(exception, "Could not persist foreground cleanup failure for run {RunId}; conversation remains quarantined", runId);
-            return false;
-        }
-    }
+            await command.ExecuteNonQueryAsync(token);
+        }, runId, logger, cancellationToken);
 
     internal static int ReadMaxConcurrency(IConfiguration configuration)
     {
@@ -402,26 +393,30 @@ internal sealed class RunWorker(
             : null;
     }
 
+    // Shared by provider admission and the pending -> running tool transition.
+    // Parent success is allowed: a parent may have yielded while children finish.
+    // Each check is an admission boundary, not a claim to undo admitted effects.
+    private const string ExecutionAuthoritySql = """
+        run.status='running'
+        AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
+            JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
+            WHERE child.child_conversation_id=run.conversation_id AND
+                (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
+                 OR child.created_at < clock_timestamp()-interval '1 hour'))
+        AND NOT EXISTS(SELECT 1 FROM cron_job_runs scheduled
+            WHERE scheduled.run_id=run.id AND scheduled.cancellation_requested_at IS NOT NULL)
+        """;
+
     internal static async Task EnsureClaimExecutionEligibleAsync(
         string connectionString,
         Guid ownerUserId,
         Guid runId,
         CancellationToken cancellationToken = default)
     {
-        const string sql = """
-            SELECT EXISTS (
-                SELECT 1 FROM runs run
+        var sql = $"""
+            SELECT EXISTS(SELECT 1 FROM runs run
                 WHERE run.id=@run_id AND run.owner_user_id=@owner_user_id
-                  AND run.status='running'
-                  AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
-                      JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
-                      WHERE child.child_conversation_id=run.conversation_id AND
-                        (parent.status IN ('failed','cancelled') OR parent.autonomous_epoch<>authority.autonomous_epoch
-                         OR child.created_at < clock_timestamp()-interval '1 hour'))
-                  AND NOT EXISTS (
-                      SELECT 1 FROM cron_job_runs scheduled
-                      WHERE scheduled.run_id=run.id
-                        AND scheduled.cancellation_requested_at IS NOT NULL));
+                    AND {ExecutionAuthoritySql});
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -430,7 +425,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("run_id", runId);
         if (await command.ExecuteScalarAsync(cancellationToken) is not true)
             throw new OperationCanceledException(
-                "Run was cancelled before execution began.", cancellationToken);
+                "Run was cancelled or its execution authority expired before admitting new work.", cancellationToken);
     }
 
     internal static async Task ExecuteClaimedRunAsync(
@@ -697,10 +692,9 @@ internal sealed class RunWorker(
             activityTracker?.BeginProviderTurn(claim.Id);
             try
             {
-                if (skillStore is not null)
-                    await EnsureRunActiveForSkillDispatchAsync(connectionString, claim, cancellationToken);
                 if (skillSession is not null)
                     messages = await skillSession.SubmitAsync(messages, cancellationToken);
+                await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                 using var foregroundActivity = skillActivity?.BeginForeground(provider);
                 turn = await providerTurnExecutor.ExecuteTurnAsync(
                     provider,
@@ -1380,10 +1374,9 @@ internal sealed class RunWorker(
                 var providerFailed = false;
                 try
                 {
-                    if (skillStore is not null)
-                        await EnsureRunActiveForSkillDispatchAsync(connectionString, claim, cancellationToken);
                     if (skillSession is not null)
                         messages = await skillSession.SubmitAsync(messages, cancellationToken);
+                    await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, cancellationToken);
                     using var foregroundActivity = skillActivity?.BeginForeground(provider);
                     result = await providerTurnExecutor.ExecuteTurnAsync(
                         provider,
@@ -3043,17 +3036,6 @@ internal sealed class RunWorker(
         return (int)Math.Min(calculated, MaxProviderStreamBytes);
     }
 
-    private static async Task EnsureRunActiveForSkillDispatchAsync(string connectionString, RunClaim claim,
-        CancellationToken token)
-    {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
-        await using var command = new NpgsqlCommand("SELECT 1 FROM runs WHERE id=@run AND owner_user_id=@owner AND status='running'", connection);
-        command.Parameters.AddWithValue("run", claim.Id);
-        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
-        if (await command.ExecuteScalarAsync(token) is null)
-            throw new OperationCanceledException("Run was cancelled before skill-bearing provider dispatch.", token);
-    }
 
     private static async Task ReleaseSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger, Guid runId)
     {
@@ -3588,23 +3570,23 @@ internal sealed class RunWorker(
             compaction, projected.Messages, projected.Tools);
     }
 
-    private static async Task PersistToolStartedAsync(
+    internal static async Task PersistToolStartedAsync(
         string connectionString,
         RunClaim claim,
         Guid executionId,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        var sql = $"""
             UPDATE tool_executions
             SET status = 'running', started_at = clock_timestamp()
             WHERE id = @id AND run_id = @run_id AND owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id AND status = 'pending'
               AND EXISTS (
-                  SELECT 1 FROM runs
-                  WHERE runs.id = @run_id
-                    AND runs.owner_user_id = @owner_user_id
-                    AND runs.conversation_id = @conversation_id
-                    AND runs.status = 'running');
+                  SELECT 1 FROM runs run
+                  WHERE run.id = @run_id
+                    AND run.owner_user_id = @owner_user_id
+                    AND run.conversation_id = @conversation_id
+                    AND {ExecutionAuthoritySql});
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);

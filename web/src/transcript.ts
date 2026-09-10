@@ -1,3 +1,4 @@
+import { compareTimestamps } from './timestampOrder.ts'
 export type SequencedMessage = {
   runId: string | null
   runSequence: number | null
@@ -59,7 +60,7 @@ export function orderedTranscriptItems<
     }
     const leftAt = left.kind === 'message' ? left.message.createdAt : left.tool.requestedAt
     const rightAt = right.kind === 'message' ? right.message.createdAt : right.tool.requestedAt
-    return Date.parse(leftAt) - Date.parse(rightAt)
+    return compareTimestamps(leftAt, rightAt)
   })
 }
 
@@ -92,7 +93,7 @@ export function orderedTranscriptItemsWithReasoning<
     const at = (item: (typeof items)[number]) => item.kind === 'failure'
       ? item.run.completedAt ?? item.run.createdAt
       : item.kind === 'tool' ? item.tool.requestedAt : item.kind === 'message' ? item.message.createdAt : item.reasoning.createdAt
-    return Date.parse(at(left)) - Date.parse(at(right))
+    return compareTimestamps(at(left), at(right))
   })
 }
 
@@ -127,7 +128,7 @@ export function insertCompactionBoundaries<
       : item.kind === 'reasoning' ? item.reasoning.runId
         : item.kind === 'failure' ? item.run.id : null
   for (const compaction of [...compactions].sort((left, right) =>
-    Date.parse(right.createdAt) - Date.parse(left.createdAt) ||
+    compareTimestamps(right.createdAt, left.createdAt) ||
     right.id.localeCompare(left.id))) {
     let anchor = -1
     for (let index = result.length - 1; index >= 0; index -= 1) {

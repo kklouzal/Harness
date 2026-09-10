@@ -68,28 +68,33 @@ internal sealed class SkillContextSession(string connectionString, SkillStore st
         {
             if (anchor is Guid messageId && query != lastQuery)
             {
-                lastQuery = query;
-                if (await store.GetModeAsync(claim.OwnerUserId, selectionDeadline.Token) == SkillMode.Active)
-                {
-                    var selected = await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token);
-                    foreach (var item in retained)
-                        if (selected.Any(skill => skill.Id == item.Skill.Id && skill.Revision == item.Skill.Revision
-                            && skill.ContentHash == item.Skill.ContentHash)) currentNeed.Add(item.Reference);
-                    var candidates = selected.Where(skill => !retained.Any(item => item.Skill.Id == skill.Id)
-                        && !submitted.Contains((skill.Id, skill.Revision)));
-                    var availableBytes = MaximumAutomaticBytes - retained.Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill)));
-                    foreach (var skill in SelectAutomatic(candidates, availableBytes, 12 - retained.Count))
-                    {
-                        var reference = new SkillGuidanceReference(skill.Id, skill.Revision, messageId);
-                        retained.Add((reference, skill));
-                        currentNeed.Add(reference);
-                    }
-                }
+                var active = await store.GetModeAsync(claim.OwnerUserId, selectionDeadline.Token) == SkillMode.Active;
+                IReadOnlyList<StoredSkill> selected = active
+                    ? await store.LookupAsync(claim.OwnerUserId, agentId, query, selectionDeadline.Token)
+                    : [];
+                // Only successful selection replaces the need. Undelivered stale
+                // proposals can be removed; bytes already submitted remain stable.
+                bool Matches(StoredSkill skill) => selected.Any(candidate => candidate.Id == skill.Id
+                    && candidate.Revision == skill.Revision && candidate.ContentHash == skill.ContentHash);
+                retained.RemoveAll(item => !submitted.Contains((item.Reference.SkillId, item.Reference.Revision))
+                    && !Matches(item.Skill));
+                var candidates = selected.Where(skill => !retained.Any(item => item.Skill.Id == skill.Id)
+                    && !submitted.Contains((skill.Id, skill.Revision)));
+                var availableBytes = MaximumAutomaticBytes - retained.Sum(item => Encoding.UTF8.GetByteCount(Render(item.Skill)));
+                foreach (var skill in SelectAutomatic(candidates, availableBytes, 12 - retained.Count))
+                    retained.Add((new SkillGuidanceReference(skill.Id, skill.Revision, messageId), skill));
+                currentNeed.Clear();
+                currentNeed.UnionWith(retained.Where(item => Matches(item.Skill)).Select(item => item.Reference));
+                // Never cache a failed lookup or inactive mode as a successful
+                // selection: a later legitimate preparation can recover.
+                lastQuery = active ? query : null;
             }
         }
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException
             || exception is OperationCanceledException && !token.IsCancellationRequested && selectionDeadline.IsCancellationRequested)
         {
+            currentNeed.Clear();
+            lastQuery = null;
             throw new SkillSelectionUnavailableException(
                 Project(messages, retained, reference => !submitted.Contains((reference.SkillId, reference.Revision))), exception);
         }
@@ -109,15 +114,20 @@ internal sealed class SkillContextSession(string connectionString, SkillStore st
         }
     }
 
-    // The immediate user task owns the limited lexical query budget. Persistent
-    // goals are supplementary context and must not replace a newer task.
+    // Keep the immediate request first, but reserve space for the current operation.
+    // A long initial request must not suppress all subsequent goal information.
     internal static string RetrievalQuery(string task, string? goals)
     {
         var primary = SkillLookupTool.TaskQuery(task);
-        if (primary.Length == 0) return SkillLookupTool.TaskQuery(goals ?? "");
-        var remaining = 1024 - primary.EnumerateRunes().Count();
-        if (remaining <= 1 || string.IsNullOrWhiteSpace(goals)) return primary;
-        return primary + "\n" + string.Concat(goals.EnumerateRunes().Take(remaining - 1).Select(rune => rune.ToString())).TrimEnd();
+        var operation = SkillLookupTool.TaskQuery(goals ?? "");
+        if (primary.Length == 0) return operation;
+        if (operation.Length == 0 || operation == primary) return primary;
+        const int maximum = SkillContract.MaximumQueryScalars;
+        var goalReserve = Math.Min(384, operation.EnumerateRunes().Count());
+        primary = string.Concat(primary.EnumerateRunes().Take(maximum - 1 - goalReserve)).TrimEnd();
+        var remaining = maximum - 1 - primary.EnumerateRunes().Count();
+        operation = string.Concat(operation.EnumerateRunes().Take(remaining)).TrimEnd();
+        return primary + "\n" + operation;
     }
 
     internal static string WindowKey(Guid? compactionId, ProviderConfig provider, string? reasoningEffort) =>

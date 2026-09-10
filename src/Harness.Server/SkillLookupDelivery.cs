@@ -14,8 +14,12 @@ internal static class SkillLookupDelivery
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Keep the conversation alive and participate in the evidence fence,
+        // without blocking a source writer's compatible KEY SHARE acquisition.
+        // An exclusive conversation lock here would invert source-row -> fence
+        // order while this transaction waits for the same source row below.
         await using (var fence = new NpgsqlCommand("""
-            SELECT id FROM conversations WHERE id=@conversation AND owner_user_id=@owner AND agent_id=@agent FOR UPDATE;
+            SELECT id FROM conversations WHERE id=@conversation AND owner_user_id=@owner AND agent_id=@agent FOR KEY SHARE;
             """, connection, transaction))
         {
             fence.Parameters.AddWithValue("conversation", claim.ConversationId);

@@ -1419,7 +1419,7 @@ internal static class FileTools
         }
     }
 
-    private static IEnumerable<WorkspaceEntry> EnumerateWorkspaceEntries(
+    internal static IEnumerable<WorkspaceEntry> EnumerateWorkspaceEntries(
         string fullPath,
         string workspace,
         bool recursive,
@@ -1429,10 +1429,11 @@ internal static class FileTools
         bool includeRootFile = false,
         bool breadthFirst = false)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         var workspaceRoot = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         if (File.Exists(fullPath))
         {
-            if (!includeRootFile) yield break;
+            if (!includeRootFile || !state.TryReserveEntry()) yield break;
             state.VisitedEntries++;
             var relative = NormalizeRelativePath(Path.GetRelativePath(workspaceRoot, fullPath));
             yield return new WorkspaceEntry(
@@ -1446,7 +1447,7 @@ internal static class FileTools
         while (pending.Count > 0)
         {
             cancellationToken.ThrowIfCancellationRequested();
-            if (state.VisitedEntries == MaxVisitedEntries)
+            if (state.VisitedEntries >= state.MaximumEntries)
             {
                 state.LimitReached = true;
                 yield break;
@@ -1473,11 +1474,13 @@ internal static class FileTools
                     workspace, workspaceRelativeDirectory);
                 var children = new DirectoryInfo(
                         $"/proc/self/fd/{descriptor.DangerousGetHandle().ToInt32()}")
-                    .EnumerateFileSystemInfos()
-                    .ToArray();
-                entries.Capacity = children.Length;
+                    .EnumerateFileSystemInfos();
                 foreach (var child in children)
                 {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    // Bound discovery before materializing metadata or queuing descendants.
+                    // Failed attribute reads also consume work; queued entries share this budget.
+                    if (!state.TryReserveEntry()) break;
                     FileAttributes attributes;
                     try
                     {
@@ -1755,15 +1758,6 @@ internal static class FileTools
 
     private static FileStream OpenWorkspaceFileForRead(string relativePath, string workspace) =>
         WorkspaceFileSystem.OpenFileForRead(relativePath, workspace);
-
-    private static async Task<byte[]> ReadAllBytesConfinedAsync(
-        string relativePath,
-        string workspace,
-        CancellationToken cancellationToken)
-    {
-        await using var stream = OpenWorkspaceFileForRead(relativePath, workspace);
-        return await ReadAllBytesAsync(stream, cancellationToken);
-    }
 
     private static async Task<byte[]> ReadAllBytesConfinedAsync(
         WorkspaceFileSystem.DirectoryHandle directory,
@@ -2231,16 +2225,35 @@ internal static class FileTools
         int SkippedFiles,
         string? Warning,
         string? Error);
-    private sealed record WorkspaceEntry(
+    internal sealed record WorkspaceEntry(
         string WorkspaceRelativePath,
         string MatchRelativePath,
         string Name,
         string Type);
-    private sealed class WorkspaceScanState
+    internal sealed class WorkspaceScanState
     {
+        internal WorkspaceScanState(int maximumEntries = MaxVisitedEntries)
+        {
+            ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumEntries);
+            MaximumEntries = maximumEntries;
+        }
+
+        internal int MaximumEntries { get; }
+        internal int EnumeratedEntries { get; private set; }
         internal int VisitedEntries { get; set; }
         internal int SkippedEntries { get; set; }
         internal bool LimitReached { get; set; }
+
+        internal bool TryReserveEntry()
+        {
+            if (EnumeratedEntries >= MaximumEntries)
+            {
+                LimitReached = true;
+                return false;
+            }
+            EnumeratedEntries++;
+            return true;
+        }
     }
     private sealed record ReadSnapshot(
         FileMetadata Metadata,

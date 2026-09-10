@@ -200,6 +200,17 @@ internal sealed class SkillStore
             IF TG_OP = 'UPDATE' THEN
                 IF source_kind = 'message' THEN
                     IF NEW.content IS NOT DISTINCT FROM OLD.content THEN RETURN NEW; END IF;
+                    -- The message BEFORE trigger records and validates acknowledged
+                    -- appends, and clears these spans on a genuine edit. New input
+                    -- does not invalidate the unchanged original procedure evidence.
+                    IF starts_with(NEW.content,OLD.content) AND char_length(NEW.content)>char_length(OLD.content)
+                        AND EXISTS(SELECT 1 FROM conversation_input_appends appended
+                            WHERE appended.message_id=NEW.id
+                              AND appended.start_offset=char_length(OLD.content)
+                              AND appended.end_offset=char_length(NEW.content)
+                              AND appended.content_sha256=sha256(convert_to(
+                                  substring(NEW.content FROM char_length(OLD.content)+1),'UTF8')))
+                    THEN RETURN NEW; END IF;
                 ELSIF source_kind='job' THEN
                     IF NEW.learning_evidence IS NOT DISTINCT FROM OLD.learning_evidence THEN RETURN NEW; END IF;
                     unavailable := NEW.learning_evidence IS NULL;

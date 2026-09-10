@@ -122,7 +122,7 @@ internal static class SubagentTools
         if (!root.TryGetProperty(property, out var value) || value.ValueKind != JsonValueKind.String)
             return false;
         var candidate = value.GetString()!.Trim();
-        if (candidate.Length == 0 || candidate.EnumerateRunes().Count() > maximum)
+        if (candidate.Length == 0 || candidate.Contains('\0') || candidate.EnumerateRunes().Count() > maximum)
             return false;
         text = candidate;
         error = null;

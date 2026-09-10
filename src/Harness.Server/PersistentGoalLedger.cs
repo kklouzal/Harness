@@ -81,8 +81,18 @@ internal static class PersistentGoalLedgerContract
             var decision = Text(root, "decision");
             if (decision == "capacity_exceeded")
             {
-                Shape(root, ["decision", "reason"]);
-                throw new GoalLedgerUnavailableException("Goal observer capacity exceeded: " + Text(root, "reason"));
+                // A decline is not an apply proposal to repair. Validate its shape,
+                // but never forward model-authored reasons into warnings or logs.
+                try
+                {
+                    Shape(root, ["decision", "reason"]);
+                    _ = Text(root, "reason");
+                }
+                catch (Exception exception) when (exception is GoalLedgerUnavailableException or InvalidOperationException or ArgumentException)
+                {
+                    throw new GoalLedgerUnavailableException("Goal observer returned an invalid capacity-decline response.");
+                }
+                throw new GoalLedgerUnavailableException("Goal observer could not represent the supplied work within its capacity.");
             }
             if (decision == "need_context")
             {
@@ -390,7 +400,7 @@ internal static class PersistentGoalLedgerContract
             foreach (var id in goals.Keys) Visit(id);
             // Lifecycle changes invalidate the old focus deterministically. An explicit
             // selection is still validated below; never silently repair a requested focus.
-            if (focusId is Guid previousFocus && explicitStates.Contains(previousFocus)
+            if (focusId is Guid previousFocus
                 && !changedFields.Contains((Guid.Empty, "focus")) && goals[previousFocus].State != "active")
             {
                 focusId = null;
@@ -431,9 +441,15 @@ internal static class PersistentGoalLedgerContract
                 || result.Where((g, i) => i >= state.Goals.Count || g.Id != state.Goals[i].Id || !SameGoal(g, state.Goals[i])).Any();
             return changed ? new(checked(state.Revision + 1), nextAlias, focusId, focus, result) { Complete = state.Complete } : state;
         }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException or KeyNotFoundException or ArgumentException or OverflowException)
+        catch (JsonException)
         {
-            throw Invalid("Invalid goal delta: " + exception.Message, exception);
+            throw Invalid("Goal-ledger provider returned invalid JSON.");
+        }
+        catch (Exception exception) when (exception is InvalidOperationException or KeyNotFoundException or ArgumentException or OverflowException)
+        {
+            // Parser/runtime exceptions can include model-controlled keys or text.
+            // Explicit schema-owned validation above provides the useful diagnostics.
+            throw Invalid("Invalid goal delta syntax or value.");
         }
     }
 
@@ -478,7 +494,8 @@ internal static class PersistentGoalLedgerContract
         if (!element.TryGetProperty(field, out var value) || value.ValueKind != JsonValueKind.String)
             throw Invalid("Missing or invalid " + field + ".");
         var text = value.GetString()!;
-        if (string.IsNullOrWhiteSpace(text) || !string.Equals(text, text.Trim(), StringComparison.Ordinal)
+        if (string.IsNullOrWhiteSpace(text) || text.Contains('\0')
+            || !string.Equals(text, text.Trim(), StringComparison.Ordinal)
             || text.EnumerateRunes().Count() > maximum)
             throw Invalid("Missing or invalid " + field + ".");
         return text;
@@ -487,7 +504,7 @@ internal static class PersistentGoalLedgerContract
     {
         if (element.ValueKind != JsonValueKind.Array || element.GetArrayLength() > maximum) throw Invalid("Invalid reference list.");
         var values = element.EnumerateArray().Select(v => v.ValueKind == JsonValueKind.String ? v.GetString()! : "").ToArray();
-        if (values.Any(v => string.IsNullOrWhiteSpace(v) || v != v.Trim() || v.EnumerateRunes().Count() > 128) || values.Distinct(StringComparer.Ordinal).Count() != values.Length)
+        if (values.Any(v => string.IsNullOrWhiteSpace(v) || v.Contains('\0') || v != v.Trim() || v.EnumerateRunes().Count() > 128) || values.Distinct(StringComparer.Ordinal).Count() != values.Length)
             throw Invalid("Invalid or duplicate reference.");
         return values;
     }

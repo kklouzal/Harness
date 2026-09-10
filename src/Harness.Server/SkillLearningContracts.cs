@@ -2,7 +2,8 @@ using System.Text;
 using System.Text.Json;
 
 internal sealed record SkillLearningSource(string Kind, Guid Id, DateTime At, string Hash, int Length = 0, bool RelatedContext = false);
-internal sealed record SkillLearningEvidence(string Ref, string Kind, string Content, bool Fragment);
+internal sealed record SkillLearningEvidence(string Ref, string Kind, string Content, bool Fragment,
+    string Origin = "unspecified");
 internal sealed record SkillLearningRead(string SourceRef, int Offset);
 internal sealed record SkillUnresolved(string Operation, string[] EvidenceRefs, string MissingEvidence);
 internal sealed record SkillRoutine(string Operation, string AvoidedDiscovery, string[] EvidenceRefs, string Unknowns);
@@ -33,6 +34,7 @@ internal static class SkillLearningContract
         "Do not invent missing steps, causality, helper programs, or evidence. Do not retain secrets, credentials, personal/private answer values, or historical identifiers. " +
         "A tool exit code or assistant promise alone does not prove the broader outcome. Fragments are incomplete evidence. If necessary original bytes were omitted, request up to two reads total using exact sourceRef and Unicode character offset (at least8192); each supplies8192 characters. Never assert success from unseen content. Return readRequests:[] when no expansion is needed. " +
         "Preceding user context is supplied only to explain setup and constraints; it is not another execution or acceptance of later outcomes. " +
+        "Core's Origin identifies actual provenance: delegated instructions and internal continuations are task context, not fresh human requests; delegated assistant reports remain reports. Delegation-control/status/wake receipts are not independent proof of child outcomes; assess original child execution evidence instead. " +
         "A job snapshot, its launch tool_execution_id receipt, and exec_status receipts with the same job_id describe one execution, never independent confirmations. Job output tails may be incomplete; status metadata alone cannot establish unseen output. " +
         "Snapshot provenance retained_log_observation means bytes were read later from a retained log, not verified against the original execution; it cannot prove original command output or another independent experiment. Only drained_completion records an observed drained completion, and its bounded tails still may omit essential output. " +
         "A tail marked utf8_replacement is a lossy text observation, not exact binary output or a valid binary-content identity. " +

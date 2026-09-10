@@ -74,12 +74,12 @@ internal sealed record ProviderConfig(
             input = null; error = "Provider type does not match the selected plugin."; return false;
         }
         var cleanName = name?.Trim();
-        if (string.IsNullOrEmpty(cleanName) || cleanName.Length > 100)
+        if (string.IsNullOrEmpty(cleanName) || !TextBounds.IsPersistable(cleanName) || cleanName.Length > 100)
         {
             input = null; error = "Name must contain 1 to 100 characters after trimming."; return false;
         }
         var cleanModel = model?.Trim();
-        if (string.IsNullOrEmpty(cleanModel) || cleanModel.Length > MaxModelLength)
+        if (string.IsNullOrEmpty(cleanModel) || !TextBounds.IsPersistable(cleanModel) || cleanModel.Length > MaxModelLength)
         {
             input = null; error = "Model must contain 1 to 500 characters after trimming."; return false;
         }
@@ -110,7 +110,7 @@ internal sealed record ProviderConfig(
         normalized = null;
         var cleanValue = value?.Trim();
         if (string.IsNullOrEmpty(cleanValue)
-            || cleanValue.Length > MaxBaseUrlLength
+            || !TextBounds.IsPersistable(cleanValue) || cleanValue.Length > MaxBaseUrlLength
             || !Uri.TryCreate(cleanValue, UriKind.Absolute, out var parsed)
             || (parsed.Scheme != Uri.UriSchemeHttp && parsed.Scheme != Uri.UriSchemeHttps)
             || !string.IsNullOrEmpty(parsed.Query)

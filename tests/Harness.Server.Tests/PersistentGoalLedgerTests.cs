@@ -19,6 +19,16 @@ public sealed class PersistentGoalLedgerTests
     private static PersistentGoalState Apply(PersistentGoalState state, params Dictionary<string, object?>[] ops) =>
         PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
 
+    [Fact]
+    public void InvalidJsonRetainsFailureClassificationWithoutPrivateParserDetails()
+    {
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() =>
+            PersistentGoalLedgerContract.Apply("{\"PRIVATE_KEY\":PRIVATE_VALUE}", Empty, Evidence));
+        Assert.Equal("Goal-ledger provider returned invalid JSON.", error.Message);
+        Assert.True(error.ProposalRejected);
+        Assert.Null(error.InnerException);
+    }
+
     [Theory]
     [InlineData("{\"decision\":\"apply\",\"operations\":\"PRIVATE_VALUE\"}", "Goal delta operations must be an array.")]
     [InlineData("{\"decision\":\"apply\"}", "Goal delta $: missing required property 'operations'.")]
@@ -630,4 +640,89 @@ public sealed class PersistentGoalLedgerTests
         Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
             Enumerable.Range(0, 65).Select(i => Add("a" + i, "Goal " + i)).ToArray()));
     }
+
+    [Theory]
+    [InlineData("paused")]
+    [InlineData("cancelled")]
+    public void AncestorLifecycleCascadeClearsImplicitChildFocus(string state)
+    {
+        var before = Apply(Empty, Add("parent", "Parent"), Add("child", "Child", parent: "new:parent"),
+            Op("set_focus", ("goalRef", "new:child"), ("explanation", "Work on the child.")));
+        var after = Apply(before, Op("set_state", ("goalRef", "g1"), ("state", state)));
+        Assert.Null(after.FocusGoalId);
+        Assert.All(after.Goals, goal => Assert.Equal(state, goal.State));
+        Assert.NotNull(before.FocusGoalId);
+        Assert.All(before.Goals, goal => Assert.Equal("active", goal.State));
+        Assert.Equal(before.Revision + 1, after.Revision);
+    }
+
+    [Theory]
+    [InlineData("paused")]
+    [InlineData("cancelled")]
+    public void ExplicitInvalidFocusStillRejectsAncestorCascade(string state)
+    {
+        var before = Apply(Empty, Add("parent", "Parent"), Add("child", "Child", parent: "new:parent"));
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(before,
+            Op("set_state", ("goalRef", "g1"), ("state", state)),
+            Op("set_focus", ("goalRef", "g2"), ("explanation", "Invalid new selection."))));
+        Assert.All(before.Goals, goal => Assert.Equal("active", goal.State));
+    }
+
+    [Fact]
+    public void MovingFocusedChildOutBeforeCancellationKeepsFocus()
+    {
+        var before = Apply(Empty, Add("parent", "Parent"), Add("child", "Child", parent: "new:parent"),
+            Op("set_focus", ("goalRef", "new:child"), ("explanation", "Keep working.")));
+        var after = Apply(before,
+            Op("set_state", ("goalRef", "g1"), ("state", "cancelled")),
+            Op("move_goal", ("goalRef", "g2"), ("parentRef", null)));
+        Assert.Equal(before.FocusGoalId, after.FocusGoalId);
+        Assert.Equal("active", Assert.Single(after.Goals, goal => goal.Alias == 2).State);
+    }
+
+    [Theory]
+    [InlineData("\"PRIVATE_REASON\"")]
+    [InlineData("null")]
+    [InlineData("123")]
+    [InlineData("\"\"")]
+    [InlineData("\"a\\u0000b\"")]
+    public void CapacityDeclinesNeverLeakReasonsOrInviteApplyCorrection(string reason)
+    {
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            "{\"decision\":\"capacity_exceeded\",\"reason\":" + reason + "}", Empty, Evidence));
+        Assert.False(error.ProposalRejected);
+        Assert.DoesNotContain("PRIVATE", error.Message);
+        Assert.Null(error.InnerException);
+    }
+
+    [Theory]
+    [InlineData("outcome")]
+    [InlineData("reason")]
+    public void GoalValuesRejectDecodedNulBeforePersistence(string field)
+    {
+        var operation = Add("goal", "Allowed");
+        operation[field] = "before\0after";
+        Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, operation));
+    }
+
+    [Fact]
+    public void GoalReferenceArraysRejectNulEvenWhenSuppliedAsEvidence()
+    {
+        var operation = Add("goal", "Allowed");
+        operation["evidenceRefs"] = new[] { "e\0id" };
+        Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "apply", operations = new[] { operation } }),
+            Empty, new HashSet<string> { "e\0id" }));
+    }
+
+    [Theory]
+    [InlineData("query")]
+    [InlineData("evidenceRefs")]
+    public void ContextRequestsRejectNulBeforeStorageSearch(string field)
+    {
+        var requests = new Dictionary<string, object> { [field] = field == "query" ? "x\0y" : new[] { "x\0y" } };
+        Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "need_context", requests }), Empty, Evidence));
+    }
+
 }

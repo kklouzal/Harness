@@ -112,7 +112,50 @@ export function notificationText(notification: HarnessNotification) {
 
 export async function registerHarnessServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!window.isSecureContext || !('serviceWorker' in navigator)) return null
-  return navigator.serviceWorker.register('/service-worker.js', { scope: '/' })
+  const registration = await navigator.serviceWorker.register('/service-worker.js', { scope: '/' })
+  await waitForActiveWorker(registration)
+  return registration
+}
+
+export async function waitForActiveWorker(
+  registration: ServiceWorkerRegistration,
+  timeoutMilliseconds = 15_000,
+): Promise<void> {
+  if (registration.active && registration.active.state !== 'redundant') return
+  await new Promise<void>((resolve, reject) => {
+    const observed = new Set<ServiceWorker>()
+    let settled = false
+    const finish = (error?: Error) => {
+      if (settled) return
+      settled = true
+      clearTimeout(timeout)
+      registration.removeEventListener('updatefound', inspect)
+      for (const worker of observed) worker.removeEventListener('statechange', inspect)
+      if (error) reject(error)
+      else resolve()
+    }
+    const inspect = () => {
+      if (registration.active && registration.active.state !== 'redundant') {
+        finish()
+        return
+      }
+      const candidates = [registration.installing, registration.waiting].filter(
+        (worker): worker is ServiceWorker => worker !== null,
+      )
+      for (const worker of candidates) if (!observed.has(worker)) {
+        observed.add(worker)
+        worker.addEventListener('statechange', inspect)
+      }
+      if (observed.size > 0 && [...observed].every((worker) => worker.state === 'redundant') &&
+          candidates.every((worker) => worker.state === 'redundant'))
+        finish(new Error('The notification service worker failed to activate. Reload and try again.'))
+    }
+    const timeout = setTimeout(() => finish(new Error(
+      'The notification service worker did not become active. Reload and try again.',
+    )), timeoutMilliseconds)
+    registration.addEventListener('updatefound', inspect)
+    inspect()
+  })
 }
 
 function applicationServerKey(value: string): Uint8Array<ArrayBuffer> {
@@ -132,19 +175,20 @@ function subscriptionUsesKey(subscription: PushSubscription, value: string): boo
 }
 
 async function removeSavedSubscription(subscription?: PushSubscription | null): Promise<void> {
-  const id = localStorage.getItem(subscriptionIdKey)
-  if (id) {
-    const path = pushSubscriptionPath(id)
-    if (path) {
-      try {
-        await api(path, { method: 'DELETE' })
-      } catch {
-        // Unsubscribing in the browser invalidates the endpoint even if server cleanup fails.
-      }
-    }
-  }
+  let id: string | null = null
+  try { id = localStorage.getItem(subscriptionIdKey) } catch { /* The cache is optional. */ }
+  // Invalidate the browser endpoint first. Neither blocked storage nor a failed
+  // server cleanup may prevent the user's unsubscribe operation.
   if (subscription) await subscription.unsubscribe()
-  localStorage.removeItem(subscriptionIdKey)
+  try { localStorage.removeItem(subscriptionIdKey) } catch { /* Best-effort local cache cleanup. */ }
+  const path = id ? pushSubscriptionPath(id) : null
+  if (path) {
+    const deadline = new AbortController()
+    const timeout = setTimeout(() => deadline.abort(), 5_000)
+    try { await api(path, { method: 'DELETE', signal: deadline.signal }) }
+    catch { /* The invalidated endpoint cannot deliver even if server cleanup fails. */ }
+    finally { clearTimeout(timeout) }
+  }
 }
 
 async function saveSubscription(
@@ -162,8 +206,13 @@ async function saveSubscription(
   }))
   if (!isId(result.id) || pushSubscriptionPath(result.id) === null)
     throw new Error('The server returned an invalid push subscription.')
-  localStorage.setItem(subscriptionIdKey, result.id)
-  writePushPreferences(localStorage, preferences)
+  try {
+    localStorage.setItem(subscriptionIdKey, result.id)
+    writePushPreferences(localStorage, preferences)
+  } catch {
+    // The browser and server subscription succeeded; optional storage is not
+    // grounds to report that notifications were never enabled.
+  }
   return result.id
 }
 

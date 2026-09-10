@@ -14,7 +14,10 @@ public sealed class SkillContextTests
         Assert.StartsWith(task + "\n", query);
         Assert.Equal(1024, query.EnumerateRunes().Count());
         var fullTask = string.Concat(Enumerable.Repeat("😀", 1024));
-        Assert.Equal(fullTask, SkillContextSession.RetrievalQuery(fullTask, "older goal"));
+        var withGoal = SkillContextSession.RetrievalQuery(fullTask, "current operation");
+        Assert.Equal(1024, withGoal.EnumerateRunes().Count());
+        Assert.StartsWith("😀", withGoal);
+        Assert.EndsWith("\ncurrent operation", withGoal);
         Assert.Equal("older goal", SkillContextSession.RetrievalQuery("", "older goal"));
         Assert.Equal(task, SkillContextSession.RetrievalQuery(task, null));
     }
@@ -310,4 +313,27 @@ public sealed class SkillContextTests
         "MANUAL_SECRET", "evidence_reviewed");
     private static ProviderConfig Provider(Uri endpoint) => new(Guid.NewGuid(), Guid.NewGuid(), "test", ProviderTypes.Vllm,
         endpoint, "model", TimeSpan.FromSeconds(30), true, 0);
+
+    [Theory]
+    [InlineData("\r\n")]
+    [InlineData("   ")]
+    [InlineData("")]
+    public void QueryWithoutOneSideUsesTheOtherWithoutWastingTheBudget(string blank)
+    {
+        Assert.Equal("task", SkillContextSession.RetrievalQuery("task", blank));
+        Assert.Equal("operation", SkillContextSession.RetrievalQuery(blank, "operation"));
+        Assert.Equal("task", SkillContextSession.RetrievalQuery("task", "task"));
+    }
+
+    [Fact]
+    public void QueryPreservesBothSidesAndCompleteUnicodeUnderMaximumLoad()
+    {
+        var query = SkillContextSession.RetrievalQuery(
+            string.Concat(Enumerable.Repeat("😀", 1200)), "cursor pagination " + new string('g', 2000));
+        Assert.Equal(1024, query.EnumerateRunes().Count());
+        Assert.Contains("\ncursor pagination ", query);
+        Assert.StartsWith("😀", query);
+        _ = new UTF8Encoding(false, true).GetBytes(query);
+    }
+
 }

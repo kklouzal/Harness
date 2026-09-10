@@ -1,3 +1,4 @@
+import { compareTimestamps } from './timestampOrder.ts'
 export class ApiError extends Error {
   readonly status: number
   readonly code: string | null
@@ -68,7 +69,7 @@ export function mergeOrdered<T extends { id: string; createdAt: string }>(
   const merged = new Map(current.map((item) => [item.id, item]))
   for (const item of updates) merged.set(item.id, item)
   return [...merged.values()].sort(
-    (left, right) => left.createdAt.localeCompare(right.createdAt)
+    (left, right) => compareTimestamps(left.createdAt, right.createdAt)
       || left.id.localeCompare(right.id),
   )
 }
