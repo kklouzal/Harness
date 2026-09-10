@@ -11,9 +11,12 @@ public sealed class AttachmentWriteStreamTests
     {
         using var buffer = new MemoryStream();
         var attempts = 0;
-        Exception Limit() { attempts++; return channel
+        Exception Limit()
+        {
+            attempts++; return channel
             ? new ChannelAttachmentLimitException("channel limit")
-            : new ProviderProtocolException("audio limit"); }
+            : new ProviderProtocolException("audio limit");
+        }
         var stream = new AttachmentWriteStream(buffer, 4, Limit);
         stream.Write([9, 1, 2, 9], 1, 2);
         await stream.WriteAsync(new byte[] { 3, 4 }.AsMemory(), TestContext.Current.CancellationToken);

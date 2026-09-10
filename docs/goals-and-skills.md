@@ -27,7 +27,7 @@ Run-owned refreshes settle with the run. Idle catch-up waits for startup recover
 
 Backend rollout defaults to disabled; supplied Compose seeds shadow unless overridden. The observer uses its explicit configured provider, not a chat fallback. Its implemented single bounded correction applies to a rejected apply proposal, not every failure or capacity decline. Unavailable/rejected observation records a durable warning and preserves accepted goals while otherwise valid main work follows its warning/hold policy. Cancellation, failed persistence and main-provider failures are not reclassified as harmless observer warnings.
 
-The working projection is bounded independently of stored history. Runtime `goalLedgerMaxTokens` defaults to 16,384 and limits injected guidance with actual supported measurement. An empty/whitespace-only ledger costs zero without tokenizer calls. Audit attempt IDs are not injected just to make identical state change. The UI shows a stable hierarchy, focus, support-review notices and lazy paginated history; hidden/collapsed history is not deleted.
+The working projection is bounded independently of stored history. Runtime `goalLedgerMaxTokens` defaults to a 16,384-token target with a 25% spillover ceiling (20,480 by default). Observer proposals are measured by the main provider before saving; excess spillover receives one correction. See [goal context admission](context.md) for the separate observer workspace and ledger budgets. An empty/whitespace-only ledger costs zero without tokenizer calls. Audit attempt IDs are not injected just to make identical state change. The UI shows a stable hierarchy, focus, support-review notices and lazy paginated history; hidden/collapsed history is not deleted.
 
 ## Skills: controls and costs
 

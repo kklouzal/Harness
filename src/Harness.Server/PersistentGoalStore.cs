@@ -393,7 +393,9 @@ internal static class PersistentGoalStore
             goal.State,
             goal.Origin,
             goal.SupportPending,
-            details = goal.Details.Select(detail => new
+            // Consolidation retires progress into history; do not keep paying to
+            // show its superseded text to the observer on every subsequent call.
+            details = goal.Details.Where(state.ShowsDetail).Select(detail => new
             {
                 detailRef = $"d{detail.Alias}",
                 detail.Kind,

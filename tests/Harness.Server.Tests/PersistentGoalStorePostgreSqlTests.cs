@@ -376,6 +376,323 @@ public sealed class PersistentGoalStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task ProposedBudgetRejectionPreservesPendingStateAndSpilloverCanCommit()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-budget-commit-{Guid.NewGuid():N}", "Goal budget owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            var store = new GoalLedgerStore(config);
+            var source = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var operations = GoalLedgerTestDelta.ForLedger(source,
+                new("Build package", [new("Build package", "active", [])]));
+            var before = await BudgetCommitSnapshotAsync(cs, source, token);
+            var over = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ApplyAsync(
+                source, owner.Id, conversation, operations, null, token, BudgetMeter(owner.Id, new CommitMetrics(126))));
+            Assert.True(over.ProposalRejected);
+            Assert.Equal(before, await BudgetCommitSnapshotAsync(cs, source, token));
+            var unavailable = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ApplyAsync(
+                source, owner.Id, conversation, operations, null, token,
+                new GoalLedgerTokenBudget(null, null, 100, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance)));
+            Assert.False(unavailable.ProposalRejected);
+            Assert.Equal(before, await BudgetCommitSnapshotAsync(cs, source, token));
+
+            var accepted = await store.ApplyAsync(source, owner.Id, conversation, operations, null, token,
+                BudgetMeter(owner.Id, new CommitMetrics(125)));
+            Assert.Equal("Build package", Assert.Single(accepted.Goals).Outcome);
+            var replay = await store.ApplyAsync(source, owner.Id, conversation, operations, null, token,
+                new GoalLedgerTokenBudget(null, null, 100, Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance));
+            Assert.Equal(GoalLedgerContract.Serialize(accepted), GoalLedgerContract.Serialize(replay));
+            Assert.NotEqual(before, await BudgetCommitSnapshotAsync(cs, source, token));
+            var after = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            Assert.Empty(after.Events);
+            Assert.Equal(source.ProgressRevision + 1, after.ProgressRevision);
+            Assert.Equal(source.InputCursor, after.InputCursor);
+            Assert.Single(after.PersistentState!.Goals);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ProposalMeasurementHoldsNoConversationLockAndEpochChangePreventsCommit()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-budget-race-{Guid.NewGuid():N}", "Goal budget race owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            var store = new GoalLedgerStore(config);
+            var source = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var before = await BudgetCommitSnapshotAsync(cs, source, token);
+            var metrics = new CommitMetrics(100, async countToken =>
+            {
+                await using var connection = new NpgsqlConnection(cs);
+                await connection.OpenAsync(countToken);
+                await using var transaction = await connection.BeginTransactionAsync(countToken);
+                // NOWAIT makes a regression fail immediately instead of deadlocking
+                // the provider measurement against the operation waiting for it.
+                await using var command = new NpgsqlCommand("""
+                    SELECT 1 FROM conversations WHERE id=@conversation FOR UPDATE NOWAIT;
+                    UPDATE execution_scopes SET evidence_epoch=evidence_epoch+1 WHERE id=@scope;
+                    """, connection, transaction);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("scope", source.ScopeId);
+                await command.ExecuteNonQueryAsync(countToken);
+                await transaction.CommitAsync(countToken);
+            });
+            var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => store.ApplyAsync(source,
+                owner.Id, conversation, GoalLedgerTestDelta.ForLedger(source,
+                    new("Build package", [new("Build package", "active", [])])), null, token, BudgetMeter(owner.Id, metrics)));
+            Assert.Contains("changed before completion", failure.Message);
+            Assert.Equal(2, metrics.Calls);
+            Assert.Equal(before, await BudgetCommitSnapshotAsync(cs, source, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private static GoalLedgerTokenBudget BudgetMeter(Guid owner, IProviderPromptMetricsCapability metrics) => new(
+        new ProviderConfig(Guid.NewGuid(), owner, "Main", ProviderTypes.Vllm, new Uri("http://unused.invalid"),
+            "main-model", TimeSpan.FromSeconds(30), true, 0), metrics, 100,
+        Microsoft.Extensions.Logging.Abstractions.NullLogger.Instance);
+
+    private static async Task<string> BudgetCommitSnapshotAsync(string cs, GoalLedgerObservationSource source, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(cs);
+        await connection.OpenAsync(token);
+        await using var command = new NpgsqlCommand("""
+            SELECT jsonb_build_object(
+                'ledger',(SELECT to_jsonb(ledger) FROM goal_ledgers ledger WHERE scope_id=@scope),
+                'nodes',(SELECT jsonb_agg(to_jsonb(node) ORDER BY alias) FROM goal_nodes node WHERE scope_id=@scope),
+                'history',(SELECT count(*) FROM goal_history WHERE scope_id=@scope),
+                'attempt',(SELECT to_jsonb(attempt) FROM conversation_goal_ledger_updates attempt WHERE id=@attempt))::text;
+            """, connection);
+        command.Parameters.AddWithValue("scope", source.ScopeId);
+        command.Parameters.AddWithValue("attempt", source.AttemptId);
+        return Assert.IsType<string>(await command.ExecuteScalarAsync(token));
+    }
+
+    private sealed class CommitMetrics(int delta, Func<CancellationToken, Task>? duringProjection = null) : IProviderPromptMetricsCapability
+    {
+        internal int Calls;
+        public async Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            Calls++;
+            Assert.Single(messages);
+            if (Calls == 1) return 10;
+            if (duringProjection is not null) await duringProjection(token);
+            return 10 + delta;
+        }
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, CancellationToken token) => throw new NotSupportedException();
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) => throw new NotSupportedException();
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken token) => throw new NotSupportedException();
+    }
+
+    [PostgreSqlFact]
+    public async Task ExplicitRetiredProgressLookupIsVisibleBoundedToObservationAndRecallsEvidence()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-retired-lookup-{Guid.NewGuid():N}", "Goal retired lookup owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            var store = new GoalLedgerStore(config);
+            var first = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            await store.ApplyAsync(first, owner.Id, conversation, GoalLedgerTestDelta.ForLedger(first,
+                new("Build package", [new("Build package", "active",
+                    [new("progress", "Original investigation"), new("progress", "Original implementation")])])), null, token);
+            var retractionEvidence = await AppendEvidenceAsync(cs, owner.Id, conversation, run, token);
+            var retirement = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var details = Assert.Single(retirement.PersistentState!.Goals).Details;
+            await store.ApplyAsync(retirement, owner.Id, conversation, JsonSerializer.Serialize(new
+            {
+                decision = "apply",
+                operations = details.Select(detail => new
+                {
+                    op = "retract_detail",
+                    detailRef = $"d{detail.Alias}",
+                    reason = "Superseded progress retired.",
+                    evidenceRefs = new[] { retractionEvidence.ToString() }
+                })
+            }), null, token);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    VALUES(gen_random_uuid(),@owner,@conversation,@run,2,'assistant','Review historical findings');
+                    """, connection);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversation);
+                insert.Parameters.AddWithValue("run", run);
+                await insert.ExecuteNonQueryAsync(token);
+            }
+            var current = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            Assert.Empty(VisibleDetails(current));
+            var request = new PersistentGoalContextRequestException([$"d{details[0].Alias}"], null);
+            Assert.Contains("requested_references_unavailable_at_frontier", GoalLedgerStore.NoAdditionalContextReason(current, request));
+            var expanded = await store.ExpandAsync(current, owner.Id, conversation, request, token);
+            var shown = Assert.Single(VisibleDetails(expanded));
+            Assert.Equal(details[0].Text, shown.GetProperty("text").GetString());
+            Assert.True(shown.GetProperty("retracted").GetBoolean());
+            Assert.Equal(retractionEvidence, Assert.Single(expanded.ContextEvidence).Id);
+            Assert.DoesNotContain("requestedHistoricalDetailAliases", JsonSerializer.Serialize(expanded.PersistentState,
+                new JsonSerializerOptions(JsonSerializerDefaults.Web)));
+            var repeated = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                expanded, owner.Id, conversation, request, token));
+            Assert.Contains("requested_references_already_supplied", repeated.Message);
+            // The second lookup reveals another detail even though its evidence is
+            // already supplied, and retains the first request-local historical view.
+            var second = await store.ExpandAsync(expanded, owner.Id, conversation,
+                new PersistentGoalContextRequestException([$"d{details[1].Alias}"], null), token);
+            Assert.Equal(2, VisibleDetails(second).Length);
+            Assert.Single(second.ContextEvidence);
+            await store.ApplyAsync(second, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
+            var fresh = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            Assert.Empty(fresh.PersistentState!.RequestedHistoricalDetailAliases);
+            Assert.Empty(VisibleDetails(fresh));
+            Assert.Equal(2, Assert.Single(fresh.PersistentState.Goals).Details.Count);
+
+            static JsonElement[] VisibleDetails(GoalLedgerObservationSource source) =>
+                JsonSerializer.SerializeToElement(PersistentGoalStore.PromptView(source.PersistentState!),
+                    new JsonSerializerOptions(JsonSerializerDefaults.Web)).GetProperty("goals")[0]
+                    .GetProperty("details").EnumerateArray().ToArray();
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task AliasExpansionRecallsPrefixBesideCurrentContinuationWithoutAdvancingFrontier()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-prefix-evidence-{Guid.NewGuid():N}", "Goal prefix owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
+            var content = "Build package; preserve these requirements. " + new string('x', 40_000);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var edit = new NpgsqlCommand("UPDATE messages SET content=@content WHERE id=@user", connection);
+                edit.Parameters.AddWithValue("content", content);
+                edit.Parameters.AddWithValue("user", user);
+                Assert.Equal(1, await edit.ExecuteNonQueryAsync(token));
+            }
+            var store = new GoalLedgerStore(config);
+            var first = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var prefix = Assert.Single(first.Events);
+            Assert.Equal(0, prefix.Offset);
+            Assert.True(first.HasMoreEvents);
+            await store.ApplyAsync(first, owner.Id, conversation, GoalLedgerTestDelta.ForLedger(first,
+                new("Build package", [new("Build package", "active", [new("constraint", "Preserve requirements")])])), null, token);
+            var middle = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            await store.ApplyAsync(middle, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
+            var current = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var continuation = Assert.Single(current.Events);
+            Assert.Equal(user, continuation.Id);
+            Assert.Equal(prefix.Content.Length + Assert.Single(middle.Events).Content.Length, continuation.Offset);
+            Assert.True(continuation.Offset > prefix.Content.Length); // A real gap remains explicit in the payload.
+            var detail = Assert.Single(Assert.Single(current.PersistentState!.Goals).Details);
+            var request = new PersistentGoalContextRequestException([$"d{detail.Alias}"], null);
+            var expanded = await store.ExpandAsync(current, owner.Id, conversation, request, token);
+            var recalled = Assert.Single(expanded.ContextEvidence);
+            Assert.Equal(prefix.Content, recalled.Content);
+            Assert.Equal(0, recalled.Offset);
+            Assert.Equal(continuation.ContentSha256, recalled.ContentSha256);
+            Assert.Equal(continuation, Assert.Single(expanded.Events));
+            Assert.Equal(current.InputCursor, expanded.InputCursor);
+            Assert.Equal(current.HasMoreEvents, expanded.HasMoreEvents);
+            using var payload = JsonDocument.Parse(GoalLedgerObserver.CreatePayload(expanded.PreviousLedger,
+                expanded.Events, expanded.EarlierEventsOmitted, expanded.PersistentState, expanded.ContextEvidence));
+            Assert.Equal(0, payload.RootElement.GetProperty("contextEvidence")[0].GetProperty("offset").GetInt32());
+            Assert.Equal(continuation.Offset, payload.RootElement.GetProperty("events")[0]
+                .GetProperty("part").GetProperty("offset").GetInt32());
+            await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                expanded, owner.Id, conversation, request, token));
+            var stale = current with { Events = [continuation with { ContentSha256 = new string('0', 64) }] };
+            var changed = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                stale, owner.Id, conversation, request, token));
+            Assert.Contains("changed during prefix expansion", changed.Message);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task AliasExpansionRecoversVisibleDetailAndGoalEvidenceWithoutDuplicatesOrScopeLeaks()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-alias-evidence-{Guid.NewGuid():N}", "Goal alias owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
+            var other = await SeedRunningAsync(cs, owner.Id, token);
+            var store = new GoalLedgerStore(config);
+            var first = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            await store.ApplyAsync(first, owner.Id, conversation,
+                GoalLedgerTestDelta.ForLedger(first, new("Build package",
+                    [new("Build package", "active", [new("progress", "Requirements recorded")])])), null, token);
+            await AppendEvidenceAsync(cs, owner.Id, conversation, run, token);
+            var current = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var goal = Assert.Single(current.PersistentState!.Goals);
+            var detail = Assert.Single(goal.Details);
+            Assert.DoesNotContain(current.Events, item => item.Id == user);
+
+            var detailExpansion = await store.ExpandAsync(current, owner.Id, conversation,
+                new PersistentGoalContextRequestException([$"d{detail.Alias}"], null), token);
+            Assert.Equal(user, Assert.Single(detailExpansion.ContextEvidence).Id);
+            var goalExpansion = await store.ExpandAsync(current, owner.Id, conversation,
+                new PersistentGoalContextRequestException([$"g{goal.Alias}", $"d{detail.Alias}", user.ToString()], null), token);
+            Assert.Equal(user, Assert.Single(goalExpansion.ContextEvidence).Id);
+            var repeated = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                goalExpansion, owner.Id, conversation,
+                new PersistentGoalContextRequestException([$"d{detail.Alias}"], null), token));
+            Assert.Contains("requested_references_already_supplied", repeated.Message);
+
+            var crossScope = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                current, owner.Id, conversation,
+                new PersistentGoalContextRequestException([other.User.ToString()], null), token));
+            var missing = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                current, owner.Id, conversation,
+                new PersistentGoalContextRequestException([Guid.NewGuid().ToString()], null), token));
+            Assert.Equal(missing.Message, crossScope.Message);
+            // A later insert does not change the evidence epoch, but must remain beyond
+            // this pending observation's cursor until the next chronological batch.
+            var future = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    VALUES(@id,@owner,@conversation,@run,2,'assistant','Later result');
+                    """, connection);
+                insert.Parameters.AddWithValue("id", future);
+                insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversation);
+                insert.Parameters.AddWithValue("run", run);
+                await insert.ExecuteNonQueryAsync(token);
+            }
+            var beyondFrontier = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
+                current, owner.Id, conversation,
+                new PersistentGoalContextRequestException([future.ToString()], null), token));
+            Assert.Equal(missing.Message, beyondFrontier.Message);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task BackgroundObservationUsesLatestAnchorAndKeepsHistoricalAttachmentEvidence()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;

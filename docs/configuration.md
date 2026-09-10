@@ -69,7 +69,7 @@ Shadow observation consumes provider resources but injects no goal guidance. The
 | `interactiveSessionLimit` | 3 | 1–8 per run; independent process-wide limits remain. |
 | `archiveSummaryTargetCharacters` | 4,096 | 512–32,768. |
 | `recentSummaryTargetCharacters` | 8,192 | 512–32,768 and at least the archive target. |
-| `goalLedgerMaxTokens` | 16,384 | 1–131,072; bounds injected goal context using the applicable provider measurement rules. |
+| `goalLedgerMaxTokens` | 16,384 | 1–131,072; main-provider token target for the injected ledger. A 25% spillover ceiling (20,480 by default) allows consolidation to catch up; candidate updates are counted before saving. |
 | `revision` / request `expectedRevision` | Read current value | Optimistic concurrency; copy the current contract exactly rather than inventing an independent revision. |
 
 The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit.

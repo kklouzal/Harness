@@ -27,7 +27,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     internal async Task<GoalLedgerObservationSource> BeginAsync(
         Guid ownerUserId, Guid conversationId, Guid runId, bool isolated,
         ProviderConfig? provider, CancellationToken cancellationToken,
-        int maxInputBytes = GoalLedgerSettings.MaxObserverInputBytes, Guid? executionScopeId = null)
+        int? maxInputBytes = null, Guid? executionScopeId = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -160,7 +160,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
 
         if (candidates.Any(item => item.Origins.Count > 1024))
             throw new GoalLedgerUnavailableException("An evidence fragment has excessive append provenance; progress was preserved.");
-        var selected = Select(candidates, previousLedger, maxInputBytes, persisted.State);
+        var selected = Select(candidates, previousLedger,
+            maxInputBytes ?? DefaultInputBudget(previousLedger, persisted.State, []), persisted.State);
         if (selected.Count == 0 && persisted.Generation <= persisted.ObservedGeneration)
         {
             await transaction.CommitAsync(cancellationToken);
@@ -306,7 +307,30 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 throw new InvalidOperationException("Goal context changed during expansion.");
         }
         var evidence = source.ContextEvidence.ToList();
-        var ids = request.Refs.Where(value => Guid.TryParse(value, out _)).Select(Guid.Parse).ToArray();
+        // Aliases are the discoverable references in PromptView. Recover backing events
+        // only for explicitly requested nodes, not every node loaded with the branch.
+        var requested = request.Refs.ToHashSet(StringComparer.Ordinal);
+        var historicalAliases = source.PersistentState.RequestedHistoricalDetailAliases
+            .Concat(persisted.State.Goals.SelectMany(goal => goal.Details)
+                .Where(detail => detail.Retracted && detail.Kind == "progress" && requested.Contains($"d{detail.Alias}"))
+                .Select(detail => detail.Alias)).Distinct().Order().ToArray();
+        // Two observer expansions may each explicitly request at most 32 details.
+        if (historicalAliases.Length > 64)
+            throw new GoalLedgerUnavailableException("Goal historical detail expansion exceeds its bound.");
+        var expandedState = persisted.State with { RequestedHistoricalDetailAliases = historicalAliases };
+        var supportingRefs = persisted.State.Goals.SelectMany(goal =>
+            requested.Contains($"g{goal.Alias}")
+                ? goal.EvidenceRefs.Concat(goal.IntentEvidenceRefs)
+                    .Concat(goal.Details.Where(detail => !detail.Retracted || requested.Contains($"d{detail.Alias}"))
+                        .SelectMany(detail => detail.EvidenceRefs))
+                : goal.Details.Where(detail => requested.Contains($"d{detail.Alias}"))
+                    .SelectMany(detail => detail.EvidenceRefs));
+        // A continuation fragment does not supply the earlier prefix. Keep recalled
+        // prefixes separate, with explicit offsets, rather than joining across gaps.
+        var suppliedIds = source.Events.Where(item => item.Offset == 0).Concat(evidence)
+            .Select(item => item.Id).ToHashSet();
+        var ids = request.Refs.Concat(supportingRefs).Where(value => Guid.TryParse(value, out _))
+            .Select(Guid.Parse).Distinct().Where(id => !suppliedIds.Contains(id)).ToArray();
         if (ids.Length > 0)
         {
             await using var read = new NpgsqlCommand("""
@@ -334,7 +358,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     CASE WHEN kind=0 THEN (SELECT jsonb_agg(jsonb_build_object('start',start_offset,'end',end_offset,'origin',origin))
                         FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends
                             WHERE message_id=evidence.id AND start_offset<16384 ORDER BY start_offset LIMIT 1025) spans) ELSE NULL END
-                FROM evidence WHERE (at,kind,id)<=(@frontier,@kind,@event) ORDER BY at,kind,id LIMIT 32;
+                FROM evidence WHERE (at,kind,id)<=(@frontier,@kind,@event) ORDER BY at,kind,id LIMIT 33;
                 """, connection, transaction);
             read.Parameters.AddWithValue("ids", ids);
             read.Parameters.AddWithValue("scope", source.ScopeId);
@@ -346,8 +370,15 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             while (await reader.ReadAsync(token))
             {
                 var id = reader.GetGuid(0);
-                if (evidence.All(item => item.Id != id) && source.Events.All(item => item.Id != id))
-                    evidence.Add(new(id, reader.GetString(1), reader.GetString(2), reader.GetDateTime(3))
+                var current = source.Events.FirstOrDefault(item => item.Id == id);
+                if (current is not null && (current.ContentSha256 != reader.GetString(6)
+                    || current.TotalCharacters != reader.GetInt32(4) || current.Kind != reader.GetInt32(5)
+                    || current.CreatedAt != reader.GetDateTime(3)))
+                    throw new GoalLedgerUnavailableException("Requested evidence changed during prefix expansion.");
+                if (evidence.All(item => item.Id != id) && (current is null || current.Offset > 0))
+                    evidence.Add(new(id, reader.GetString(1), current is null ? reader.GetString(2)
+                        : string.Concat(reader.GetString(2).EnumerateRunes().Take(current.Offset).Select(rune => rune.ToString())),
+                        reader.GetDateTime(3))
                     {
                         TotalCharacters = reader.GetInt32(4),
                         Kind = reader.GetInt32(5),
@@ -361,11 +392,13 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             throw new GoalLedgerUnavailableException("Requested evidence has excessive append provenance.");
         if (evidence.Count > 32) throw new GoalLedgerUnavailableException("Goal evidence expansion exceeds its bound.");
         if (persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
-            && evidence.Count == source.ContextEvidence.Count)
+            && evidence.Count == source.ContextEvidence.Count
+            && historicalAliases.Length == source.PersistentState.RequestedHistoricalDetailAliases.Count)
             throw new GoalLedgerUnavailableException(NoAdditionalContextReason(source, request));
         await transaction.CommitAsync(token);
-        var expanded = source with { PersistentState = persisted.State, ContextEvidence = evidence };
-        var resized = await ResizeAsync(expanded, owner, conversation, GoalLedgerSettings.MaxObserverInputBytes, token);
+        var expanded = source with { PersistentState = expandedState, ContextEvidence = evidence };
+        var resized = await ResizeAsync(expanded, owner, conversation,
+            DefaultInputBudget(expanded.PreviousLedger, expanded.PersistentState, expanded.ContextEvidence), token);
         return resized;
     }
 
@@ -375,7 +408,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         // Only classify facts available at this scope/frontier. Never echo model-supplied
         // refs/query or distinguish absent evidence from another scope's private evidence.
         var suppliedGoals = source.PersistentState!.Goals.Select(goal => $"g{goal.Alias}")
-            .Concat(source.PersistentState.Goals.SelectMany(goal => goal.Details).Select(detail => $"d{detail.Alias}"))
+            .Concat(source.PersistentState.Goals.SelectMany(goal => goal.Details)
+                .Where(source.PersistentState.ShowsDetail).Select(detail => $"d{detail.Alias}"))
             .ToHashSet(StringComparer.Ordinal);
         var suppliedEvidence = source.Events.Concat(source.ContextEvidence).Select(item => item.Id).ToHashSet();
         var allSupplied = request.Refs.All(reference => suppliedGoals.Contains(reference)
@@ -388,28 +422,42 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     }
 
     internal async Task<GoalLedger> ApplyAsync(GoalLedgerObservationSource source, Guid ownerUserId,
-        Guid conversationId, string operations, HarnessTextUsage? usage, CancellationToken cancellationToken)
+        Guid conversationId, string operations, HarnessTextUsage? usage, CancellationToken cancellationToken,
+        GoalLedgerTokenBudget? budget = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
-        await using (var proof = new NpgsqlCommand("""
-            SELECT gl.status,gl.ledger::text FROM conversation_goal_ledger_updates gl
-            WHERE gl.id=@id AND gl.owner_user_id=@owner AND gl.conversation_id=@conversation;
-            """, connection, transaction))
+        async Task<GoalLedger?> ReadCompletedAsync(NpgsqlConnection proofConnection, NpgsqlTransaction? proofTransaction)
         {
+            await using var proof = new NpgsqlCommand("""
+                SELECT gl.status,gl.ledger::text FROM conversation_goal_ledger_updates gl
+                WHERE gl.id=@id AND gl.owner_user_id=@owner AND gl.conversation_id=@conversation;
+                """, proofConnection, proofTransaction);
             Identity(proof, ownerUserId, conversationId);
             proof.Parameters.AddWithValue("id", source.AttemptId);
             await using var reader = await proof.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) throw new InvalidOperationException("Observation is unavailable.");
             if (reader.GetString(0) == "succeeded") return GoalLedgerContract.ParseStored(reader.GetString(1));
             if (reader.GetString(0) != "pending") throw new InvalidOperationException("Observation is no longer pending.");
+            return null;
+        }
+        // A replay of an already committed attempt must not depend on tokenizer availability.
+        await using (var preflight = new NpgsqlConnection(connectionString))
+        {
+            await preflight.OpenAsync(cancellationToken);
+            if (await ReadCompletedAsync(preflight, null) is { } saved) return saved;
         }
         var previous = source.PersistentState ?? throw new InvalidOperationException("Missing canonical goal view.");
         var state = PersistentGoalLedgerContract.Apply(operations, previous,
             source.Events.Concat(source.ContextEvidence).Select(item => item.Id.ToString()).ToHashSet(StringComparer.Ordinal));
         var projection = PersistentGoalProjection.Create(source.ScopeId, state, state.Complete ? 0 : 1);
+        // Provider tokenization is remote IO. Prepare and measure before taking the
+        // ledger lock; the transaction below still checks the exact source/revision.
+        if (budget is not null)
+            await budget.ValidateAsync(projection, source.SourceUserContent, cancellationToken);
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken);
+        if (await ReadCompletedAsync(connection, transaction) is { } completed) return completed;
         await using (var advance = new NpgsqlCommand("""
             UPDATE goal_ledgers ledger SET semantic_revision=@revision,next_alias=@next,
                 focus=@focus,focus_goal_id=@primary,progress_revision=progress_revision+1,
@@ -563,6 +611,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         command.Parameters.Add(new NpgsqlParameter("total", NpgsqlDbType.Integer) { Value = (object?)usage?.TotalTokens ?? DBNull.Value });
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+    }
+
+    internal static int DefaultInputBudget(GoalLedger? previous, PersistentGoalState? state,
+        IReadOnlyList<GoalLedgerObservedEvent> contextEvidence)
+    {
+        var fixedBytes = GoalLedgerTokenBudget.MaximumInstructionBytes + Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
+            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(previous, [], false, state, contextEvidence));
+        // Grow for required state, not an ever-larger batch of routine tool logs.
+        return Math.Min(GoalLedgerSettings.MaxObserverInputBytes,
+            Math.Max(GoalLedgerSettings.DefaultObserverInputBytes, fixedBytes + GoalLedgerSettings.DefaultObserverInputBytes / 2));
     }
 
     private static List<GoalLedgerObservedEvent> Select(IReadOnlyList<GoalLedgerObservedEvent> candidates,

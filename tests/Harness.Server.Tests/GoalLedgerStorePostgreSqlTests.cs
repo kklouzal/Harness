@@ -571,7 +571,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.Equal(1, plugin.CallCount);
             Assert.Null(plugin.LastOptions?.JsonSchema);
             Assert.Equal("submit_goal_delta", plugin.LastOptions?.Function?.Name);
-            Assert.True(plugin.LastOptions!.EnableThinking);
+            Assert.False(plugin.LastOptions!.EnableThinking);
             Assert.Equal(0, plugin.LastTemperature);
             Assert.Equal(HarnessPromptCaching.PreferReuse, plugin.LastPromptCaching);
             Assert.Equal(GoalLedgerSettings.MaxProviderResponseBytes,

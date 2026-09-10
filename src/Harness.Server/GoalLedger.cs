@@ -21,7 +21,10 @@ internal sealed record GoalLedgerSettings(
     // The envelope may also contain bounded provider reasoning; it is never
     // injected into the main conversation or persisted as ledger contents.
     internal const int MaxProviderResponseBytes = 262_144;
-    internal const int MaxObserverInputBytes = 65_536;
+    // Same safety envelope as other Harness context; actual admission uses the
+    // selected provider's tokenizer and reserves response capacity.
+    internal const int MaxObserverInputBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
+    internal const int DefaultObserverInputBytes = 65_536;
     internal const int MaxGoals = 32;
     internal const int MaxDetailsPerGoal = 8;
     internal const int MaxFocusCharacters = 500;

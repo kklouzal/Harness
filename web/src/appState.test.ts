@@ -352,6 +352,9 @@ test('persistent goal projection accepts empty state and rejects duplicate ident
     id: id(i + 2), outcome: `Goal ${i}`, state: 'paused', details: [],
   }))
   assert.equal(accepts({ ...empty, goals }), true)
+  // Token-admitted projections can exceed the old 48 KiB JSON bound.
+  assert.equal(accepts({ ...empty, goals: goals.map(goal => ({ ...goal, outcome: 'x'.repeat(500) })) }), true)
+  assert.equal(accepts({ ...empty, goals: goals.map(goal => ({ ...goal, outcome: 'x'.repeat(9000) })) }), false)
   assert.equal(accepts({ ...empty, goals: [...goals, { ...goals[0], id: id(999) }] }), false)
   assert.equal(accepts({ ...empty, goals: [goals[0], goals[0]] }), false)
   assert.equal(accepts({ ...empty, goals: [

@@ -44,6 +44,15 @@ public sealed class GoalProposalCorrectionTests
     public Task UnknownCorrectionUsageMakesWholeAttemptUsageUnknown() => Verify("unknown_usage");
 
     [PostgreSqlFact]
+    public Task OverspillCandidateUsesOneMeasuredCorrectionBeforeSaving() => Verify("overspill");
+
+    [PostgreSqlFact]
+    public Task UnavailableMainTokenCountingDoesNotSpendAGoalGeneration() => Verify("count_unavailable");
+
+    [PostgreSqlFact]
+    public Task OutputLimitReportsMissingArgumentsAndDisabledThinkingWithoutApplyingPartialWork() => Verify("output_limit");
+
+    [PostgreSqlFact]
     public Task ChangedStateRetainsRejectionButDoesNotSpendCorrectionCall() => Verify("stale");
 
     [PostgreSqlFact]
@@ -101,7 +110,7 @@ public sealed class GoalProposalCorrectionTests
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()),
                 new GoalLedgerStore(config), registry, new ProviderAdapterCatalog([plugin]), broadcast,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));
-            var success = scenario is "success" or "correct" or "unknown_usage" or "pending_focus";
+            var success = scenario is "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill";
             if (success)
             {
                 var result = await observer.ObserveAsync(owner.Id, conversation, run, false, token);
@@ -115,8 +124,11 @@ public sealed class GoalProposalCorrectionTests
                 if (scenario == "reject_twice") Assert.Contains("unknown property", error.Message);
                 if (scenario == "no_room") Assert.Contains("cannot fit", error.Message);
                 if (scenario is "stale" or "stale_valid") Assert.Contains("changed", error.Message);
+                if (scenario == "count_unavailable") Assert.Contains("no goal generation was requested", error.Message);
+                if (scenario == "output_limit") Assert.Contains("returned argument characters 0; thinking requested off", error.Message);
             }
-            Assert.Equal(scenario is "success" or "no_room" or "stale" or "stale_valid" or "protocol" ? 1 : 2, plugin.Calls);
+            Assert.Equal(scenario == "count_unavailable" ? 0
+                : scenario is "success" or "no_room" or "stale" or "stale_valid" or "protocol" or "output_limit" ? 1 : 2, plugin.Calls);
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
             await using var command = new NpgsqlCommand("""
@@ -129,11 +141,11 @@ public sealed class GoalProposalCorrectionTests
             Assert.Equal(success ? "succeeded" : "failed", reader.GetString(0));
             Assert.Equal(!success, reader.IsDBNull(1));
             using var rejected = JsonDocument.Parse(reader.GetString(2));
-            Assert.Equal(scenario is "success" or "protocol" or "stale_valid" ? 0 : scenario == "reject_twice" ? 2 : 1, rejected.RootElement.GetArrayLength());
+            Assert.Equal(scenario is "success" or "protocol" or "stale_valid" or "count_unavailable" or "output_limit" ? 0 : scenario == "reject_twice" ? 2 : 1, rejected.RootElement.GetArrayLength());
             if (rejected.RootElement.GetArrayLength() > 0)
                 Assert.Equal(plugin.FirstProposal, rejected.RootElement[0].GetProperty("proposal").GetString());
             if (success) Assert.DoesNotContain("PRIVATE_SOURCE", reader.GetString(1));
-            if (scenario is "unknown_usage" or "protocol")
+            if (scenario is "unknown_usage" or "protocol" or "count_unavailable")
             {
                 Assert.True(reader.IsDBNull(3));
                 Assert.True(reader.IsDBNull(4));
@@ -201,12 +213,22 @@ public sealed class GoalProposalCorrectionTests
             Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available, 32768), new(ProviderCompatibilityState.Compatible, null)));
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice choice, CancellationToken token) => throw new InvalidOperationException("Goal calls must use function-aware plain metrics.");
-        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token) =>
-            throw new InvalidOperationException("Function options must be counted.");
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token)
+        {
+            // The same provider also meters the ledger's user-message injection.
+            // Goal generation must still use the function-aware overload below.
+            var message = Assert.Single(messages);
+            Assert.Equal(HarnessMessageKind.User, message.Kind);
+            if (scenario == "count_unavailable") throw new ProviderUnavailableException("Controlled tokenizer failure");
+            if (scenario == "overspill" && Calls == 1 && message.Content!.StartsWith("[Harness goal ledger]", StringComparison.Ordinal))
+                return Task.FromResult(20_481 + "Implement the authorized parser change.".Length);
+            return Task.FromResult(message.Content!.Length);
+        }
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessTextCompletionOptions options, CancellationToken token)
         {
             Assert.Equal(PersistentGoalLedgerContract.SubmissionFunction, options.Function);
+            Assert.False(options.EnableThinking);
             counted = messages;
             return Task.FromResult(scenario == "no_room" && messages.Count == 3 ? 32700 : 100);
         }
@@ -222,15 +244,19 @@ public sealed class GoalProposalCorrectionTests
             Assert.Equal(PersistentGoalLedgerContract.SubmissionFunction, options.Function);
             Assert.InRange(maxCompletionTokens, GoalLedgerSettings.MinimumCompletionTokens, GoalLedgerSettings.MaxCompletionTokens);
             if (scenario == "protocol") throw new ProviderProtocolException("Controlled protocol failure");
+            if (scenario == "output_limit") return new("", HarnessFinishReason.OutputLimit, new HarnessTextUsage(100, 10, 110));
             if (Calls > 1)
             {
                 Assert.Equal(3, messages.Count);
                 using var correction = ParseCorrection(messages[2]);
                 Assert.Equal(FirstProposal, correction.RootElement.GetProperty("rejectedProposal").GetString());
+                if (scenario == "overspill")
+                    Assert.Contains("spillover ceiling 20480", correction.RootElement.GetProperty("validationError").GetString());
             }
             if (BeforeResult is not null) await BeforeResult();
-            var content = scenario is "success" or "stale_valid" || Calls > 1 && scenario != "reject_twice"
-                ? GoalLedgerTestDelta.FromPrompt(messages[1].Content!, "Parser work", "Authorized parser change") : Rejected;
+            var content = scenario is "success" or "stale_valid" or "overspill" || Calls > 1 && scenario != "reject_twice"
+                ? GoalLedgerTestDelta.FromPrompt(messages[1].Content!, "Parser work",
+                    scenario == "overspill" && Calls == 1 ? "Authorized parser change pending consolidation" : "Authorized parser change") : Rejected;
             if (scenario == "pending_focus")
             {
                 using var payload = JsonDocument.Parse(messages[1].Content!);

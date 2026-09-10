@@ -23,6 +23,11 @@ internal sealed record PersistentGoalState(long Revision, long NextAlias, Guid? 
     string Focus, IReadOnlyList<PersistentGoal> Goals)
 {
     public bool Complete { get; init; } = true;
+    // Observation-local history visibility; never part of canonical state or history.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<long> RequestedHistoricalDetailAliases { get; init; } = [];
+    internal bool ShowsDetail(PersistentGoalDetail detail) => !detail.Retracted || detail.Kind != "progress"
+        || RequestedHistoricalDetailAliases.Contains(detail.Alias);
 }
 
 internal sealed class PersistentGoalContextRequestException(

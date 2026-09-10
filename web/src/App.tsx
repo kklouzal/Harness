@@ -3918,9 +3918,9 @@ export function App() {
                 </fieldset>
                 <fieldset className="settings-timeouts">
                   <legend>Goal ledger</legend>
-                  <label htmlFor="settings-goal-ledger-max-tokens">Maximum goal ledger tokens</label>
+                  <label htmlFor="settings-goal-ledger-max-tokens">Goal ledger token target</label>
                   <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
-                  <small id="settings-goal-ledger-max-tokens-help">Budget for the ledger injected into the main model. The goal observer is prompted to consolidate progress as usage approaches this maximum; entries are not automatically truncated or rejected.</small>
+                  <small id="settings-goal-ledger-max-tokens-help">Target for the ledger injected into the main model, with 25% spillover while progress is consolidated. Proposed updates are counted by the main provider; updates above the spillover ceiling receive one consolidation correction before saving. Existing evidence is preserved if correction fails.</small>
                   {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
                 </fieldset>
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}

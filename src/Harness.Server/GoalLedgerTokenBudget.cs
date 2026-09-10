@@ -2,9 +2,10 @@ using System.Globalization;
 
 internal sealed record GoalLedgerBudget(int MaximumTokens, int? CurrentTokens, string Status)
 {
+    internal int SpilloverTokens => checked(MaximumTokens + (MaximumTokens + 3) / 4);
     internal string Instruction => CurrentTokens is int current
-        ? FormattableString.Invariant($"Goal ledger token budget (main provider, rendered user-message injection delta): current={current}; maximum={MaximumTokens}; used={100d * current / MaximumTokens:F1}%; free={100d * (MaximumTokens - current) / MaximumTokens:F1}%. Negative free means over budget. This measures the supplied prior projection, not your proposed changes.")
-        : $"Goal ledger token budget: maximum={MaximumTokens.ToString(CultureInfo.InvariantCulture)}; current, used% and free% unavailable ({Status}). Do not guess token counts; keep the ledger concise.";
+        ? FormattableString.Invariant($"Goal ledger token budget (main provider, rendered user-message injection delta): current={current}; maximum={MaximumTokens}; spillover ceiling={SpilloverTokens}; used={100d * current / MaximumTokens:F1}%; free={100d * (MaximumTokens - current) / MaximumTokens:F1}%. Negative free means over target: prioritize consolidation. This measures the prior projection; Core counts proposed changes before saving.")
+        : $"Goal ledger token budget: maximum={MaximumTokens.ToString(CultureInfo.InvariantCulture)}; spillover ceiling={SpilloverTokens.ToString(CultureInfo.InvariantCulture)}; current, used% and free% unavailable ({Status}). Do not guess token counts; keep the ledger concise.";
 }
 
 // Owned by one observation. Reuse unchanged measurements across evidence expansion;
@@ -19,6 +20,18 @@ internal sealed class GoalLedgerTokenBudget(
     private int? baseline;
     private GoalLedgerBudget? previousBudget;
     private bool measurementFailed;
+
+    internal async Task ValidateAsync(GoalLedger ledger, string user, CancellationToken token)
+    {
+        var budget = await MeasureAsync(GoalLedgerContract.Render(ledger, 0), user, token);
+        if (budget.CurrentTokens is not int current)
+            throw new GoalLedgerUnavailableException("The main provider could not measure the proposed goal ledger; pending evidence was preserved.");
+        if (current > budget.SpilloverTokens)
+            throw new GoalLedgerUnavailableException(
+                $"Proposed goal ledger uses {current} main-provider tokens: target {maximum}, spillover ceiling {budget.SpilloverTokens}. " +
+                "Consolidate superseded progress by revising a supported summary and retracting its replaced entries; preserve essential obligations and unresolved evidence.")
+            { ProposalRejected = true };
+    }
 
     internal async Task<GoalLedgerBudget> MeasureAsync(string projection, string user, CancellationToken token)
     {
@@ -55,8 +68,8 @@ internal sealed class GoalLedgerTokenBudget(
                 or HttpRequestException or IOException or TimeoutException
             || exception is OperationCanceledException && !token.IsCancellationRequested)
         {
-            // Advisory telemetry must not turn an otherwise valid goal update into
-            // a failure. Report the missing measurement without fabricated numbers.
+            // Preserve unknown explicitly. Admission and candidate validation decide
+            // whether work can proceed; never fabricate a fitting count or retry here.
             measurementFailed = true;
             logger.LogWarning("Goal ledger token measurement unavailable for provider {ProviderId}: {FailureType}",
                 provider.Id, exception.GetType().Name);

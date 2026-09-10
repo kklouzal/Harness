@@ -3,7 +3,7 @@ using System.Text.Json;
 
 internal static class PersistentGoalProjection
 {
-    internal const int MaximumBytes = 49_152;
+    internal const int MaximumBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
     internal const int MaximumGoals = 128;
     private static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
 

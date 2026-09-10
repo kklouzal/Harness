@@ -5,6 +5,25 @@ namespace Harness.Server.Tests;
 public sealed class PersistentGoalProjectionTests
 {
     [Fact]
+    public void ObserverOmitsRetractedProgressWithoutDeletingHistoryOrHidingConstraintBindings()
+    {
+        var constraint = Guid.NewGuid();
+        var goal = new PersistentGoal(Guid.NewGuid(), 1, null, "Ship change", "active", 1,
+            [new(Guid.NewGuid(), 2, "progress", "Consolidated result", null, false, 1),
+             new(Guid.NewGuid(), 3, "progress", "Superseded activity log", null, true, 1),
+             new(constraint, 4, "constraint", "Retired constraint", null, true, 1)], [constraint]);
+        var state = new PersistentGoalState(1, 5, null, "Ship change", [goal]);
+        var view = System.Text.Json.JsonSerializer.SerializeToElement(PersistentGoalStore.PromptView(state),
+            new System.Text.Json.JsonSerializerOptions(System.Text.Json.JsonSerializerDefaults.Web));
+        var projected = Assert.Single(view.GetProperty("goals").EnumerateArray());
+        Assert.Equal(new[] { "d2", "d4" }, projected.GetProperty("details").EnumerateArray()
+            .Select(detail => detail.GetProperty("detailRef").GetString()));
+        Assert.Equal("d4", Assert.Single(projected.GetProperty("constraintRefs").EnumerateArray()).GetString());
+        Assert.Equal(3, goal.Details.Count);
+        Assert.DoesNotContain("Superseded activity log", view.GetRawText());
+    }
+
+    [Fact]
     public void WorkingProjectionPreservesHierarchyBindingsAndDependenciesWithCompactReferences()
     {
         var parentId = Guid.NewGuid();

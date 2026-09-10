@@ -53,6 +53,12 @@ Before/after usage uses the same canonical projection and units. A receipt is a 
 
 The goal ledger is bounded current-task guidance; it is not copied into canonical user history. Meaningful user constraints and actual task outcomes remain source evidence even when projection changes.
 
+Goal analysis requests thinking disabled and uses its provider's context capacity with response headroom, within Harness's normal transport bounds. Ordinary evidence batches stay small; required ledger state and requested historical support can use more space. Looking up a goal/detail alias also retrieves its available supporting evidence within the observation's scope and chronological frontier.
+
+Retracted progress is hidden from ordinary observer prompts. An explicit historical detail lookup can reveal that detail and its available support for the current observation only; it does not reactivate the detail or persist the expanded prompt view.
+
+`goalLedgerMaxTokens` is a target, with a 25% spillover ceiling (16,384/20,480 by default). Above the target, the observer prioritizes consolidating superseded progress while preserving obligations and uncertainty. Before an observer update is saved, the main provider counts the candidate ledger's rendered user-message injection delta. A candidate above spillover gets the existing single correction opportunity. An unmeasurable candidate or unsuccessful correction leaves the previous ledger and pending evidence intact; no partial JSON or silent truncation is applied. Counting occurs outside database locks, followed by source/revision validation. The response token allowance is separate from this ledger-size budget.
+
 **Harness-owned summarizers do not receive identified skill bodies.** Filtering happens before generation, including replacing procedural lookup bodies with metadata-only paired receipts. It is not a prompt telling the summarizer to ignore a manual. Results, user requirements, diagnostics and independently authored task content must not be discarded merely because they resemble procedural text.
 
 Skills are additive. Existing delivered text can remain until an ordinary context replacement is adopted; a goal change does not force compaction, steering or a new native thread. At an adopted Harness compaction, stale managed fragments can be omitted and needed skills remain verbatim outside summaries. A skipped/failed compaction cannot claim bytes were removed. Opaque provider-internal reduction cannot be certified skill-free solely from a notification.

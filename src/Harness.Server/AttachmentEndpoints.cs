@@ -260,7 +260,7 @@ internal static class AttachmentEndpoints
         await using (var insertedReader = await insert.ExecuteReaderAsync(cancellationToken))
         {
             await insertedReader.ReadAsync(cancellationToken);
-            metadata = Read(insertedReader);
+            metadata = AttachmentMetadata.Read(insertedReader);
         }
         await transaction.CommitAsync(cancellationToken);
         createdFile.Commit();

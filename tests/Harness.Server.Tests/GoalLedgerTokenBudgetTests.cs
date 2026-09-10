@@ -5,6 +5,30 @@ namespace Harness.Server.Tests;
 
 public sealed class GoalLedgerTokenBudgetTests
 {
+    [Fact]
+    public void RequiredLedgerCanUseMoreThanTheOldObserverByteCapWithoutFillingTheProviderWindow()
+    {
+        var details = Enumerable.Range(0, 80).Select(index => new PersistentGoalDetail(
+            Guid.NewGuid(), index + 2, "progress", new string('x', 1000), null, false, 1)).ToArray();
+        var state = new PersistentGoalState(1, 82, null, "Continue work",
+            [new(Guid.NewGuid(), 1, null, "Complete authorized work", "active", 1, details, [])]);
+        var ledger = PersistentGoalProjection.Create(Guid.NewGuid(), state, 0);
+        var budget = GoalLedgerStore.DefaultInputBudget(ledger, state, []);
+        Assert.InRange(budget, 65_537, GoalLedgerSettings.MaxObserverInputBytes - 1);
+        var prompt = GoalLedgerObserver.CreatePrompt(ledger, [], persistentState: state);
+        Assert.True(System.Text.Encoding.UTF8.GetByteCount(prompt[1].Content!) > 65_536);
+        Assert.Equal(16_384, GoalLedgerObserver.CompletionAllowance(262_144, 100_000, 8192));
+        Assert.Equal(808, GoalLedgerObserver.CompletionAllowance(10_000, 1000, 8192));
+    }
+
+    [Theory]
+    [InlineData(16384, 20480)]
+    [InlineData(100, 125)]
+    [InlineData(1, 2)]
+    [InlineData(131072, 163840)]
+    public void SpilloverTracksConfiguredTarget(int target, int ceiling) =>
+        Assert.Equal(ceiling, new GoalLedgerBudget(target, 0, "measured").SpilloverTokens);
+
     private static ProviderConfig Provider => new(Guid.NewGuid(), Guid.NewGuid(), "Main", ProviderTypes.Vllm,
         new Uri("http://unused.invalid"), "selected-main-model", TimeSpan.FromSeconds(30), true, 0);
 
