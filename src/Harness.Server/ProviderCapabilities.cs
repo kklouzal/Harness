@@ -205,6 +205,7 @@ internal static class ProviderSpeechContract
     internal static ProviderTextToSpeechRequest Validate(ProviderTextToSpeechRequest? request)
     {
         if (request is null || string.IsNullOrWhiteSpace(request.Text)
+            || !TextBounds.IsPersistable(request.Text)
             || request.Text.Length > MaxTextCharacters
             || request.Text != request.Text.Trim()
             || !ProviderResultContract.ValidOptionalText(request.Voice, MaxVoiceLength))
@@ -215,6 +216,7 @@ internal static class ProviderSpeechContract
     internal static ProviderSpeechToTextResult Validate(ProviderSpeechToTextResult? result)
     {
         if (result is null || string.IsNullOrWhiteSpace(result.Text)
+            || !TextBounds.IsPersistable(result.Text)
             || result.Text.Length > 20_000
             || result.Text != result.Text.Trim()
             || !ProviderResultContract.ValidOptionalText(result.Language, MaxLanguageLength))

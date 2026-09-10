@@ -286,7 +286,7 @@ internal static class OpenAiChatStreamParser
 
             if (delta.TryGetProperty("role", out var role))
             {
-                if (role.ValueKind != JsonValueKind.String || role.GetString() != "assistant"
+                if (role.ValueKind != JsonValueKind.String || ReadText(role, providerLabel, "assistant role") != "assistant"
                     || state.SawRole && !isPromptProgress)
                     throw Protocol(providerLabel, "returned a duplicate or invalid streaming assistant role.");
                 if (!isPromptProgress) state.SawRole = true;
@@ -296,7 +296,7 @@ internal static class OpenAiChatStreamParser
             {
                 if (contentValue.ValueKind != JsonValueKind.String)
                     throw Protocol(providerLabel, "returned invalid streaming assistant content.");
-                var value = contentValue.GetString()!;
+                var value = ReadText(contentValue, providerLabel, "assistant content");
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
                 if (valueBytes > HarnessProviderLimits.MaxAssistantContentBytes - state.ContentBytes)
                     throw Protocol(providerLabel, $"assistant content exceeded the {HarnessProviderLimits.MaxAssistantContentBytes}-byte UTF-8 limit.");
@@ -315,7 +315,7 @@ internal static class OpenAiChatStreamParser
             {
                 if (reasoningValue.ValueKind != JsonValueKind.String)
                     throw Protocol(providerLabel, "returned invalid streaming reasoning content.");
-                var value = reasoningValue.GetString()!;
+                var value = ReadText(reasoningValue, providerLabel, "reasoning content");
                 var valueBytes = Encoding.UTF8.GetByteCount(value);
                 if (valueBytes > HarnessProviderLimits.MaxReasoningContentBytes - state.ReasoningBytes)
                     throw Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit.");
@@ -339,7 +339,7 @@ internal static class OpenAiChatStreamParser
 
             if (!choice.TryGetProperty("finish_reason", out var finish) || finish.ValueKind == JsonValueKind.Null) return;
             if (finish.ValueKind != JsonValueKind.String || state.SawFinish) throw Protocol(providerLabel, "returned a duplicate or invalid finish reason.");
-            state.FinishReason = finish.GetString();
+            state.FinishReason = ReadText(finish, providerLabel, "finish reason");
             if (state.FinishReason is not ("stop" or "tool_calls" or "length")) throw Protocol(providerLabel, "returned an unsupported finish reason.");
             state.SawFinish = true;
         }
@@ -631,7 +631,7 @@ internal static class OpenAiChatStreamParser
             if (function.TryGetProperty("arguments", out var arguments))
             {
                 if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
-                var fragment = arguments.GetString()!;
+                var fragment = ReadText(arguments, providerLabel, "tool arguments");
                 var fragmentBytes = Encoding.UTF8.GetByteCount(fragment);
                 if (fragmentBytes > MaxToolArgumentsBytes - call.ArgumentBytes)
                     throw Protocol(providerLabel, $"tool arguments exceeded the {MaxToolArgumentsBytes}-byte limit.");
@@ -654,10 +654,27 @@ internal static class OpenAiChatStreamParser
     {
         if (value.ValueKind != JsonValueKind.String)
             throw Protocol(providerLabel, $"returned a missing or invalid {field}.");
-        var text = value.GetString()!;
+        var text = ReadText(value, providerLabel, field);
         if (string.IsNullOrWhiteSpace(text) || text != text.Trim() || text.Length > maxLength)
             throw Protocol(providerLabel, $"returned a missing or invalid {field}.");
         return text;
+    }
+
+    // JsonDocument can retain malformed surrogate escapes until a string is
+    // decoded. Keep that failure inside the parser, before publishing or buffering
+    // it, so the previously accepted prefix remains persistable. Do not catch
+    // subscriber failures around ParseChunk: they are not provider violations.
+    private static string ReadText(JsonElement value, string providerLabel, string field)
+    {
+        string? text;
+        try { text = value.GetString(); }
+        catch (InvalidOperationException)
+        {
+            throw Protocol(providerLabel, $"returned invalid Unicode in {field}.");
+        }
+        if (!TextBounds.IsPersistable(text))
+            throw Protocol(providerLabel, $"returned unpersistable text in {field}.");
+        return text!;
     }
 
     private static void SetStable(ref string? current, string value, string field, string providerLabel)

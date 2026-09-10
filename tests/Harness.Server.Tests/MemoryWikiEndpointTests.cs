@@ -7,6 +7,22 @@ namespace Harness.Server.Tests;
 
 public sealed class MemoryWikiEndpointTests
 {
+    [Theory]
+    [InlineData("%00")]
+    [InlineData("before%00after")]
+    [InlineData("%20%00%20")]
+    public async Task WikiQueryNulIsRejectedBeforeDatabaseAccess(string query)
+    {
+        await using var factory = new ApiErrorFactory();
+        using var client = factory.CreateClient();
+        using var response = await client.GetAsync(
+            $"/api/agents/{Guid.NewGuid():D}/memory-wiki?query={query}");
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        var error = await response.Content.ReadFromJsonAsync<ErrorResponse>();
+        Assert.Contains("without NUL", error!.Error, StringComparison.Ordinal);
+        Assert.True(TextBounds.IsPersistable(error.Error));
+    }
+
     [PostgreSqlFact]
     public async Task WikiReads_AreBoundedSearchableAndOwnerScoped()
     {

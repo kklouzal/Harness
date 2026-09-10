@@ -132,8 +132,11 @@ internal static class InteractiveTerminalEvents
                     await context.Response.Body.FlushAsync(cancellationToken);
                 }
 
+                // A trailing partial UTF-8 sequence can leave raw bytes queued
+                // without any decoded progress. Wait for another byte/state change
+                // instead of hammering the runtime with zero-wait heartbeat reads.
+                hasMore = result.HasMore && result.NextOffset > offset;
                 offset = result.NextOffset;
-                hasMore = result.HasMore;
                 if (result.Status != "running" && !hasMore)
                     break;
             }

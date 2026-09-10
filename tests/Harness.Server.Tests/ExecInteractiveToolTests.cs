@@ -29,6 +29,53 @@ public sealed class ExecInteractiveToolTests
     }
 
     [Fact]
+    public async Task BinaryTerminalPreviewKeepsRawOffsetsAndPersistableBoundedAuditText()
+    {
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        timeout.CancelAfter(TimeSpan.FromSeconds(15));
+        var helper = new Process
+        {
+            StartInfo = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            },
+            EnableRaisingEvents = true
+        };
+        helper.StartInfo.ArgumentList.Add("-u");
+        helper.StartInfo.ArgumentList.Add("-c");
+        helper.StartInfo.ArgumentList.Add(
+            "import sys; sys.stdout.buffer.write(b'\\x00' * 30000 + b'\\n'); sys.stdout.flush(); " +
+            "print('Harness interactive cleanup confirmed all owned descendants stopped.', file=sys.stderr)");
+        Assert.True(helper.Start());
+        await using var session = new InteractiveSession(
+            Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "binary helper", 24, 80, helper);
+        session.Start();
+        var chunks = new List<string>();
+        long offset = 0;
+        while (true)
+        {
+            var result = await session.ReadAsync(offset, 1, timeout.Token);
+            Assert.Equal(offset, result.StartOffset);
+            Assert.True(TextBounds.IsPersistable(result.Output));
+            Assert.True(Encoding.UTF8.GetByteCount(result.Output) <= ExecInteractiveTool.MaxResultOutputBytes);
+            Assert.True(TextBounds.IsPersistable(RunWorker.InteractiveAuditResult(result).Stdout));
+            chunks.Add(result.Output);
+            offset = result.NextOffset;
+            if (result.Status != "running" && !result.HasMore)
+            {
+                Assert.Equal("succeeded", result.Status);
+                Assert.Equal(30001L, result.OutputBytes);
+                break;
+            }
+        }
+        Assert.Equal(30001L, offset);
+        Assert.Equal(new string('\uFFFD', 30000) + "\n", string.Concat(chunks));
+    }
+
+    [Fact]
     public async Task RetiredSessionJoinsModelReadAndAllowsAlreadyResolvedReadersToFinish()
     {
         var helper = new Process

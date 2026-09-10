@@ -3829,7 +3829,8 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("status", result.Status);
         command.Parameters.AddWithValue("stdout", result.Stdout);
         command.Parameters.AddWithValue("stderr", result.Stderr);
-        command.Parameters.AddWithValue("error", (object?)result.Error ?? DBNull.Value);
+        command.Parameters.AddWithValue("error", result.Error is null
+            ? DBNull.Value : (object)Bound(result.Error, ExecTool.MaxErrorLength));
         command.Parameters.AddWithValue("exit_code", (object?)result.ExitCode ?? DBNull.Value);
         command.Parameters.AddWithValue("provider_result_content", providerResultContent);
         command.Parameters.AddWithValue("observed_job", NpgsqlDbType.Uuid,
@@ -4375,6 +4376,12 @@ internal sealed class RunWorker(
             || (result.OrderedOutput?.Any(item => item is null) ?? false))
             throw new ProviderProtocolException(
                 $"{providerDisplayName} returned an invalid turn envelope.");
+        if ((result.AssistantContent is { } text && !TextBounds.IsPersistable(text))
+            || (result.ReasoningContent is { } thought && !TextBounds.IsPersistable(thought))
+            || (result.ContinuationId is { } continuation && !TextBounds.IsPersistable(continuation))
+            || (result.NativeTurnId is { } nativeTurn && !TextBounds.IsPersistable(nativeTurn)))
+            throw new ProviderProtocolException(
+                $"{providerDisplayName} returned unpersistable turn text.");
         if (result.AssistantContent is { } assistantContent
             && Encoding.UTF8.GetByteCount(assistantContent) > MaxAssistantContentBytes
             || result.ReasoningContent is { } reasoningContent
@@ -4448,7 +4455,7 @@ internal sealed class RunWorker(
         call.ArgumentError is null && call.Command is not null && !call.Background && call.Parallel;
 
     private static string Bound(string value, int length) =>
-        TextBounds.Truncate(value, length);
+        TextBounds.BoundDiagnostic(value, length);
 
     private static string NormalizeMemoryContent(string content) =>
         string.Join(' ', content.Split(

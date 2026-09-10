@@ -197,6 +197,13 @@ internal static class ExecTool
                 return false;
             }
 
+            if (!TextBounds.IsPersistable(command))
+            {
+                command = null;
+                error = "Exec argument 'command' must contain valid text without NUL.";
+                return false;
+            }
+
             if (command.Length > MaxCommandLength)
             {
                 command = null;
@@ -393,7 +400,8 @@ internal static class ExecTool
     {
         if (conversationId == Guid.Empty)
             throw new ArgumentException("Conversation ID is required.", nameof(conversationId));
-        if (string.IsNullOrWhiteSpace(command) || command.Length > MaxCommandLength)
+        if (string.IsNullOrWhiteSpace(command) || !TextBounds.IsPersistable(command)
+            || command.Length > MaxCommandLength)
             throw new ArgumentException(
                 $"Command must be nonblank and at most {MaxCommandLength} characters.",
                 nameof(command));
@@ -403,7 +411,7 @@ internal static class ExecTool
 
     internal static bool IsValidRuntimeCommand(string? command)
     {
-        if (string.IsNullOrWhiteSpace(command)) return false;
+        if (string.IsNullOrWhiteSpace(command) || !TextBounds.IsPersistable(command)) return false;
         if (command.Length <= MaxCommandLength) return true;
 
         const string prefix = "export PLAYWRIGHT_CLI_SESSION=conversation-";
@@ -737,7 +745,7 @@ internal static class ExecTool
     [DllImport("libc", SetLastError = true)]
     private static extern int kill(int pid, int sig);
 
-    private static string Bound(string value, int length) => TextBounds.Truncate(value, length);
+    private static string Bound(string value, int length) => TextBounds.BoundDiagnostic(value, length);
 
     internal sealed record ExecResult(
         string Status,
@@ -778,6 +786,7 @@ internal static class ExecTool
         private FileStream? _spill;
         private long _byteCount;
         private string? _spillError;
+        private bool _previewSpillAttempted;
 
         private string RelativePath => $"{outputDirectory}/{fileName}";
 
@@ -873,13 +882,29 @@ internal static class ExecTool
             var bytes = _bytes.ToArray();
             if (_byteCount <= maxBytes)
             {
-                return new StreamResult(
-                    DecodeUtf8Prefix(bytes, maxBytes, sourceComplete: true),
-                    _byteCount,
-                    false,
-                    false,
-                    null,
-                    null);
+                var preview = DecodeUtf8Prefix(bytes, maxBytes, sourceComplete: true, out var consumed);
+                if (consumed == bytes.Length)
+                    return new StreamResult(preview, _byteCount, false, false, null, null);
+
+                // Invalid UTF-8 and NUL are displayed as U+FFFD. Their replacement
+                // encoding can exceed the inline TEXT budget before the raw-byte
+                // threshold is reached. Preserve those exact captured bytes too.
+                if (!_previewSpillAttempted)
+                {
+                    _previewSpillAttempted = true;
+                    try
+                    {
+                        using var parent = WorkspaceFileSystem.OpenParent(
+                            workspace, RelativePath, createParents: true);
+                        using var spill = parent.CreateNewFile(parent.FileName, bufferSize: 8_192);
+                        spill.Write(bytes);
+                        spill.Flush();
+                    }
+                    catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                    {
+                        _spillError = Bound($"Full output could not be preserved: {exception.Message}", MaxErrorLength);
+                    }
+                }
             }
 
             if (_spillError is null)
@@ -915,7 +940,8 @@ internal static class ExecTool
         private static string DecodeUtf8Prefix(
             ReadOnlySpan<byte> bytes,
             int utf8ByteBudget,
-            bool sourceComplete)
+            bool sourceComplete,
+            out int consumedBytes)
         {
             var builder = new StringBuilder(Math.Min(bytes.Length, utf8ByteBudget));
             var encodedBytes = 0;
@@ -925,6 +951,8 @@ internal static class ExecTool
                 var status = Rune.DecodeFromUtf8(bytes[offset..], out var rune, out var consumed);
                 if (status == OperationStatus.Done)
                 {
+                    // PostgreSQL text cannot store NUL; the spill stays byte-exact.
+                    if (rune.Value == 0) rune = Rune.ReplacementChar;
                     if (encodedBytes + rune.Utf8SequenceLength > utf8ByteBudget)
                     {
                         break;
@@ -941,6 +969,7 @@ internal static class ExecTool
                     if (sourceComplete && encodedBytes + Rune.ReplacementChar.Utf8SequenceLength <= utf8ByteBudget)
                     {
                         builder.Append(Rune.ReplacementChar);
+                        offset = bytes.Length;
                     }
 
                     break;
@@ -956,6 +985,7 @@ internal static class ExecTool
                 offset += Math.Max(consumed, 1);
             }
 
+            consumedBytes = offset;
             return builder.ToString();
         }
 
@@ -967,7 +997,7 @@ internal static class ExecTool
                 throw new InvalidOperationException("Exec output marker exceeded the inline output limit.");
             }
 
-            return DecodeUtf8Prefix(bytes, maxBytes - markerBytes, sourceComplete: false) + marker;
+            return DecodeUtf8Prefix(bytes, maxBytes - markerBytes, sourceComplete: false, out _) + marker;
         }
     }
 

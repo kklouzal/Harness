@@ -60,3 +60,16 @@ test('stale completions and failures from another agent are ignored', () => {
   assert.equal(completeMemoryWikiList(current, 'agent-a', [page('old')]), current)
   assert.equal(failMemoryWikiList(current, 'agent-a', 'old failure'), current)
 })
+
+test('query truncation follows the API scalar bound without splitting a surrogate pair', () => {
+  const query = `${'a'.repeat(199)}😀tail`
+  const normalized = normalizeMemoryWikiQuery(query)
+  assert.equal(normalized, `${'a'.repeat(199)}😀`)
+  assert.equal([...normalized].length, 200)
+  assert.equal(new URLSearchParams({ query: normalized }).get('query'), normalized)
+})
+
+test('supplementary characters receive the same 200-character query allowance', () => {
+  assert.equal(normalizeMemoryWikiQuery(`  ${'😀'.repeat(201)}  `), '😀'.repeat(200))
+  assert.equal(normalizeMemoryWikiQuery('  😀 exact  '), '😀 exact')
+})

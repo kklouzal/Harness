@@ -205,7 +205,7 @@ internal static class ProviderResultContract
         if (maximumContentBytes is <= 0 or > HarnessProviderLimits.MaxProviderResponseBytes)
             throw new ArgumentOutOfRangeException(nameof(maximumContentBytes));
         if (completion is null
-            || completion.Content is null
+            || completion.Content is null || !TextBounds.IsPersistable(completion.Content)
             || !Enum.IsDefined(completion.FinishReason)
             || Encoding.UTF8.GetByteCount(completion.Content) > maximumContentBytes
             || completion.Usage is { } usage
@@ -224,7 +224,7 @@ internal static class ProviderResultContract
         if (call is null
             || !ValidText(call.CallId, HarnessProviderLimits.MaxToolCallIdLength)
             || !ValidText(call.Name, HarnessProviderLimits.MaxToolNameLength)
-            || call.ArgumentsJson is null
+            || call.ArgumentsJson is null || !TextBounds.IsPersistable(call.ArgumentsJson)
             || Encoding.UTF8.GetByteCount(call.ArgumentsJson)
                 > HarnessProviderLimits.MaxToolArgumentsBytes)
             throw new ProviderProtocolException(
@@ -252,7 +252,7 @@ internal static class ProviderResultContract
         var reasoningBytes = 0;
         foreach (var item in output)
         {
-            if (item?.Content is null)
+            if (item?.Content is null || !TextBounds.IsPersistable(item.Content))
                 throw new ProviderProtocolException(
                     "Provider returned invalid ordered output.");
             var bytes = Encoding.UTF8.GetByteCount(item.Content);
@@ -278,11 +278,11 @@ internal static class ProviderResultContract
     {
         if (partialTurn is null
             || partialTurn.Content is { } content
-                && Encoding.UTF8.GetByteCount(content)
-                    > HarnessProviderLimits.MaxAssistantContentBytes
+                && (!TextBounds.IsPersistable(content) || Encoding.UTF8.GetByteCount(content)
+                    > HarnessProviderLimits.MaxAssistantContentBytes)
             || partialTurn.ReasoningContent is { } reasoning
-                && Encoding.UTF8.GetByteCount(reasoning)
-                    > HarnessProviderLimits.MaxReasoningContentBytes)
+                && (!TextBounds.IsPersistable(reasoning) || Encoding.UTF8.GetByteCount(reasoning)
+                    > HarnessProviderLimits.MaxReasoningContentBytes))
             throw new ProviderProtocolException(
                 "Provider returned invalid partial output.");
         return partialTurn;
@@ -295,7 +295,7 @@ internal static class ProviderResultContract
         string outputKind)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximumBytes);
-        if (delta is null || !ValidText(outputKind, 100))
+        if (delta is null || !TextBounds.IsPersistable(delta) || !ValidText(outputKind, 100))
             throw new ProviderProtocolException(
                 "Provider returned an invalid streaming delta.");
         var deltaBytes = Encoding.UTF8.GetByteCount(delta);
@@ -315,7 +315,7 @@ internal static class ProviderResultContract
         value is null || ValidText(value, maximum);
 
     internal static bool ValidText(string? value, int maximum) =>
-        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum
+        !string.IsNullOrWhiteSpace(value) && TextBounds.IsPersistable(value) && value.Length <= maximum
         && value == value.Trim();
 }
 

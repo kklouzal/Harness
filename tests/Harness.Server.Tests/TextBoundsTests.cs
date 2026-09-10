@@ -53,6 +53,22 @@ public sealed class TextBoundsTests
     }
 
     [Fact]
+    public void DiagnosticCopiesRepairInvalidTextWithoutChangingTheSourceOrSizeContract()
+    {
+        var source = "tool\0" + new string((char)0xd800, 1) + " 😀 end";
+        for (var limit = 0; limit <= source.Length; limit++)
+        {
+            var result = TextBounds.BoundDiagnostic(source, limit);
+            Assert.True(TextBounds.IsPersistable(result));
+            Assert.True(result.Length <= limit);
+        }
+        Assert.Contains('\0', source);
+        Assert.Equal("tool\uFFFD\uFFFD 😀 end", TextBounds.BoundDiagnostic(source, source.Length));
+        Assert.Equal("unchanged 😀", TextBounds.BoundDiagnostic("unchanged 😀", 100));
+        Assert.Throws<ArgumentOutOfRangeException>(() => TextBounds.BoundDiagnostic(source, -1));
+    }
+
+    [Fact]
     public void NegativeBoundsAreRejected() =>
         Assert.Throws<ArgumentOutOfRangeException>(() => TextBounds.Truncate("text", -1));
 

@@ -192,8 +192,9 @@ internal static class ExecInteractiveTool
             if (action is not ("start" or "interact" or "close"))
                 return Invalid("Interactive exec argument 'action' must be 'start', 'interact', or 'close'.");
             if (command is not null
-                && (string.IsNullOrWhiteSpace(command) || command.Length > ExecTool.MaxCommandLength))
-                return Invalid($"Interactive exec argument 'command' must be nonblank and no longer than {ExecTool.MaxCommandLength} characters.");
+                && (string.IsNullOrWhiteSpace(command) || !TextBounds.IsPersistable(command)
+                    || command.Length > ExecTool.MaxCommandLength))
+                return Invalid($"Interactive exec argument 'command' must be nonblank, contain valid text without NUL, and be no longer than {ExecTool.MaxCommandLength} characters.");
             if (input is not null)
             {
                 var appendedBytes = !raw && input.Length > 0 && input[^1] is not ('\n' or '\r') ? 1 : 0;

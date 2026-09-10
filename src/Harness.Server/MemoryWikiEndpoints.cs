@@ -136,11 +136,12 @@ internal static class MemoryWikiEndpoints
     {
         var normalizedQuery = query?.Trim();
         if (query is not null && (string.IsNullOrEmpty(normalizedQuery)
+            || !TextBounds.IsPersistable(normalizedQuery)
             || normalizedQuery.EnumerateRunes().Count() > MaxQueryLength))
         {
             return Results.BadRequest(new
             {
-                error = $"Query must contain 1 to {MaxQueryLength} characters after trimming."
+                error = $"Query must contain 1 to {MaxQueryLength} valid Unicode characters without NUL after trimming."
             });
         }
 

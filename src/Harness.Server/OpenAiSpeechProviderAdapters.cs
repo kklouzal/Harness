@@ -144,18 +144,28 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
 
     internal static ProviderSpeechToTextResult ParseTranscription(JsonElement root)
     {
-        if (root.ValueKind != JsonValueKind.Object
-            || !root.TryGetProperty("text", out var textValue)
-            || textValue.ValueKind != JsonValueKind.String)
+        try
+        {
+            if (root.ValueKind != JsonValueKind.Object
+                || !root.TryGetProperty("text", out var textValue)
+                || textValue.ValueKind != JsonValueKind.String)
+                throw new ProviderProtocolException(
+                    "Speech-to-text provider returned an invalid transcription response.");
+            var language = root.TryGetProperty("language", out var languageValue)
+                           && languageValue.ValueKind == JsonValueKind.String
+                ? languageValue.GetString()
+                : null;
+            return ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(
+                textValue.GetString()?.Trim() ?? string.Empty,
+                string.IsNullOrWhiteSpace(language) ? null : language.Trim()));
+        }
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
+        {
+            // JSON can defer invalid-surrogate failure until GetString. Classify
+            // malformed provider text here, not as an unrelated runtime fault.
             throw new ProviderProtocolException(
-                "Speech-to-text provider returned an invalid transcription response.");
-        var language = root.TryGetProperty("language", out var languageValue)
-                       && languageValue.ValueKind == JsonValueKind.String
-            ? languageValue.GetString()
-            : null;
-        return ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(
-            textValue.GetString()?.Trim() ?? string.Empty,
-            string.IsNullOrWhiteSpace(language) ? null : language.Trim()));
+                "Speech-to-text provider returned invalid transcription text.", exception);
+        }
     }
 }
 

@@ -168,6 +168,47 @@ public sealed class InteractiveTerminalEventsTests
         }
     }
 
+    [PostgreSqlFact]
+    public Task Stream_WaitsWhenRawBacklogCannotYetMakeDecodedProgress() => VerifyBacklogAsync(true);
+
+    [PostgreSqlFact]
+    public Task Stream_DrainsDecodableBacklogWithoutWaiting() => VerifyBacklogAsync(false);
+
+    private static async Task VerifyBacklogAsync(bool partialUtf8)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"terminal-backlog-{Guid.NewGuid():N}", "Terminal Backlog"));
+        var runtime = new TerminalExecRuntime { SummaryOutputBytes = partialUtf8 ? 2 : 4 };
+        runtime.Results.Enqueue(new InteractiveResult(
+            runtime.SessionId, "running", null, partialUtf8 ? "" : "ab", 0,
+            partialUtf8 ? 0 : 2, partialUtf8 ? 2 : 4, true, 24, 80,
+            DateTime.UtcNow.AddSeconds(-1), null, null));
+        runtime.Results.Enqueue(new InteractiveResult(
+            runtime.SessionId, "succeeded", 0, partialUtf8 ? "€" : "cd",
+            partialUtf8 ? 0 : 2, partialUtf8 ? 3 : 4, partialUtf8 ? 3 : 4, false,
+            24, 80, DateTime.UtcNow.AddSeconds(-1), DateTime.UtcNow, null));
+        try
+        {
+            await using var factory = Factory(connectionString, owner, runtime);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var runId = await InsertRunningRun(connectionString, owner.Id, conversation.Id);
+            using var response = await client.GetAsync(Path(conversation.Id, runId, runtime.SessionId));
+            var body = await response.Content.ReadAsStringAsync();
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            Assert.Equal(2, runtime.ReadCalls.Count);
+            Assert.Equal((0L, 0), runtime.ReadCalls[0]);
+            Assert.Equal((partialUtf8 ? 0L : 2L, partialUtf8 ? InteractiveTerminalEvents.ReadWaitSeconds : 0),
+                runtime.ReadCalls[1]);
+            Assert.Contains("event: terminal-output", body, StringComparison.Ordinal);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     private static DatabaseApplicationFactory Factory(
         string connectionString,
         CurrentUser user,

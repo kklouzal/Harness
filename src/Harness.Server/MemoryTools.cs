@@ -337,21 +337,28 @@ internal static class MemoryTools
 
         // JsonDocument admits escaped unpaired surrogates until a name or string is
         // decoded. Validate the flat tool envelope here so malformed provider input
-        // becomes a normal argument error, not an exception aborting the run.
+        // becomes a normal argument error, not an exception aborting the run. Decoded
+        // NUL is also invalid in the PostgreSQL text fields used by these tools.
         try
         {
             foreach (var property in document.RootElement.EnumerateObject())
             {
-                _ = property.Name;
-                if (property.Value.ValueKind == JsonValueKind.String)
-                    _ = property.Value.GetString();
+                if (!TextBounds.IsPersistable(property.Name)
+                    || (property.Value.ValueKind == JsonValueKind.String
+                        && !TextBounds.IsPersistable(property.Value.GetString())))
+                {
+                    document.Dispose();
+                    document = null!;
+                    error = "Memory tool arguments must contain valid Unicode without NUL.";
+                    return false;
+                }
             }
         }
         catch (InvalidOperationException)
         {
             document.Dispose();
             document = null!;
-            error = "Memory tool arguments must contain valid Unicode.";
+            error = "Memory tool arguments must contain valid Unicode without NUL.";
             return false;
         }
 

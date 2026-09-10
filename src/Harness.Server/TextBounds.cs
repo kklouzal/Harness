@@ -1,3 +1,5 @@
+using System.Text;
+
 internal static class TextBounds
 {
     // PostgreSQL text/jsonb cannot retain NUL. Reject malformed UTF-16 rather
@@ -15,6 +17,19 @@ internal static class TextBounds
                 || !char.IsLowSurrogate(value[++index])) return false;
         }
         return true;
+    }
+
+    // Diagnostics can quote invalid provider/tool text. Repair only the bounded
+    // diagnostic copy, never user content or executable inputs. This keeps an
+    // error-reporting write from failing for the same invalid text it reports.
+    internal static string BoundDiagnostic(string value, int maximum)
+    {
+        var bounded = Truncate(value, maximum);
+        if (IsPersistable(bounded)) return bounded;
+        var result = new StringBuilder(bounded.Length);
+        foreach (var rune in bounded.EnumerateRunes())
+            result.Append(rune.Value == 0 ? Rune.ReplacementChar : rune);
+        return result.ToString();
     }
 
     // Limits are UTF-16 code units, matching existing caller budgets.

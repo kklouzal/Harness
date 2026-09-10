@@ -308,7 +308,7 @@ internal sealed class InteractiveSessionManager(
         Bound(error));
 
     private static string Bound(string value) =>
-        TextBounds.Truncate(value, ExecTool.MaxErrorLength);
+        TextBounds.BoundDiagnostic(value, ExecTool.MaxErrorLength);
 }
 
 internal sealed class InteractiveSession : IAsyncDisposable
@@ -1108,6 +1108,10 @@ internal sealed class InteractiveSession : IAsyncDisposable
             var status = Rune.DecodeFromUtf8(bytes[consumedBytes..], out var rune, out var consumed);
             if (status == OperationStatus.Done)
             {
+                // This decoded view is also saved in PostgreSQL audit TEXT.
+                // Keep raw byte offsets/input intact while replacing NUL as in
+                // other binary-to-text output previews.
+                if (rune.Value == 0) rune = Rune.ReplacementChar;
                 if (encodedBytes + rune.Utf8SequenceLength > ExecInteractiveTool.MaxResultOutputBytes)
                     break;
                 builder.Append(rune);
@@ -1133,7 +1137,7 @@ internal sealed class InteractiveSession : IAsyncDisposable
         new(TaskCreationOptions.RunContinuationsAsynchronously);
 
     private static string Bound(string value) =>
-        TextBounds.Truncate(value, ExecTool.MaxErrorLength);
+        TextBounds.BoundDiagnostic(value, ExecTool.MaxErrorLength);
 
     private sealed record DecodedOutput(string Content, int ConsumedBytes);
 }

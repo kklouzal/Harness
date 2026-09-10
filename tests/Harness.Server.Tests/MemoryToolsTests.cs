@@ -23,6 +23,37 @@ public sealed class MemoryToolsTests
     }
 
     [Theory]
+    [InlineData("{\"query\":\"before\\u0000after\"}")]
+    [InlineData("{\"action\":\"remember\",\"content\":\"before\\u0000after\"}")]
+    [InlineData("{\"action\":\"revise\",\"content\":\"before\\u0000after\"}")]
+    [InlineData("{\"id\":\"memory:before\\u0000after\"}")]
+    [InlineData("{\"\\u0000\":1}")]
+    public void DecodedNulIsRejectedBeforePersistenceOrProviderWork(string json)
+    {
+        Assert.False(MemoryTools.TryParseSearchArguments(json, out _, out var searchError));
+        Assert.False(MemoryTools.TryParseGetArguments(json, out _, out var getError));
+        Assert.False(MemoryTools.TryParseEditArguments(json, out _, out var editError));
+        Assert.False(MemoryTools.TryParseListArguments(json, out _, out var listError));
+        Assert.All(new[] { searchError, getError, editError, listError }, error =>
+        {
+            Assert.Contains("without NUL", error!, StringComparison.Ordinal);
+            Assert.True(TextBounds.IsPersistable(error));
+        });
+    }
+
+    [Fact]
+    public void LiteralEscapesAndValidSupplementaryTextRemainUnchanged()
+    {
+        const string text = "literal \\u0000 and 😀世界";
+        Assert.True(MemoryTools.TryParseSearchArguments(
+            JsonSerializer.Serialize(new { query = text }), out var search, out _));
+        Assert.Equal(text, search!.Query);
+        Assert.True(MemoryTools.TryParseEditArguments(
+            JsonSerializer.Serialize(new { action = "remember", content = text }), out var edit, out _));
+        Assert.Equal(text, edit!.Content);
+    }
+
+    [Theory]
     [InlineData("{}", true, 4)]
     [InlineData("{\"limit\":12}", true, 12)]
     [InlineData("{\"limit\":0}", false, 0)]

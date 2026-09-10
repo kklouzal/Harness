@@ -978,6 +978,8 @@ internal sealed class CodexAppServerRuntime(
     {
         if (delta is null)
             throw new CodexAppServerProtocolException($"Codex app-server {label} delta was null.");
+        if (!TextBounds.IsPersistable(delta))
+            throw new CodexAppServerProtocolException($"Codex app-server {label} delta contained invalid text.");
         var deltaBytes = Encoding.UTF8.GetByteCount(delta);
         if (deltaBytes > maxBytes - accumulatedBytes)
             throw new CodexAppServerProtocolException(
@@ -991,6 +993,8 @@ internal sealed class CodexAppServerRuntime(
     {
         if (replacement is null)
             throw new CodexAppServerProtocolException($"Codex app-server {label} replacement was null.");
+        if (!TextBounds.IsPersistable(replacement))
+            throw new CodexAppServerProtocolException($"Codex app-server {label} replacement contained invalid text.");
         var replacementBytes = Encoding.UTF8.GetByteCount(replacement);
         if (replacementBytes > maxBytes)
             throw new CodexAppServerProtocolException(
@@ -1006,6 +1010,8 @@ internal sealed class CodexAppServerRuntime(
     {
         if (replacement is null)
             throw new CodexAppServerProtocolException($"Codex app-server {label} replacement was null.");
+        if (!TextBounds.IsPersistable(replacement))
+            throw new CodexAppServerProtocolException($"Codex app-server {label} replacement contained invalid text.");
         var replacementBytes = Encoding.UTF8.GetByteCount(replacement);
         if (replacementBytes > maxBytes - prefixBytes)
             throw new CodexAppServerProtocolException(

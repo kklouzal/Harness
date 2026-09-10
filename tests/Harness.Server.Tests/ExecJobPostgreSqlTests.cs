@@ -74,6 +74,57 @@ public sealed class ExecJobPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public Task ReturnedDiagnosticCannotPreventTerminalJobPersistence() =>
+        CheckDiagnosticPersistenceAsync(throwFromRuntime: false);
+
+    [PostgreSqlFact]
+    public Task ThrownDiagnosticCannotPreventTerminalJobPersistence() =>
+        CheckDiagnosticPersistenceAsync(throwFromRuntime: true);
+
+    private static async Task CheckDiagnosticPersistenceAsync(bool throwFromRuntime)
+    {
+        var fixture = await CreateFixture();
+        var workspace = Workspace(fixture);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        using var cancellations = new ExecJobCancellationCoordinator();
+        try
+        {
+            foreach (var character in new[] { 0, 0xD800, 0xDC00 })
+            {
+                var diagnostic = "bad" + (char)character + "message";
+                var ready = new DatabaseInitializationReadiness();
+                ready.MarkReady();
+                var configuration = PostgresTestSupport.Configuration(
+                    fixture.ConnectionString, "unused", "unused");
+                var wakeStore = new ConversationWakeStore(configuration, new ConversationWakeSignal());
+                using var worker = new ExecJobWorker(configuration, workspace,
+                    new ExecJobWakeSignal(), cancellations, ready, broadcaster,
+                    new TestExecRuntime(workspace, fileExecution: _ => throwFromRuntime
+                        ? Task.FromException<ExecFileResult>(new InvalidOperationException(diagnostic))
+                        : Task.FromResult(new ExecFileResult("execution_failed", null, diagnostic, 0, 0))),
+                    NullLogger<ExecJobWorker>.Instance, wakeStore);
+                var jobId = await InsertJob(fixture, "not executed by the fake runtime");
+                var claim = await worker.ClaimAsync(TestContext.Current.CancellationToken);
+                Assert.Equal(jobId, claim?.Id);
+
+                await worker.RunAsync(claim!, TestContext.Current.CancellationToken);
+
+                var completed = await ReadJob(fixture.ConnectionString, jobId);
+                Assert.Equal("execution_failed", completed.Status);
+                Assert.Equal("bad\uFFFDmessage", completed.Error);
+                Assert.True(TextBounds.IsPersistable(completed.Error));
+                Assert.Equal(1L, await Scalar<long>(fixture.ConnectionString,
+                    "SELECT count(*) FROM conversation_wakes WHERE source_id=@id AND kind='exec_job'", jobId));
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(workspace.RootPath, true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task SchedulerFailureCancelsAndJoinsActiveJobsBeforeFaulting()
     {
         var fixture = await CreateFixture();
@@ -746,7 +797,8 @@ public sealed class ExecJobPostgreSqlTests
 
     private sealed class TestExecRuntime(
         WorkspaceSettings workspaces,
-        Func<Task<RuntimeLifecycleSnapshot?>>? lifecycle = null) : IExecRuntime
+        Func<Task<RuntimeLifecycleSnapshot?>>? lifecycle = null,
+        Func<CancellationToken, Task<ExecFileResult>>? fileExecution = null) : IExecRuntime
     {
         public Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
             lifecycle?.Invoke() ?? Task.FromResult<RuntimeLifecycleSnapshot?>(null);
@@ -771,7 +823,7 @@ public sealed class ExecJobPostgreSqlTests
             string stderrRelativePath,
             TimeSpan? timeout,
             CancellationToken cancellationToken) =>
-            ExecFileExecution.ExecuteAsync(
+            fileExecution?.Invoke(cancellationToken) ?? ExecFileExecution.ExecuteAsync(
                 command,
                 workspaces.EnsureAgentWorkspace(agentId),
                 stdoutRelativePath,

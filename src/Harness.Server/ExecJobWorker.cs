@@ -322,7 +322,8 @@ internal sealed class ExecJobWorker(
             """, connection, transaction);
         command.Parameters.AddWithValue("id", claim.Id); command.Parameters.AddWithValue("status", status);
         command.Parameters.AddWithValue("exit", NpgsqlDbType.Integer, (object?)exitCode ?? DBNull.Value);
-        command.Parameters.AddWithValue("error", NpgsqlDbType.Text, (object?)error ?? DBNull.Value);
+        command.Parameters.AddWithValue("error", NpgsqlDbType.Text,
+            error is null ? DBNull.Value : Bound(error, 1000));
         command.Parameters.AddWithValue("stdout_path", stdoutPath); command.Parameters.AddWithValue("stderr_path", stderrPath);
         command.Parameters.AddWithValue("stdout_bytes", stdoutBytes); command.Parameters.AddWithValue("stderr_bytes", stderrBytes);
         command.Parameters.AddWithValue("drained", outputDrained);
@@ -364,7 +365,7 @@ internal sealed class ExecJobWorker(
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 
-    private static string Bound(string value, int length) => TextBounds.Truncate(value, length);
+    private static string Bound(string value, int length) => TextBounds.BoundDiagnostic(value, length);
     internal sealed record JobClaim(
         Guid Id, Guid OwnerId, Guid AgentId, Guid ConversationId, string Command,
         string TimeoutPolicy, int TimeoutSeconds);

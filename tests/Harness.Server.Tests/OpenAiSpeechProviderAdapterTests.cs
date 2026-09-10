@@ -125,6 +125,37 @@ public sealed class OpenAiSpeechProviderAdapterTests
             new("hello"), destination, CancellationToken.None));
     }
 
+    [Theory]
+    [InlineData("{\"text\":\"before\\u0000after\"}")]
+    [InlineData("{\"text\":\"\\uD800\"}")]
+    [InlineData("{\"text\":\"\\uDC00\"}")]
+    [InlineData("{\"text\":\"valid\",\"language\":\"\\uD800\"}")]
+    [InlineData("{\"text\":\"valid\",\"language\":\"a\\u0000b\"}")]
+    public async Task InvalidTranscriptionTextIsContainedAtTheProviderBoundary(string json)
+    {
+        var adapter = SpeechToText(new StubHandler(_ =>
+            Task.FromResult(Json(HttpStatusCode.OK, json))));
+        await using var audio = new MemoryStream([1, 2, 3]);
+        var failure = await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.TranscribeAsync(
+            SpeechProvider(ProviderTypes.OpenAiSpeechToText), new(audio, "audio/wav"), CancellationToken.None));
+        Assert.True(TextBounds.IsPersistable(failure.Message));
+        Assert.DoesNotContain("before", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void SpeechTextContractsRejectInvalidScalarsWithoutRejectingLiteralEscapes()
+    {
+        foreach (var invalid in new[] { 0, 0xD800, 0xDC00 })
+        {
+            var text = "a" + (char)invalid + "b";
+            Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(new ProviderTextToSpeechRequest(text)));
+            Assert.Throws<ProviderProtocolException>(() => ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(text)));
+        }
+        const string valid = "hello 😀 and literal \\u0000";
+        Assert.Equal(valid, ProviderSpeechContract.Validate(new ProviderTextToSpeechRequest(valid)).Text);
+        Assert.Equal(valid, ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(valid)).Text);
+    }
+
     [Fact]
     public void SpeechContractsRejectUnsafeInputsAndMetadata()
     {
