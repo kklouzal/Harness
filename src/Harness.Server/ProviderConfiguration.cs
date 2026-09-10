@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -98,11 +97,7 @@ internal static partial class ProviderConfiguration
         }
 
         var json = JsonSerializer.Serialize(canonical);
-        // PostgreSQL's jsonb text form inserts one space after every colon and
-        // comma. Account for that canonical storage form before the database
-        // constraint sees the value.
-        var jsonbFormattingBytes = canonical.Count == 0 ? 0 : checked(canonical.Count * 2 - 1);
-        if (Encoding.UTF8.GetByteCount(json) + jsonbFormattingBytes > MaxSerializedBytes)
+        if (!ConfigurationJson.FitsFlatJsonb(json, canonical.Count, MaxSerializedBytes))
             return Fail("Provider configuration exceeded its size limit.", out normalized, out error);
         normalized = new(json, baseUrl, embeddingDimensions);
         error = null;
@@ -125,26 +120,8 @@ internal static partial class ProviderConfiguration
         return JsonSerializer.SerializeToElement(values);
     }
 
-    internal static JsonElement Parse(string json)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(json, new JsonDocumentOptions
-            {
-                MaxDepth = 16,
-                AllowTrailingCommas = false,
-                CommentHandling = JsonCommentHandling.Disallow
-            });
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || Encoding.UTF8.GetByteCount(json) > MaxSerializedBytes)
-                throw new InvalidOperationException("Stored provider configuration is invalid.");
-            return document.RootElement.Clone();
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException("Stored provider configuration is invalid.", exception);
-        }
-    }
+    internal static JsonElement Parse(string json) =>
+        ConfigurationJson.ParseObject(json, MaxSerializedBytes, "Stored provider configuration is invalid.");
 
     internal static void ValidateDescriptor(ProviderPluginDescriptor descriptor)
     {

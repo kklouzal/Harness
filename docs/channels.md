@@ -1,0 +1,101 @@
+# Channel integration
+
+## Authority and terminology
+
+Harness owns authorization, agents, canonical conversations, turn admission and durable delivery. An adapter owns its native identity, encryption, connection, addressing, protocol and projections. Web Chat is not an external adapter: it reads the canonical history. A channel is a bounded, intentionally partial external interface, not a mirror of all web turns, tools, or streamed tokens.
+
+| Term | Meaning |
+|---|---|
+| Plugin | Installed compiled-in channel type; Cloak is the shipped external implementation. |
+| Account | One owner-scoped authenticated bot identity/connection. |
+| Native address | Opaque scope/conversation/thread tuple, interpreted by the adapter. |
+| Binding | Exact native address mapped to an agent and canonical conversation, with text/voice mode and supported routing. |
+| Allowed user | Exact native ID authorized on a binding; labels and display names do not authorize. |
+| Inbox/outbox | Durable normalized ingress and channel-originated delivery bookkeeping. |
+
+An enabled, authenticated account, exact enabled available binding, and allowed-user match are all necessary. Empty allowlists admit nobody. Provider/model/thinking selection belongs to the binding’s canonical conversation; channel metadata does not overwrite it. Rotating a conversation copies its latest selection while preserving the previous history.
+
+## Plugin boundary
+
+Descriptors declare real capabilities, configuration and provider-specific binding labels. Core validates descriptor/interface agreement at startup. Secret fields cross only write-only/no-store authentication paths, not generic JSON configuration. Native address discovery, where supported, validates server-side topology rather than trusting a client to label a text channel as a voice room or thread parent.
+
+Normalized envelopes carry bounded IDs, text, reply/mention metadata and opaque attachment references. Capability interfaces separately cover attachments, typing, account presence, semantic rich presentation, activity reactions and voice control. Control-plane voice membership is not proof of usable audio publishing/listening.
+
+No webhook/SDK implementation type leaks into generic inbox/outbox policy. Another channel plugin can reuse these boundaries, but Discord, Slack, Matrix and similar examples are not implied installed adapters.
+
+## Cloak setup and private state
+
+The checked-in bridge uses official Cloak SDK **0.5.0** and its pinned LiveKit dependencies. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
+
+Account state beneath `Channels:Cloak:StatePath` is isolated by owner/account UUID and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private; Harness writes its own files atomically. Back up identity and keys together, privately. Never mount that state in the execution sidecar or copy one account’s keys into another.
+
+An enabled account must be disabled before token replacement so two SDK processes do not race over one keystore. Clearing authentication first disables/unconfigures routing, removes the token, and retains identity/keys for safe reauthentication. Deleting the account purges its exact state directory. Gateway configuration changes disable the account and clear the credential rather than reusing it at a new endpoint.
+
+One supervised official SDK process serves an enabled account. Initial readiness, disconnection, reconnect, known scopes, encryption state and runtime health remain distinct. Native topology events and bounded reconciliation update availability without inventing permission grants. A stored token or locally running process alone is not proof of readiness.
+
+## Inbound text, threads and controls
+
+The SDK receives a broad event stream. The adapter filters self-messages, unsupported/empty content and command duplicates, preserves exact address/sender/message identity, then stores bounded normalized input. Durable deduplication precedes policy evaluation; Core rechecks current authorization before downloads or model work. Native text cannot choose an owner, binding or provider credential.
+
+Per-address inbox order is FIFO even when the head waits for an active conversation. Allowed native edits/deletes update the corresponding canonical source under their actual state; a generic retry does not erase accepted effects. Provider-acknowledged steering and restart fallback retain their separate receipts. Late/replayed events cannot silently become a different human request.
+
+Text bindings use `single` or `subconversation` routing. A discovered thread/forum child maps to its own canonical conversation; parent bindings supply defaults and policy without merging separate child transcripts. Native scope/channel/thread IDs remain opaque. A display label or a child ID passed in the wrong route slot is not interchangeable with the actual parent/child address.
+
+`/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. Other commands use the installed command table and shared Core turn/state paths; registering a command must not also admit its message as ordinary text. No history import or remote administrative privilege is implied.
+
+## Replies, questions and semantic presentation
+
+Canonical text remains the fallback. Rich adapters can project bounded `ChannelMessagePresentation` sections rather than use provider-specific cards in Core. Tool output and full reasoning are not mirrored indiscriminately. Question controls refer to the exact pending question and are revalidated server-side; a stale card cannot answer a newer question.
+
+Replies preserve the authorized native reply target, origin and normalized mentions. The first response chunk carries the relevant reply/user notification; subsequent chunks do not repeatedly ping. DMs do not need a redundant group mention. Labels are presentation, never ACLs.
+
+Typing and reactions express actual admitted processing phases. Presence is account-level readiness, not a per-conversation execution phase. Indicators must target the exact DM/thread/forum child and stop on the appropriate terminal/cancel path. They are transient presentation and cannot authorize or acknowledge durable work.
+
+## Attachment boundary
+
+Native attachment references are adapter-owned metadata until Core authorizes the source account, route and user. Download/decryption occurs through the bounded transfer contract; accepted files enter the normal immutable attachment pipeline. Metadata alone is not image understanding or transcript content. Unsupported/oversized transfers fail without silently inventing an artifact.
+
+Outbound files come from the exact canonical assistant attachment and target snapshot. They are not selected heuristically from a workspace. Raw credentials/native encryption state stay with the bridge. A confirmed attachment transfer, sent text, partially dispatched multipart reply and uncertain cleanup have different outcomes.
+
+The pinned SDK has documented allocation/cancellation limitations: a bound enforced after the SDK buffers a download is not a pre-allocation memory guarantee; cancellation can remain ambiguous across upload/send/cleanup. These limitations require conservative result reporting, not an assertion that the adapter enforces stronger upstream guarantees than it can.
+
+## Delivery certainty
+
+| Result | Meaning and handling |
+|---|---|
+| `Sent` | Provider-confirmed persistence with the correct native message/route identity; not a human read receipt. |
+| `Retryable` | Known not to have reached the wire; bounded retry is permitted. |
+| `Indeterminate` | Possibly transmitted or partly delivered; do not automatically resend. |
+| `Rejected` / `Failed` | Explicit terminal failure under the adapter contract. |
+
+The outbox records an attempt before send, preserves per-route order and snapshots target/attachments. Only definitely-unsent failures retry, at most eight times with bounded backoff/jitter. Expired `sending` leases become indeterminate rather than retransmitted. A later multipart failure after earlier chunks crossed the wire can make the entire delivery possibly partial.
+
+Cloak’s acknowledgement or matching persisted own-message echo must validate the expected route and ID. Silence/timeout is not an acknowledgement. Unicode-safe chunking stays within wire limits. A historical watermark prevents newly enabled message-granular projection from broadcasting old replies.
+
+Settings shows runtime state and pending/failed/indeterminate counts. Web-originated turns do not fan out simply because a channel shares an agent. Follow-up routing retains the originating channel/scope; a later room or conversation must not receive an earlier task’s delayed reply.
+
+## Voice
+
+Voice is an independent binding mode for a scoped group channel. Text ingress/outbox exclude it. One account can occupy one active voice room; joining another leaves the old membership first. Disabling/deleting/changing a live binding performs the corresponding leave, and account shutdown clears its active connection.
+
+A voice-follow target can drive membership across enabled discovered voice bindings. Following a user into a room does **not** authorize that person’s audio as an allowed speaker. Manual joins/leaves and moderator removals override immediate refollow behavior until the documented lifecycle permits it again. Reconnect uses fresh roster/credential state; old asynchronous results cannot preserve an obsolete room.
+
+The bridge attaches encrypted LiveKit media and reports publish/listen readiness only from actual supported attachment. It uses the required connection reporter and pinned guarded compatibility handling. Text and media operations have separate serialization so long playback does not block ordinary messaging. Room/key/scope changes stop active pumps before their ordered control actions. Short-lived media credentials never leave the bridge in logs/API output.
+
+Allowed room-scope speaker frames are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and speaker authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
+
+Voice responses use the explicit TTS provider and a separate playback ledger/private ephemeral spool. Speech is limited to 4,000 UTF-16 characters with a truncation notice; the full answer remains canonical. After synthesis, the bridge verifies the exact target room again. Interrupted/rejected playback can be partially spoken and is not replayed automatically. Barge-in and audio-energy-based task cancellation are not implemented policies.
+
+## Known upstream limits
+
+The prior SDK findings were an audit of the pinned integration, not a current upstream release/severity assessment. They are preserved in the [history catalogue](../review/documentation-history/README.md#channel-and-provider-investigations). Important remaining boundaries include identity-free history cursor limitations, whole-response attachment buffering, incomplete operation-wide cancellation, ambiguous transport failures, and supported voice-connection cleanup. Historical workarounds for initial subscriptions, point-read routing and native key-setting must be revalidated before any SDK upgrade.
+
+A reported offline-presence symptom or requested custom status is not by itself a confirmed production emergency. No active P0 was established by that archived audit. Keep source-confirmed behavior, operator observation and upstream hypotheses distinct.
+
+Current omissions include channel history import/search, outward message edit/delete, agent-selected reactions, read receipts, general webhooks/REST, voice barge-in, moderation/member administration and arbitrary Web-turn fan-out. Do not hide a missing feature through unsafe route guessing or a direct SDK escape hatch.
+
+## Implementation reference
+
+[`ChannelCapabilities.cs`](../src/Harness.Server/ChannelCapabilities.cs); [`ChannelManagementEndpoints.cs`](../src/Harness.Server/ChannelManagementEndpoints.cs); [`ChannelTransportWorkers.cs`](../src/Harness.Server/ChannelTransportWorkers.cs); [`ChannelMessageMutations.cs`](../src/Harness.Server/ChannelMessageMutations.cs); [`ChannelVoiceTransport.cs`](../src/Harness.Server/ChannelVoiceTransport.cs); [`CloakChannelAdapter.cs`](../src/Harness.Server/CloakChannelAdapter.cs); [`package.json`](../src/Harness.CloakAdapter/package.json); [`bridge.mjs`](../src/Harness.CloakAdapter/bridge.mjs).
+
+[Documentation index](README.md) · [Project README](../README.md)

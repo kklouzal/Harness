@@ -695,12 +695,7 @@ internal sealed class MemoryStore
         var attachments = new List<AttachmentIndexSource>();
         while (await reader.ReadAsync(cancellationToken))
         {
-            attachments.Add(new AttachmentIndexSource(
-                reader.GetString(0), reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                reader.GetInt64(3), reader.GetString(4),
-                reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5),
-                reader.GetBoolean(6)));
+            attachments.Add(AttachmentIndexSource.Read(reader, 0));
         }
         return new MemoryRecord(id, conversationId, sourceMessageId, role,
             AttachmentIndexProjection.Build(content, attachments), createdAt);
@@ -885,7 +880,7 @@ internal sealed class MemoryStore
 
     private async Task<IndexSource?> LoadSourceAsync(Guid sourceMessageId, CancellationToken cancellationToken)
     {
-        const string sql = """
+        const string sql = $"""
             SELECT m.id, m.owner_user_id, c.agent_id, m.conversation_id, m.role, m.content, m.created_at,
                    am.content_hash, am.embedding_provider, am.embedding_model,
                    am.embedding_dimensions, am.index_version, am.content
@@ -899,15 +894,7 @@ internal sealed class MemoryStore
 
             SELECT original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
-                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
-                                  'application/json', 'application/ld+json',
-                                  'application/xml', 'application/yaml', 'application/x-yaml',
-                                  'application/javascript', 'application/x-javascript')
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
-                        THEN substring(content from 1 for @text_prefix_bytes)
-                        ELSE NULL END,
+                   {AttachmentSql.TextPrefix},
                    octet_length(content) > @text_prefix_bytes
             FROM message_attachments
             WHERE message_id = @source_message_id
@@ -940,12 +927,7 @@ internal sealed class MemoryStore
         var attachments = new List<AttachmentIndexSource>();
         while (await reader.ReadAsync(cancellationToken))
         {
-            attachments.Add(new AttachmentIndexSource(
-                reader.GetString(0), reader.GetString(1),
-                reader.IsDBNull(2) ? null : reader.GetString(2),
-                reader.GetInt64(3), reader.GetString(4),
-                reader.IsDBNull(5) ? null : reader.GetFieldValue<byte[]>(5),
-                reader.GetBoolean(6)));
+            attachments.Add(AttachmentIndexSource.Read(reader, 0));
         }
         return new IndexSource(
             id, ownerUserId, agentId, conversationId, role,

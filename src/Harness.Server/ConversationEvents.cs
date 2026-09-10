@@ -500,12 +500,12 @@ internal static class ConversationEvents
             ) successful ON TRUE;
             """;
 
-        var messages = new List<MessageState>(MaxMessages);
-        var reasoningMessages = new List<ReasoningMessageState>(MaxMessages);
-        var runs = new List<RunState>(MaxRuns);
-        var tools = new List<ToolExecutionState>();
+        var messages = new List<MessageResponse>(MaxMessages);
+        var reasoningMessages = new List<ReasoningMessageResponse>(MaxMessages);
+        var runs = new List<RunResponse>(MaxRuns);
+        var tools = new List<ToolExecutionResponse>();
         var execJobs = new List<ExecJobState>();
-        var compactions = new List<ConversationCompactionState>();
+        var compactions = new List<ConversationCompactionResponse>();
         GoalLedgerState? goalLedger = null;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -525,25 +525,11 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            messages.Add(new MessageState(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.IsDBNull(2) ? null : reader.GetGuid(2),
-                reader.IsDBNull(3) ? null : reader.GetInt32(3),
-                reader.GetString(4),
-                reader.GetString(5),
-                reader.GetDateTime(6), [], reader.IsDBNull(7) ? null : reader.GetInt64(7)));
+            messages.Add(MessageResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
-        var attachments = new Dictionary<Guid, List<AttachmentMetadata>>();
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var messageId = reader.GetGuid(0);
-            if (!attachments.TryGetValue(messageId, out var list))
-                attachments[messageId] = list = [];
-            list.Add(AttachmentEndpoints.Read(reader, 1));
-        }
+        var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
         messages = messages.Select(message => message with
         {
             Attachments = attachments.GetValueOrDefault(message.Id) ?? []
@@ -552,68 +538,19 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            reasoningMessages.Add(new ReasoningMessageState(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-                reader.GetString(4), reader.GetDateTime(5)));
+            reasoningMessages.Add(ReasoningMessageResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            runs.Add(new RunState(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetString(3),
-                reader.GetDateTime(4),
-                reader.IsDBNull(5) ? null : reader.GetDateTime(5),
-                reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-                reader.IsDBNull(7) ? null : reader.GetString(7),
-                reader.IsDBNull(8) ? null : reader.GetInt64(8),
-                reader.IsDBNull(9) ? null : reader.GetInt64(9),
-                reader.IsDBNull(10) ? null : reader.GetInt64(10),
-                reader.IsDBNull(11) ? null : reader.GetInt64(11),
-                reader.IsDBNull(12) ? null : reader.GetInt64(12),
-                ProviderTelemetryContract.DeserializeMetrics(
-                    reader.IsDBNull(13) ? null : reader.GetString(13)),
-                reader.GetGuid(14),
-                reader.GetString(15),
-                reader.GetString(16),
-                reader.IsDBNull(17) ? null : reader.GetString(17),
-                reader.IsDBNull(18) ? null : reader.GetString(18)));
+            runs.Add(RunResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var executionId = reader.GetGuid(0);
-            var providerToolName = reader.IsDBNull(9) ? null : reader.GetString(9);
-            var status = reader.GetString(12);
-            tools.Add(new ToolExecutionState(
-                executionId,
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetGuid(3),
-                reader.GetGuid(4),
-                reader.GetInt32(5),
-                reader.GetInt32(6),
-                reader.GetString(7),
-                reader.IsDBNull(8) ? null : reader.GetGuid(8),
-                providerToolName,
-                reader.IsDBNull(11) ? null : reader.GetString(11),
-                status,
-                reader.GetString(13),
-                reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetString(15),
-                reader.IsDBNull(16) ? null : reader.GetInt32(16),
-                reader.GetDateTime(17),
-                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-                reader.IsDBNull(19) ? null : reader.GetDateTime(19),
-                AskUserTool.ProjectQuestion(
-                    executionId,
-                    providerToolName,
-                    status,
-                    reader.IsDBNull(10) ? null : reader.GetString(10))));
+            tools.Add(ToolExecutionResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -632,23 +569,7 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            compactions.Add(new ConversationCompactionState(
-                reader.GetGuid(0), reader.GetGuid(1),
-                reader.IsDBNull(2) ? null : reader.GetGuid(2),
-                reader.IsDBNull(3) ? null : reader.GetGuid(3),
-                reader.GetString(4), reader.GetString(5), reader.GetGuid(6),
-                reader.GetInt64(7), reader.GetInt64(8),
-                reader.IsDBNull(9) ? null : reader.GetInt64(9),
-                reader.IsDBNull(10) ? null : reader.GetInt64(10),
-                reader.IsDBNull(11) ? null : reader.GetInt64(11),
-                reader.IsDBNull(12) ? null : reader.GetInt64(12),
-                reader.GetString(13),
-                reader.IsDBNull(14) ? null : reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetString(15),
-                reader.IsDBNull(16) ? null : reader.GetString(16),
-                reader.GetDateTime(17),
-                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-                reader.GetString(19), reader.GetString(20), reader.GetBoolean(21)));
+            compactions.Add(ConversationCompactionResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -686,7 +607,7 @@ internal static class ConversationEvents
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
         IExecRuntime execRuntime,
         Guid agentId,
-        IReadOnlyList<RunState> runs,
+        IReadOnlyList<RunResponse> runs,
         ILogger logger,
         CancellationToken cancellationToken)
     {
@@ -715,13 +636,13 @@ internal static class ConversationEvents
     private sealed record ConversationStateSnapshot(
         Guid ConversationId,
         Guid AgentId,
-        IReadOnlyList<MessageState> Messages,
-        IReadOnlyList<ReasoningMessageState> ReasoningMessages,
-        IReadOnlyList<RunState> Runs,
-        IReadOnlyList<ToolExecutionState> ToolExecutions,
+        IReadOnlyList<MessageResponse> Messages,
+        IReadOnlyList<ReasoningMessageResponse> ReasoningMessages,
+        IReadOnlyList<RunResponse> Runs,
+        IReadOnlyList<ToolExecutionResponse> ToolExecutions,
         IReadOnlyList<ExecJobState> ExecJobs,
         IReadOnlyList<InteractiveSessionSummary> InteractiveSessions,
-        IReadOnlyList<ConversationCompactionState> Compactions,
+        IReadOnlyList<ConversationCompactionResponse> Compactions,
         GoalLedgerState? GoalLedger,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable);
@@ -743,78 +664,9 @@ internal static class ConversationEvents
         DateTime? ProcessedThroughCreatedAt,
         GoalLedger? Ledger);
 
-    private sealed record MessageState(
-        Guid Id,
-        Guid ConversationId,
-        Guid? RunId,
-        int? RunSequence,
-        string Role,
-        string Content,
-        DateTime CreatedAt,
-        IReadOnlyList<AttachmentMetadata> Attachments,
-        long? CompletionTokens = null);
-
-    private sealed record ReasoningMessageState(
-        Guid Id,
-        Guid ConversationId,
-        Guid RunId,
-        int RunSequence,
-        string Content,
-        DateTime CreatedAt);
-
-    private sealed record RunState(
-        Guid Id,
-        Guid OwnerUserId,
-        Guid ConversationId,
-        string Status,
-        DateTime CreatedAt,
-        DateTime? StartedAt,
-        DateTime? CompletedAt,
-        string? Error,
-        long? PromptTokens,
-        long? CompletionTokens,
-        long? TotalTokens,
-        long? CachedPromptTokens,
-        long? CacheWritePromptTokens,
-        HarnessProviderMetrics? ProviderMetrics,
-        Guid ProviderId,
-        string ProviderName,
-        string ProviderModel,
-        string? ProviderReasoningEffort,
-        string? GoalLedgerError);
-
-    private sealed record ToolExecutionState(
-        Guid Id,
-        Guid OwnerUserId,
-        Guid AgentId,
-        Guid ConversationId,
-        Guid RunId,
-        int Sequence,
-        int RunSequence,
-        string ProviderCallId,
-        Guid? ProviderTurnId,
-        string? ProviderToolName,
-        string? Command,
-        string Status,
-        string Stdout,
-        string Stderr,
-        string? Error,
-        int? ExitCode,
-        DateTime RequestedAt,
-        DateTime? StartedAt,
-        DateTime? CompletedAt,
-        UserQuestion? Question);
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
         string? StdoutPath, string? StderrPath);
-    private sealed record ConversationCompactionState(
-        Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,
-        string Status, string CutoffKind, Guid CutoffSourceId,
-        long SourceUnitCount, long SourceUsage, long? OutputUsage,
-        long? ContextUsageBefore, long? ContextUsageAfter, long? ContextUsageMaximum,
-        string ContextUsageUnit,
-        string? ArchiveContent, string? RecentContent, string? Error,
-        DateTime CreatedAt, DateTime? CompletedAt,
-        string ProviderName, string ProviderModel, bool Active);
+
 }

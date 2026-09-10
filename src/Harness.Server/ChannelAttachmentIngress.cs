@@ -45,8 +45,9 @@ internal sealed class ChannelAttachmentIngressService(
             }
 
             await using var buffer = new MemoryStream();
-            await using (var bounded = new BoundedAttachmentWriteStream(
-                             buffer, AttachmentLimits.MaxFileBytes))
+            await using (var bounded = new AttachmentWriteStream(
+                             buffer, AttachmentLimits.MaxFileBytes,
+                             static () => new ChannelAttachmentLimitException("A channel attachment exceeds the per-file size limit.")))
                 await capability.DownloadAsync(
                     account, reference, bounded, cancellationToken);
             var bytes = buffer.ToArray();
@@ -238,47 +239,5 @@ internal sealed class ChannelAttachmentIngressService(
         await command.ExecuteNonQueryAsync(cancellationToken);
         createdFile.Commit();
         return id;
-    }
-
-    private sealed class BoundedAttachmentWriteStream(Stream destination, long maximum)
-        : Stream
-    {
-        private long _length;
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => _length;
-        public override long Position
-        {
-            get => _length;
-            set => throw new NotSupportedException();
-        }
-        public override void Flush() => destination.Flush();
-        public override Task FlushAsync(CancellationToken cancellationToken) =>
-            destination.FlushAsync(cancellationToken);
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            Check(count);
-            destination.Write(buffer, offset, count);
-        }
-        public override async ValueTask WriteAsync(
-            ReadOnlyMemory<byte> buffer,
-            CancellationToken cancellationToken = default)
-        {
-            Check(buffer.Length);
-            await destination.WriteAsync(buffer, cancellationToken);
-        }
-        private void Check(int count)
-        {
-            if (count < 0 || _length > maximum - count)
-                throw new ChannelAttachmentLimitException(
-                    "A channel attachment exceeds the per-file size limit.");
-            _length += count;
-        }
-        public override int Read(byte[] buffer, int offset, int count) =>
-            throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) =>
-            throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
     }
 }

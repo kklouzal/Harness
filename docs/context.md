@@ -1,0 +1,76 @@
+# Context, token accounting and compaction
+
+## Distinguish the measurements
+
+| Measurement | Meaning |
+|---|---|
+| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection. It excludes optional runtime-status text and is not live native-provider occupancy. |
+| Candidate estimate | Current context with the draft included. Its difference includes template-boundary effects, not just draft text tokens. |
+| Provider-reported occupancy | The last current-context measurement actually reported by that provider. It may be unavailable for opaque native history. |
+| Cumulative usage | Work billed/reported across responses; not current occupied context. |
+| Cache reads/writes | Provider-reported reuse/activity; cached input still occupies context. |
+| Native byte pressure | Explicitly labeled UTF-8 projected-history pressure when no exact tokenizer is available. It is not a token estimate. |
+
+The UI does not clamp an oversized stored-history percentage to hide overflow. It distinguishes raw remaining capacity from configured completion headroom. Its token metrics and local elapsed timer are not fabricated prefill/generation measurements. Invalid or unavailable measurements remain explicitly unavailable.
+
+Scope/history/summary reads share a coherent database snapshot, which ends before remote tokenization. Exact candidate and admission requests use the actual provider template/options. The final model request includes all required live input, goal/skill guidance and completion allowance; a preliminary estimate is not permission to exceed that limit.
+
+## `context_status`
+
+`context_status({})` returns current supported context information. Use it when the task needs that information, not on every tool call. Native Codex uses its latest provider report where available, including its applicable automatic-compaction threshold; Harness does not substitute cumulative tokens or a guessed capacity.
+
+For providers that support the ordinary transient status block, Harness can add `[Harness context status]` at a valid input boundary. Verified late-system support permits a system carrier; otherwise the block prefixes the projected active user input. The probe is cached by relevant provider identity. The optional block is omitted if its overhead would break actual admission. It is not persisted as a second user message. The pinned native Codex path does not receive that per-turn status block as if it could replace prior text in place.
+
+A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the sidecar. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
+
+## Automatic maintenance
+
+Default maintenance consideration begins at 70% of measured context capacity, with a protected recent suffix of 32,768 tokens capped at 25% of live capacity. These are consideration/protection settings, not the model’s maximum or a guarantee that a summary can be produced.
+
+For deferred providers, maintenance is considered before the initial request and between completed model/tool iterations, including a long active run. It preserves the current task, pending calls, linked sibling results, newest iteration and recent suffix. Planning uses bounded atom costs and measured suffixes before assembling an oversized full request. The final admission count remains authoritative.
+
+Tool-pair summaries retain paired calls/results and linked assistant text. They use a short output allowance and are saved only when their measured projection offers sufficient savings. Whole-conversation compaction maintains archive and recent slots before the remaining verbatim suffix. Older summaries enter the archive; the newly selected prefix produces the recent slot. Both must succeed and pass source/projection checks before the new cutoff is committed.
+
+Conversation output allowance derives from the configured UTF-16 character targets, including the implemented spill margin and minimum allocation. It is not a claim that one character equals one token. Requests are admitted against the summarizer’s actual capacity, splitting bounded inputs where necessary. Incomplete output fails; partial summary chunks do not replace history. Optional thinking is disabled with matching counting/generation options. Only the defined explicit transient rejections receive their bounded retry.
+
+Native Codex may perform its own internal reduction. Harness does not interrupt arbitrary native callbacks on a usage signal: that signal does not prove all siblings settled or media was consumed. Opaque provider-internal summaries and retention are not fully controllable by Harness.
+
+## `context_compact`
+
+```json
+{"hint":"Preserve the migration identifier, unresolved failure and required next verification."}
+```
+
+The hint is optional; `{}` is valid. A supplied hint must be nonblank and at most 1,024 Unicode scalar values. It can prioritize supported details but adds no new fact, permission, memory entry or guarantee of verbatim preservation.
+
+Request compaction as the final tool in a provider segment. Earlier accepted work must settle at the existing safe boundary. The explicit request bypasses the automatic trigger, not integrity checks: current inputs, pending work, newest iteration and the protected suffix still constrain eligibility. Native continuation uses its established acknowledgement/drain transition before adopting rebuilt context. It is not a general task-reexecution system.
+
+Outcomes distinguish `compacted`, `not_needed`, `no_eligible_history`, `deferred`, and `failed`. A queued/deferred request is not completed compaction. Unchanged successful no-op evaluation is reused at the same boundary; a different hint alone does not force another identical planning/generation pass. New completed work can make reevaluation appropriate. Failures leave the previous authoritative projection intact.
+
+Before/after usage uses the same canonical projection and units. A receipt is a description of committed historical state, not current free space; its overhead is included in acceptance where required. Tool results are not rerun when history is reassembled. A normal native terminal after an established, fully drained checkpoint can win the interrupt race; a terminal response with no such proof is not a successful compaction acknowledgement.
+
+## Goals, skills and summary input
+
+The goal ledger is bounded current-task guidance; it is not copied into canonical user history. Meaningful user constraints and actual task outcomes remain source evidence even when projection changes.
+
+**Harness-owned summarizers do not receive identified skill bodies.** Filtering happens before generation, including replacing procedural lookup bodies with metadata-only paired receipts. It is not a prompt telling the summarizer to ignore a manual. Results, user requirements, diagnostics and independently authored task content must not be discarded merely because they resemble procedural text.
+
+Skills are additive. Existing delivered text can remain until an ordinary context replacement is adopted; a goal change does not force compaction, steering or a new native thread. At an adopted Harness compaction, stale managed fragments can be omitted and needed skills remain verbatim outside summaries. A skipped/failed compaction cannot claim bytes were removed. Opaque provider-internal reduction cannot be certified skill-free solely from a notification.
+
+## Media and preservation limits
+
+`media_view` delivers typed live visual input; persisted JSON receipts are not the pixels. Visual transport, native occupancy and normal text accounting have distinct bounds. Existing safe-boundary logic must preserve pending live media without substituting a caption or rereading a mutable file. See [Media](media.md).
+
+Summaries are lossy. These tools do not add an unlimited original-history reader, extend raw-payload retention or guarantee every old identifier remains available. Preserve critical facts through concise task evidence and appropriate hints, verify outputs, and re-read actual sources when available rather than repeatedly compacting to lower a percentage.
+
+## Transport bounds and diagnostics
+
+The ordinary aggregate context-text limit is 1 MiB; its scope excludes framing/tool-argument structures accounted by their own checks. Whole-context measurement has its larger bounded response budget so maintenance can select a smaller admissible prefix. Summary admission and final generation enforce their separate limits. Over-capacity protected input fails explicitly rather than being silently cut.
+
+Actual errors remain bounded and content-safe. Snapshot changes, token-count failures and invalid structured responses are separate diagnostics. A successful metadata endpoint is not proof of exact-count support, and a stored deployment log is not an execution of this source’s tests.
+
+## Implementation reference
+
+[`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs).
+
+[Documentation index](README.md) · [Project README](../README.md)

@@ -353,12 +353,11 @@ internal static class FeatureEndpoints
         return Results.NoContent();
     }
 
-    private static async Task<IResult> ClearDefaultCompactionProviderAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id=@owner", connection);
-        command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
-    }
+    private static Task<IResult> ClearDefaultCompactionProviderAsync(
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken) => ClearDefaultAsync(
+            "default_compaction_provider_id", configuration, currentIdentity, cancellationToken);
 
     private static Task<IResult> ClearDefaultSkillLearningProviderAsync(
         IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken) =>
@@ -370,12 +369,11 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken) => ClearDefaultAsync(
             "default_goal_ledger_provider_id", configuration, currentIdentity, cancellationToken);
 
-    private static async Task<IResult> ClearDefaultMemoryCuratorProviderAsync(IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
-    {
-        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres")); await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("UPDATE provider_defaults SET default_memory_curator_provider_id=NULL WHERE owner_user_id=@owner", connection);
-        command.Parameters.AddWithValue("owner", currentIdentity.User.Id); await command.ExecuteNonQueryAsync(cancellationToken); return Results.NoContent();
-    }
+    private static Task<IResult> ClearDefaultMemoryCuratorProviderAsync(
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken) => ClearDefaultAsync(
+            "default_memory_curator_provider_id", configuration, currentIdentity, cancellationToken);
 
     private static Task<IResult> ClearDefaultSpeechToTextProviderAsync(
         IConfiguration configuration,
@@ -435,7 +433,7 @@ internal static class FeatureEndpoints
                     metadata = ProviderResultContract.Validate(
                         await promptMetrics!.GetMetadataAsync(provider, cancellationToken));
                 }
-                catch (Exception exception) when (IsProviderCapabilityFailure(
+                catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                            exception, cancellationToken))
                 { }
             }
@@ -446,7 +444,7 @@ internal static class FeatureEndpoints
                 metadata
             });
         }
-        catch (Exception exception) when (IsProviderCapabilityFailure(
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                    exception, cancellationToken))
         {
             return Results.Json(
@@ -474,7 +472,7 @@ internal static class FeatureEndpoints
             return Results.Ok(new ProviderModelsResponse(
                 provider.Id, provider.Type, "available", null, models));
         }
-        catch (Exception exception) when (IsProviderCapabilityFailure(exception, cancellationToken))
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             return ProviderModelsUnavailable(provider, "Provider model catalog is unavailable.");
         }
@@ -501,7 +499,7 @@ internal static class FeatureEndpoints
                 await authentication!.GetAuthenticationStatusAsync(
                     provider, cancellationToken)));
         }
-        catch (Exception exception) when (IsProviderCapabilityFailure(
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                    exception, cancellationToken))
         {
             return Results.Json(
@@ -542,7 +540,7 @@ internal static class FeatureEndpoints
                         notes.Add($"Health: {status.Status}.");
                     }
                 }
-                catch (Exception exception) when (IsProviderCapabilityFailure(
+                catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.Health;
@@ -557,7 +555,7 @@ internal static class FeatureEndpoints
                     _ = await providerAdapters.ListModelsAsync(provider, cancellationToken);
                     verified |= ProviderCapabilities.ModelCatalog;
                 }
-                catch (Exception exception) when (IsProviderCapabilityFailure(
+                catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.ModelCatalog;
@@ -582,7 +580,7 @@ internal static class FeatureEndpoints
                             ?? "Prompt metrics were unavailable or incompatible.");
                     }
                 }
-                catch (Exception exception) when (IsProviderCapabilityFailure(
+                catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.PromptMetrics;
@@ -605,7 +603,7 @@ internal static class FeatureEndpoints
                         notes.Add("Provider authentication is required.");
                     }
                 }
-                catch (Exception exception) when (IsProviderCapabilityFailure(
+                catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(
                            exception, cancellationToken))
                 {
                     unavailable |= ProviderCapabilities.Authentication;
@@ -623,16 +621,6 @@ internal static class FeatureEndpoints
             declared & ~(verified | unavailable),
             notes));
     }
-
-    private static bool IsProviderCapabilityFailure(
-        Exception exception,
-        CancellationToken callerToken) =>
-        exception is ProviderContextUnavailableException
-            or ProviderUnavailableException
-            or ProviderProtocolException
-            or UnsupportedProviderCapabilityException
-            or UnsupportedProviderTypeException
-        || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
 
     private static IResult ProviderModelsUnavailable(ProviderConfig provider, string error) =>
         Results.Ok(new ProviderModelsResponse(
@@ -736,7 +724,7 @@ internal static class FeatureEndpoints
                 .Select(ProviderModelResponse.FromProviderModel)
                 .ToArray();
         }
-        catch (Exception exception) when (IsProviderCapabilityFailure(exception, cancellationToken))
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             return Results.Json(
                 new { error = "Provider model catalog is unavailable; explicit model or reasoning selection was not changed." },
@@ -1201,25 +1189,11 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            messages.Add(new MessageResponse(
-                reader.GetGuid(0),
-                reader.GetGuid(1),
-                reader.IsDBNull(2) ? null : reader.GetGuid(2),
-                reader.IsDBNull(3) ? null : reader.GetInt32(3),
-                reader.GetString(4),
-                reader.GetString(5),
-                reader.GetDateTime(6), [], reader.IsDBNull(7) ? null : reader.GetInt64(7)));
+            messages.Add(MessageResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
-        var attachments = new Dictionary<Guid, List<AttachmentMetadata>>();
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var messageId = reader.GetGuid(0);
-            if (!attachments.TryGetValue(messageId, out var list))
-                attachments[messageId] = list = [];
-            list.Add(AttachmentEndpoints.Read(reader, 1));
-        }
+        var attachments = await AttachmentMetadata.ReadByMessageAsync(reader, cancellationToken);
 
         return Results.Ok(messages.Select(message => message with
         {
@@ -1255,9 +1229,7 @@ internal static class FeatureEndpoints
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            messages.Add(new ReasoningMessageResponse(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
-                reader.GetString(4), reader.GetDateTime(5)));
+            messages.Add(ReasoningMessageResponse.Read(reader));
         return Results.Ok(messages);
     }
 
@@ -1309,7 +1281,7 @@ internal static class FeatureEndpoints
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
-            compactions.Add(ReadCompaction(reader));
+            compactions.Add(ConversationCompactionResponse.Read(reader));
         return Results.Ok(compactions);
     }
 
@@ -1602,7 +1574,7 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            runs.Add(ReadRun(reader));
+            runs.Add(RunResponse.Read(reader));
         }
 
         return Results.Ok(runs);
@@ -1722,7 +1694,7 @@ internal static class FeatureEndpoints
                 configuration, currentIdentity.User.Id, outcome.MessageId.Value,
                 cancellationToken));
         return Results.Json(
-            new TurnResponse(message, ReadRun(reader, 7)),
+            new TurnResponse(message, RunResponse.Read(reader, 7)),
             statusCode: StatusCodes.Status202Accepted);
     }
 
@@ -1746,7 +1718,7 @@ internal static class FeatureEndpoints
         command.Parameters.AddWithValue("id", runId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        return await reader.ReadAsync(cancellationToken) ? Results.Ok(ReadRun(reader)) : Results.NotFound();
+        return await reader.ReadAsync(cancellationToken) ? Results.Ok(RunResponse.Read(reader)) : Results.NotFound();
     }
 
     private static async Task<IResult> ListToolExecutionsAsync(
@@ -1787,34 +1759,7 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var executionId = reader.GetGuid(0);
-            var providerToolName = reader.IsDBNull(9) ? null : reader.GetString(9);
-            var status = reader.GetString(12);
-            executions.Add(new ToolExecutionResponse(
-                executionId,
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetGuid(3),
-                reader.GetGuid(4),
-                reader.GetInt32(5),
-                reader.GetInt32(6),
-                reader.GetString(7),
-                reader.IsDBNull(8) ? null : reader.GetGuid(8),
-                providerToolName,
-                reader.IsDBNull(11) ? null : reader.GetString(11),
-                status,
-                reader.GetString(13),
-                reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetString(15),
-                reader.IsDBNull(16) ? null : reader.GetInt32(16),
-                reader.GetDateTime(17),
-                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-                reader.IsDBNull(19) ? null : reader.GetDateTime(19),
-                AskUserTool.ProjectQuestion(
-                    executionId,
-                    providerToolName,
-                    status,
-                    reader.IsDBNull(10) ? null : reader.GetString(10))));
+            executions.Add(ToolExecutionResponse.Read(reader));
         }
 
         return Results.Ok(executions);
@@ -1868,34 +1813,7 @@ internal static class FeatureEndpoints
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            var executionId = reader.GetGuid(0);
-            var providerToolName = reader.IsDBNull(9) ? null : reader.GetString(9);
-            var status = reader.GetString(12);
-            executions.Add(new ToolExecutionResponse(
-                executionId,
-                reader.GetGuid(1),
-                reader.GetGuid(2),
-                reader.GetGuid(3),
-                reader.GetGuid(4),
-                reader.GetInt32(5),
-                reader.GetInt32(6),
-                reader.GetString(7),
-                reader.IsDBNull(8) ? null : reader.GetGuid(8),
-                providerToolName,
-                reader.IsDBNull(11) ? null : reader.GetString(11),
-                status,
-                reader.GetString(13),
-                reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetString(15),
-                reader.IsDBNull(16) ? null : reader.GetInt32(16),
-                reader.GetDateTime(17),
-                reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-                reader.IsDBNull(19) ? null : reader.GetDateTime(19),
-                AskUserTool.ProjectQuestion(
-                    executionId,
-                    providerToolName,
-                    status,
-                    reader.IsDBNull(10) ? null : reader.GetString(10))));
+            executions.Add(ToolExecutionResponse.Read(reader));
         }
         return Results.Ok(executions);
     }
@@ -1941,7 +1859,7 @@ internal static class FeatureEndpoints
             await using var reader = await existing.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken))
                 throw new InvalidOperationException("Cancelled run disappeared before commit.");
-            response = ReadRun(reader);
+            response = RunResponse.Read(reader);
         }
         await transaction.CommitAsync(cancellationToken);
 
@@ -2102,27 +2020,6 @@ internal static class FeatureEndpoints
         reader.GetInt64(8) > ExecJobStore.TailBytes, reader.GetInt64(9) > ExecJobStore.TailBytes);
     }
 
-    private static RunResponse ReadRun(NpgsqlDataReader reader, int offset = 0) => new(
-        reader.GetGuid(offset),
-        reader.GetGuid(offset + 1),
-        reader.GetGuid(offset + 2),
-        reader.GetString(offset + 3),
-        reader.GetDateTime(offset + 4),
-        reader.IsDBNull(offset + 5) ? null : reader.GetDateTime(offset + 5),
-        reader.IsDBNull(offset + 6) ? null : reader.GetDateTime(offset + 6),
-        reader.IsDBNull(offset + 7) ? null : reader.GetString(offset + 7),
-        reader.IsDBNull(offset + 8) ? null : reader.GetInt64(offset + 8),
-        reader.IsDBNull(offset + 9) ? null : reader.GetInt64(offset + 9),
-        reader.IsDBNull(offset + 10) ? null : reader.GetInt64(offset + 10),
-        reader.IsDBNull(offset + 11) ? null : reader.GetInt64(offset + 11),
-        reader.IsDBNull(offset + 12) ? null : reader.GetInt64(offset + 12),
-        ProviderTelemetryContract.DeserializeMetrics(
-            reader.IsDBNull(offset + 13) ? null : reader.GetString(offset + 13)),
-        reader.GetGuid(offset + 14), reader.GetString(offset + 15),
-        reader.GetString(offset + 16),
-        reader.IsDBNull(offset + 17) ? null : reader.GetString(offset + 17),
-        reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
-
     private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
         IConfiguration configuration, Guid ownerUserId, Guid messageId,
         CancellationToken cancellationToken)
@@ -2143,28 +2040,9 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var result = new List<AttachmentMetadata>();
         while (await reader.ReadAsync(cancellationToken))
-            result.Add(AttachmentEndpoints.Read(reader));
+            result.Add(AttachmentMetadata.Read(reader));
         return result;
     }
-
-    private static ConversationCompactionResponse ReadCompaction(
-        NpgsqlDataReader reader) => new(
-        reader.GetGuid(0), reader.GetGuid(1),
-        reader.IsDBNull(2) ? null : reader.GetGuid(2),
-        reader.IsDBNull(3) ? null : reader.GetGuid(3),
-        reader.GetString(4), reader.GetString(5), reader.GetGuid(6),
-        reader.GetInt64(7), reader.GetInt64(8),
-        reader.IsDBNull(9) ? null : reader.GetInt64(9),
-        reader.IsDBNull(10) ? null : reader.GetInt64(10),
-        reader.IsDBNull(11) ? null : reader.GetInt64(11),
-        reader.IsDBNull(12) ? null : reader.GetInt64(12),
-        reader.GetString(13),
-        reader.IsDBNull(14) ? null : reader.GetString(14),
-        reader.IsDBNull(15) ? null : reader.GetString(15),
-        reader.IsDBNull(16) ? null : reader.GetString(16),
-        reader.GetDateTime(17),
-        reader.IsDBNull(18) ? null : reader.GetDateTime(18),
-        reader.GetString(19), reader.GetString(20), reader.GetBoolean(21));
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
 
@@ -2271,61 +2149,9 @@ internal static class FeatureEndpoints
     private sealed record ConversationResponse(
         Guid Id, Guid OwnerUserId, Guid AgentId, string Title,
         Guid ProviderId, string ProviderName, string SelectedModel, string? ReasoningEffort);
-    private sealed record MessageResponse(
-        Guid Id, Guid ConversationId, Guid? RunId, int? RunSequence, string Role,
-        string Content, DateTime CreatedAt, IReadOnlyList<AttachmentMetadata> Attachments, long? CompletionTokens = null);
-    private sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Guid RunId, int RunSequence, string Content, DateTime CreatedAt);
-    private sealed record ConversationCompactionResponse(
-        Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,
-        string Status, string CutoffKind, Guid CutoffSourceId,
-        long SourceUnitCount, long SourceUsage, long? OutputUsage,
-        long? ContextUsageBefore, long? ContextUsageAfter, long? ContextUsageMaximum,
-        string ContextUsageUnit,
-        string? ArchiveContent, string? RecentContent, string? Error,
-        DateTime CreatedAt, DateTime? CompletedAt,
-        string ProviderName, string ProviderModel, bool Active);
+
     private sealed record TurnResponse(MessageResponse Message, RunResponse Run);
-    private sealed record RunResponse(
-        Guid Id,
-        Guid OwnerUserId,
-        Guid ConversationId,
-        string Status,
-        DateTime CreatedAt,
-        DateTime? StartedAt,
-        DateTime? CompletedAt,
-        string? Error,
-        long? PromptTokens,
-        long? CompletionTokens,
-        long? TotalTokens,
-        long? CachedPromptTokens,
-        long? CacheWritePromptTokens,
-        HarnessProviderMetrics? ProviderMetrics,
-        Guid ProviderId,
-        string ProviderName,
-        string ProviderModel,
-        string? ProviderReasoningEffort,
-        string? GoalLedgerError);
-    private sealed record ToolExecutionResponse(
-        Guid Id,
-        Guid OwnerUserId,
-        Guid AgentId,
-        Guid ConversationId,
-        Guid RunId,
-        int Sequence,
-        int RunSequence,
-        string ProviderCallId,
-        Guid? ProviderTurnId,
-        string? ProviderToolName,
-        string? Command,
-        string Status,
-        string Stdout,
-        string Stderr,
-        string? Error,
-        int? ExitCode,
-        DateTime RequestedAt,
-        DateTime? StartedAt,
-        DateTime? CompletedAt,
-        UserQuestion? Question);
+
     private sealed record ExecJobResponse(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,

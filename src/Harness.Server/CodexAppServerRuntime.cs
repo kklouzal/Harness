@@ -988,22 +988,6 @@ internal sealed class CodexAppServerRuntime(
         return accumulatedBytes + deltaBytes;
     }
 
-    internal static int ReplaceBoundedContent(
-        StringBuilder content, string? replacement, int maxBytes, string label)
-    {
-        if (replacement is null)
-            throw new CodexAppServerProtocolException($"Codex app-server {label} replacement was null.");
-        if (!TextBounds.IsPersistable(replacement))
-            throw new CodexAppServerProtocolException($"Codex app-server {label} replacement contained invalid text.");
-        var replacementBytes = Encoding.UTF8.GetByteCount(replacement);
-        if (replacementBytes > maxBytes)
-            throw new CodexAppServerProtocolException(
-                $"Codex app-server {label} content exceeded the {maxBytes}-byte UTF-8 limit.");
-        content.Clear();
-        content.Append(replacement);
-        return replacementBytes;
-    }
-
     internal static int ReplaceBoundedSuffix(
         StringBuilder content, int suffixStartLength, int prefixBytes,
         string? replacement, int maxBytes, string label)

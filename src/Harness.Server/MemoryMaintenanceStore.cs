@@ -367,43 +367,7 @@ internal sealed class MemoryMaintenanceStore
         await reader.DisposeAsync();
         if (messages.Count == 0) return new(messages, hasMore);
 
-        var attachments = messages.ToDictionary(message => message.Id,
-            _ => new List<AttachmentIndexSource>());
-        await using var attachmentCommand = new NpgsqlCommand("""
-            SELECT message_id, original_file_name, kind, media_type, byte_length,
-                   encode(sha256, 'hex'),
-                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
-                                  'application/json', 'application/ld+json',
-                                  'application/xml', 'application/yaml', 'application/x-yaml',
-                                  'application/javascript', 'application/x-javascript')
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
-                        THEN substring(content from 1 for @text_prefix_bytes)
-                        ELSE NULL END,
-                   octet_length(content) > @text_prefix_bytes
-            FROM message_attachments
-            WHERE message_id = ANY(@message_ids)
-            ORDER BY message_id, ordinal, id;
-            """, connection);
-        attachmentCommand.Parameters.AddWithValue("message_ids", messages.Select(message => message.Id).ToArray());
-        attachmentCommand.Parameters.AddWithValue("text_prefix_bytes",
-            AttachmentIndexProjection.MaxTextBytesPerAttachment);
-        await using var attachmentReader = await attachmentCommand.ExecuteReaderAsync(cancellationToken);
-        while (await attachmentReader.ReadAsync(cancellationToken))
-        {
-            if (!attachments.TryGetValue(attachmentReader.GetGuid(0), out var sources)) continue;
-            sources.Add(new AttachmentIndexSource(
-                attachmentReader.GetString(1), attachmentReader.GetString(2),
-                attachmentReader.IsDBNull(3) ? null : attachmentReader.GetString(3),
-                attachmentReader.GetInt64(4), attachmentReader.GetString(5),
-                attachmentReader.IsDBNull(6) ? null : attachmentReader.GetFieldValue<byte[]>(6),
-                attachmentReader.GetBoolean(7)));
-        }
-        return new(messages.Select(message => message with
-        {
-            Content = AttachmentIndexProjection.Build(message.Content, attachments[message.Id])
-        }).ToArray(), hasMore);
+        return new(await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken), hasMore);
     }
 
     internal async Task<IReadOnlyList<DreamMessage>> LoadDreamMessagesAsync(
@@ -1815,18 +1779,10 @@ internal sealed class MemoryMaintenanceStore
 
         var attachments = current.ToDictionary(message => message.Id,
             _ => new List<AttachmentIndexSource>());
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
-                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
-                                  'application/json', 'application/ld+json',
-                                  'application/xml', 'application/yaml', 'application/x-yaml',
-                                  'application/javascript', 'application/x-javascript')
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
-                        THEN substring(content from 1 for @text_prefix_bytes)
-                        ELSE NULL END,
+                   {AttachmentSql.TextPrefix},
                    octet_length(content) > @text_prefix_bytes
             FROM message_attachments
             WHERE message_id=ANY(@message_ids)
@@ -1841,12 +1797,7 @@ internal sealed class MemoryMaintenanceStore
             while (await reader.ReadAsync(cancellationToken))
             {
                 if (!attachments.TryGetValue(reader.GetGuid(0), out var sources)) return false;
-                sources.Add(new AttachmentIndexSource(
-                    reader.GetString(1), reader.GetString(2),
-                    reader.IsDBNull(3) ? null : reader.GetString(3),
-                    reader.GetInt64(4), reader.GetString(5),
-                    reader.IsDBNull(6) ? null : reader.GetFieldValue<byte[]>(6),
-                    reader.GetBoolean(7)));
+                sources.Add(AttachmentIndexSource.Read(reader, 1));
             }
         }
 
@@ -1885,20 +1836,22 @@ internal sealed class MemoryMaintenanceStore
                     reader.IsDBNull(5) ? null : reader.GetGuid(5)));
         }
         if (messages.Count == 0) return messages;
+        return await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken);
+    }
+
+    // Both stage-one batches and persisted Dream pages use this exact ordered
+    // attachment projection. Selection, ownership and connection lifetime stay
+    // with the caller; only the common attachment read/build step is shared.
+    private static async Task<IReadOnlyList<DreamMessage>> ProjectDreamAttachmentsAsync(
+        NpgsqlConnection connection, IReadOnlyList<DreamMessage> messages,
+        CancellationToken cancellationToken)
+    {
         var attachments = messages.ToDictionary(message => message.Id,
             _ => new List<AttachmentIndexSource>());
-        await using var attachmentCommand = new NpgsqlCommand("""
+        await using var attachmentCommand = new NpgsqlCommand($"""
             SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
-                   CASE WHEN btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'text/%'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) IN (
-                                  'application/json', 'application/ld+json',
-                                  'application/xml', 'application/yaml', 'application/x-yaml',
-                                  'application/javascript', 'application/x-javascript')
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+json'
-                              OR btrim(lower(split_part(COALESCE(media_type, ''), ';', 1))) LIKE 'application/%+xml'
-                        THEN substring(content from 1 for @text_prefix_bytes)
-                        ELSE NULL END,
+                   {AttachmentSql.TextPrefix},
                    octet_length(content) > @text_prefix_bytes
             FROM message_attachments
             WHERE message_id = ANY(@message_ids)
@@ -1911,12 +1864,7 @@ internal sealed class MemoryMaintenanceStore
         while (await attachmentReader.ReadAsync(cancellationToken))
         {
             if (!attachments.TryGetValue(attachmentReader.GetGuid(0), out var sources)) continue;
-            sources.Add(new AttachmentIndexSource(
-                attachmentReader.GetString(1), attachmentReader.GetString(2),
-                attachmentReader.IsDBNull(3) ? null : attachmentReader.GetString(3),
-                attachmentReader.GetInt64(4), attachmentReader.GetString(5),
-                attachmentReader.IsDBNull(6) ? null : attachmentReader.GetFieldValue<byte[]>(6),
-                attachmentReader.GetBoolean(7)));
+            sources.Add(AttachmentIndexSource.Read(attachmentReader, 1));
         }
         return messages.Select(message => message with
         {

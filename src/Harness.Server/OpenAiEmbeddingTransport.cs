@@ -90,9 +90,6 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         }
     }
 
-    internal static float[] ParseEmbeddingResponse(JsonElement root, int expectedDimensions)
-        => ParseEmbeddingBatchResponse(root, expectedDimensions, 1)[0];
-
     internal static IReadOnlyList<float[]> ParseEmbeddingBatchResponse(
         JsonElement root,
         int expectedDimensions,

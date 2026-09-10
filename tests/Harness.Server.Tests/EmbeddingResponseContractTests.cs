@@ -17,7 +17,7 @@ public sealed class EmbeddingResponseContractTests
     {
         using var document = JsonDocument.Parse(json);
         var error = Assert.Throws<ProviderProtocolException>(() =>
-            OpenAiEmbeddingTransport.ParseEmbeddingResponse(document.RootElement, 1));
+            OpenAiEmbeddingTransport.ParseEmbeddingBatchResponse(document.RootElement, 1, 1));
         Assert.Equal("Embedding provider returned an invalid embedding response.", error.Message);
     }
 }

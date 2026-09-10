@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Net.Http.Headers;
 using System.Security.Cryptography;
 using Npgsql;
@@ -11,7 +12,32 @@ internal sealed record AttachmentMetadata(
     long ByteLength,
     string Sha256,
     string WorkspacePath,
-    DateTime CreatedAt);
+    DateTime CreatedAt)
+{
+    internal static AttachmentMetadata Read(DbDataReader reader, int offset = 0) => new(
+        reader.GetGuid(offset), reader.GetString(offset + 1), reader.GetString(offset + 2),
+        reader.IsDBNull(offset + 3) ? null : reader.GetString(offset + 3),
+        AttachmentMedia.CanPreview(reader.GetString(offset + 2),
+            reader.IsDBNull(offset + 3) ? null : reader.GetString(offset + 3)),
+        reader.GetInt64(offset + 4), reader.GetString(offset + 5),
+        reader.GetString(offset + 6), reader.GetDateTime(offset + 7));
+
+    // The result set is already ordered and scoped by its caller. Consume only
+    // that set; advancing/disposing the reader remains the query owner's job.
+    internal static async Task<Dictionary<Guid, List<AttachmentMetadata>>> ReadByMessageAsync(
+        DbDataReader reader, CancellationToken cancellationToken)
+    {
+        var attachments = new Dictionary<Guid, List<AttachmentMetadata>>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var messageId = reader.GetGuid(0);
+            if (!attachments.TryGetValue(messageId, out var list))
+                attachments[messageId] = list = [];
+            list.Add(Read(reader, 1));
+        }
+        return attachments;
+    }
+}
 
 internal static class AttachmentLimits
 {
@@ -129,7 +155,7 @@ internal static class AttachmentEndpoints
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(cancellationToken);
         var result = new List<AttachmentMetadata>();
-        while (await reader.ReadAsync(cancellationToken)) result.Add(Read(reader));
+        while (await reader.ReadAsync(cancellationToken)) result.Add(AttachmentMetadata.Read(reader));
         return Results.Ok(result);
     }
 
@@ -352,14 +378,6 @@ internal static class AttachmentEndpoints
         return Results.File(reader.GetFieldValue<byte[]>(0), mediaType!,
             enableRangeProcessing: true, entityTag: entityTag);
     }
-
-    internal static AttachmentMetadata Read(NpgsqlDataReader reader, int offset = 0) => new(
-        reader.GetGuid(offset), reader.GetString(offset + 1), reader.GetString(offset + 2),
-        reader.IsDBNull(offset + 3) ? null : reader.GetString(offset + 3),
-        AttachmentMedia.CanPreview(reader.GetString(offset + 2),
-            reader.IsDBNull(offset + 3) ? null : reader.GetString(offset + 3)),
-        reader.GetInt64(offset + 4), reader.GetString(offset + 5),
-        reader.GetString(offset + 6), reader.GetDateTime(offset + 7));
 
     internal static bool TryFileName(string input, out string result)
     {

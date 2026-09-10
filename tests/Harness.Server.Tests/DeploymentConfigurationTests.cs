@@ -10,6 +10,33 @@ public sealed class DeploymentConfigurationTests
         Path.Combine(AppContext.BaseDirectory, "../../../../../"));
 
     [Fact]
+    public void ReviewArtifactsAreExcludedWithoutChangingApplicationBuildInputs()
+    {
+        var patterns = File.ReadAllLines(Path.Combine(RepositoryRoot, ".dockerignore"))
+            .Where(line => !line.StartsWith('#') && !string.IsNullOrWhiteSpace(line))
+            .Select(line => line.Trim()).ToArray();
+        Assert.Contains("review", patterns);
+        Assert.Contains("CLEANUP*.md", patterns);
+        Assert.Contains("REMEDIATION*.md", patterns);
+        Assert.DoesNotContain("src", patterns);
+        Assert.DoesNotContain("web", patterns);
+        Assert.DoesNotContain("deploy", patterns);
+        foreach (var path in new[] { "src/Harness.Server/Dockerfile", "web/Dockerfile" })
+        {
+            var dockerfile = File.ReadAllLines(Path.Combine(RepositoryRoot, path));
+            var localCopies = dockerfile.Where(line => line.StartsWith("COPY ", StringComparison.Ordinal)
+                && !line.Contains("--from=", StringComparison.Ordinal));
+            Assert.NotEmpty(localCopies);
+            foreach (var copy in localCopies)
+            {
+                Assert.DoesNotContain("review/", copy, StringComparison.Ordinal);
+                Assert.DoesNotContain("CLEANUP", copy, StringComparison.Ordinal);
+                Assert.DoesNotContain("REMEDIATION", copy, StringComparison.Ordinal);
+            }
+        }
+    }
+
+    [Fact]
     public void ExecutionImageRemovesAptOnlyAfterInstallingItsToolchain()
     {
         var dockerfile = File.ReadAllText(Path.Combine(RepositoryRoot, "src/Harness.Server/Dockerfile"));

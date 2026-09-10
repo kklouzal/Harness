@@ -28,6 +28,10 @@ internal sealed class GoalLedgerTokenBudget(
         if (user != previousUser) baseline = null;
         previousProjection = projection;
         previousUser = user;
+        // The envelope omits blank sections. Its additive cost is exactly zero,
+        // even when no tokenizer is available or an earlier measurement failed.
+        if (string.IsNullOrWhiteSpace(projection))
+            return previousBudget = new(maximum, 0, "empty");
         if (measurementFailed)
             return previousBudget = new(maximum, null, "main provider token measurement failed");
         if (provider is null || !provider.Enabled || metrics is null)

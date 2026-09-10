@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 import { api, jsonRequest } from './appApi.ts'
 
 export type PendingUserQuestion = {
@@ -54,8 +55,6 @@ export const pushSubscriptionPath = (id: string): string | null => canonicalUuid
   ? `/api/push/subscriptions/${encodeURIComponent(id)}`
   : null
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 const isTimestamp = (value: unknown): value is string =>
   typeof value === 'string' && Number.isFinite(Date.parse(value))

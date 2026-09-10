@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 export type ProviderMetrics = {
   inputTokens: number | null
   cachedInputTokens: number | null
@@ -47,8 +48,6 @@ const metricKeys: readonly (keyof ProviderMetrics)[] = [
   'overallOutputTokensPerSecond',
 ]
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 const isNullableNonnegativeInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 const isNullableNonnegativeNumber = (value: unknown): value is number | null =>

@@ -4,6 +4,29 @@ using Xunit;
 
 public sealed class ProviderCapabilityTests
 {
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void SharedProbeFailurePolicyPreservesExpectedFailuresAndCancellation(bool cancelled)
+    {
+        using var source = new CancellationTokenSource();
+        if (cancelled) source.Cancel();
+        Exception[] expected = [new ProviderUnavailableException("unavailable"),
+            new ProviderContextUnavailableException("context"),
+            new ProviderPromptMeasurementTooLargeException("size"),
+            new ProviderProtocolException("protocol"),
+            new UnsupportedProviderCapabilityException("plugin", "metrics"),
+            new UnsupportedProviderTypeException("plugin")];
+        foreach (var error in expected)
+            Assert.True(ProviderCapabilityFailures.IsExpected(error, source.Token));
+        Assert.Equal(!cancelled, ProviderCapabilityFailures.IsExpected(new OperationCanceledException(), source.Token));
+        Assert.Equal(!cancelled, ProviderCapabilityFailures.IsExpected(new TaskCanceledException(), source.Token));
+        Exception[] unexpected = [new InvalidOperationException("bug"), new ArgumentException("invalid argument"),
+            new TimeoutException("not translated"), new IOException("not translated"), new Exception("unknown")];
+        foreach (var error in unexpected)
+            Assert.False(ProviderCapabilityFailures.IsExpected(error, source.Token));
+    }
+
     [Fact]
     public void ImageGenerationIsAnIndependentKnownPurpose()
     {

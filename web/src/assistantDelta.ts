@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 export type AssistantDelta = {
   conversationId: string
   runId: string
@@ -21,8 +22,6 @@ type AssistantRunState = {
   status: 'queued' | 'running' | 'succeeded' | 'failed' | 'cancelled'
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 export function isAssistantDelta(
   value: unknown,

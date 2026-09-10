@@ -2657,7 +2657,7 @@ public sealed class CodexAppServerClientTests
         var content = new System.Text.StringBuilder("kept");
 
         var error = Assert.Throws<CodexAppServerProtocolException>(() =>
-            CodexAppServerRuntime.ReplaceBoundedContent(content, "éé", 3, "assistant"));
+            CodexAppServerRuntime.ReplaceBoundedSuffix(content, 0, 0, "éé", 3, "assistant"));
 
         Assert.Contains("3-byte UTF-8 limit", error.Message, StringComparison.Ordinal);
         Assert.Equal("kept", content.ToString());

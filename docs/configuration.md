@@ -1,0 +1,101 @@
+# Configuration
+
+## Three different authorities
+
+**Deployment configuration** controls process paths, startup imports and selected operating policies. ASP.NET Core accepts `Section:Key`; environment variables use `Section__Key`. `HARNESS_*` names below are host variables interpolated by `compose.yaml`, not arbitrary backend keys. Exporting an unknown host variable does not pass it into a container.
+
+**Provider registry state** in PostgreSQL owns providers, role defaults and conversation selections after import. Complete legacy sections import once per owner; markers prevent restart from overwriting later edits. A section absent earlier can be imported later when complete. Use Settings/API to change an already imported record.
+
+**Runtime Settings and feature controls** also persist independently. A settings save is a full validated replacement with its current revision, not a partial JSON patch. Goal rollout is deployment-configured; Skills mode is a separate owner-scoped database setting. Never assume a mode or provider fallback from an older implementation plan.
+
+## Server keys and Compose overrides
+
+| Key | Compose environment override | Meaning |
+| --- | --- | --- |
+| `ConnectionStrings:Postgres` | fixed to the Compose PostgreSQL service | PostgreSQL connection string |
+| `TrustedLan:IdentityKey` | `HARNESS_TRUSTED_LAN_IDENTITY_KEY` | stable trusted-LAN identity key |
+| `TrustedLan:DisplayName` | `HARNESS_TRUSTED_LAN_DISPLAY_NAME` | current display name for that identity |
+| `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
+| `LlamaCpp:BaseUrl` | `HARNESS_LLAMACPP_BASE_URL` | one-time default-chat registry import: absolute HTTP(S) base URL; a trailing slash is normalized; no query/fragment/user info |
+| `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | one-time default-chat registry import model |
+| `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | one-time default-chat registry import inactivity timeout, integer 1–600 |
+| `LlamaCpp:ReservedCompletionTokens` | `HARNESS_LLAMACPP_RESERVED_COMPLETION_TOKENS` | initial durable reserved context headroom, integer 1–131072 (default 4096); later Settings saves persist in PostgreSQL |
+| `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record |
+| `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | optional one-time compaction-default import model |
+| `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–600 |
+| `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair and whole-conversation maintenance trigger, integer 1–100 (default 70) |
+| `Compaction:ProtectedSuffixTokens` | `HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS` | recent transcript suffix protected from tool-pair and whole-conversation summarization, capped at 25% of live measured capacity, integer 1–1048576 (default 32768) |
+| `Compaction:ReservedCompletionTokens` | `HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS` | short tool-pair summary output bound, integer 1–131072 (default 1024); capped at 4096 for upgrade compatibility. Conversation summaries derive their separate output allowance from the runtime character targets |
+| `Compaction:ArchiveSummaryTargetCharacters` | `HARNESS_COMPACTION_ARCHIVE_SUMMARY_TARGET_CHARACTERS` | initial durable archive-summary target, integer 512–32768 (default 4096); later Settings saves persist in PostgreSQL |
+| `Compaction:RecentSummaryTargetCharacters` | `HARNESS_COMPACTION_RECENT_SUMMARY_TARGET_CHARACTERS` | initial durable recent-summary target, integer 512–32768 and not smaller than the archive target (default 8192); later Settings saves persist in PostgreSQL |
+| `Embeddings:BaseUrl` | `HARNESS_EMBEDDINGS_BASE_URL` | OpenAI-compatible embeddings endpoint base URL |
+| `Embeddings:Model` | `HARNESS_EMBEDDINGS_MODEL` | embedding model identifier stored with each vector |
+| `Embeddings:Dimensions` | `HARNESS_EMBEDDINGS_DIMENSIONS` | exact model output dimensions, integer 1–4096 |
+| `Embeddings:RequestTimeoutSeconds` | `HARNESS_EMBEDDINGS_TIMEOUT_SECONDS` | embedding request timeout, integer 1–600 |
+| `Workspaces:RootPath` | fixed to `/var/lib/harness/workspaces` in Compose | required absolute, non-filesystem-root directory; an operator-configured root symlink is accepted, but UUID-derived agent directories may not be symlinks |
+| `WebPush:PublicKey` | `HARNESS_WEB_PUSH_PUBLIC_KEY` | optional URL-safe base64 VAPID P-256 public key; configure all three Web Push values together |
+| `WebPush:PrivateKey` | `HARNESS_WEB_PUSH_PRIVATE_KEY` | matching URL-safe base64 32-byte VAPID private scalar; server-only secret |
+| `WebPush:Subject` | `HARNESS_WEB_PUSH_SUBJECT` | absolute `https:` or `mailto:` VAPID contact URI |
+| `HttpsAutomation:Enabled` | Kubernetes manifest only | opt-in cert-manager/ingress reconciliation; disabled outside a prepared Kubernetes deployment |
+| `HttpsAutomation:ApiBaseUrl` | Kubernetes manifest only | Kubernetes API HTTPS origin; defaults to the in-cluster service |
+| `HttpsAutomation:Namespace` | Kubernetes manifest only | namespace containing Harness and its fixed-name TLS resources; defaults to `harness` |
+| `HttpsAutomation:TokenPath` | Kubernetes manifest only | absolute path to the server-only projected Kubernetes token |
+| `HttpsAutomation:CaCertificatePath` | Kubernetes manifest only | absolute path to the Kubernetes API CA certificate |
+| `HttpsAutomation:PublicCaCertificatePath` | Kubernetes manifest only | absolute path to the projection containing only the public Harness CA certificate |
+| `HttpsAutomation:IngressClassName` | Kubernetes manifest only | ingress class used for the managed route; defaults to `nginx` |
+| `HttpsAutomation:ExternalAddress` | Kubernetes manifest only | optional operator-facing DNS target shown in Settings |
+
+## Goal observation
+
+| Backend key | Compose override | Behavior |
+|---|---|---|
+| `GoalLedger:Mode` | `HARNESS_GOAL_LEDGER_MODE` | Backend default `disabled`; Compose default `shadow`. Accepts `disabled`, `shadow`, `active-canary`/`activecanary`, or `active`. |
+| `GoalLedger:ProviderType` | `HARNESS_GOAL_LEDGER_PROVIDER_TYPE` | Legacy import type: `llama.cpp` or `vllm`; default `llama.cpp`. |
+| `GoalLedger:BaseUrl` | `HARNESS_GOAL_LEDGER_BASE_URL` | Legacy explicit observer endpoint import. |
+| `GoalLedger:Model` | `HARNESS_GOAL_LEDGER_MODEL` | Imported observer model, not the selected conversation model. |
+| `GoalLedger:RequestTimeoutSeconds` | `HARNESS_GOAL_LEDGER_TIMEOUT_SECONDS` | Import timeout, 1–600; URL, model and timeout must be supplied together. |
+| `GoalLedger:CanaryOwnerIds` | `HARNESS_GOAL_LEDGER_CANARY_OWNER_IDS` | Comma-separated nonempty UUIDs activated in canary mode. |
+| `GoalLedger:CanaryConversationIds` | `HARNESS_GOAL_LEDGER_CANARY_CONVERSATION_IDS` | Additional explicitly activated conversations in canary mode. |
+
+Shadow observation consumes provider resources but injects no goal guidance. The observer and skill learner each use their explicit selected default; neither silently falls back to chat. Skills starts `disabled` and is changed through `/api/skills/settings`, not a fabricated `Skills__Mode` environment variable.
+
+## Durable Runtime Settings
+
+| API field | Initial value | Accepted range / meaning |
+|---|---:|---|
+| `reservedCompletionTokens` | 4,096 | 1–131,072; headroom for actual prompt admission, not occupied input. |
+| `foregroundExecTimeoutSeconds` | 900 | 1–86,400. |
+| `backgroundExecTimeoutSeconds` | 3,600 | 1–604,800; a tool can explicitly request unlimited background duration where allowed. |
+| `interactiveSessionLimit` | 3 | 1–8 per run; independent process-wide limits remain. |
+| `archiveSummaryTargetCharacters` | 4,096 | 512–32,768. |
+| `recentSummaryTargetCharacters` | 8,192 | 512–32,768 and at least the archive target. |
+| `goalLedgerMaxTokens` | 16,384 | 1–131,072; bounds injected goal context using the applicable provider measurement rules. |
+| `revision` / request `expectedRevision` | Read current value | Optimistic concurrency; copy the current contract exactly rather than inventing an independent revision. |
+
+The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit.
+
+## Provider roles
+
+[Providers](providers.md#provider-defaults) lists the actual default-resolution chains. Embedding dimension/model identity must match the endpoint; 768 in Compose is an example default, not a property of every embedding model. Factual indexing uses embeddings; procedural skill retrieval does not.
+
+## Container paths and toolchain
+
+Compose fixes the server workspace root to `/var/lib/harness/workspaces`, the execution view to `/workspaces`, and the local execution socket/token beneath `/run/harness-exec`. Keep these paired mounts and ownership rules consistent. `ExecutionRuntime:SocketPath` and `ExecutionRuntime:TokenPath` identify the server’s control transport; the sidecar uses `HARNESS_EXEC_RUNTIME_SOCKET` and `HARNESS_EXEC_CONTROL_FILE`.
+
+The sidecar accepts `HARNESS_EXEC_LOCALE` and `HARNESS_EXEC_TIME_ZONE`, defaulting to `en_US.UTF-8` and `America/Phoenix`. The locale and IANA zone must exist in its image. Host clock synchronization does not choose either value. Per-agent `$HOME`, `$TMPDIR` and `.tools` are persistent workspace directories; global `/tmp` and `/dev/shm` are bounded volatile mounts.
+
+Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and required CLI identity (`codex-cli 0.149.0`) through the server image/configuration. The Cloak bridge uses `Channels:Cloak:StatePath`, `NodeExecutablePath`, and `BridgeScriptPath`. These settings are implementation paths, not model-visible credentials. The [Dockerfile](../src/Harness.Server/Dockerfile) and package lockfiles are authoritative for shipped tool versions.
+
+`HARNESS_PORT` controls the external web port; it is not a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
+
+## Secrets and safe inspection
+
+Do not put real provider tokens, channel key stores, connection strings, runtime control tokens or private VAPID material in docs, shell history or source control. Some workspace-based tools intentionally keep credentials in the agent’s private home; those backups are credential-bearing. `docker compose config` can expand secrets, so use `--quiet` for structural validation and redact inspected output.
+
+A checked-in deployment describes desired values at its recorded point in history. Check the live service’s effective configuration separately; old incident logs or successful tests do not update a running model process.
+
+## Implementation reference
+
+[`compose.yaml`](../compose.yaml); [`RuntimeSettings.cs`](../src/Harness.Server/RuntimeSettings.cs); [`GoalLedger.cs`](../src/Harness.Server/GoalLedger.cs); [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`SkillStore.cs`](../src/Harness.Server/SkillStore.cs); [`Program.cs`](../src/Harness.Server/Program.cs).
+
+[Documentation index](README.md) · [Project README](../README.md)

@@ -5672,11 +5672,11 @@ internal sealed class DatabaseInitializer(
         IConfiguration configuration,
         CancellationToken cancellationToken = default)
     {
-        var connectionString = Required(
+        var connectionString = ConfigurationValue.Required(
             configuration.GetConnectionString("Postgres"),
             "ConnectionStrings:Postgres");
-        var identityKey = Required(configuration["TrustedLan:IdentityKey"], "TrustedLan:IdentityKey");
-        var displayName = Required(configuration["TrustedLan:DisplayName"], "TrustedLan:DisplayName");
+        var identityKey = ConfigurationValue.Required(configuration["TrustedLan:IdentityKey"], "TrustedLan:IdentityKey");
+        var displayName = ConfigurationValue.Required(configuration["TrustedLan:DisplayName"], "TrustedLan:DisplayName");
 
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -5746,16 +5746,6 @@ internal sealed class DatabaseInitializer(
         await ProviderRegistryStore.BootstrapAsync(connection, transaction, configuration, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return user;
-    }
-
-    private static string Required(string? value, string name)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            throw new InvalidOperationException($"Required configuration '{name}' is missing or empty.");
-        }
-
-        return value.Trim();
     }
 }
 

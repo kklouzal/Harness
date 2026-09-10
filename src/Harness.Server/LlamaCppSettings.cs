@@ -6,18 +6,18 @@ internal sealed record LlamaCppSettings(
 {
     internal static LlamaCppSettings FromConfiguration(IConfiguration configuration)
     {
-        var baseUrlValue = Required(configuration["LlamaCpp:BaseUrl"], "LlamaCpp:BaseUrl");
+        var baseUrlValue = ConfigurationValue.Required(configuration["LlamaCpp:BaseUrl"], "LlamaCpp:BaseUrl");
         if (!ProviderConfig.TryNormalizeBaseUrl(baseUrlValue, out var baseUrl))
         {
             throw new InvalidOperationException(
                 "Required configuration 'LlamaCpp:BaseUrl' must be an absolute HTTP or HTTPS URL of at most 2000 characters and must not contain a query or fragment or user information.");
         }
 
-        var model = Required(configuration["LlamaCpp:Model"], "LlamaCpp:Model");
+        var model = ConfigurationValue.Required(configuration["LlamaCpp:Model"], "LlamaCpp:Model");
         if (model.Length > ProviderConfig.MaxModelLength)
             throw new InvalidOperationException(
                 "Required configuration 'LlamaCpp:Model' must contain at most 500 characters.");
-        var timeoutValue = Required(
+        var timeoutValue = ConfigurationValue.Required(
             configuration["LlamaCpp:RequestTimeoutSeconds"],
             "LlamaCpp:RequestTimeoutSeconds");
         if (!int.TryParse(timeoutValue, out var timeoutSeconds) || timeoutSeconds is < 1 or > 600)
@@ -33,15 +33,5 @@ internal sealed record LlamaCppSettings(
             model,
             TimeSpan.FromSeconds(timeoutSeconds),
             reservedCompletionTokens);
-    }
-
-    private static string Required(string? value, string name)
-    {
-        if (string.IsNullOrWhiteSpace(value))
-        {
-            throw new InvalidOperationException($"Required configuration '{name}' is missing or empty.");
-        }
-
-        return value.Trim();
     }
 }

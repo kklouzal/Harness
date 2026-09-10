@@ -65,6 +65,58 @@ public sealed class GoalLedgerTokenBudgetTests
                 .MeasureAsync("ledger", "user", cancellation.Token));
     }
 
+
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \r\n\t")]
+    public async Task AbsentProjectionCostsZeroWithoutAnyProviderRequest(string projection)
+    {
+        var metrics = new Metrics { Fail = true };
+        var meter = new GoalLedgerTokenBudget(Provider, metrics, 100, NullLogger.Instance);
+        var empty = await meter.MeasureAsync(projection, "user", TestContext.Current.CancellationToken);
+        Assert.Equal(0, empty.CurrentTokens);
+        Assert.Equal("empty", empty.Status);
+        Assert.Same(empty, await meter.MeasureAsync(projection, "user", TestContext.Current.CancellationToken));
+        Assert.Empty(metrics.Requests);
+        Assert.Equal(0, (await new GoalLedgerTokenBudget(null, null, 100, NullLogger.Instance)
+            .MeasureAsync(projection, "user", TestContext.Current.CancellationToken)).CurrentTokens);
+    }
+
+    [Fact]
+    public async Task EmptyProjectionDoesNotInventNonemptyMeasurementsOrDiscardValidBaselines()
+    {
+        var metrics = new Metrics();
+        var meter = new GoalLedgerTokenBudget(Provider, metrics, 100, NullLogger.Instance);
+        await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken);
+        Assert.Equal(0, (await meter.MeasureAsync("", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        await meter.MeasureAsync("other ledger", "user", TestContext.Current.CancellationToken);
+        Assert.Equal(3, metrics.Requests.Count); // the unchanged user baseline remains valid
+        await meter.MeasureAsync("", "new user", TestContext.Current.CancellationToken);
+        await meter.MeasureAsync("other ledger", "new user", TestContext.Current.CancellationToken);
+        Assert.Equal(5, metrics.Requests.Count); // a changed user must be recounted
+    }
+
+    [Fact]
+    public async Task EmptyProjectionRemainsKnownAfterMeasurementFailure()
+    {
+        var metrics = new Metrics { Fail = true };
+        var meter = new GoalLedgerTokenBudget(Provider, metrics, 100, NullLogger.Instance);
+        Assert.Null((await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Equal(0, (await meter.MeasureAsync("", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Null((await meter.MeasureAsync("other", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Single(metrics.Requests);
+    }
+
+    [Fact]
+    public async Task EmptyProjectionStillHonorsCallerCancellation()
+    {
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            new GoalLedgerTokenBudget(null, null, 100, NullLogger.Instance)
+                .MeasureAsync("", "user", cancellation.Token));
+    }
+
     private sealed class Metrics : IProviderPromptMetricsCapability
     {
         internal readonly List<(ProviderConfig Provider, string Content)> Requests = [];

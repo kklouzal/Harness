@@ -193,11 +193,6 @@ internal sealed class OpenAiCompatibleContextService
         HttpStatusCode.UnsupportedMediaType or
         HttpStatusCode.UnprocessableEntity;
 
-    internal async Task<ProviderContextCapability> GetCapabilityAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken) =>
-        (await GetMetadataAsync(provider, cancellationToken)).Capability;
-
     internal async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) =>

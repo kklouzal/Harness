@@ -1,5 +1,6 @@
+import { isRecord } from './jsonValues.ts'
 import { compareTimestamps } from './timestampOrder.ts'
-import { validGoalReferences } from './goalReferences.ts'
+import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
 import type {
   ConversationCompaction as SnapshotConversationCompaction,
   ConversationGoalLedger as SnapshotConversationGoalLedger,
@@ -321,8 +322,6 @@ const goalStates = new Set(['active', 'paused', 'satisfied', 'cancelled'])
 const goalDetailKinds = new Set([
   'constraint', 'acceptance', 'progress', 'blocker', 'question', 'dependency',
 ])
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 const isId = (value: unknown): value is string => typeof value === 'string' && value.length > 0
 const isNullableString = (value: unknown): value is string | null =>
   value === null || typeof value === 'string'
@@ -389,15 +388,7 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
         detailIds.add(detail.id)
       }
     }
-    for (const id of parents.keys()) {
-      const seen = new Set<string>()
-      let cursor: string | null | undefined = id
-      while (cursor && parents.has(cursor)) {
-        if (seen.has(cursor)) return false
-        seen.add(cursor)
-        cursor = parents.get(cursor)
-      }
-    }
+    if (hasGoalParentCycle(parents)) return false
     return true
   }
   if (isRecord(value.ledger) && value.ledger.version !== undefined && value.ledger.version !== 0) return false

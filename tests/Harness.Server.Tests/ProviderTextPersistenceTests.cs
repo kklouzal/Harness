@@ -48,8 +48,7 @@ public sealed class ProviderTextPersistenceTests
         Assert.Throws<CodexAppServerProtocolException>(() => CodexAppServerRuntime.AppendBoundedContent(
             content, text, 8, 100, "assistant"));
         Assert.Equal("accepted", content.ToString());
-        Assert.Throws<CodexAppServerProtocolException>(() => CodexAppServerRuntime.ReplaceBoundedContent(
-            content, text, 100, "assistant"));
+        Assert.Throws<CodexAppServerProtocolException>(() => CodexAppServerRuntime.ReplaceBoundedSuffix(content, 0, 0, text, 100, "assistant"));
         Assert.Equal("accepted", content.ToString());
         Assert.Throws<CodexAppServerProtocolException>(() => CodexAppServerRuntime.ReplaceBoundedSuffix(
             content, 3, 3, text, 100, "assistant"));

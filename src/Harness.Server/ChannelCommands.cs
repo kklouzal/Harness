@@ -319,7 +319,7 @@ internal sealed class ChannelCommandService(
         CancellationToken cancellationToken)
     {
         try { return await providerAdapters.ListModelsAsync(provider, cancellationToken); }
-        catch (Exception exception) when (IsProviderCapabilityFailure(exception, cancellationToken))
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             return null;
         }
@@ -393,16 +393,6 @@ internal sealed class ChannelCommandService(
         var listed = values.Take(20).Select(value => $"\"{value}\"").ToArray();
         return listed.Length == 0 ? "none" : string.Join(", ", listed);
     }
-
-    private static bool IsProviderCapabilityFailure(
-        Exception exception,
-        CancellationToken callerToken) =>
-        exception is ProviderContextUnavailableException
-            or ProviderUnavailableException
-            or ProviderProtocolException
-            or UnsupportedProviderCapabilityException
-            or UnsupportedProviderTypeException
-        || exception is OperationCanceledException && !callerToken.IsCancellationRequested;
 
     private static ChannelCommandOutcome Denied() =>
         new(false, "not_authorized", null);

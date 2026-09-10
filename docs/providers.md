@@ -1,0 +1,70 @@
+# Model providers
+
+## Registry and capabilities
+
+Settings manages owner-scoped provider records. A plugin defines its configuration fields and capability interfaces; Core owns admission, durable transcripts, tools, execution, continuations and failure handling. A declared feature, a successful metadata probe and a usable model are different things. Health checks do not generate content merely to claim a capability.
+
+The shipped chat paths include llama.cpp, vLLM and native Codex. Installed descriptors also expose embeddings, speech and image-generation providers. Use the descriptor-driven Settings form rather than assuming every provider accepts the same endpoint, authentication or model fields.
+
+A conversation selects a provider/model/thinking configuration. Admission snapshots that selection into the queued run, preserving historical attribution if the registry changes later. Missing/disabled selected providers reject new admission explicitly; a default change is not a silent reroute of existing conversations.
+
+## Provider defaults
+
+| Function | Actual resolution |
+|---|---|
+| New conversations | Explicit chat default. |
+| Goal observation | Explicit goal-ledger default only. |
+| Skill learning | Explicit skill-learning default only; independent of goals. |
+| Compaction | Explicit compaction default, otherwise chat default. |
+| Memory curation | Explicit memory-curator default, otherwise compaction, otherwise chat. |
+| Embeddings | Explicit embedding default with matching declared dimensions. |
+| Speech-to-text / text-to-speech | Independent explicit speech defaults. |
+| Image generation | Explicit image-generation default; no chat fallback. |
+
+On upgrade, the skill-learning selection can be seeded from the prior goal selection once; subsequent changes and explicit clears remain independent. Legacy environment sections are one-time imports, not ongoing settings overrides. See [Configuration](configuration.md).
+
+## OpenAI-compatible transports
+
+llama.cpp and vLLM adapters translate the shared transcript/tool catalogue into their supported chat APIs. Ordinary conversational generation streams with automatic tool selection. Background goal/skill work uses non-streaming private named-function submissions; it does not add those submission functions to the public agent tool catalogue.
+
+The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
+
+Exact prompt measurement is provider-specific. llama.cpp uses its template/tokenization facilities with the actual selected model and matching generation options; vLLM uses its supported model/tokenization contract. Training context size, another model’s metadata, byte length, or cumulative usage is not substituted for runtime capacity. Required measurement follows the configured timeout and cancellation; informational probes have their own short deadline.
+
+## Native Codex
+
+The shipped image pins `codex-cli 0.149.0`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.
+
+Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling.
+
+Provider inactivity timeout pauses while Core owns a tool callback; caller cancellation still applies. Do not use this to infer an unlimited wall-clock runtime, guaranteed external cancellation, or exactly-once effects. Explicit `context_compact` uses the existing acknowledged checkpoint; ordinary skill/goal changes do not request a new thread or interrupt loop.
+
+## Prompt caching and accounting
+
+Stable agent instructions and tool definitions are kept ahead of evolving history. Runtime status and goal/skill information are projected through the appropriate supported carrier, not inserted into stored user text.
+
+llama.cpp receives its native cache preference. vLLM cache behavior is engine-owned; Harness does not invent an OpenAI caching flag. Codex owns Responses cache keys and native settings; the app-server protocol does not expose arbitrary cache TTL/breakpoint controls to Harness. Keep the actual provider’s cache settings and metrics consistent with its version. Instance-specific launch fixes are historical records, not universal client parameters.
+
+Cache-read/write and prompt/completion counts are recorded only where the provider reports them or the adapter has an exact documented translation. Cached tokens still occupy context. An absent metric is unknown, not zero. Prefix reuse is an optimization, not a correctness boundary or a reason to retain private/incorrect content indefinitely.
+
+## Private goal and skill submissions
+
+Goal observation uses `submit_goal_delta`. Learning uses one of `submit_skill_discovery`, `submit_skill_candidate`, or `submit_skill_review` for its current stage. Each invocation exposes only its intended private function, includes the schema in token admission, and validates exactly the required call on receipt. A wrong, missing or multiple submission is a bounded failure; models do not calculate database proof hashes or choose ownership.
+
+Some engines treat named function choice or strictness as advisory. Harness still validates the returned arguments; a declared request capability does not guarantee model quality or grammar enforcement. The goal observer has its implemented single bounded correction for a rejected apply proposal. Do not generalize that into a retry loop for capacity declines, source races, or skill-learning semantic failures.
+
+Current operational diagnostics exclude arbitrary model/provider bodies. For parser incompatibility, inspect the pinned adapter contract and effective server configuration. Historic Qwen/Gemma whitespace, thinking, schema and parser investigations are available in the [archive](../review/documentation-history/README.md), not active instructions to change a live engine blindly.
+
+## Removing a provider
+
+Use the deletion preview. An owned, idle provider can be removed only after explicit default roles and active work that require it are resolved. Idle conversation selections move to the enabled chat default as documented by the confirmation flow; historical runs, observations and audit snapshots retain their recorded identity.
+
+The delete request can carry the confirmed preview values so changes between preview and deletion fail rather than migrating an unexpected set of conversations. Source, scope and provider locks protect concurrent admission. A no-longer-current preview must be refreshed; it is not a request to force deletion. Disabling and deleting are different operations.
+
+See the [API catalogue](api.md) for authentication, capability, model discovery, defaults, preview and removal routes.
+
+## Implementation reference
+
+[`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`ProviderCapabilities.cs`](../src/Harness.Server/ProviderCapabilities.cs); [`ProviderContracts.cs`](../src/Harness.Server/ProviderContracts.cs); [`ProviderDeletion.cs`](../src/Harness.Server/ProviderDeletion.cs); [`CodexAppServerRuntime.cs`](../src/Harness.Server/CodexAppServerRuntime.cs); [`OpenAiCompatibleContextService.cs`](../src/Harness.Server/OpenAiCompatibleContextService.cs).
+
+[Documentation index](README.md) · [Project README](../README.md)

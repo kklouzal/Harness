@@ -8,7 +8,15 @@ internal sealed record AttachmentIndexSource(
     long ByteLength,
     string Sha256,
     byte[]? TextPrefix,
-    bool TextPrefixTruncated);
+    bool TextPrefixTruncated)
+{
+    internal static AttachmentIndexSource Read(System.Data.Common.DbDataReader reader, int offset = 0) => new(
+        reader.GetString(offset), reader.GetString(offset + 1),
+        reader.IsDBNull(offset + 2) ? null : reader.GetString(offset + 2),
+        reader.GetInt64(offset + 3), reader.GetString(offset + 4),
+        reader.IsDBNull(offset + 5) ? null : reader.GetFieldValue<byte[]>(offset + 5),
+        reader.GetBoolean(offset + 6));
+}
 
 /// <summary>
 /// Builds the provider-neutral text that represents a durable message in the
@@ -60,19 +68,6 @@ internal static class AttachmentIndexProjection
         }
 
         return TruncateUtf8(builder.ToString(), MaxProjectionBytes, out _);
-    }
-
-    internal static bool IsExtractableText(string? mediaType)
-    {
-        if (string.IsNullOrWhiteSpace(mediaType)) return false;
-        var separator = mediaType.IndexOf(';');
-        var normalized = (separator < 0 ? mediaType : mediaType[..separator]).Trim().ToLowerInvariant();
-        return normalized.StartsWith("text/", StringComparison.Ordinal)
-            || normalized is "application/json" or "application/ld+json"
-                or "application/xml" or "application/yaml" or "application/x-yaml"
-                or "application/javascript" or "application/x-javascript"
-            || normalized.EndsWith("+json", StringComparison.Ordinal)
-            || normalized.EndsWith("+xml", StringComparison.Ordinal);
     }
 
     private static string SanitizeInline(string value) =>

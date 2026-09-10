@@ -1,0 +1,95 @@
+# Tools and execution lifecycle
+
+## Choose the correct lifetime
+
+| Work | Tool / lifetime |
+|---|---|
+| One bounded command | `exec`; wait for completion. |
+| Independent long-running command | `exec` with `background: true`; a durable job and later result, not a detached foreground descendant. |
+| Program requiring stdin/terminal state | `exec_interactive`; a PTY owned by the current run. |
+| Browser work across turns | `playwright_page`; conversation-scoped managed browser, subject to idle expiry. |
+| Files | `file_list`, `file_search`, `file_read`, `file_create`, `file_edit`; confined to the agent workspace. |
+| Scheduled independent work | `cron_list` / `cron_edit` or the Cron UI. |
+| Resume this work after a delay | `yield_until`; persist a wake and end the current turn. |
+| Parallel bounded analysis/work | `subagent_create`, `subagent_status`, `subagent_cancel`, `subagent_wait`. |
+| User decision required | `ask_user`; persist the question and end the turn. |
+
+The fixed catalogue and each tool’s parser are authoritative for exact fields. Unknown/duplicate fields and invalid combinations are rejected before execution; tools do not gain an arbitrary JSON escape hatch because another tool accepts code.
+
+## Commands and persistent workspaces
+
+`exec` invokes `/bin/bash --noprofile --norc -c` in the selected agent’s persistent workspace. `command` is a nonblank bounded string. Optional `background`, `parallel`, and `steer_on_complete` default to false. `parallel` applies only to compatible foreground siblings in one batch; steering on completion applies only to a background job. `timeout_seconds` is a positive override or `-1` for explicitly unlimited background work only.
+
+Foreground/background default timeouts are 900/3,600 seconds and are adjustable in Runtime Settings. A foreground shell that leaves owned descendants behind fails and those descendants are terminated. Cancellation/timeouts target the complete owned process group; a successful shell exit alone is not permission to retain untracked daemon work.
+
+The command environment is deliberately bounded: Bash and trusted tool PATH, the workspace’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings. No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
+
+System packages cannot be installed at runtime. Bake common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file. No automatic `STATE.md` is created to compete with the goal ledger.
+
+Landlock confines persistent access to that workspace plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary.
+
+## Output and file operations
+
+Foreground stdout/stderr have separate 65,536-byte inline previews. Exact captured bytes that exceed the inline representation are spilled to `.harness/exec-output/<execution-id>/`; the result provides a deterministic marker/path and counts. UTF-8 replacement in a readable preview is not proof of original binary identity. Read the spill or use binary file modes when exact bytes matter. A spill failure is explicit rather than a successful truncated result.
+
+`file_list` and `file_search` report actual bounded traversal/search progress. Discovery is budgeted before collecting arbitrarily many directory entries; hidden/skipped/failed metadata work does not provide unlimited free scanning. Truncation and permission limitations must not be interpreted as “no file exists.”
+
+`file_read` supports `utf8`, `hex`, and `base64`. Binary modes use byte offsets and independently decodable chunks, reject line selectors, preserve whole-file hashing, and continue with `next_byte`; encoded data contains no prose truncation marker. Text interpretation must distinguish incomplete UTF-8 boundaries from invalid data.
+
+`file_edit` has its existing hash/provenance controls, including `require_sha256_match: true` for strict revision matching. Do not describe a stale edit as applied. Unique relocation/default behavior and source anchors are separate from strict matching. `file_create` and artifact paths reject escapes/symlinks according to their confined filesystem contracts.
+
+## Background jobs and wakes
+
+Background admission returns a durable job UUID immediately. One installation-wide worker starts at most two background jobs concurrently, oldest eligible first. Logs live under `.harness/exec-jobs/<conversation-id>/<job-id>/`. Queued jobs survive restart; running jobs interrupted by restart become explicitly interrupted, not silently rerun.
+
+`exec_status` can wait 0–30 seconds and return separate bounded stdout/stderr tails up to 32,768 bytes. `exec_history` lists bounded recent records with its explicit filters; `exec_cancel` acts on a particular job. History is evidence, not a trigger to execute it again. A successful terminal status/cancel observation acknowledges its pending completion notice atomically with the tool result; a failed save cannot consume the notice, and merely listing history does not acknowledge it.
+
+Completion wakes contain bounded status metadata rather than entire logs. `steer_on_complete: false` uses a safe provider-call boundary or an eligible later run; true permits the existing compatible native steering path. A provider lacking native steering is not cancelled to force delivery. Wakes retain originating scope, channel and authority so a late result cannot enter another scheduled occurrence.
+
+`yield_until` accepts one supported relative delay or absolute UTC time and a concise reason. It records a timer and ends the turn without holding a process or provider request open. Due internal work is durably ordered/batched; the nominal scheduler polling interval is not a delivery guarantee. Active work, disabled providers and capacity can delay it. Old-epoch wakes remain evidence after a stop but cannot restart revoked work.
+
+## Interactive terminals
+
+`exec_interactive` starts, interacts with, resizes, or closes a **run-scoped** PTY. Defaults are 40 rows × 120 columns and `xterm-256color`. The per-run session limit defaults to three, configurable 1–8; the process-wide cap is 32. Sessions have a one-hour maximum and are closed when the run or execution sidecar ends.
+
+Text input normally submits a line, adding a newline only when no terminal newline/carriage return was provided. `raw: true` sends the decoded string without that insertion. Mutually exclusive `input_hex` sends exact bytes such as `03` for Ctrl-C or `1b5b41` for Up Arrow; it is not decoded as text escapes a second time.
+
+Input is bounded to 16 KiB per action; result text to 32 KiB; retained output to 1 MiB; dimensions to 500 × 500; waits to 30 seconds. Input-bearing calls coalesce output until a 250 ms quiet period, termination or wait expiry rather than attempting shell-specific prompt detection. An incomplete UTF-8 suffix must not cause a zero-wait busy loop.
+
+The browser’s terminal inspector is read-only. It has an independent output cursor and cannot consume the model’s cursor or submit input. Ambiguous omitted session IDs reject rather than choose a terminal arbitrarily. A new run cannot adopt the preceding run’s PTY.
+
+## Cron and isolated occurrences
+
+Cron jobs retain provider/model/thinking, cadence, maximum duration, isolation and one-shot policy. Their private conversations stay out of normal Chat lists. A continuous job reuses its ordinary scope; each isolated occurrence gets a new scope, including its authorized question answers and internal follow-ups. The audit transcript can remain conversation-wide while provider context is scope-specific.
+
+A new job first runs after its configured interval. Changing cadence schedules from that change; unrelated jobs do not shift its schedule. Recurrence advances persisted due times, never overlaps the same job, and collapses missed ticks into bounded pending work. Maximum duration starts at actual execution start. Active jobs cannot be edited/deleted in violation of their current-work guards.
+
+A one-shot admits once and cleans its schedule/private conversation only after its existing run and supported continuations settle. It does not synchronously run a final mining/goal pass just to save possible knowledge. Previously published generalized skills keep their own retention clock; unpublished work can lose unavailable evidence.
+
+When responding to isolated work, the composer uses the originating question or an explicit `resumeRunId`. A `scope_selection_required` or `stale_question` conflict is not an ordinary busy-run condition to retry blindly. Duplicate request handling resolves existing receipts before attempting new work.
+
+## Subagents
+
+Delegate only self-contained bounded work that can proceed independently. The parent retains orchestration, integration and final verification. A child receives the delegated task plus applicable agent instructions, shares the agent workspace and available work permissions, but does not inherit the parent transcript.
+
+The current limits are **four active children per parent execution scope**, **32 creations per parent run**, and **one hour per child**. Child roles cannot recursively delegate or schedule their own continuations; blockers belong in the report. Avoid overlapping file edits because sharing a workspace is not conflict-free isolation.
+
+`subagent_status` lists up to eight children, active/pending first, and can retrieve a specific retained report. `subagent_wait` is terminal when no independent work is useful; it releases the parent turn for automatic report resumption rather than busy-polling. Cancellation requests do not prove cleanup. Reports are bounded to 8,000 characters, preserve actual evidence and do not certify their own claims.
+
+Child startup, new provider/tool admissions, lifetime and parent-epoch checks constrain new work after revocation. They cannot undo effects already accepted externally. Failed cleanup retains quarantine/capacity ownership; an unavailable diagnostic write does not make cleanup successful. Original child execution is learning evidence; delegated prompts and control receipts are not independent human requests or successful experiments.
+
+## Restarts and settlement
+
+A durable terminal row and physical process/callback settlement are different. Per-conversation execution ownership persists until foreground cleanup completes. A later queued run cannot overlap an unsettled predecessor merely because its database status changed. Other conversations should remain serviceable.
+
+Startup recovery records interrupted work and verifies required runtime cleanup before claims proceed. If it cannot prove settlement, the conversation/runtime remains blocked. Restore connectivity or restart the relevant runtime, then follow normal recovery; do not release guards manually without understanding remaining processes.
+
+Eligible conversational recovery notices instruct the model to inspect outputs before continuing. Completed/cancelled work is not revived, and Cron retains its separate scheduler-owned policy. Browser closures/restarts use bounded runtime-journal/wake paths; lost or overflowed notices are reported, not imagined into exact closure timestamps. Graceful and hard process exits have different evidence.
+
+The durable wake queue does not silently discard its oldest events. Its receipts distinguish pending, observed, native steer, safe boundary and admitted follow-up. Delivery can be delayed by actual work and provider readiness; no fixed latency or global exactly-once guarantee is claimed.
+
+## Implementation reference
+
+[`ExecTool.cs`](../src/Harness.Server/ExecTool.cs); [`ExecInteractiveTool.cs`](../src/Harness.Server/ExecInteractiveTool.cs); [`FileTools.cs`](../src/Harness.Server/FileTools.cs); [`ExecJobStore.cs`](../src/Harness.Server/ExecJobStore.cs); [`ConversationWakes.cs`](../src/Harness.Server/ConversationWakes.cs); [`CronJobStore.cs`](../src/Harness.Server/CronJobStore.cs); [`SubagentStore.cs`](../src/Harness.Server/SubagentStore.cs); [`RunExecutionSettlement.cs`](../src/Harness.Server/RunExecutionSettlement.cs).
+
+[Documentation index](README.md) · [Project README](../README.md)

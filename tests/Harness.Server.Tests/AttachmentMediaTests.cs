@@ -41,19 +41,6 @@ public sealed class AttachmentMediaTests
         Assert.False(AttachmentMedia.CanPreview(kind, mediaType));
     }
 
-    [Theory]
-    [InlineData("text/plain", true)]
-    [InlineData("application/activity+json; charset=utf-8", true)]
-    [InlineData("application/xml", true)]
-    [InlineData("application/pdf", false)]
-    [InlineData("image/png", false)]
-    [InlineData(null, false)]
-    public void SemanticTextExtractionUsesAnExplicitSafeMediaAllowList(
-        string? mediaType, bool expected)
-    {
-        Assert.Equal(expected, AttachmentIndexProjection.IsExtractableText(mediaType));
-    }
-
     [Fact]
     public void SemanticProjectionIncludesBoundedTextAndNeutralBinaryMetadata()
     {

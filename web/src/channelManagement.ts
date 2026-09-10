@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 export type ChannelConfigurationField = {
   key: string
   label: string
@@ -198,9 +199,7 @@ export function createChannelRequestId(
 }
 
 const object = (value: unknown): Record<string, unknown> | null =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as Record<string, unknown>
-    : null
+  isRecord(value) ? value : null
 
 const string = (value: unknown, maximum = 500): value is string =>
   typeof value === 'string' && value.length > 0 && value.length <= maximum

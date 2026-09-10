@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 export const maxInteractiveTerminalOutputBytes = 1_048_576
 
 const interactiveTerminalStatuses = [
@@ -29,8 +30,6 @@ type InteractiveTerminalEvent = {
 }
 
 const statuses = new Set<string>(interactiveTerminalStatuses)
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isSafeInteger(value))
 const isNullableString = (value: unknown): value is string | null =>

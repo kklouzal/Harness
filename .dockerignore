@@ -18,3 +18,7 @@ web/*.tsbuildinfo
 *.tar
 *.tar.gz
 TestResults
+# Review evidence remains in source archives, not the application build context.
+review
+CLEANUP*.md
+REMEDIATION*.md

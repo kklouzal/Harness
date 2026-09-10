@@ -1,4 +1,3 @@
-using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
@@ -38,7 +37,7 @@ internal static partial class ChannelConfiguration
             return false;
         }
         var json = JsonSerializer.Serialize(canonical);
-        if (!FitsJsonb(json, canonical!.Count))
+        if (!ConfigurationJson.FitsFlatJsonb(json, canonical!.Count, MaxSerializedBytes))
             return Fail("Channel configuration exceeded its size limit.",
                 out normalized, out error);
         normalized = new(json);
@@ -101,27 +100,8 @@ internal static partial class ChannelConfiguration
         return true;
     }
 
-    internal static JsonElement Parse(string json)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(json, new JsonDocumentOptions
-            {
-                MaxDepth = 16,
-                AllowTrailingCommas = false,
-                CommentHandling = JsonCommentHandling.Disallow
-            });
-            if (document.RootElement.ValueKind != JsonValueKind.Object
-                || Encoding.UTF8.GetByteCount(json) > MaxSerializedBytes)
-                throw new InvalidOperationException("Stored channel configuration is invalid.");
-            return document.RootElement.Clone();
-        }
-        catch (JsonException exception)
-        {
-            throw new InvalidOperationException(
-                "Stored channel configuration is invalid.", exception);
-        }
-    }
+    internal static JsonElement Parse(string json) =>
+        ConfigurationJson.ParseObject(json, MaxSerializedBytes, "Stored channel configuration is invalid.");
 
     internal static void ValidateDescriptor(ChannelPluginDescriptor descriptor)
     {
@@ -294,12 +274,6 @@ internal static partial class ChannelConfiguration
         }
         error = null;
         return true;
-    }
-
-    private static bool FitsJsonb(string json, int fieldCount)
-    {
-        var jsonbFormattingBytes = fieldCount == 0 ? 0 : checked(fieldCount * 2 - 1);
-        return Encoding.UTF8.GetByteCount(json) + jsonbFormattingBytes <= MaxSerializedBytes;
     }
 
     private static bool InvalidField(

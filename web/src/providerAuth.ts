@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 export type ProviderAccount = {
   authenticated: boolean
   accountType: string | null
@@ -20,8 +21,6 @@ type ProviderAuthenticationPoll = {
   error: string | null
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 function boundedString(value: unknown, label: string, maximum: number): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > maximum) {

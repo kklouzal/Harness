@@ -1,0 +1,214 @@
+# HTTP and event API
+
+## Scope and errors
+
+The route catalogue below is derived from **all 124 literal public `/api/` route registrations** in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
+
+JSON uses the configured camel-case web contract. The trusted-LAN identity is server-controlled; clients never choose an owner UUID. An absent or foreign owned resource normally returns `404`. Non-2xx API responses use a nonempty bounded `error` field, with specific conflict/status codes where the operation defines them. Model/provider bodies and credentials are not arbitrary diagnostics.
+
+Create endpoints use their documented 201/202 semantics; duplicate request identity resolves existing work rather than running it again. The composer automatically waits only for recognized active-run/internal-wake contention. Provider, attachment, request-content, stale-question and scope-selection conflicts remain actionable errors—not generic retry instructions.
+
+## Core request examples
+
+A normal turn can include staged attachment IDs and an idempotency key:
+
+```json
+{"content":"Inspect the supplied file and report verified findings.","requestId":"inspection-001","attachmentIds":[]}
+```
+
+For a pending question use its actual `answerToQuestionId`; for a chosen isolated occurrence use the appropriate owned `resumeRunId`. Copy actual server IDs, not invented examples. Changing these selectors or the ordered attachments with a reused request identity is a conflict. A duplicate committed answer is resolved before checking whether the pending question still exists.
+
+Runtime Settings requires the current expected revision and required setting fields. Its revision is the actual numeric wire contract; goal-history revisions/cursors use their own lossless representations. Skills mode is a separate `/api/skills/settings` request, not another property invented inside Runtime Settings.
+
+Validation lengths differ by contract: several REST limits are UTF-16 characters, while model schemas use specified Unicode-scalar and aggregate-byte limits. Preserve the implementation’s bounds; a display counter is not validation. NUL/malformed Unicode is rejected at the relevant persistence boundary rather than silently rewriting user data.
+
+## Route catalogue
+
+Each entry links the concrete registration. Request/response descriptions summarize important behavior; read the linked handler/DTO for optional fields, complete response shape, limits and transactional details. This avoids maintaining a second hand-written copy of every C# record.
+
+### Platform and settings
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/health/live` | — | Server liveness and runtime identity; no model generation. | [handler](../src/Harness.Server/Program.cs#L177) |
+| `GET /api/health/ready` | — | Database readiness; does not certify provider/execution success. | [handler](../src/Harness.Server/Program.cs#L205) |
+| `GET /api/https` | — | managed HTTPS support, hostname, certificate readiness/validity, renewal time, and public-CA availability | [handler](../src/Harness.Server/HttpsAutomation.cs#L749) |
+| `PUT /api/https` | `{ hostname }` | normalizes one DNS hostname and reconciles the fixed-name cert-manager private CA, 825-day leaf certificate, and ingress route | [handler](../src/Harness.Server/HttpsAutomation.cs#L750) |
+| `DELETE /api/https` | — | removes the managed route and leaf Certificate while retaining the private CA for trust continuity | [handler](../src/Harness.Server/HttpsAutomation.cs#L751) |
+| `GET /api/https/ca-certificate` | — | downloads only the public Harness CA certificate; `409` while issuance is pending | [handler](../src/Harness.Server/HttpsAutomation.cs#L752) |
+| `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L295) |
+| `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L178) |
+| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L297) |
+| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?` | Validated full update with a stale-revision conflict; omitted optional goal budget preserves the saved value. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L302) |
+| `GET /api/storage` | — | owner-scoped logical storage counts/bytes, database size, dream backlog, the hard 120-day floor, and currently eligible staged-file/vector housekeeping counts; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
+
+### Providers and defaults
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `PUT /api/conversations/{conversationId}/provider-selection` | { providerId, model, reasoningEffort } | Validate and replace the owned idle conversation selection; use actual discovered/allowed values. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L70) |
+| `PUT /api/conversations/{conversationId}/provider/{providerId}` | empty | switches to an enabled owned provider (`204`); missing conversation/provider or not-owned resources return `404`; disabled providers or queued/running conversation work return `409` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L69) |
+| `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L289) |
+| `GET /api/provider-plugins/{providerType}/authentication` | — | capability-driven plugin authentication status; authenticated reads reconcile managed provider records | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L9) |
+| `POST /api/provider-plugins/{providerType}/authentication/login` | — | starts the plugin's interactive authentication flow and returns its bounded browser challenge | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L10) |
+| `GET /api/provider-plugins/{providerType}/authentication/login/{loginId}` | `waitSeconds?` | polls an opaque authentication session for up to 25 seconds | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L11) |
+| `GET /api/provider/status` | — | `{ provider, model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests | [handler](../src/Harness.Server/Program.cs#L235) |
+| `GET /api/providers` | — | ordered owned `[{ id, ownerUserId, name, type, baseUrl, model, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions, configuration, isDefaultChat, isDefaultCompaction, isDefaultMemoryCurator, isDefaultEmbedding, isDefaultSpeechToText, isDefaultTextToSpeech, isDefaultGoalLedger, isDefaultImageGeneration, isDefaultSkillLearning }]`; typed transport fields remain compatibility projections of plugin-defined `configuration` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L43) |
+| `POST /api/providers` | `{ name, type, model, requestTimeoutSeconds, enabled, displayOrder, configuration }` | created provider for an installed plugin; normalizes its descriptor-defined configuration and clamps insertion order; legacy `baseUrl`/`embeddingDimensions` inputs remain accepted; invalid fields return `400` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L44) |
+| `PUT /api/providers/default-chat/{providerId}` | empty | selects an enabled owned chat default; `204`, `404` when absent/not owned, or `409` when disabled | [handler](../src/Harness.Server/FeatureEndpoints.cs#L49) |
+| `DELETE /api/providers/default-compaction` | — | clears the explicit compaction default (`204`), causing compaction primitives to fall back to the chat default | [handler](../src/Harness.Server/FeatureEndpoints.cs#L55) |
+| `PUT /api/providers/default-compaction/{providerId}` | empty | selects an enabled owned explicit compaction default with the same statuses | [handler](../src/Harness.Server/FeatureEndpoints.cs#L54) |
+| `PUT /api/providers/default-embedding/{providerId}` | empty | selects an enabled owned embedding default that declares exact embedding dimensions | [handler](../src/Harness.Server/FeatureEndpoints.cs#L58) |
+| `DELETE /api/providers/default-goal-ledger` | — | Clear the observer provider; observation has no chat fallback. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L53) |
+| `PUT /api/providers/default-goal-ledger/{providerId}` | — | Select an eligible explicit observer provider; independent of chat/skill learning. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L52) |
+| `DELETE /api/providers/default-image-generation` | — | Clear the image default; no chat fallback. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L64) |
+| `PUT /api/providers/default-image-generation/{providerId}` | — | Select an eligible explicit image-generation default. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L63) |
+| `DELETE /api/providers/default-memory-curator` | — | clears the explicit memory-curator default (`204`), causing curation to fall back to compaction, then chat | [handler](../src/Harness.Server/FeatureEndpoints.cs#L57) |
+| `PUT /api/providers/default-memory-curator/{providerId}` | empty | selects an enabled owned explicit memory-curator default with the same statuses | [handler](../src/Harness.Server/FeatureEndpoints.cs#L56) |
+| `DELETE /api/providers/default-skill-learning` | — | clears skill learning's explicit provider (`204`); no goal/chat fallback; held mining is retried explicitly after selecting a provider | [handler](../src/Harness.Server/FeatureEndpoints.cs#L51) |
+| `PUT /api/providers/default-skill-learning/{providerId}` | empty | selects an enabled owned skill-learning default with prompt metrics, text completion and private function submission; independent of goal observation | [handler](../src/Harness.Server/FeatureEndpoints.cs#L50) |
+| `DELETE /api/providers/default-speech-to-text` | — | clears the explicit STT default (`204`) | [handler](../src/Harness.Server/FeatureEndpoints.cs#L60) |
+| `PUT /api/providers/default-speech-to-text/{providerId}` | empty | selects an enabled owned provider advertising `speechToText` as the independent STT default | [handler](../src/Harness.Server/FeatureEndpoints.cs#L59) |
+| `DELETE /api/providers/default-text-to-speech` | — | clears the explicit TTS default (`204`) | [handler](../src/Harness.Server/FeatureEndpoints.cs#L62) |
+| `PUT /api/providers/default-text-to-speech/{providerId}` | empty | selects an enabled owned provider advertising `textToSpeech` as the independent TTS default | [handler](../src/Harness.Server/FeatureEndpoints.cs#L61) |
+| `PUT /api/providers/reorder` | `{ providerIds }` | `204` when the unique IDs are the owner's complete provider set; malformed/duplicate/incomplete sets return `400`, and any absent/not-owned ID returns `404` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L48) |
+| `PUT /api/providers/{providerId}` | same full body as create | replaces editable fields and moves the provider; `204`, `404` when absent/not owned, or `409` when disabling a current default | [handler](../src/Harness.Server/FeatureEndpoints.cs#L45) |
+| `DELETE /api/providers/{providerId}` | optional confirmed-preview values | `204`; idle conversation selections migrate to the enabled chat default; explicit defaults and active work block removal with `409`, while historical snapshots remain intact; missing/not owned is `404`. See [provider removal](providers.md#removing-a-provider). | [handler](../src/Harness.Server/FeatureEndpoints.cs#L47) |
+| `GET /api/providers/{providerId}/authentication` | — | `{ authenticated, accountType, displayIdentifier, planType }` for providers advertising authentication; missing/not owned is `404`, unsupported or unavailable capability is `503` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L67) |
+| `GET /api/providers/{providerId}/capabilities` | — | numeric declared/verified/unavailable/unverified flags plus corresponding `*CapabilityNames` arrays and notes; generation and embedding are never probed merely to claim availability | [handler](../src/Harness.Server/FeatureEndpoints.cs#L68) |
+| `GET /api/providers/{providerId}/deletion-preview` | — | Affected idle selections and current removal preconditions; confirm against this state before deletion. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L46) |
+| `GET /api/providers/{providerId}/models` | — | Provider-backed bounded model discovery; capability/unavailable errors remain explicit. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L66) |
+| `GET /api/providers/{providerId}/status` | — | `{ providerId, status, metadata }`, where metadata is nullable and, when the plugin advertises prompt metrics, contains `{ capability: { status, contextMaximum }, compatibility: { status, detail } }`; missing/not owned is `404` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L65) |
+
+### Agents, conversations and runs
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt }]`, ordered by name then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs#L15) |
+| `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–10,000 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs#L16) |
+| `PUT /api/agents/{agentId}` | `{ name, systemPrompt }` | fully replaces the owned agent's editable fields using the same validation as create | [handler](../src/Harness.Server/FeatureEndpoints.cs#L17) |
+| `DELETE /api/agents/{agentId}` | — | deletes an owned agent and all cascaded history; `204`, or `409` if any conversation has a queued/running run | [handler](../src/Harness.Server/FeatureEndpoints.cs#L18) |
+| `GET /api/agents/{agentId}/conversations` | — | owned conversations, ordered by title then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs#L19) |
+| `POST /api/agents/{agentId}/conversations` | `{ title }` | created `{ id, ownerUserId, agentId, title, providerId, providerName }` using the current chat default; title is trimmed, 1–200 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs#L20) |
+| `PUT /api/conversations/{conversationId}` | `{ title }` | replaces the owned conversation title using create validation; identity, agent, provider selection, and history are unchanged | [handler](../src/Harness.Server/FeatureEndpoints.cs#L21) |
+| `DELETE /api/conversations/{conversationId}` | — | deletes an owned conversation and cascaded history; `204`, or `409` while a run is queued/running | [handler](../src/Harness.Server/FeatureEndpoints.cs#L22) |
+| `GET /api/conversations/{conversationId}/compactions` | — | latest 50 durable lifecycle records with exact cutoff, provider snapshot, pre/post-compaction usage and unit, timestamps, active status, and successful archive/recent summaries | [handler](../src/Harness.Server/FeatureEndpoints.cs#L25) |
+| `POST /api/conversations/{conversationId}/context-estimate` | { candidateMessage?, resumeRunId? } | Read/measure the selected owned scope. Candidate uses the message validation contract; result may include current goal-budget information. Provider-count unavailability is explicit. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L27) |
+| `GET /api/conversations/{conversationId}/events` | SSE; reconnect with the supported event cursor | Bounded `conversation-state` snapshots and transient deltas/status; canonical reload/reset handles loss, not assumed durable event replay. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L30) |
+| `GET /api/conversations/{conversationId}/execution-scopes` | — | Whether explicit selection is required and bounded provable occurrence/ordinary run selectors. | [handler](../src/Harness.Server/ExecutionScopeEndpoints.cs#L6) |
+| `GET /api/conversations/{conversationId}/messages` | — | Ordered canonical message read model, attachments and available usage fields. Shared REST/SSE reader definitions—not this short catalogue—define all fields. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L23) |
+| `POST /api/conversations/{conversationId}/messages` | `{ content }` | created `user` message; non-whitespace, at most 20,000 chars; `409` while a run is queued/running | [handler](../src/Harness.Server/FeatureEndpoints.cs#L26) |
+| `GET /api/conversations/{conversationId}/reasoning-messages` | — | Ordered retained provider reasoning as its separate durable stream, with source/run ordering metadata. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L24) |
+| `GET /api/conversations/{conversationId}/runs` | — | ordered owned run records | [handler](../src/Harness.Server/FeatureEndpoints.cs#L34) |
+| `GET /api/conversations/{conversationId}/runs/{runId}/interactive-sessions/{sessionId}/events` | `offset?` | on-demand, read-only terminal-output SSE over the process-local retained PTY buffer; validates ownership before runtime lookup, resumes from a 0–1 MiB byte cursor (or `Last-Event-ID`), and accepts no terminal input | [handler](../src/Harness.Server/FeatureEndpoints.cs#L31) |
+| `GET /api/conversations/{conversationId}/tool-executions` | — | ordered owned tool audit rows for the full REST transcript; successful `ask_user` rows include a validated neutral `question`, never raw provider arguments | [handler](../src/Harness.Server/FeatureEndpoints.cs#L35) |
+| `POST /api/conversations/{conversationId}/turns` | { content, requestId?, attachmentIds?, answerToQuestionId?, resumeRunId? } | Atomic message/run admission. Duplicate identity includes ordered attachments and binding selectors; conflicts do not silently create another turn. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L29) |
+| `GET /api/runs/{runId}` | — | owned run record with timestamps and bounded failure text | [handler](../src/Harness.Server/FeatureEndpoints.cs#L39) |
+| `POST /api/runs/{runId}/cancel` | empty | terminal `cancelled` run; `409` if already terminal | [handler](../src/Harness.Server/FeatureEndpoints.cs#L40) |
+| `POST /api/runs/{runId}/steer` | { content, requestId, answerToQuestionId?, resumeRunId? } | Acknowledged native steering or explicit restart disposition under current run policy. Bound question/occurrence replies are not arbitrary steering and must satisfy their admission checks. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L41) |
+| `GET /api/runs/{runId}/tool-executions` | — | ordered owned tool audit rows, including command, status, bounded stdout/stderr/error, exit code, timestamps, and the same optional validated `question` projection | [handler](../src/Harness.Server/FeatureEndpoints.cs#L42) |
+
+### Goals and learned skills
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/agents/{agentId}/skills` | `after?` | Bounded skill catalogue, lifecycle/revision and pagination; viewing does not renew use. | [handler](../src/Harness.Server/SkillEndpoints.cs#L18) |
+| `POST /api/agents/{agentId}/skills/mine` | — | Enroll retained historical source for this agent; durable cursors prevent repeated unchanged enrollment. | [handler](../src/Harness.Server/SkillEndpoints.cs#L46) |
+| `GET /api/agents/{agentId}/skills/mining` | — | Manually refreshable packet, call-accounting, source and failure status. | [handler](../src/Harness.Server/SkillEndpoints.cs#L38) |
+| `POST /api/agents/{agentId}/skills/mining/retry` | — | Retry eligible failed/held learning work; does not revive invalidated source evidence. | [handler](../src/Harness.Server/SkillEndpoints.cs#L42) |
+| `GET /api/agents/{agentId}/skills/{skillId}` | — | Current retained revision, structured procedure, rendered body, review category and lifecycle. | [handler](../src/Harness.Server/SkillEndpoints.cs#L19) |
+| `DELETE /api/agents/{agentId}/skills/{skillId}` | — | Delete/withdraw stored procedure content and affected delivery references under the privacy contract. | [handler](../src/Harness.Server/SkillEndpoints.cs#L35) |
+| `POST /api/agents/{agentId}/skills/{skillId}/activate` | { expectedRevision } | Activate the exact eligible unexpired shadow revision in active mode; stale/ineligible state conflicts. | [handler](../src/Harness.Server/SkillEndpoints.cs#L20) |
+| `POST /api/agents/{agentId}/skills/{skillId}/retire` | — | Stop new retrieval while preserving already delivered history until its normal context boundary. | [handler](../src/Harness.Server/SkillEndpoints.cs#L32) |
+| `GET /api/conversations/{conversationId}/goals` | `runId?`, `after?`, `state?`, `limit?` (1–50) | Current persistent nodes in the selected owned scope; cursor remains scope-bound. | [handler](../src/Harness.Server/PersistentGoalEndpoints.cs#L13) |
+| `GET /api/conversations/{conversationId}/goals/{goalId}/history` | `runId?`, `after?`, `limit?` (1–50) | Bounded goal revisions and source references; cursor binds scope and goal. | [handler](../src/Harness.Server/PersistentGoalEndpoints.cs#L14) |
+| `GET /api/goal-ledger/status` | — | Owner rollout/provider availability and observation status; no secret/provider body disclosure. | [handler](../src/Harness.Server/GoalLedgerEndpoints.cs#L5) |
+| `GET /api/skills/settings` | — | Owner-wide `mode`: disabled, shadow, or active. | [handler](../src/Harness.Server/SkillEndpoints.cs#L9) |
+| `PUT /api/skills/settings` | { mode } | Update the separate Skills mode; invalid modes return 400. | [handler](../src/Harness.Server/SkillEndpoints.cs#L11) |
+
+### Schedules and background jobs
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/agents/{agentId}/cron-jobs` | — | Owned agent schedules and current execution state. | [handler](../src/Harness.Server/CronJobEndpoints.cs#L7) |
+| `POST /api/agents/{agentId}/cron-jobs` | Schedule request; see `CronJobEndpoints` | Create a bounded scheduled task with provider/model/isolation/one-shot policy. | [handler](../src/Harness.Server/CronJobEndpoints.cs#L8) |
+| `GET /api/conversations/{conversationId}/exec-jobs` | Bounded filters/paging in `FeatureEndpoints` | Durable background-job metadata; listing alone does not acknowledge a completion notice. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L36) |
+| `GET /api/conversations/{conversationId}/exec-jobs/{jobId}` | Status/tail options in `FeatureEndpoints` | Owned background-job detail and bounded available output. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L37) |
+| `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/cancel` | — | Request job cancellation under existing owner/scope/run controls. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L38) |
+| `PUT /api/cron-jobs/{jobId}` | Full schedule update; see `CronJobEndpoints` | Update inactive eligible work; preserve scheduling and active-run guards. | [handler](../src/Harness.Server/CronJobEndpoints.cs#L9) |
+| `DELETE /api/cron-jobs/{jobId}` | — | Delete eligible schedule/private state under its lifecycle rules; active work can block deletion. | [handler](../src/Harness.Server/CronJobEndpoints.cs#L10) |
+| `POST /api/cron-jobs/{jobId}/cancel` | — | Request cancellation of current scheduled work; not a guarantee that every external effect is undone. | [handler](../src/Harness.Server/CronJobEndpoints.cs#L11) |
+
+### Attachments and media
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/attachments/{attachmentId}/content` | — | Owned retained attachment content with validated response type/download handling. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L129) |
+| `GET /api/attachments/{attachmentId}/preview` | — | Owned safe preview, not another provider request. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L130) |
+| `GET /api/conversations/{conversationId}/attachments` | — | Staged owned uploads available to that conversation. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L125) |
+| `POST /api/conversations/{conversationId}/attachments` | Bounded upload; see `AttachmentEndpoints` | Stage an attachment before turn admission; no automatic content inference. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L126) |
+| `DELETE /api/conversations/{conversationId}/attachments/{attachmentId}` | — | Remove an eligible staged attachment; delivered data follows its ownership rules. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L128) |
+| `GET /api/tool-executions/{toolExecutionId}/image` | — | Exact retained generated-image preview when available; never regenerates or substitutes a changed file. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L131) |
+| `GET /api/tool-executions/{toolExecutionId}/media` | — | Small saved `media_view` metadata, loaded on demand. | [handler](../src/Harness.Server/ToolMediaPreviews.cs#L11) |
+| `GET /api/tool-executions/{toolExecutionId}/media/content` | `download?` | Exact saved preview bytes, range support and optional download; old unsaved snapshots remain unavailable. | [handler](../src/Harness.Server/ToolMediaPreviews.cs#L12) |
+
+### Memory Wiki
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/agents/{agentId}/memory-wiki` | Bounded `query?`/paging; see `MemoryWikiEndpoints` | Read-only curated-page index/search; query is at most 200 Unicode scalar values. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L13) |
+| `GET /api/agents/{agentId}/memory-wiki/maintenance` | — | Read-only Dream/consolidation progress, budgets and actual failures; no hidden generation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L14) |
+| `GET /api/agents/{agentId}/memory-wiki/page` | `path` | Read an owned normalized Wiki path; no direct mutation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L16) |
+| `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}` | — | Read an owned Wiki page by stable identity. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L15) |
+
+### Channels and voice
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/channel-accounts` | — | ordered owned adapter accounts with bounded non-secret `configuration`, authentication state/label, optional Cloak voice-follow target, enabled state, revision, and binding count | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L10) |
+| `POST /api/channel-accounts` | `{ name, type, configuration }` | creates a disabled account for an installed adapter; secret descriptor fields are rejected from generic configuration | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L11) |
+| `PUT /api/channel-accounts/{accountId}` | `{ name, configuration, enabled, expectedRevision }` | revision-checked full account update; enabling requires ready authentication | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L12) |
+| `DELETE /api/channel-accounts/{accountId}` | — | disables the account, asks the adapter to clear credentials, and removes its bindings while preserving canonical conversations/transcripts | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L16) |
+| `GET /api/channel-accounts/{accountId}/authentication` | — | no-store, capability-driven bounded authentication status; credentials are never returned | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L17) |
+| `PUT /api/channel-accounts/{accountId}/authentication` | `{ credentials }` | write-only descriptor-validated secrets passed directly to the adapter; Core persists only bounded status metadata | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L19) |
+| `DELETE /api/channel-accounts/{accountId}/authentication` | — | clears adapter authentication and disables the account | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L21) |
+| `GET /api/channel-accounts/{accountId}/runtime` | — | no-store owner-scoped process/identity/error state plus pending, failed, and indeterminate inbox/outbox counts; never returns credentials or crypto state | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L23) |
+| `PUT /api/channel-accounts/{accountId}/voice-follow-target` | `{ userId: string\|null, expectedRevision }` | sets or clears one Cloak follow target without changing authentication; bindings remain the only rooms eligible for automatic voice joins | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L13) |
+| `GET /api/channel-bindings` | — | owned exact native-address bindings with text/voice channel mode, text routing mode, attached agent, canonical/template conversation, revision, and allowed native users | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L26) |
+| `POST /api/channel-bindings` | `{ accountId, agentId, displayName, conversationKind, channelMode?, routingMode?, nativeScopeId?, nativeConversationId, nativeThreadId?, enabled, allowedUsers }` | creates one exact binding; `channelMode` defaults to `text`, while `voice` requires one scoped group channel; text `single` owns one canonical conversation and `subconversation` uses it as defaults for observed children; an empty allowed-user set admits nobody | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L27) |
+| `PUT /api/channel-bindings/{bindingId}` | create body plus `expectedRevision` | revision-checked replacement; changing agent/topology retires active child mappings after active-work checks while preserving all conversations | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L28) |
+| `DELETE /api/channel-bindings/{bindingId}` | — | removes external routing and its allowed-user rows while preserving the canonical conversation/transcript | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L38) |
+| `POST /api/channel-bindings/{bindingId}/conversation` | `{ requestId, expectedRevision }` | atomically starts a fresh single-binding conversation; per-child bindings use `/new` inside the native child so the target is unambiguous | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L29) |
+| `GET /api/channel-bindings/{bindingId}/voice` | — | no-store sanitized account voice membership and roster state; never returns media credentials | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L32) |
+| `POST /api/channel-bindings/{bindingId}/voice/join` | — | joins that voice binding unmuted and undeafened, leaving a different active voice room on the same account first | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L34) |
+| `POST /api/channel-bindings/{bindingId}/voice/leave` | — | leaves the account's active voice membership; safe when already disconnected | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L36) |
+| `GET /api/channel-plugins` | — | installed external-channel plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames }]`; currently includes `cloak`, while Web Chat remains first-party and is not listed | [handler](../src/Harness.Server/Program.cs#L292) |
+
+### Attention and push
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `DELETE /api/conversations/{conversationId}/pending-question/{executionId}` | — | explicitly dismisses the exact owned pending question and any unsent notification retries; `204` or generic `404` | [handler](../src/Harness.Server/UserNotifications.cs#L312) |
+| `GET /api/notifications/events` | — | owned global SSE for attention-state refreshes and bounded in-app notification toasts; no provider work | [handler](../src/Harness.Server/UserNotifications.cs#L311) |
+| `GET /api/notifications/state` | — | durable owned pending-question attention state | [handler](../src/Harness.Server/UserNotifications.cs#L310) |
+| `GET /api/push/configuration` | — | non-secret Web Push availability, VAPID public key, and reminder interval | [handler](../src/Harness.Server/UserNotifications.cs#L314) |
+| `POST /api/push/subscriptions` | browser subscription plus preferences | upserts one validated owned browser endpoint; Web Push must be configured | [handler](../src/Harness.Server/UserNotifications.cs#L321) |
+| `DELETE /api/push/subscriptions/{subscriptionId}` | — | removes one exact owned browser subscription | [handler](../src/Harness.Server/UserNotifications.cs#L322) |
+
+## SSE and client reconciliation
+
+The conversation stream carries bounded durable snapshots plus process-local assistant/reasoning/tool and usage events. Shared REST/SSE row readers keep the underlying message/run/tool shapes consistent. Snapshot contents include the relevant run/tool/job/compaction/goal state; a client must validate actual current fields rather than assume the historical minimal example is exhaustive.
+
+Use exact item IDs, run sequence and supported event sequence/reset semantics. Created timestamps may carry sub-millisecond precision and trimmed fractional zeros; lexical string ordering or JavaScript milliseconds alone can misorder close events. A stale REST/SSE job snapshot must not regress a terminal job to running.
+
+A reconnect or buffer gap requires canonical reconciliation. Durable rows, transient text segments, delivered provider output and UI rendering have separate lifetimes. A request cancelled by a selection/scope change must not update the newly selected conversation when its old response arrives.
+
+Interactive-terminal SSE is read-only and uses its own bounded byte cursor; it cannot control the PTY or consume the model’s read cursor. The global notification stream recovers current pending attention separately. Neither is a guaranteed permanent event log.
+
+## Integration safety
+
+Use Settings/plugin descriptors for installed capabilities rather than hardcoding one provider’s fields in Core. Read deletion previews and current revisions before mutation. Stage only authorized bounded attachments and use their IDs at turn admission. Do not treat a command report, cache hit, sent channel receipt or successful health response as proof of a broader task outcome.
+
+Tests belong against the disposable test environment. See [Development](development.md#verification) and the feature guides before automating side-effectful routes.
+
+[Documentation index](README.md) · [Project README](../README.md)

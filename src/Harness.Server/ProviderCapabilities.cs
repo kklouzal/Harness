@@ -653,3 +653,16 @@ internal sealed class ProviderPluginDescriptorCatalog
         ProviderConfiguration.ValidateDescriptor(descriptor);
     }
 }
+
+// Status/selection probes in HTTP and channel commands share this policy.
+// Execution/recovery boundaries have different contracts and remain separate.
+internal static class ProviderCapabilityFailures
+{
+    internal static bool IsExpected(Exception exception, CancellationToken callerToken) =>
+        exception is ProviderContextUnavailableException
+            or ProviderUnavailableException
+            or ProviderProtocolException
+            or UnsupportedProviderCapabilityException
+            or UnsupportedProviderTypeException
+        || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
+}

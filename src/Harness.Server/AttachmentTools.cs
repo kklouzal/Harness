@@ -152,8 +152,9 @@ internal sealed class AssistantAttachmentService(
         CancellationToken cancellationToken)
     {
         await using var audio = new MemoryStream();
-        await using var bounded = new AttachmentBoundedWriteStream(
-            audio, AttachmentLimits.MaxFileBytes);
+        await using var bounded = new AttachmentWriteStream(
+            audio, AttachmentLimits.MaxFileBytes,
+            static () => new ProviderProtocolException("Synthesized audio exceeds the 10 MiB attachment limit."));
         var metadata = await speech.SynthesizeAsync(
             claim.OwnerUserId,
             new ProviderTextToSpeechRequest(arguments.Text),
@@ -372,50 +373,6 @@ internal sealed class AssistantAttachmentService(
         "audio/aac" => ".aac",
         _ => ".wav"
     };
-
-    private sealed class AttachmentBoundedWriteStream(Stream destination, long maximum)
-        : Stream
-    {
-        private long _length;
-        public override bool CanRead => false;
-        public override bool CanSeek => false;
-        public override bool CanWrite => true;
-        public override long Length => _length;
-        public override long Position
-        {
-            get => _length;
-            set => throw new NotSupportedException();
-        }
-        public override void Flush() => destination.Flush();
-        public override Task FlushAsync(CancellationToken cancellationToken) =>
-            destination.FlushAsync(cancellationToken);
-        public override void Write(byte[] buffer, int offset, int count)
-        {
-            Check(count);
-            destination.Write(buffer, offset, count);
-        }
-        public override async ValueTask WriteAsync(
-            ReadOnlyMemory<byte> buffer,
-            CancellationToken cancellationToken = default)
-        {
-            Check(buffer.Length);
-            await destination.WriteAsync(buffer, cancellationToken);
-        }
-        private void Check(int count)
-        {
-            if (count < 0 || _length > maximum - count)
-                throw new ProviderProtocolException(
-                    "Synthesized audio exceeds the 10 MiB attachment limit.");
-            _length += count;
-        }
-        protected override void Dispose(bool disposing) { }
-        public override ValueTask DisposeAsync() => ValueTask.CompletedTask;
-        public override int Read(byte[] buffer, int offset, int count) =>
-            throw new NotSupportedException();
-        public override long Seek(long offset, SeekOrigin origin) =>
-            throw new NotSupportedException();
-        public override void SetLength(long value) => throw new NotSupportedException();
-    }
 }
 
 internal static class AttachmentToolJson

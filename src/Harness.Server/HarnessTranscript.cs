@@ -1,3 +1,4 @@
+using System.Data.Common;
 using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
@@ -323,7 +324,15 @@ internal sealed record HarnessDurableMessage(
     int? RunSequence,
     string Role,
     string Content,
-    DateTime CreatedAt);
+    DateTime CreatedAt)
+{
+    // Shared by foreground context, context estimates and conversation compaction.
+    internal static HarnessDurableMessage Read(DbDataReader reader) => new(
+        reader.GetGuid(0),
+        reader.IsDBNull(1) ? null : reader.GetGuid(1),
+        reader.IsDBNull(2) ? null : reader.GetInt32(2),
+        reader.GetString(3), reader.GetString(4), reader.GetDateTime(5));
+}
 
 internal sealed record HarnessDurableToolExecution(
     Guid Id,
@@ -336,7 +345,31 @@ internal sealed record HarnessDurableToolExecution(
     bool IsSummary,
     Guid TurnGroupId,
     Guid? AssistantMessageId,
-    DateTime CreatedAt);
+    DateTime CreatedAt)
+{
+    // These three completed-history queries share one fixed column contract.
+    // Live tool-pair maintenance has different status/raw-payload semantics and
+    // deliberately keeps its own reader.
+    internal static HarnessDurableToolExecution Read(DbDataReader reader, DateTime? compactedAt)
+    {
+        var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
+        return new(
+            reader.GetGuid(0),
+            reader.GetGuid(1),
+            reader.GetInt32(2),
+            reader.GetString(3),
+            reader.GetString(4),
+            pairSummary is not null ? HarnessTranscript.SummaryDerivedArguments() : reader.GetString(5),
+            reader.GetString(4) == SkillLookupTool.Name && compactedAt is { } boundary
+                && !reader.IsDBNull(11) && reader.GetDateTime(11) <= boundary
+                ? SkillLookupTool.SummaryReceipt(pairSummary ?? reader.GetString(6))
+                : pairSummary ?? reader.GetString(6),
+            pairSummary is not null,
+            reader.GetGuid(8),
+            reader.IsDBNull(9) ? null : reader.GetGuid(9),
+            reader.GetDateTime(10));
+    }
+}
 
 internal static class HarnessTranscript
 {

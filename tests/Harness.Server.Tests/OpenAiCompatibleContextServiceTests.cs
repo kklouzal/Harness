@@ -91,8 +91,8 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
         var service = CreateService(handler);
 
-        var capability = await service.GetCapabilityAsync(
-            Provider("/models/gemma.gguf"), CancellationToken.None);
+        var capability = (await service.GetMetadataAsync(
+            Provider("/models/gemma.gguf"), CancellationToken.None)).Capability;
 
         Assert.Equal("available", capability.Status);
         Assert.Equal(8192, capability.ContextMaximum);
@@ -115,8 +115,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var capability = await CreateService(handler).GetCapabilityAsync(
-            Provider(), CancellationToken.None);
+        var capability = (await CreateService(handler).GetMetadataAsync(
+            Provider(), CancellationToken.None)).Capability;
 
         Assert.Equal("available", capability.Status);
         Assert.Equal(4096, capability.ContextMaximum);
@@ -131,8 +131,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => Json("{\"data\":[{\"id\":\"selected\",\"n_ctx\":8192}]}"),
         });
 
-        var capability = await CreateService(handler).GetCapabilityAsync(
-            Provider(), CancellationToken.None);
+        var capability = (await CreateService(handler).GetMetadataAsync(
+            Provider(), CancellationToken.None)).Capability;
 
         Assert.Equal("inconsistent", capability.Status);
         Assert.Null(capability.ContextMaximum);
@@ -195,8 +195,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var capability = await CreateService(handler)
-            .GetCapabilityAsync(Provider("/models/gemma.gguf"), CancellationToken.None);
+        var capability = (await CreateService(handler)
+            .GetMetadataAsync(Provider("/models/gemma.gguf"), CancellationToken.None)).Capability;
 
         Assert.Equal("available", capability.Status);
         Assert.Equal(8192, capability.ContextMaximum);
@@ -212,8 +212,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => new HttpResponseMessage(HttpStatusCode.NotFound)
         });
 
-        var capability = await CreateService(handler)
-            .GetCapabilityAsync(Provider("/models/gemma.gguf"), CancellationToken.None);
+        var capability = (await CreateService(handler)
+            .GetMetadataAsync(Provider("/models/gemma.gguf"), CancellationToken.None)).Capability;
 
         Assert.Equal("unavailable", capability.Status);
         Assert.Null(capability.ContextMaximum);
@@ -229,8 +229,8 @@ public sealed class OpenAiCompatibleContextServiceTests
             _ => Json($"{{\"padding\":\"{oversized}\"}}")
         });
 
-        var capability = await CreateService(handler).GetCapabilityAsync(
-            Provider(), CancellationToken.None);
+        var capability = (await CreateService(handler).GetMetadataAsync(
+            Provider(), CancellationToken.None)).Capability;
 
         Assert.Equal("unavailable", capability.Status);
         Assert.Null(capability.ContextMaximum);
@@ -246,8 +246,8 @@ public sealed class OpenAiCompatibleContextServiceTests
         });
         var started = DateTime.UtcNow;
 
-        var capability = await CreateService(handler).GetCapabilityAsync(
-            Provider(), CancellationToken.None);
+        var capability = (await CreateService(handler).GetMetadataAsync(
+            Provider(), CancellationToken.None)).Capability;
 
         Assert.Equal("unavailable", capability.Status);
         Assert.InRange(DateTime.UtcNow - started, TimeSpan.FromSeconds(1), TimeSpan.FromSeconds(5));
@@ -595,7 +595,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         cancellation.Cancel();
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-            service.GetCapabilityAsync(Provider(), cancellation.Token));
+            service.GetMetadataAsync(Provider(), cancellation.Token));
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
             service.CountPromptTokensAsync(
                 Provider(),

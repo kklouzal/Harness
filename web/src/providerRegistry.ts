@@ -1,3 +1,4 @@
+import { isRecord } from './jsonValues.ts'
 export type ProviderRecord = {
   id: string
   name: string
@@ -278,8 +279,6 @@ function decodeProviderConfiguration(
   return result
 }
 
-const isRecord = (value: unknown): value is Record<string, unknown> =>
-  typeof value === 'object' && value !== null && !Array.isArray(value)
 
 export function decodeProviders(
   value: unknown,
