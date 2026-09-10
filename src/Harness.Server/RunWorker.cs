@@ -1,6 +1,5 @@
 using System.Text;
 using System.Text.Json;
-using System.Text.RegularExpressions;
 using Npgsql;
 using NpgsqlTypes;
 
@@ -46,27 +45,6 @@ internal sealed class RunWorker(
     internal const int MaxProviderStreamBytes = HarnessProviderLimits.MaxProviderStreamBytes;
     internal const int ProviderStreamBytesPerCompletionToken = 512;
     private const int MaxErrorLength = 1_000;
-    internal const int MaxTerminalPreambleRetries = 1;
-    internal const string TerminalPreambleCorrection =
-        "Your previous assistant turn ended with an action preamble but made no tool call. " +
-        "Do not announce or promise work without doing it. Use an available tool now to perform the promised " +
-        "check, run, inspection, or probe. After the tool result, give a complete answer; do not emit another preamble.";
-    private static readonly Regex ActionPreamblePattern = new(
-        @"(?ix)(?:^|[.!?]\s+|\n)\s*(?:" +
-        @"(?:(?:i(?:['’]m|\s+am)|we(?:['’]re|\s+are))\s+)?" +
-        @"(?:checking|running|inspecting|reviewing|verifying|testing|probing|investigating|auditing|examining|validating|looking\s+(?:at|into))\b" +
-        @"|(?:i|we)(?:\s+(?:will|am\s+going\s+to|are\s+going\s+to)|['’]ll)\s+" +
-        @"(?:check|run|inspect|review|verify|test|probe|investigate|audit|examine|validate|look\s+(?:at|into))\b" +
-        @"|let\s+me\s+(?:check|run|inspect|review|verify|test|probe|investigate|audit|examine|validate|look\s+(?:at|into))\b)",
-        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
-    private static readonly Regex ActiveExecutionPromisePattern = new(
-        @"(?ix)^\s*(?:(?:yes|ok(?:ay)?|sure)\s*(?:[,!:;—–-]\s*)?)?" +
-        @"(?:(?:i(?:['’]m|\s+am)|we(?:['’]re|\s+are))\s+)?" +
-        @"doing\s+(?:it|that|so)\s+now\s*[.!]?\s*$",
-        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
-    private static readonly Regex ExactOutputRequestPattern = new(
-        @"(?ix)\b(?:respond|reply|return|output|say)\s+(?:with\s+)?exactly\b|\bverbatim\b|\bexact\s+output\b|\bonly\s+(?:respond|reply|return|output|say)\b",
-        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(100));
     private static readonly TimeSpan IdlePollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
@@ -628,8 +606,6 @@ internal sealed class RunWorker(
         var toolSequence = 0;
         var runSequence = 1;
         var usageAccumulator = new RunUsageAccumulator();
-        var terminalPreambleRetries = 0;
-        var requireToolOnNextTurn = false;
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
                 provider.Type, nameof(IProviderPromptMetricsCapability));
@@ -662,7 +638,7 @@ internal sealed class RunWorker(
         async Task<PreparedPrompt?> MaintainRequestAsync(
             IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
         {
-            if (conversationCompactionMaintenance is null || toolSequence == 0 || requireToolOnNextTurn
+            if (conversationCompactionMaintenance is null || toolSequence == 0
                 || lastAutomaticAttemptSequence == toolSequence) return null;
             if (!conversationCompactionMaintenance.IsUnderPressure(measurement.PromptUsage,
                     measurement.MaximumUsage, measurement.ReservedResponseTokens ?? 0)) return null;
@@ -695,13 +671,9 @@ internal sealed class RunWorker(
 
         while (true)
         {
-            var toolChoice = requireToolOnNextTurn
-                             && (providerCapabilities & ProviderCapabilities.RequiredToolChoice) != 0
-                ? HarnessToolChoice.Required
-                : HarnessToolChoice.Auto;
+            const HarnessToolChoice toolChoice = HarnessToolChoice.Auto;
             int maxCompletionTokens;
-            if (preparedMaxCompletionTokens is int prepared
-                && toolChoice == HarnessToolChoice.Auto)
+            if (preparedMaxCompletionTokens is int prepared)
             {
                 maxCompletionTokens = prepared;
                 preparedMaxCompletionTokens = null;
@@ -789,7 +761,6 @@ internal sealed class RunWorker(
                         }),
                     providerTimeout.Token);
                 if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
-                requireToolOnNextTurn = false;
             }
             catch (Exception exception) when (
                 exception is IHarnessProviderStreamFailure failure
@@ -851,28 +822,6 @@ internal sealed class RunWorker(
                 {
                     throw new InvalidOperationException(
                         $"{providerLabel} assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
-                }
-
-                if (IsToolFreeActionPreamble(turn.AssistantContent, messages))
-                {
-                    const string reason = "tool-free action preamble";
-                    if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
-                    {
-                        throw new InvalidOperationException(
-                            $"{providerLabel} repeatedly returned a {reason} after {MaxTerminalPreambleRetries} corrective retry.");
-                    }
-
-                    terminalPreambleRetries++;
-                    logger?.LogWarning(
-                        "Run {RunId} retrying terminal provider turn ({Retry}/{MaxRetries}): {Reason}; finish reason {FinishReason}, tool count {ToolCallCount}",
-                        claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries, reason,
-                        turn.FinishReason, turn.ToolCalls.Count);
-                    messages.Add(HarnessMessage.Assistant(turn.AssistantContent));
-                    messages.Add(HarnessMessage.User(TerminalPreambleCorrection));
-                    requireToolOnNextTurn = true;
-                    deltaBroadcaster?.ResetProviderTurn(
-                        claim.OwnerUserId, claim.ConversationId, claim.Id);
-                    continue;
                 }
 
                 if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
@@ -1185,7 +1134,6 @@ internal sealed class RunWorker(
             messages = preparedPrompt.Messages;
             preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         }
-        var terminalPreambleRetries = 0;
         var usageAccumulator = new RunUsageAccumulator();
         var resumeContextCheckpoint = false;
         var toolSequence = 0;
@@ -1645,29 +1593,6 @@ internal sealed class RunWorker(
                 && Encoding.UTF8.GetByteCount(reasoning) > MaxReasoningContentBytes)
                 throw new InvalidOperationException(
                     $"Provider reasoning content exceeded the {MaxReasoningContentBytes}-byte UTF-8 limit.");
-
-            if (pendingTerminalContent is null && IsToolFreeActionPreamble(
-                    terminalAssistantContent,
-                    context.Messages))
-            {
-                if (terminalPreambleRetries >= MaxTerminalPreambleRetries)
-                    throw new InvalidOperationException(
-                        $"Provider repeatedly returned a tool-free action preamble after {MaxTerminalPreambleRetries} corrective retry.");
-                terminalPreambleRetries++;
-                logger?.LogWarning(
-                    "Run {RunId} retrying inline-tool provider terminal turn ({Retry}/{MaxRetries}) after a tool-free action preamble",
-                    claim.Id, terminalPreambleRetries, MaxTerminalPreambleRetries);
-                messages = supportsNativeContinuation
-                    ? NativeCorrectiveRetryMessages()
-                    : [.. messages,
-                        HarnessMessage.Assistant(terminalAssistantContent),
-                        HarnessMessage.User(TerminalPreambleCorrection)];
-                context.Messages.Add(HarnessMessage.Assistant(terminalAssistantContent));
-                context.Messages.Add(HarnessMessage.User(TerminalPreambleCorrection));
-                deltaBroadcaster?.ResetProviderTurn(
-                    claim.OwnerUserId, claim.ConversationId, claim.Id);
-                continue;
-            }
 
             if (pendingTerminalContent is not null)
             {
@@ -3388,36 +3313,6 @@ internal sealed class RunWorker(
         return checked((int)available);
     }
 
-    internal static bool IsToolFreeActionPreamble(
-        string content,
-        IReadOnlyList<HarnessMessage> messages)
-    {
-        var trimmed = content.Trim();
-        if (trimmed.Length == 0 || trimmed.Length > 600)
-            return false;
-
-        var lastUserContent = messages
-            .Where(message => message.Kind == HarnessMessageKind.User)
-            .Select(message => message.Content)
-            .LastOrDefault(value => value is not null);
-        if (lastUserContent is not null && ExactOutputRequestPattern.IsMatch(lastUserContent))
-            return false;
-
-        if (ActiveExecutionPromisePattern.IsMatch(trimmed))
-            return true;
-
-        var match = ActionPreamblePattern.Match(trimmed);
-        if (!match.Success)
-            return false;
-
-        var promisedAction = trimmed[match.Index..];
-        var wordCount = Regex.Count(promisedAction, @"\b[\p{L}\p{N}_'-]+\b");
-        return promisedAction.EndsWith(':')
-            || promisedAction.EndsWith("...", StringComparison.Ordinal)
-            || Regex.IsMatch(promisedAction, @"(?i)\b(?:now|next|first|shortly)\s*[.!:]?$")
-            || wordCount <= 24;
-    }
-
     private const string InterruptedRunRecoveryNotice =
         "[Harness run interrupted]\nHarness stopped or restarted before this turn finished. " +
         "Inspect recorded tool outcomes and current state before continuing the latest user request. " +
@@ -4644,9 +4539,6 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Provider turn has no new input for its native continuation.");
         return selected.ToList();
     }
-
-    internal static List<HarnessMessage> NativeCorrectiveRetryMessages() =>
-        [HarnessMessage.User(TerminalPreambleCorrection)];
 
     private sealed record RunContext(
         Guid AgentId,

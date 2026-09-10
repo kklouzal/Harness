@@ -115,15 +115,6 @@ public sealed class CodexProviderAdapterTests
     }
 
     [Fact]
-    public void TerminalPreambleRetryContainsOnlyNewCorrection()
-    {
-        var message = Assert.Single(RunWorker.NativeCorrectiveRetryMessages());
-
-        Assert.Equal(HarnessMessageKind.User, message.Kind);
-        Assert.Contains("made no tool call", message.Content, StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void NativeToolDeclarationsAreTheExactExistingHarnessToolSet()
     {
         var tools = HarnessToolCatalog.All;
