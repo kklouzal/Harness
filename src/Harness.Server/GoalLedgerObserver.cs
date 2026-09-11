@@ -51,7 +51,7 @@ internal sealed class GoalLedgerObserver(
         internal int References;
     }
 
-    internal const int PromptVersion = 14;
+    internal const int PromptVersion = 15;
     internal const int SchemaVersion = 4;
     private static readonly JsonSerializerOptions PayloadOptions = new(JsonSerializerDefaults.Web)
     {
@@ -231,11 +231,13 @@ internal sealed class GoalLedgerObserver(
                             // Rejected submissions still consumed a model call. Include prior
                             // context-expansion calls only while every usage receipt is known.
                             ValidateUsage(exception.Usage);
-                            failedUsage = usageKnown && exception.Usage is { } rejected
+                            usageKnown &= exception.Usage is not null;
+                            batchUsage = usageKnown && exception.Usage is { } rejected
                                 ? new(checked((batchUsage?.PromptTokens ?? 0) + rejected.PromptTokens),
                                     checked((batchUsage?.CompletionTokens ?? 0) + rejected.CompletionTokens),
                                     checked((batchUsage?.TotalTokens ?? 0) + rejected.TotalTokens))
                                 : null;
+                            failedUsage = batchUsage;
                             throw;
                         }
                         ValidateUsage(result.Usage);
@@ -261,7 +263,30 @@ internal sealed class GoalLedgerObserver(
                         }
                         return result;
                     }
-                    var result = await CompleteAsync(messages, maxCompletionTokens);
+                    async Task<HarnessTextCompletion> CompleteWithCorrectionAsync(IReadOnlyList<HarnessMessage> input, int allowance)
+                    {
+                        try { return await CompleteAsync(input, allowance); }
+                        catch (ProviderFunctionSubmissionException rejected) when (rejected.FinishReason != HarnessFinishReason.OutputLimit
+                            && SubmissionCorrection(rejected.FailureCategory) is not null)
+                        {
+                            var feedback = SubmissionCorrection(rejected.FailureCategory)!;
+                            // No usable argument document was received. Record that absence rather
+                            // than treating assistant prose or malformed provider envelopes as a proposal.
+                            await store.RecordRejectedProposalAsync(source, ownerUserId, conversationId,
+                                "", feedback, rejected.Usage, timeout.Token);
+                            if (correctionUsed) throw new GoalLedgerUnavailableException(feedback, rejected);
+                            correctionUsed = true;
+                            var correction = CreateCorrectionPrompt(messages, "", feedback);
+                            var correctionTokens = ProviderResultContract.ValidatePromptTokenCount(
+                                await promptMetrics.CountPlainPromptTokensAsync(provider, correction, options, timeout.Token));
+                            var correctionAllowance = CompletionAllowance(contextMaximum, correctionTokens, headroom);
+                            if (correctionAllowance < GoalLedgerSettings.MinimumCompletionTokens)
+                                throw new GoalLedgerUnavailableException(
+                                    "Goal tool submission was rejected and its correction cannot fit the unchanged evidence snapshot: " + feedback, rejected);
+                            return await CompleteWithCorrectionAsync(correction, correctionAllowance);
+                        }
+                    }
+                    var result = await CompleteWithCorrectionAsync(messages, maxCompletionTokens);
                     GoalLedger ledger;
                     try
                     {
@@ -284,7 +309,7 @@ internal sealed class GoalLedgerObserver(
                                 throw new GoalLedgerUnavailableException(
                                     "Goal proposal was rejected and its correction cannot fit the unchanged evidence snapshot: "
                                     + TextBounds.Truncate(rejected.Message, 750), rejected);
-                            var corrected = await CompleteAsync(correction, correctionAllowance);
+                            var corrected = await CompleteWithCorrectionAsync(correction, correctionAllowance);
                             try
                             {
                                 ledger = await store.ApplyAsync(source, ownerUserId, conversationId, corrected.Content,
@@ -367,6 +392,16 @@ internal sealed class GoalLedgerObserver(
             return null;
         }
     }
+
+    // Only these failures identify a model decision that can be corrected. A malformed
+    // transport envelope, invalid usage, output exhaustion, or unavailable provider cannot.
+    internal static string? SubmissionCorrection(string category) => category switch
+    {
+        "missing_call" => "No tool call was submitted. Call submit_goal_delta exactly once with JSON arguments matching its schema; prose is not a submission.",
+        "multiple_calls" => "Multiple tool calls were submitted. Combine the justified operations into one submit_goal_delta call; submit exactly one decision.",
+        "unexpected_call" => "An unadvertised tool was called. Use only submit_goal_delta with JSON arguments matching its schema.",
+        _ => null
+    };
 
     internal static IReadOnlyList<HarnessMessage> CreateCorrectionPrompt(
         IReadOnlyList<HarnessMessage> original, string proposal, string reason)

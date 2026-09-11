@@ -129,8 +129,8 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 await using var reader = await command.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal("failed", reader.GetString(0));
-                Assert.Equal(30, reader.GetInt32(1));
-                Assert.Contains(invalidFunction ? "missing_call" : finishReason == HarnessFinishReason.OutputLimit
+                Assert.Equal(invalidFunction ? 60 : 30, reader.GetInt32(1));
+                Assert.Contains(invalidFunction ? "No tool call was submitted" : finishReason == HarnessFinishReason.OutputLimit
                     ? "output limit" : "unexpected tool-call finish reason", reader.GetString(2), StringComparison.Ordinal);
                 if (!invalidFunction && finishReason == HarnessFinishReason.ToolCalls)
                     Assert.DoesNotContain("output limit", reader.GetString(2), StringComparison.Ordinal);
@@ -162,7 +162,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                     Assert.NotEqual(scope, pending.Scope);
                     after = pending.Scope;
                 }
-                Assert.Equal(1, plugin.CallCount);
+                Assert.Equal(invalidFunction ? 2 : 1, plugin.CallCount);
             }
             plugin.InvalidFunction = false;
             var countsBeforeHold = (plugin.CallCount, plugin.MetadataCallCount, plugin.PromptCount);
@@ -186,7 +186,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.NotNull(recovered);
             var unchanged = await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None);
             Assert.Equal(recovered, unchanged);
-            Assert.Equal(2, plugin.CallCount);
+            Assert.Equal(invalidFunction ? 3 : 2, plugin.CallCount);
             Assert.Equal(2, plugin.MetadataCallCount);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }

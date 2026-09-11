@@ -19,6 +19,68 @@ public sealed class PersistentGoalLedgerTests
     private static PersistentGoalState Apply(PersistentGoalState state, params Dictionary<string, object?>[] ops) =>
         PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
 
+    [Theory]
+    [InlineData(768, true)]
+    [InlineData(769, false)]
+    public void DetailTextLimitCountsUnicodeCharactersAndPreservesAtomicity(int length, bool accepted)
+    {
+        var state = Apply(Empty, Add("a", "A"));
+        var text = string.Concat(Enumerable.Repeat("🚀", length));
+        var add = Op("add_detail", ("newRef", "new:progress"), ("goalRef", "g1"),
+            ("kind", "progress"), ("text", text));
+        if (accepted)
+        {
+            var result = Apply(state, add);
+            Assert.Equal(text, Assert.Single(Assert.Single(result.Goals).Details).Text);
+            Assert.Equal(text, Assert.Single(Assert.Single(Apply(result,
+                Op("revise_detail", ("detailRef", "d2"), ("text", text))).Goals).Details).Text);
+        }
+        else
+        {
+            var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, add));
+            Assert.Contains("$.operations[0]", error.Message);
+            Assert.Contains("769 Unicode characters; maximum 768", error.Message);
+            Assert.True(error.ProposalRejected);
+            var withDetail = Apply(state, Op("add_detail", ("newRef", "new:d"), ("goalRef", "g1"),
+                ("kind", "progress"), ("text", "Original")));
+            var revisionError = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(withDetail,
+                Op("revise_detail", ("detailRef", "d2"), ("text", text))));
+            Assert.Contains("maximum 768", revisionError.Message);
+            Assert.Equal("Original", Assert.Single(Assert.Single(withDetail.Goals).Details).Text);
+        }
+        Assert.Empty(Assert.Single(state.Goals).Details);
+    }
+
+    [Theory]
+    [InlineData(null, "must be a JSON string")]
+    [InlineData("", "must contain non-whitespace")]
+    [InlineData(" x", "leading or trailing whitespace")]
+    [InlineData("x\0y", "NUL character")]
+    public void DetailTextFailuresExplainRepairWithoutEchoingContent(string? text, string expected)
+    {
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty,
+            Add("a", "A"), Op("add_detail", ("newRef", "new:d"), ("goalRef", "new:a"),
+                ("kind", "progress"), ("text", text))));
+        Assert.Contains("$.operations[1].add_detail", error.Message);
+        Assert.Contains(expected, error.Message);
+        Assert.True(error.ProposalRejected);
+    }
+
+    [Fact]
+    public void SubmissionSchemaUsesDetailLimitWithoutExpandingOtherTextFields()
+    {
+        using var schema = JsonDocument.Parse(PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetRawText());
+        var variants = schema.RootElement.GetProperty("anyOf")[0].GetProperty("properties")
+            .GetProperty("operations").GetProperty("items").GetProperty("anyOf");
+        foreach (var variant in variants.EnumerateArray())
+        {
+            var properties = variant.GetProperty("properties");
+            Assert.Contains("1 to 500 Unicode characters", properties.GetProperty("reason").GetProperty("description").GetString());
+            if (properties.TryGetProperty("text", out var text))
+                Assert.Contains("1 to 768 Unicode characters", text.GetProperty("description").GetString());
+        }
+    }
+
     [Fact]
     public void InvalidJsonRetainsFailureClassificationWithoutPrivateParserDetails()
     {
@@ -37,8 +99,8 @@ public sealed class PersistentGoalLedgerTests
     [InlineData("{\"decision\":\"need_context\",\"requests\":{\"operations\":[]}}", "Goal delta $.requests: unexpected schema property 'operations'.")]
     [InlineData("{\"decision\":\"need_context\",\"requests\":{\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}}", "Goal delta $.requests: unknown property.")]
     [InlineData("{\"decision\":\"need_context\",\"requests\":null}", "Goal delta $.requests: expected an object.")]
-    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"evidenceRefs\":[\"e1\"]}]}", "Goal delta $.operations.set_focus: missing required property 'reason'.")]
-    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"reason\":\"PRIVATE_REASON\",\"evidenceRefs\":[\"e1\"],\"state\":\"active\"}]}", "Goal delta $.operations.set_focus: unexpected schema property 'state'.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"evidenceRefs\":[\"e1\"]}]}", "$.operations[0]: Goal delta $.operations.set_focus: missing required property 'reason'.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"reason\":\"PRIVATE_REASON\",\"evidenceRefs\":[\"e1\"],\"state\":\"active\"}]}", "$.operations[0]: Goal delta $.operations.set_focus: unexpected schema property 'state'.")]
     public void ShapeDiagnosticsUseOnlySchemaOwnedContextAndNeverResponseContent(string json, string expected)
     {
         var error = Assert.Throws<GoalLedgerUnavailableException>(() =>
@@ -721,11 +783,11 @@ public sealed class PersistentGoalLedgerTests
     [InlineData("123")]
     [InlineData("\"\"")]
     [InlineData("\"a\\u0000b\"")]
-    public void CapacityDeclinesNeverLeakReasonsOrInviteApplyCorrection(string reason)
+    public void OnlyValidCapacityDeclinesAreTerminalAndReasonsNeverLeak(string reason)
     {
         var error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
             "{\"decision\":\"capacity_exceeded\",\"reason\":" + reason + "}", Empty, Evidence));
-        Assert.False(error.ProposalRejected);
+        Assert.Equal(reason != "\"PRIVATE_REASON\"", error.ProposalRejected);
         Assert.DoesNotContain("PRIVATE", error.Message);
         Assert.Null(error.InnerException);
     }

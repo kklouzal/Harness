@@ -74,6 +74,16 @@ public sealed class PrivateFunctionSubmissionTests
         Assert.Equal("{\"value\":", completion.Content);
     }
 
+    [Fact]
+    public void InvalidSubmissionRetainsOutputExhaustionForCorrectionPolicy()
+    {
+        using var document = Envelope(Call(name: "wrong_tool"), "length");
+        var exception = Assert.Throws<ProviderFunctionSubmissionException>(() =>
+            OpenAiNonStreamingCompletionParser.Parse(document.RootElement, "test", Function));
+        Assert.Equal("unexpected_call", exception.FailureCategory);
+        Assert.Equal(HarnessFinishReason.OutputLimit, exception.FinishReason);
+    }
+
     [Theory]
     [InlineData("unexpected_call")]
     [InlineData("multiple_calls")]

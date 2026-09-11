@@ -472,11 +472,12 @@ internal sealed record HarnessTextCompletionOptions(
 internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
 
 internal sealed class ProviderFunctionSubmissionException(
-    string providerLabel, string failureCategory, HarnessTextUsage? usage)
+    string providerLabel, string failureCategory, HarnessTextUsage? usage, HarnessFinishReason? finishReason = null)
     : ProviderProtocolException($"{providerLabel} returned an invalid function submission ({failureCategory}).")
 {
     internal string FailureCategory { get; } = failureCategory;
     internal HarnessTextUsage? Usage { get; } = usage;
+    internal HarnessFinishReason? FinishReason { get; } = finishReason;
 }
 
 internal sealed record HarnessJsonSchema(string Name, JsonElement Schema);

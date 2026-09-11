@@ -226,7 +226,7 @@ internal static class OpenAiNonStreamingCompletionParser
     private static string ReadFunctionArguments(JsonElement message, string expectedName,
         HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
     {
-        ProviderFunctionSubmissionException Failure(string category) => new(providerLabel, category, usage);
+        ProviderFunctionSubmissionException Failure(string category) => new(providerLabel, category, usage, finishReason);
         // Ordinary assistant prose is not a submission; null/absent content is normal for tool calls.
         if (CountProperties(message, "content") > 1
             || TryGetUnique(message, "content", out var content)

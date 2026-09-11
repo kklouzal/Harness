@@ -25,6 +25,44 @@ public sealed class GoalProposalCorrectionTests
             new string('x', GoalLedgerSettings.MaxObserverInputBytes), "Rejected"));
     }
 
+    [Theory]
+    [InlineData("missing_call", "No tool call")]
+    [InlineData("multiple_calls", "Multiple tool calls")]
+    [InlineData("unexpected_call", "unadvertised tool")]
+    public void ModelToolSubmissionErrorsHaveActionableFeedback(string category, string detail)
+    {
+        var feedback = GoalLedgerObserver.SubmissionCorrection(category);
+        Assert.Contains(detail, feedback);
+        Assert.Contains("submit_goal_delta", feedback);
+    }
+
+    [Theory]
+    [InlineData("invalid_call")]
+    [InlineData("unknown")]
+    public void MalformedProviderEnvelopesDoNotTriggerModelCorrection(string category) =>
+        Assert.Null(GoalLedgerObserver.SubmissionCorrection(category));
+
+    [PostgreSqlFact]
+    public Task MissingToolCallIsCorrectedAndBothUsageReceiptsAreRetained() => Verify("missing_call");
+
+    [PostgreSqlFact]
+    public Task MultipleToolCallsAreCorrectedWithinTheSameBudget() => Verify("multiple_calls");
+
+    [PostgreSqlFact]
+    public Task WrongToolCallIsCorrectedWithinTheSameBudget() => Verify("unexpected_call");
+
+    [PostgreSqlFact]
+    public Task RepeatedMissingToolCallsStopAfterOneCorrection() => Verify("missing_twice");
+
+    [PostgreSqlFact]
+    public Task ToolSubmissionCorrectionCannotAddASeparateProposalCorrection() => Verify("tool_then_invalid");
+
+    [PostgreSqlFact]
+    public Task ProposalCorrectionCannotAddASeparateToolSubmissionCorrection() => Verify("invalid_then_tool");
+
+    [PostgreSqlFact]
+    public Task OutputExhaustionWithWrongToolDoesNotTriggerCorrection() => Verify("tool_output_limit");
+
     [PostgreSqlFact]
     public Task SuccessfulProposalUsesOneCallAndNoRejectionStorage() => Verify("success");
 
@@ -110,7 +148,7 @@ public sealed class GoalProposalCorrectionTests
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()),
                 new GoalLedgerStore(config), registry, new ProviderAdapterCatalog([plugin]), broadcast,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));
-            var success = scenario is "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill";
+            var success = scenario is "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill" or "missing_call" or "multiple_calls" or "unexpected_call";
             if (success)
             {
                 var result = await observer.ObserveAsync(owner.Id, conversation, run, false, token);
@@ -128,7 +166,7 @@ public sealed class GoalProposalCorrectionTests
                 if (scenario == "output_limit") Assert.Contains("returned argument characters 0; thinking requested off", error.Message);
             }
             Assert.Equal(scenario == "count_unavailable" ? 0
-                : scenario is "success" or "no_room" or "stale" or "stale_valid" or "protocol" or "output_limit" ? 1 : 2, plugin.Calls);
+                : scenario is "success" or "no_room" or "stale" or "stale_valid" or "protocol" or "output_limit" or "tool_output_limit" ? 1 : 2, plugin.Calls);
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
             await using var command = new NpgsqlCommand("""
@@ -141,7 +179,7 @@ public sealed class GoalProposalCorrectionTests
             Assert.Equal(success ? "succeeded" : "failed", reader.GetString(0));
             Assert.Equal(!success, reader.IsDBNull(1));
             using var rejected = JsonDocument.Parse(reader.GetString(2));
-            Assert.Equal(scenario is "success" or "protocol" or "stale_valid" or "count_unavailable" or "output_limit" ? 0 : scenario == "reject_twice" ? 2 : 1, rejected.RootElement.GetArrayLength());
+            Assert.Equal(scenario is "success" or "protocol" or "stale_valid" or "count_unavailable" or "output_limit" or "tool_output_limit" ? 0 : scenario is "reject_twice" or "missing_twice" or "tool_then_invalid" or "invalid_then_tool" ? 2 : 1, rejected.RootElement.GetArrayLength());
             if (rejected.RootElement.GetArrayLength() > 0)
                 Assert.Equal(plugin.FirstProposal, rejected.RootElement[0].GetProperty("proposal").GetString());
             if (success) Assert.DoesNotContain("PRIVATE_SOURCE", reader.GetString(1));
@@ -213,6 +251,13 @@ public sealed class GoalProposalCorrectionTests
             Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available, 32768), new(ProviderCompatibilityState.Compatible, null)));
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice choice, CancellationToken token) => throw new InvalidOperationException("Goal calls must use function-aware plain metrics.");
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
+        {
+            Assert.Empty(tools);
+            Assert.Equal(HarnessToolChoice.Auto, choice);
+            return CountPlainPromptTokensAsync(provider, messages, token);
+        }
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token)
         {
             // The same provider also meters the ledger's user-message injection.
@@ -253,8 +298,18 @@ public sealed class GoalProposalCorrectionTests
                 if (scenario == "overspill")
                     Assert.Contains("spillover ceiling 20480", correction.RootElement.GetProperty("validationError").GetString());
             }
+            if (scenario == "tool_output_limit")
+                throw new ProviderFunctionSubmissionException("Fixture", "unexpected_call", new HarnessTextUsage(100, 10, 110),
+                    HarnessFinishReason.OutputLimit);
+            if (scenario == "missing_twice" || Calls == 2 && scenario == "invalid_then_tool"
+                || Calls == 1 && scenario is "missing_call" or "multiple_calls" or "unexpected_call" or "tool_then_invalid")
+            {
+                if (Calls == 1) FirstProposal = "";
+                throw new ProviderFunctionSubmissionException("Fixture", scenario is "missing_twice" or "tool_then_invalid" or "invalid_then_tool" ? "missing_call" : scenario,
+                    new HarnessTextUsage(100, 10, 110));
+            }
             if (BeforeResult is not null) await BeforeResult();
-            var content = scenario is "success" or "stale_valid" or "overspill" || Calls > 1 && scenario != "reject_twice"
+            var content = scenario is "success" or "stale_valid" or "overspill" || Calls > 1 && scenario is not ("reject_twice" or "tool_then_invalid")
                 ? GoalLedgerTestDelta.FromPrompt(messages[1].Content!, "Parser work",
                     scenario == "overspill" && Calls == 1 ? "Authorized parser change pending consolidation" : "Authorized parser change") : Rejected;
             if (scenario == "pending_focus")
