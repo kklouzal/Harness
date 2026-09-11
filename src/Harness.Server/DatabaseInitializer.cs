@@ -382,9 +382,20 @@ internal sealed class DatabaseInitializer(
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
             name text NOT NULL CHECK (name = btrim(name) AND char_length(name) BETWEEN 1 AND 100),
-            system_prompt text NOT NULL CHECK (char_length(system_prompt) <= 10000),
+            system_prompt text NOT NULL CONSTRAINT agents_system_prompt_bytes_check CHECK (octet_length(system_prompt) <= 32768),
             UNIQUE (id, owner_user_id)
         );
+
+        DO $migration$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'agents'::regclass AND conname = 'agents_system_prompt_bytes_check') THEN
+                ALTER TABLE agents ADD CONSTRAINT agents_system_prompt_bytes_check
+                    CHECK (octet_length(system_prompt) <= 32768);
+            END IF;
+            ALTER TABLE agents DROP CONSTRAINT IF EXISTS agents_system_prompt_check;
+        END
+        $migration$;
 
         CREATE INDEX IF NOT EXISTS agents_owner_name_idx
             ON agents (owner_user_id, name, id);

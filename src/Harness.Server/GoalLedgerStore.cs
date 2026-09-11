@@ -11,6 +11,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     // two proposals has a bounded reason and fixed metadata/usage overhead.
     internal const int MaxRejectedProposalStorageBytes = 2 * (GoalLedgerSettings.MaxProviderResponseBytes * 6 + 1000 * 6 + 1024);
     internal static readonly string RejectedProposalConstraintSql = $"""
+        ALTER TABLE conversation_goal_ledger_updates ADD COLUMN IF NOT EXISTS context_requests jsonb NOT NULL DEFAULT '[]'::jsonb;
         DO $migration$
         BEGIN
             IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_rejected_proposals_bound_check'
@@ -18,6 +19,12 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_rejected_proposals_bound_check
                     CHECK(jsonb_typeof(rejected_proposals)='array' AND jsonb_array_length(rejected_proposals)<=2
                         AND octet_length(rejected_proposals::text)<={MaxRejectedProposalStorageBytes});
+            END IF;
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_context_requests_bound_check'
+                AND conrelid='conversation_goal_ledger_updates'::regclass) THEN
+                ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_context_requests_bound_check
+                    CHECK(jsonb_typeof(context_requests)='array' AND jsonb_array_length(context_requests)<=3
+                        AND octet_length(context_requests::text)<=393216);
             END IF;
         END $migration$;
         """;
@@ -316,7 +323,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 .Select(detail => detail.Alias)).Distinct().Order().ToArray();
         // Two observer expansions may each explicitly request at most 32 details.
         if (historicalAliases.Length > 64)
-            throw new GoalLedgerUnavailableException("Goal historical detail expansion exceeds its bound.");
+            throw ContextUnavailable("Historical detail limit reached (64). Request fewer specific details or proceed with supplied evidence.");
         var expandedState = persisted.State with { RequestedHistoricalDetailAliases = historicalAliases };
         var supportingRefs = persisted.State.Goals.SelectMany(goal =>
             requested.Contains($"g{goal.Alias}")
@@ -390,17 +397,19 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         }
         if (evidence.Any(item => item.Origins.Count > 1024))
             throw new GoalLedgerUnavailableException("Requested evidence has excessive append provenance.");
-        if (evidence.Count > 32) throw new GoalLedgerUnavailableException("Goal evidence expansion exceeds its bound.");
+        if (evidence.Count > 32) throw ContextUnavailable("Request would exceed 32 recalled evidence events. Request fewer specific detailRefs instead of a whole goal, or proceed with supplied evidence.");
         if (persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
             && evidence.Count == source.ContextEvidence.Count
             && historicalAliases.Length == source.PersistentState.RequestedHistoricalDetailAliases.Count)
-            throw new GoalLedgerUnavailableException(NoAdditionalContextReason(source, request));
+            throw ContextUnavailable(NoAdditionalContextReason(source, request) + " Query searches saved goal outcomes only, not transcripts. Narrow the request or decide using supplied evidence; do not invent missing support.");
         await transaction.CommitAsync(token);
         var expanded = source with { PersistentState = expandedState, ContextEvidence = evidence };
         var resized = await ResizeAsync(expanded, owner, conversation,
             DefaultInputBudget(expanded.PreviousLedger, expanded.PersistentState, expanded.ContextEvidence), token);
         return resized;
     }
+
+    private static GoalLedgerUnavailableException ContextUnavailable(string message) => new(message) { ContextRequestRejected = true };
 
     internal static string NoAdditionalContextReason(GoalLedgerObservationSource source,
         PersistentGoalContextRequestException request)
@@ -489,7 +498,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             duplicate.Parameters.AddWithValue("outcome", added.Outcome);
             duplicate.Parameters.AddWithValue("included", previous.Goals.Select(goal => goal.Id).ToArray());
             if (await duplicate.ExecuteScalarAsync(cancellationToken) is long existingAlias)
-                throw new PersistentGoalContextRequestException([$"g{existingAlias}"], null);
+                throw new PersistentGoalContextRequestException([$"g{existingAlias}"], null) { CoreRequested = true };
         }
         await PersistentGoalStore.SaveNodesAsync(connection, transaction, source.ScopeId,
             previous.Goals, state.Goals, source.AttemptId, cancellationToken);
@@ -516,21 +525,34 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
 
     // Rejections are audit evidence, never applied operations. Persist before a
     // correction call; its success must not erase the first rejected proposal.
-    internal async Task RecordRejectedProposalAsync(GoalLedgerObservationSource source, Guid ownerUserId,
-        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, CancellationToken token)
+    internal Task RecordRejectedProposalAsync(GoalLedgerObservationSource source, Guid ownerUserId,
+        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, CancellationToken token) =>
+        RecordFeedbackAsync(source, ownerUserId, conversationId, proposal, reason, usage, false, token);
+
+    internal Task RecordContextRequestAsync(GoalLedgerObservationSource source, Guid ownerUserId,
+        Guid conversationId, PersistentGoalContextRequestException request, string outcome,
+        HarnessTextUsage? usage, CancellationToken token) =>
+        RecordFeedbackAsync(source, ownerUserId, conversationId,
+            JsonSerializer.Serialize(new { refs = request.Refs, query = request.Query, origin = request.CoreRequested ? "core_duplicate_goal" : "model" }), outcome, usage, true, token);
+
+    private async Task RecordFeedbackAsync(GoalLedgerObservationSource source, Guid ownerUserId,
+        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, bool contextRequest, CancellationToken token)
     {
-        if (Encoding.UTF8.GetByteCount(proposal) > GoalLedgerSettings.MaxProviderResponseBytes)
+        if (Encoding.UTF8.GetByteCount(proposal) > (contextRequest ? 100_000 : GoalLedgerSettings.MaxProviderResponseBytes))
             throw new GoalLedgerUnavailableException("Rejected goal proposal exceeded its audit storage bound.");
-        var rejected = JsonSerializer.Serialize(new { proposal, reason = TextBounds.Truncate(reason, 1000), usage });
+        var rejected = contextRequest
+            ? JsonSerializer.Serialize(new { request = JsonSerializer.Deserialize<JsonElement>(proposal), outcome = TextBounds.Truncate(reason, 1000), usage })
+            : JsonSerializer.Serialize(new { proposal, reason = TextBounds.Truncate(reason, 1000), usage });
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
         await LockAsync(connection, transaction, ownerUserId, conversationId, token);
-        await using var command = new NpgsqlCommand("""
+        var column = contextRequest ? "context_requests" : "rejected_proposals";
+        await using var command = new NpgsqlCommand($"""
             UPDATE conversation_goal_ledger_updates attempt SET
-                rejected_proposals=rejected_proposals || jsonb_build_array(@rejected::jsonb)
+                {column}={column} || jsonb_build_array(@rejected::jsonb)
             WHERE attempt.id=@id AND attempt.owner_user_id=@owner AND attempt.conversation_id=@conversation
-                AND attempt.status='pending' AND jsonb_array_length(attempt.rejected_proposals)<2
+                AND attempt.status='pending' AND jsonb_array_length(attempt.{column})<{(contextRequest ? 3 : 2)}
             RETURNING COALESCE(attempt.source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
                     FROM messages WHERE id=attempt.source_message_id)
                 AND EXISTS(SELECT 1 FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id

@@ -553,6 +553,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
             var repeated = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
                 expanded, owner.Id, conversation, request, token));
             Assert.Contains("requested_references_already_supplied", repeated.Message);
+            Assert.True(repeated.ContextRequestRejected);
             // The second lookup reveals another detail even though its evidence is
             // already supplied, and retains the first request-local historical view.
             var second = await store.ExpandAsync(expanded, owner.Id, conversation,
@@ -569,6 +570,36 @@ public sealed class PersistentGoalStorePostgreSqlTests
                 JsonSerializer.SerializeToElement(PersistentGoalStore.PromptView(source.PersistentState!),
                     new JsonSerializerOptions(JsonSerializerDefaults.Web)).GetProperty("goals")[0]
                     .GetProperty("details").EnumerateArray().ToArray();
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task OversizedRecallReturnsRecoverableFeedbackWithoutDiscardingEarlierContext()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-recall-bound-{Guid.NewGuid():N}", "Goal recall owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
+            var evidence = new List<Guid> { user };
+            for (var i = 0; i < 32; i++) evidence.Add(await AppendEvidenceAsync(cs, owner.Id, conversation, run, token, i + 1));
+            var store = new GoalLedgerStore(config);
+            var first = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            await store.ApplyAsync(first, owner.Id, conversation, "{\"decision\":\"apply\",\"operations\":[]}", null, token);
+            await AppendEvidenceAsync(cs, owner.Id, conversation, run, token, 33);
+            var current = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            var expanded = await store.ExpandAsync(current, owner.Id, conversation,
+                new PersistentGoalContextRequestException(evidence.Take(32).Select(id => id.ToString()).ToArray(), null), token);
+            Assert.Equal(32, expanded.ContextEvidence.Count);
+            var error = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(expanded,
+                owner.Id, conversation, new PersistentGoalContextRequestException([evidence[32].ToString()], null), token));
+            Assert.True(error.ContextRequestRejected);
+            Assert.Contains("32 recalled evidence", error.Message);
+            Assert.Equal(32, expanded.ContextEvidence.Count);
+            Assert.Empty(current.ContextEvidence);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
@@ -663,6 +694,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
                 goalExpansion, owner.Id, conversation,
                 new PersistentGoalContextRequestException([$"d{detail.Alias}"], null), token));
             Assert.Contains("requested_references_already_supplied", repeated.Message);
+            Assert.True(repeated.ContextRequestRejected);
 
             var crossScope = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => store.ExpandAsync(
                 current, owner.Id, conversation,
@@ -776,15 +808,16 @@ public sealed class PersistentGoalStorePostgreSqlTests
         return (conversation, run, user);
     }
 
-    private static async Task<Guid> AppendEvidenceAsync(string cs, Guid owner, Guid conversation, Guid run, CancellationToken token)
+    private static async Task<Guid> AppendEvidenceAsync(string cs, Guid owner, Guid conversation, Guid run, CancellationToken token, int sequence = 1)
     {
         var id = Guid.NewGuid();
         await using var connection = new NpgsqlConnection(cs);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
-            VALUES(@id,@owner,@conversation,@run,1,'assistant','Package build result observed.');
+            VALUES(@id,@owner,@conversation,@run,@sequence,'assistant','Package build result observed.');
             """, connection);
+        command.Parameters.AddWithValue("sequence", sequence);
         command.Parameters.AddWithValue("id", id);
         command.Parameters.AddWithValue("owner", owner);
         command.Parameters.AddWithValue("conversation", conversation);

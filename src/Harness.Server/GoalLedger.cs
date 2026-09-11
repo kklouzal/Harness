@@ -443,4 +443,5 @@ internal sealed class GoalLedgerUnavailableException(string message, Exception? 
     : Exception(message, inner)
 {
     internal bool ProposalRejected { get; init; }
+    internal bool ContextRequestRejected { get; init; }
 }

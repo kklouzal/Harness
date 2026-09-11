@@ -219,8 +219,8 @@ internal static class PersistentGoalStore
     {
         const int maximum = PersistentGoalProjection.MaximumGoals;
         var requested = (extraRefs ?? []).Distinct(StringComparer.Ordinal).ToArray();
-        if (requested.Length > PersistentGoalProjection.MaximumGoals + 96 || query?.Length > 1024)
-            throw new GoalLedgerUnavailableException("Goal context request exceeds its bound.");
+        if (requested.Length > PersistentGoalProjection.MaximumGoals + 96 || query?.EnumerateRunes().Count() > 1024)
+            throw new GoalLedgerUnavailableException("Goal context request exceeds its bound. Request fewer specific references.") { ContextRequestRejected = true };
         var aliases = new List<long>();
         var lookupPayloads = new List<string>();
         foreach (var reference in requested)
@@ -250,12 +250,12 @@ internal static class PersistentGoalStore
             while (await reader.ReadAsync(token))
             {
                 if (nodes.Count >= maximum)
-                    throw new GoalLedgerUnavailableException("The current goal branch exceeds the bounded observer view; canonical history remains saved.");
+                    throw new GoalLedgerUnavailableException("The current goal branch exceeds the bounded observer view; canonical history remains saved. Narrow the context request.") { ContextRequestRejected = requested.Length > 0 || query is not null };
                 var node = JsonSerializer.Deserialize<PersistentGoal>(reader.GetString(0), Json)
                     ?? throw new InvalidOperationException("Invalid stored goal.");
                 entityCount += 1 + node.Details.Count + node.ConstraintRefs.Count;
                 if (entityCount > PersistentGoalLedgerContract.MaximumEntities)
-                    throw new GoalLedgerUnavailableException("The current goal details exceed the bounded observer view.");
+                    throw new GoalLedgerUnavailableException("The current goal details exceed the bounded observer view. Request fewer specific details.") { ContextRequestRejected = requested.Length > 0 || query is not null };
                 nodes.Add(node.Id, node);
             }
         }
@@ -332,7 +332,7 @@ internal static class PersistentGoalStore
             .ToHashSet(StringComparer.Ordinal);
         if (requested.Any(reference => reference.Length > 1 && reference[0] is 'g' or 'd'
             && long.TryParse(reference.AsSpan(1), out _) && !loadedAliases.Contains(reference)))
-            throw new GoalLedgerUnavailableException("Requested goal or detail does not exist in this scope.");
+            throw new GoalLedgerUnavailableException("Requested goal or detail does not exist in this scope. Use supplied aliases or proceed without that context; do not invent evidence.") { ContextRequestRejected = true };
         if (primary is Guid selected && !nodes.ContainsKey(selected))
             throw new GoalLedgerUnavailableException("The primary goal is unavailable.");
         await using var complete = new NpgsqlCommand("""

@@ -85,7 +85,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
 | `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt }]`, ordered by name then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs#L15) |
-| `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–10,000 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs#L16) |
+| `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–32,768 UTF-8 bytes (32 KiB; empty is allowed) | [handler](../src/Harness.Server/FeatureEndpoints.cs#L16) |
 | `PUT /api/agents/{agentId}` | `{ name, systemPrompt }` | fully replaces the owned agent's editable fields using the same validation as create | [handler](../src/Harness.Server/FeatureEndpoints.cs#L17) |
 | `DELETE /api/agents/{agentId}` | — | deletes an owned agent and all cascaded history; `204`, or `409` if any conversation has a queued/running run | [handler](../src/Harness.Server/FeatureEndpoints.cs#L18) |
 | `GET /api/agents/{agentId}/conversations` | — | owned conversations, ordered by title then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs#L19) |

@@ -210,6 +210,20 @@ public sealed class DatabaseInitializerTests
 
             await using var upgradedConnection = new NpgsqlConnection(schemaConnectionString);
             await upgradedConnection.OpenAsync();
+            await using (var promptUpdate = new NpgsqlCommand(
+                "UPDATE agents SET system_prompt = @prompt WHERE id = @id", upgradedConnection))
+            {
+                promptUpdate.Parameters.AddWithValue("id", agentId);
+                var prompt = promptUpdate.Parameters.AddWithValue("prompt", new string('p', 32768));
+                Assert.Equal(1, await promptUpdate.ExecuteNonQueryAsync());
+                prompt.Value = string.Concat(Enumerable.Repeat("😀", 8192));
+                Assert.Equal(1, await promptUpdate.ExecuteNonQueryAsync());
+                prompt.Value = (string)prompt.Value + "a";
+                var error = await Assert.ThrowsAsync<PostgresException>(() => promptUpdate.ExecuteNonQueryAsync());
+                Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+                Assert.Equal("agents_system_prompt_bytes_check", error.ConstraintName);
+            }
+
             await using var verify = new NpgsqlCommand("""
                 INSERT INTO messages (id, owner_user_id, conversation_id, role, content)
                 VALUES (@assistant_id, @user_id, @conversation_id, 'assistant', 'Assistant works');

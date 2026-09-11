@@ -35,6 +35,7 @@ internal sealed class PersistentGoalContextRequestException(
 {
     internal IReadOnlyList<string> Refs { get; } = refs;
     internal string? Query { get; } = query;
+    internal bool CoreRequested { get; init; }
 }
 
 // Pure validation/application. Persistence owns the evidence frontier, source proof,
@@ -107,6 +108,8 @@ internal static class PersistentGoalLedgerContract
                         if (field != "evidenceRefs" && requestedValues.Any(value =>
                             !Regex.IsMatch(value, field == "goalRefs" ? @"^g[1-9][0-9]*\z" : @"^d[1-9][0-9]*\z", RegexOptions.CultureInvariant)))
                             throw Invalid("Context goalRefs must use existing gN aliases and detailRefs existing dN aliases. Do not use new:name or UUIDs for these fields.");
+                        if (field == "evidenceRefs" && requestedValues.Any(value => !Guid.TryParseExact(value, "D", out _)))
+                            throw Invalid("Context evidenceRefs must be source-event UUIDs. Put gN aliases in goalRefs and dN aliases in detailRefs.");
                         requestedRefs.AddRange(requestedValues);
                     }
                 var query = requests.TryGetProperty("query", out _) ? Text(requests, "query", 1024) : null;
@@ -671,13 +674,13 @@ internal static class PersistentGoalLedgerContract
             {
                 "goalRefs" => RefSchema(pattern: "^g[1-9][0-9]*$"),
                 "detailRefs" => RefSchema(pattern: "^d[1-9][0-9]*$"),
-                _ => TextSchema(128)
+                _ => new { type = "string", pattern = "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$", description = "Source-event UUID, not a goal/detail alias." }
             }
         };
         var requests = new Dictionary<string, object>();
         foreach (var key in new[] { "goalRefs", "detailRefs", "evidenceRefs" })
             requests[key] = RequestList(key, 0);
-        requests["query"] = TextSchema(1024);
+        requests["query"] = new { type = "string", minLength = 1, maxLength = 1024, description = "Case-insensitive substring of saved goal outcomes only; not a transcript or tool-output search. Use specific goalRefs/detailRefs to recall backing evidence." };
         // Keep each alternative self-contained: generation backends may not intersect
         // sibling properties with anyOf when compiling the grammar.
         var requestVariants = requests.Keys.Select(key =>

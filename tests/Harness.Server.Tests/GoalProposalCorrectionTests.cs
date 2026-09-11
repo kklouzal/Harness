@@ -103,6 +103,27 @@ public sealed class GoalProposalCorrectionTests
     [PostgreSqlFact]
     public Task ProviderProtocolFailureIsNotAProposalCorrectionCandidate() => Verify("protocol");
 
+    [PostgreSqlFact]
+    public Task EmptyContextLookupReturnsFeedbackAndAllowsAnAtomicProposal() => Verify("context_no_match");
+
+    [PostgreSqlFact]
+    public Task MissingGoalAliasReturnsFeedbackAndAllowsAnAtomicProposal() => Verify("context_missing");
+
+    [PostgreSqlFact]
+    public Task AlreadySuppliedEvidenceReturnsFeedbackInsteadOfFailing() => Verify("context_supplied");
+
+    [PostgreSqlFact]
+    public Task RepeatedContextRequestReceivesFinalProposalOpportunity() => Verify("context_repeat");
+
+    [PostgreSqlFact]
+    public Task RepeatedContextRequestsStopAtTheBoundAndRetainAllRequests() => Verify("context_exhausted");
+
+    [PostgreSqlFact]
+    public Task ContextFeedbackDoesNotConsumeTheProposalCorrectionBudget() => Verify("context_then_invalid");
+
+    [PostgreSqlFact]
+    public Task CorrectedProposalCanRequestContextAndContinue() => Verify("invalid_then_context");
+
     private static async Task Verify(string scenario)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
@@ -152,7 +173,8 @@ public sealed class GoalProposalCorrectionTests
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()),
                 new GoalLedgerStore(config), registry, new ProviderAdapterCatalog([plugin]), broadcast,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));
-            var success = scenario is "batch_evidence" or "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill" or "missing_call" or "multiple_calls" or "unexpected_call";
+            var success = scenario is "batch_evidence" or "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill" or "missing_call" or "multiple_calls" or "unexpected_call"
+                or "context_no_match" or "context_missing" or "context_supplied" or "context_repeat" or "context_then_invalid" or "invalid_then_context";
             if (success)
             {
                 var result = await observer.ObserveAsync(owner.Id, conversation, run, false, token);
@@ -170,11 +192,12 @@ public sealed class GoalProposalCorrectionTests
                 if (scenario == "output_limit") Assert.Contains("returned argument characters 0; thinking requested off", error.Message);
             }
             Assert.Equal(scenario == "count_unavailable" ? 0
+                : scenario is "context_repeat" or "context_exhausted" or "context_then_invalid" or "invalid_then_context" ? 3
                 : scenario is "success" or "no_room" or "stale" or "stale_valid" or "protocol" or "output_limit" or "tool_output_limit" ? 1 : 2, plugin.Calls);
             await using var connection = new NpgsqlConnection(cs);
             await connection.OpenAsync(token);
             await using var command = new NpgsqlCommand("""
-                SELECT status,operations::text,rejected_proposals::text,prompt_tokens,completion_tokens,total_tokens
+                SELECT status,operations::text,rejected_proposals::text,prompt_tokens,completion_tokens,total_tokens,context_requests::text
                 FROM conversation_goal_ledger_updates WHERE run_id=@run;
                 """, connection);
             command.Parameters.AddWithValue("run", run);
@@ -183,9 +206,29 @@ public sealed class GoalProposalCorrectionTests
             Assert.Equal(success ? "succeeded" : "failed", reader.GetString(0));
             Assert.Equal(!success, reader.IsDBNull(1));
             using var rejected = JsonDocument.Parse(reader.GetString(2));
-            Assert.Equal(scenario is "success" or "protocol" or "stale_valid" or "count_unavailable" or "output_limit" or "tool_output_limit" ? 0 : scenario is "reject_twice" or "missing_twice" or "tool_then_invalid" or "invalid_then_tool" ? 2 : 1, rejected.RootElement.GetArrayLength());
+            Assert.Equal(scenario is "success" or "protocol" or "stale_valid" or "count_unavailable" or "output_limit" or "tool_output_limit"
+                or "context_no_match" or "context_missing" or "context_supplied" or "context_repeat" or "context_exhausted" ? 0 : scenario is "reject_twice" or "missing_twice" or "tool_then_invalid" or "invalid_then_tool" ? 2 : 1, rejected.RootElement.GetArrayLength());
             if (rejected.RootElement.GetArrayLength() > 0)
-                Assert.Equal(plugin.FirstProposal, rejected.RootElement[0].GetProperty("proposal").GetString());
+                Assert.Equal(scenario == "context_then_invalid" ? Rejected : plugin.FirstProposal,
+                    rejected.RootElement[0].GetProperty("proposal").GetString());
+            using var contextRequests = JsonDocument.Parse(reader.GetString(6));
+            Assert.Equal(scenario == "context_exhausted" ? 3 : scenario == "context_repeat" ? 2
+                : scenario is "context_no_match" or "context_missing" or "context_supplied" or "context_then_invalid" or "invalid_then_context" ? 1 : 0,
+                contextRequests.RootElement.GetArrayLength());
+            if (scenario.StartsWith("context_", StringComparison.Ordinal) || scenario == "invalid_then_context")
+            {
+                foreach (var entry in contextRequests.RootElement.EnumerateArray())
+                {
+                    Assert.Equal(100, entry.GetProperty("usage").GetProperty("PromptTokens").GetInt32());
+                    Assert.Equal(10, entry.GetProperty("usage").GetProperty("CompletionTokens").GetInt32());
+                }
+                var audit = contextRequests.RootElement.GetRawText();
+                var request = contextRequests.RootElement[0].GetProperty("request");
+                if (scenario == "context_missing") Assert.Equal("g999", Assert.Single(request.GetProperty("refs").EnumerateArray()).GetString());
+                else if (scenario == "context_supplied") Assert.Single(request.GetProperty("refs").EnumerateArray());
+                else Assert.Equal("Unavailable saved parser outcome", request.GetProperty("query").GetString());
+                Assert.Contains(scenario == "context_supplied" ? "already_supplied" : scenario == "context_missing" ? "does not exist in this scope" : "query_returned_no_additional_context", audit);
+            }
             if (success) Assert.DoesNotContain("PRIVATE_SOURCE", reader.GetString(1));
             if (scenario is "unknown_usage" or "protocol" or "count_unavailable")
             {
@@ -220,6 +263,12 @@ public sealed class GoalProposalCorrectionTests
             {
                 var violation = await Assert.ThrowsAsync<PostgresException>(() => Sql(
                     "UPDATE conversation_goal_ledger_updates SET rejected_proposals='[{},{},{}]'::jsonb WHERE run_id=@run"));
+                Assert.Equal(PostgresErrorCodes.CheckViolation, violation.SqlState);
+            }
+            if (scenario == "context_exhausted")
+            {
+                var violation = await Assert.ThrowsAsync<PostgresException>(() => Sql(
+                    "UPDATE conversation_goal_ledger_updates SET context_requests='[{},{},{},{}]'::jsonb WHERE run_id=@run"));
                 Assert.Equal(PostgresErrorCodes.CheckViolation, violation.SqlState);
             }
             if (scenario == "reject_twice")
@@ -299,7 +348,7 @@ public sealed class GoalProposalCorrectionTests
             Assert.InRange(maxCompletionTokens, GoalLedgerSettings.MinimumCompletionTokens, GoalLedgerSettings.MaxCompletionTokens);
             if (scenario == "protocol") throw new ProviderProtocolException("Controlled protocol failure");
             if (scenario == "output_limit") return new("", HarnessFinishReason.OutputLimit, new HarnessTextUsage(100, 10, 110));
-            if (Calls > 1)
+            if (Calls > 1 && !scenario.StartsWith("context_", StringComparison.Ordinal) && scenario != "invalid_then_context")
             {
                 Assert.Equal(3, messages.Count);
                 using var correction = ParseCorrection(messages[2]);
@@ -360,6 +409,40 @@ public sealed class GoalProposalCorrectionTests
                         evidenceRefs = new[] { Calls == 1 ? $"d{117 + i}" : evidence }
                     }));
                 content = proposal.ToJsonString();
+            }
+            if (scenario.StartsWith("context_", StringComparison.Ordinal) || scenario == "invalid_then_context")
+            {
+                var requestContext = scenario == "invalid_then_context" ? Calls == 2
+                    : Calls == 1 || scenario is "context_repeat" or "context_exhausted" && Calls == 2
+                    || scenario == "context_exhausted" && Calls == 3;
+                if (Calls > (scenario == "invalid_then_context" ? 2 : 1))
+                {
+                    var feedback = messages.Skip(2).Select(message => message.Content!).ToArray();
+                    Assert.Contains(feedback, item => item.Contains("remainingLookups", StringComparison.Ordinal));
+                    Assert.Contains(feedback, item => item.Contains(scenario == "context_supplied"
+                        ? "already_supplied" : scenario == "context_missing" ? "does not exist in this scope" : "query_returned_no_additional_context", StringComparison.Ordinal));
+                    if (scenario is "context_repeat" or "context_exhausted" && Calls == 3)
+                    {
+                        Assert.Contains(feedback, item => item.Contains("repeat", StringComparison.OrdinalIgnoreCase));
+                        var lastFeedback = messages.Last(message => message.Content!.Contains("remainingLookups", StringComparison.Ordinal));
+                        using var data = ParseCorrection(lastFeedback);
+                        Assert.Equal(0, data.RootElement.GetProperty("remainingLookups").GetInt32());
+                    }
+                }
+                if (requestContext)
+                {
+                    using var payload = JsonDocument.Parse(messages[1].Content!);
+                    content = scenario == "context_missing" ? "{\"decision\":\"need_context\",\"requests\":{\"goalRefs\":[\"g999\"]}}"
+                        : scenario == "context_supplied" ? JsonSerializer.Serialize(new
+                        {
+                            decision = "need_context",
+                            requests = new { evidenceRefs = new[] { payload.RootElement.GetProperty("events")[0].GetProperty("evidenceRef").GetString() } }
+                        }) : "{\"decision\":\"need_context\",\"requests\":{\"query\":\"Unavailable saved parser outcome\"}}";
+                }
+                else if (scenario == "context_then_invalid" && Calls == 2 || scenario == "invalid_then_context" && Calls == 1)
+                    content = Rejected;
+                else
+                    content = GoalLedgerTestDelta.FromPrompt(messages[1].Content!, "Parser work", "Authorized parser change");
             }
             if (Calls == 1) FirstProposal = content;
             return new(content, HarnessFinishReason.Completed,

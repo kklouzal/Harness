@@ -615,9 +615,30 @@ public sealed class FeatureEndpointTests
             Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
                 $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = (string?)null })).StatusCode);
             Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
-                $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = new string('p', 10_001) })).StatusCode);
+                $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = new string('p', 32_769) })).StatusCode);
             await AssertNotFound(client.PutAsJsonAsync(
                 $"/api/agents/{Guid.NewGuid()}", new { name = "Missing", systemPrompt = "" }));
+
+            foreach (var prompt in new[] { new string('p', 32_768), string.Concat(Enumerable.Repeat("😀", 8192)) })
+            {
+                using var created = await client.PostAsJsonAsync(
+                    "/api/agents", new { name = "Boundary", systemPrompt = prompt });
+                Assert.Equal(HttpStatusCode.Created, created.StatusCode);
+                var boundaryAgent = (await created.Content.ReadFromJsonAsync<AgentResponse>())!;
+                Assert.Equal(prompt, boundaryAgent.SystemPrompt);
+                using var deleted = await client.DeleteAsync($"/api/agents/{boundaryAgent.Id}");
+                Assert.True(deleted.IsSuccessStatusCode);
+                using var accepted = await client.PutAsJsonAsync(
+                    $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = prompt });
+                Assert.Equal(HttpStatusCode.OK, accepted.StatusCode);
+                Assert.Equal(prompt, (await accepted.Content.ReadFromJsonAsync<AgentResponse>())!.SystemPrompt);
+                using var rejected = await client.PutAsJsonAsync(
+                    $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = prompt + "a" });
+                Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+                using var rejectedCreate = await client.PostAsJsonAsync(
+                    "/api/agents", new { name = "Valid", systemPrompt = prompt + "a" });
+                Assert.Equal(HttpStatusCode.BadRequest, rejectedCreate.StatusCode);
+            }
 
             using var updateResponse = await client.PutAsJsonAsync(
                 $"/api/agents/{agent.Id}", new { name = "  Analyst  ", systemPrompt = "" });

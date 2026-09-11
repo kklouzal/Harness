@@ -118,7 +118,7 @@ import {
   type ProviderProgress,
 } from './providerTelemetry.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
-import { agentDraftIsDirty, agentPromptPreview } from './agentView.ts'
+import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes } from './agentView.ts'
 import {
   reservePercentage,
   tokensFromPercentage,
@@ -744,6 +744,10 @@ export function App() {
     failedQueuedTurn?.error ?? null,
   )
   const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const systemPromptBytes = useMemo(() => agentSystemPromptBytes(systemPrompt), [systemPrompt])
+  const editSystemPromptBytes = useMemo(() => agentSystemPromptBytes(editSystemPrompt), [editSystemPrompt])
+  const systemPromptTooLarge = systemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
+  const editSystemPromptTooLarge = editSystemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
   const selectedAgentDirty = selectedAgent
     ? agentDraftIsDirty(selectedAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
     : false
@@ -1916,7 +1920,7 @@ export function App() {
 
   async function createAgent(event: FormEvent) {
     event.preventDefault()
-    if (creatingAgentRef.current) return
+    if (creatingAgentRef.current || systemPromptTooLarge) return
     creatingAgentRef.current = true
     setCreatingAgent(true)
     setChannelError('mutation', null)
@@ -1989,7 +1993,7 @@ export function App() {
 
   async function updateAgent(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAgentId || !tryAcquireAgentMutation(selectedAgentId)) return
+    if (!selectedAgentId || editSystemPromptTooLarge || !tryAcquireAgentMutation(selectedAgentId)) return
     const agentId = selectedAgentId
     setSavingAgentId(agentId)
     setAgentEditStatus(null)
@@ -3993,10 +3997,10 @@ export function App() {
                 <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
                 <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} />
                 <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
-                <textarea id="new-agent-prompt" maxLength={10000} rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
+                <textarea id="new-agent-prompt" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
                 <div className={workspaceClasses.toolbar}>
-                  <small>{systemPrompt.length.toLocaleString()} / 10,000</small>
-                  <button disabled={creatingAgent || deletingAgentId !== null} type="submit">
+                  <small id="new-agent-prompt-size">{systemPromptBytes.toLocaleString()} / {AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB){systemPromptTooLarge ? ' — shorten the prompt to save.' : ''}</small>
+                  <button disabled={creatingAgent || deletingAgentId !== null || systemPromptTooLarge} type="submit">
                     {creatingAgent ? 'Creating…' : 'Create agent'}
                   </button>
                 </div>
@@ -4034,7 +4038,7 @@ export function App() {
                       <span className={selectedAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
                         {savingAgentId === selectedAgent.id ? 'Saving…' : agentEditStatus ?? (selectedAgentDirty ? 'Unsaved changes' : 'Up to date')}
                       </span>
-                      <button disabled={selectedAgentMutating || !selectedAgentDirty} type="submit">
+                      <button disabled={selectedAgentMutating || !selectedAgentDirty || editSystemPromptTooLarge} type="submit">
                         {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
                       </button>
                     </>}
@@ -4046,9 +4050,10 @@ export function App() {
                       <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                     </section>
                     <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                      <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPrompt.length.toLocaleString()} / 10,000`} title="System prompt" titleId="agent-prompt-title" />
+                      <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB)`} title="System prompt" titleId="agent-prompt-title" />
                       <label className="agent-visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
-                      <textarea id="edit-agent-prompt" maxLength={10000} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
+                      <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
+                      {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds 32 KiB of UTF-8 text; shorten it to save.</small>}
                     </section>
                   </WorkspaceBody>
                 </form>

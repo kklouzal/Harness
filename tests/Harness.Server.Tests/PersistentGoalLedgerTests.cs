@@ -761,6 +761,33 @@ public sealed class PersistentGoalLedgerTests
         Assert.Equal(valid, Assert.Single(request.Refs));
     }
 
+    [Theory]
+    [InlineData("g99")]
+    [InlineData("d99")]
+    [InlineData("new:future")]
+    [InlineData("not-an-event")]
+    [InlineData("123456781234123412341234567890ab")]
+    public void ContextEvidenceReferencesRejectAliasesAndNonCanonicalUuidText(string invalid)
+    {
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "need_context", requests = new { evidenceRefs = new[] { invalid } } }),
+            Empty, Evidence));
+        Assert.True(error.ProposalRejected);
+        Assert.Contains("source-event UUIDs", error.Message);
+        Assert.Contains("goalRefs", error.Message);
+        Assert.Contains("detailRefs", error.Message);
+    }
+
+    [Fact]
+    public void ContextEvidenceReferencesPreserveValidEventIdentity()
+    {
+        const string reference = "12345678-1234-1234-1234-1234567890ab";
+        var request = Assert.Throws<PersistentGoalContextRequestException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "need_context", requests = new { evidenceRefs = new[] { reference } } }),
+            Empty, Evidence));
+        Assert.Equal(reference, Assert.Single(request.Refs));
+    }
+
     [Fact]
     public void GenerationSchemaOmitsUnsupportedUniquenessButReceiptStillRejectsDuplicates()
     {

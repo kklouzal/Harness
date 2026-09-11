@@ -1,3 +1,9 @@
+export const AGENT_SYSTEM_PROMPT_MAX_BYTES = 32 * 1024
+
+export function agentSystemPromptBytes(prompt: string): number {
+  return new TextEncoder().encode(prompt).length
+}
+
 const DEFAULT_AGENT_PROMPT_PREVIEW = 96
 
 type AgentEditableFields = { name: string; systemPrompt: string }
