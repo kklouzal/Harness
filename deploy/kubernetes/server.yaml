@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f3a8458"
+    app.kubernetes.io/version: "2b6acef"
   annotations:
-    harness.openclaw.dev/source-commit: f3a845821af13efc473ac8fc563d6d11494b68f4
+    harness.openclaw.dev/source-commit: 2b6acefadf2a45210f19067f6e9c7e8b7270a014
 spec:
   replicas: 1
   strategy:
@@ -24,16 +24,16 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "f3a8458"
+        app.kubernetes.io/version: "2b6acef"
       annotations:
-        harness.openclaw.dev/source-commit: f3a845821af13efc473ac8fc563d6d11494b68f4
+        harness.openclaw.dev/source-commit: 2b6acefadf2a45210f19067f6e9c7e8b7270a014
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:f3a8458
+          image: harness-server:2b6acef
           imagePullPolicy: IfNotPresent
           command:
             - /bin/sh
@@ -93,7 +93,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:f3a8458
+          image: harness-server:2b6acef
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -279,7 +279,7 @@ spec:
               mountPath: /var/run/harness-ca
               readOnly: true
         - name: exec-runtime
-          image: harness-exec-runtime:f3a8458
+          image: harness-exec-runtime:2b6acef
           imagePullPolicy: IfNotPresent
           env:
             - name: HARNESS_EXEC_WORKSPACE_ROOT
@@ -408,9 +408,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f3a8458"
+    app.kubernetes.io/version: "2b6acef"
   annotations:
-    harness.openclaw.dev/source-commit: f3a845821af13efc473ac8fc563d6d11494b68f4
+    harness.openclaw.dev/source-commit: 2b6acefadf2a45210f19067f6e9c7e8b7270a014
 spec:
   type: ClusterIP
   selector:
