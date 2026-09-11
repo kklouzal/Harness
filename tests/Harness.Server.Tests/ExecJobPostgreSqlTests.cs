@@ -231,7 +231,7 @@ public sealed class ExecJobPostgreSqlTests
             var worker = Worker(
                 fixture, workspace, wake, cancellations, broadcaster,
                 conversationWakeStore, conversationWakeSignal);
-            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with { ProviderConfigurationJson = ThinkingTestConfiguration.Boolean };
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls == 1
                 ? Sse(ToolStream("background_1", ExecTool.Name,

@@ -442,6 +442,13 @@ public sealed class GoalLedgerCadenceTests
             Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available, 32_768), new(ProviderCompatibilityState.Compatible, null)));
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice toolChoice, CancellationToken cancellationToken) => Task.FromResult(100);
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
+        {
+            Assert.Empty(tools);
+            return CountPlainPromptTokensAsync(provider, messages, token);
+        }
+
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => Task.FromResult(100);
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,

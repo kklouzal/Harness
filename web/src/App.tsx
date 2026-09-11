@@ -4238,7 +4238,7 @@ export function App() {
                   value={selectedConversation.reasoningEffort ?? ''}
                 >
                   {selectedReasoningEfforts === null
-                    ? <option value="">Not configurable</option>
+                    ? <option value="">Effort selection unavailable</option>
                     : <option value="">Provider default</option>}
                   {selectedConversation.reasoningEffort !== null
                     && !selectedReasoningEfforts?.includes(selectedConversation.reasoningEffort)

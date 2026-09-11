@@ -62,7 +62,7 @@ public sealed class MemoryCuratorWorkerTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Curator", providerType,
             new Uri("http://curator.invalid/prefix/"), "curator-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
         var content = await MemoryCuratorWorker.CompleteAsync(
             catalog, provider, "{\"editRequests\":[]}", CancellationToken.None);

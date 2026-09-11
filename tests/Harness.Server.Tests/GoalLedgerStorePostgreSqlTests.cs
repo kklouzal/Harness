@@ -918,6 +918,13 @@ public sealed class GoalLedgerStorePostgreSqlTests
             HarnessToolChoice toolChoice,
             CancellationToken cancellationToken) => Task.FromResult(100);
 
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
+        {
+            Assert.Empty(tools);
+            return CountPlainPromptTokensAsync(provider, messages, token);
+        }
+
         public Task<int> CountPlainPromptTokensAsync(
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,

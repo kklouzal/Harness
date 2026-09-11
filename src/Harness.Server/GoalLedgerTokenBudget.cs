@@ -53,12 +53,14 @@ internal sealed class GoalLedgerTokenBudget(
         deadline.CancelAfter(TimeSpan.FromSeconds(Math.Min(10, provider.RequestTimeout.TotalSeconds)));
         try
         {
+            // Use the main conversation mode, not the hidden-completion/provider default.
+            // Empty tools keep this projection-only measurement independent of tool-schema size.
             baseline ??= ProviderResultContract.ValidatePromptTokenCount(
-                await metrics.CountPlainPromptTokensAsync(provider, [HarnessMessage.User(user)], deadline.Token));
+                await metrics.CountPromptTokensAsync(provider, [HarnessMessage.User(user)], HarnessToolChoice.Auto, [], deadline.Token));
             if (!TransientPromptEnvelope.TryProject([HarnessMessage.User(user)], [projection], false, out var projected))
                 throw new ProviderContextUnavailableException("Goal ledger measurement exceeds the transcript bound.");
             var counted = ProviderResultContract.ValidatePromptTokenCount(
-                await metrics.CountPlainPromptTokensAsync(provider, projected, deadline.Token));
+                await metrics.CountPromptTokensAsync(provider, projected, HarnessToolChoice.Auto, [], deadline.Token));
             if (counted < baseline.Value)
                 throw new ProviderProtocolException("Goal ledger injection token delta was negative.");
             return previousBudget = new(maximum, counted - baseline.Value, "measured");

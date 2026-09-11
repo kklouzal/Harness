@@ -27,7 +27,8 @@ internal static class OpenAiCompatibleRequestBuilder
         string toolChoice = "auto",
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         bool includePromptProgress = false,
-        OpenAiCompatibleCacheOptions cacheOptions = default)
+        OpenAiCompatibleCacheOptions cacheOptions = default,
+        ThinkingControl? thinkingControl = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -39,6 +40,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["tools"] = ToolDefinitionsFor(tools ?? HarnessToolCatalog.All),
             ["tool_choice"] = ValidateToolChoice(toolChoice)
         };
+        thinkingControl?.Apply(payload, true);
         if (includePromptProgress) payload["return_progress"] = true;
         if (cacheOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
@@ -48,28 +50,38 @@ internal static class OpenAiCompatibleRequestBuilder
     internal static byte[] SerializeApplyTemplateRequest(
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice = "auto",
-        IReadOnlyList<HarnessToolDefinition>? tools = null) =>
-        SerializeAndBound(new
+        IReadOnlyList<HarnessToolDefinition>? tools = null,
+        ThinkingControl? thinkingControl = null)
+    {
+        var payload = new Dictionary<string, object?>
         {
-            messages = OpenAiChatMessageTranslator.Translate(messages),
-            tools = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
-            tool_choice = ValidateToolChoice(toolChoice)
-        });
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+            ["tools"] = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
+            ["tool_choice"] = ValidateToolChoice(toolChoice)
+        };
+        thinkingControl?.Apply(payload, true);
+        return SerializeAndBound(payload);
+    }
 
     internal static byte[] SerializeVllmTokenizeRequest(
         string model,
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
-        IReadOnlyList<HarnessToolDefinition>? tools = null) =>
-        SerializeAndBound(new
+        IReadOnlyList<HarnessToolDefinition>? tools = null,
+        ThinkingControl? thinkingControl = null)
+    {
+        var payload = new Dictionary<string, object?>
         {
-            model,
-            messages = OpenAiChatMessageTranslator.Translate(messages),
-            tools = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
-            tool_choice = ValidateToolChoice(toolChoice),
-            add_generation_prompt = true,
-            add_special_tokens = false
-        }, messages.Any(message => message.HasVisualInput));
+            ["model"] = model,
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+            ["tools"] = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
+            ["tool_choice"] = ValidateToolChoice(toolChoice),
+            ["add_generation_prompt"] = true,
+            ["add_special_tokens"] = false
+        };
+        thinkingControl?.Apply(payload, true);
+        return SerializeAndBound(payload, messages.Any(message => message.HasVisualInput));
+    }
 
     internal static byte[] SerializeVllmDetokenizeRequest(
         string model,
@@ -84,7 +96,8 @@ internal static class OpenAiCompatibleRequestBuilder
         OpenAiCompatibleCacheOptions cacheOptions = default,
         bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null,
-        HarnessFunctionDefinition? function = null)
+        HarnessFunctionDefinition? function = null,
+        ThinkingControl? thinkingControl = null)
     {
         if (jsonSchema is not null && function is not null)
             throw new ArgumentException("A completion cannot combine JSON output and function submission.");
@@ -98,8 +111,7 @@ internal static class OpenAiCompatibleRequestBuilder
         if (temperature is not null) payload["temperature"] = temperature.Value;
         if (cacheOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
-        if (enableThinking is bool thinking)
-            payload["chat_template_kwargs"] = new { enable_thinking = thinking };
+        (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
         if (jsonSchema is not null)
         {
             if (string.IsNullOrWhiteSpace(jsonSchema.Name)

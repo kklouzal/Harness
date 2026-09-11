@@ -1,7 +1,8 @@
 using System.Text.Json;
 
-internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
+internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, ThinkingControlDiscovery? thinkingDiscovery = null)
 {
+    private readonly ThinkingControlDiscovery thinkingDiscovery = thinkingDiscovery ?? new(httpClientFactory);
     internal const string HttpClientName = "openai.chat";
 
     internal async Task<HarnessTurnResult> CompleteStreamingWithToolsAsync(
@@ -29,7 +30,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
             toolChoice,
             tools,
             includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp,
-            cacheOptions: cacheOptions);
+            cacheOptions: cacheOptions,
+            thinkingControl: await thinkingDiscovery.ResolveAsync(provider, cancellationToken));
 
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
             provider, "v1/chat/completions", requestBytes);
@@ -108,7 +110,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory)
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             provider.Model, messages, maxCompletionTokens, temperature, cacheOptions,
-            enableThinking, jsonSchema, function);
+            enableThinking, jsonSchema, function,
+            enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking));
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(

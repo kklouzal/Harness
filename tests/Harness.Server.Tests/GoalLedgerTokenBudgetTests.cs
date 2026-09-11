@@ -146,7 +146,12 @@ public sealed class GoalLedgerTokenBudgetTests
         internal readonly List<(ProviderConfig Provider, string Content)> Requests = [];
         internal bool Fail;
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token)
+            => throw new InvalidOperationException("Ledger injection must use main-conversation counting.");
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
         {
+            Assert.Empty(tools);
+            Assert.Equal(HarnessToolChoice.Auto, choice);
             token.ThrowIfCancellationRequested();
             var content = Assert.Single(messages).Content!;
             Requests.Add((provider, content));

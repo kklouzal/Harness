@@ -8,6 +8,23 @@ namespace Harness.Server.Tests;
 
 public sealed class OpenAiCompatibleContextServiceTests
 {
+    [Fact]
+    public async Task MetadataCompatibilityDoesNotRunOptionalThinkingDiscovery()
+    {
+        var handler = new RecordingHandler((request, _) =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            Assert.True(path is "/prefix/v1/models" or "/prefix/tokenize");
+            return Task.FromResult(path == "/prefix/v1/models"
+                ? Json("""{"data":[{"id":"selected","max_model_len":8192}]}""")
+                : Json("""{"count":10}"""));
+        });
+        var provider = Provider() with { Type = ProviderTypes.Vllm, ConfigurationJson = "{}" };
+        var metadata = await CreateService(handler).GetVllmMetadataAsync(provider, CancellationToken.None);
+        Assert.Equal("compatible", metadata.Compatibility.Status);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
     [Theory]
     [InlineData("0.27.1+custom", true)]
     [InlineData("0.10.0", false)]
@@ -272,7 +289,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Short timeout provider", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/prefix/"), "selected",
-            TimeSpan.FromMilliseconds(100), true, 0);
+            TimeSpan.FromMilliseconds(100), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
         var metadata = await CreateService(handler).GetMetadataAsync(provider, CancellationToken.None);
 
@@ -533,7 +550,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var messages = HarnessTranscript.Create("system", [("user", "hello")]);
 
         var metadata = await service.GetVllmMetadataAsync(provider, CancellationToken.None);
@@ -904,7 +921,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         model,
         TimeSpan.FromSeconds(120),
         true,
-        0);
+        0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
     private static HttpResponseMessage Json(
         string content,

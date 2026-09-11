@@ -71,7 +71,7 @@ public sealed class ProviderAdapterCatalogTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var contentDeltas = new List<string>();
         var reasoningDeltas = new List<string>();
 
@@ -154,7 +154,7 @@ public sealed class ProviderAdapterCatalogTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
         var turn = await adapter.CompleteChatAsync(provider, new HarnessTurnRequest(
             [HarnessMessage.User("hello")], provider.Model,
@@ -202,7 +202,7 @@ public sealed class ProviderAdapterCatalogTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Selected vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/selected/"), "selected-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         IReadOnlyList<HarnessMessage> toolPair =
         [
             HarnessMessage.Instruction(""),
@@ -258,7 +258,7 @@ public sealed class ProviderAdapterCatalogTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Selected llama.cpp", ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/selected/"), "selected-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
         var metadata = await adapter.GetOrchestrationMetadataAsync(
             provider, CancellationToken.None);
@@ -295,7 +295,7 @@ public sealed class ProviderAdapterCatalogTests
             Guid.NewGuid(), Guid.NewGuid(), useVllm ? "vLLM" : "llama.cpp",
             useVllm ? ProviderTypes.Vllm : ProviderTypes.LlamaCpp,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
         var completion = await adapter.CompleteNonStreamingAsync(
             provider,
@@ -328,7 +328,7 @@ public sealed class ProviderAdapterCatalogTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected-model",
-            TimeSpan.FromSeconds(30), true, 0);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
 
         var exception = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
             adapter.CompleteChatAsync(provider, new HarnessTurnRequest(
@@ -358,7 +358,7 @@ public sealed class ProviderAdapterCatalogTests
         var adapter = new VllmProviderAdapter(CreateContextService(), new ProviderStatusProbe(factory),
             new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
-            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(30), true, 0);
+            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         Task<HarnessTurnResult> ExecuteAsync() => adapter.CompleteChatAsync(provider,
             new HarnessTurnRequest([HarnessMessage.User("hello")], provider.Model, MaxCompletionTokens: 128,
                 ToolCallStartedCallback: _ =>

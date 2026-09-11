@@ -5606,6 +5606,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         ConversationWakeStore? conversationWakeStore = null,
         AssistantAttachmentService? assistantAttachments = null)
     {
+        if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
+            claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
         ProviderPluginDescriptor? descriptor = null;
         if (providerTurnExecutor is null)
         {

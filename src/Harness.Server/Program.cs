@@ -63,6 +63,7 @@ builder.Services.AddSingleton<GoalLedgerObserver>();
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
 builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthenticationReconciler>();
 builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
+builder.Services.AddSingleton<ThinkingControlDiscovery>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();

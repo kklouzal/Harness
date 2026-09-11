@@ -96,6 +96,9 @@ internal static partial class ProviderConfiguration
             canonical.Add(field.Key, value);
         }
 
+        if (descriptor.Type is ProviderTypes.Vllm or ProviderTypes.LlamaCpp
+            && !ThinkingControlDiscovery.ValidateConfiguration(JsonSerializer.SerializeToElement(canonical), out var thinkingError))
+            return Fail(thinkingError!, out normalized, out error);
         var json = JsonSerializer.Serialize(canonical);
         if (!ConfigurationJson.FitsFlatJsonb(json, canonical.Count, MaxSerializedBytes))
             return Fail("Provider configuration exceeded its size limit.", out normalized, out error);

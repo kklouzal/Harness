@@ -1227,7 +1227,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", ProviderTypes.Vllm,
-            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0);
+            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var factory = new HttpClientFactory(new CuratorAdmissionHandler
         {
             InnerHandler = handler

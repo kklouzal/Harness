@@ -479,9 +479,12 @@ public sealed class PersistentGoalStorePostgreSqlTests
     private sealed class CommitMetrics(int delta, Func<CancellationToken, Task>? duringProjection = null) : IProviderPromptMetricsCapability
     {
         internal int Calls;
-        public async Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
-            CancellationToken token)
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            CancellationToken token) => throw new InvalidOperationException("Ledger injection uses main-conversation counting.");
+        public async Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
         {
+            Assert.Empty(tools);
             token.ThrowIfCancellationRequested();
             Calls++;
             Assert.Single(messages);

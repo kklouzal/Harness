@@ -39,6 +39,37 @@ Continuation fingerprints include the relevant account, model, instructions, too
 
 Provider inactivity timeout pauses while Core owns a tool callback; caller cancellation still applies. Do not use this to infer an unlimited wall-clock runtime, guaranteed external cancellation, or exactly-once effects. Explicit `context_compact` uses the existing acknowledged checkpoint; ordinary skill/goal changes do not request a new thread or interrupt loop.
 
+## Thinking controls
+
+vLLM and llama.cpp discover thinking controls without generating responses. Harness reads
+`/tokenizer_info` (vLLM; requires `--enable-tokenizer-info-endpoint`) or `/props`
+(llama.cpp), then compares short on/off template renders or token-ID sequences. Both on and off
+renders must repeat identically before a difference is accepted. Discovery tries known boolean
+controls, metadata-supported effort controls, and the server's top-level `reasoning_effort`
+control. An accepted probe establishes a rendering effect, not guaranteed model compliance.
+
+Discovery has a four-second total request budget, at most 256 cached provider/model/config
+entries, and independent coordination across providers. Successful results are cached for
+ten minutes and unknown results for one minute. An immutable provider snapshot pins its
+result so counting and generation cannot change modes halfway through an operation;
+new snapshots can refresh expired results. No generation probes or per-tool-iteration
+metadata polling are used. Logs identify the discovered control and its source.
+
+Normal conversation generation and exact counting explicitly request on when a control
+was discovered or configured. Hidden completion requests use their requested on/off value.
+Unknown capability preserves the main provider default; explicit hidden requests retain
+`enable_thinking` as an **unverified best-effort** request. Unknown never means unsupported,
+and the absence of selectable effort levels does not establish that thinking cannot toggle.
+Codex continues to use its model-advertised effort controls through its native protocol.
+
+Settings exposes optional provider-wide overrides: `thinkingKeyword`, `thinkingOnValue`,
+`thinkingOffValue`, and `thinkingTopLevel`. Values are JSON scalars entered as text: for
+example `enable_thinking`, `true`, `false`; or top-level `reasoning_effort`, `"high"`, `"none"`.
+The keyword and distinct on/off values must be supplied together. Top-level placement is
+limited to recognized reasoning fields so overrides cannot replace model, messages, tools,
+or token limits. Overrides apply to every model selected through that provider; use separate
+provider entries when models need different overrides. Leave these fields blank for discovery.
+
 ## Prompt caching and accounting
 
 Stable agent instructions and tool definitions are kept ahead of evolving history. Runtime status and goal/skill information are projected through the appropriate supported carrier, not inserted into stored user text.

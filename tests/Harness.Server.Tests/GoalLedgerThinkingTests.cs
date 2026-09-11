@@ -52,7 +52,7 @@ public sealed class GoalLedgerThinkingTests
             new LlamaCppProviderAdapter(context, probe, chat, embeddings),
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Ledger", type,
-            new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0);
+            new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var options = new HarnessTextCompletionOptions(thinking, Function: PersistentGoalLedgerContract.SubmissionFunction);
         HarnessMessage[] messages = [HarnessMessage.Instruction("Maintain goals"), HarnessMessage.User("Continue")];
         await catalog.ResolveCapability<IProviderPromptMetricsCapability>(type)

@@ -129,7 +129,7 @@ public sealed class ProviderCompactionServiceTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), owner, "Registry vLLM compactor", ProviderTypes.Vllm,
             new Uri("http://registry.invalid/vllm/"), "vllm-model",
-            TimeSpan.FromSeconds(3), true, 0);
+            TimeSpan.FromSeconds(3), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var factory = new RecordingFactory(async request =>
         {
             var path = request.RequestUri!.AbsolutePath;
@@ -369,7 +369,7 @@ public sealed class ProviderCompactionServiceTests
     {
         var owner = Guid.NewGuid();
         var provider = new ProviderConfig(Guid.NewGuid(), owner, "vLLM", ProviderTypes.Vllm,
-            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(3), true, 0);
+            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(3), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var factory = new RecordingFactory(_ => oversized
             ? Json(new string('x', OpenAiCompatibleContextService.MaxTemplateResponseBytes + 1))
             : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable));
@@ -739,7 +739,7 @@ public sealed class ProviderCompactionServiceTests
         var settings = Settings(timeout);
         var provider = new ProviderConfig(
             Guid.NewGuid(), owner, "Test compactor", ProviderTypes.LlamaCpp,
-            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0);
+            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         return new ProviderCompactionService(
             Policy(reservedCompletionTokens),
             new StaticProviderRegistryReader(provider),

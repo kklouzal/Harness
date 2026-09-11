@@ -106,6 +106,12 @@ public sealed class ContextEstimateEndpointTests
             Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
             Assert.Equal(callsBeforeHidden, handler.Requests.Count);
 
+            // Discovery is a separate cached operation; assertions below count only
+            // the actual metadata and exact prompt measurements.
+            var provider = await ownerFactory.Services.GetRequiredService<IProviderRegistryReader>()
+                .GetDefaultChatAsync(owner.Id, CancellationToken.None);
+            await ownerFactory.Services.GetRequiredService<ThinkingControlDiscovery>()
+                .ResolveAsync(provider!, CancellationToken.None);
             var currentOnlyStart = handler.Requests.Count;
             using var currentOnlyResponse = await ownerClient.PostAsJsonAsync(
                 $"/api/conversations/{conversation.Id}/context-estimate",

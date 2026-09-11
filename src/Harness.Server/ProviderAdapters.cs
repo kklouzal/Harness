@@ -100,7 +100,15 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             HelpText: "Optional exact vector dimensions when this provider is used for embeddings.",
             Minimum: 1,
             Maximum: HarnessProviderLimits.MaxEmbeddingDimensions,
-            Projection: ProviderConfigurationProjection.EmbeddingDimensions)
+            Projection: ProviderConfigurationProjection.EmbeddingDimensions),
+        new("thinkingKeyword", "Thinking control override", ProviderConfigurationFieldType.String,
+            HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank for automatic template probing. Applies to every model selected through this provider.", MaximumLength: 64),
+        new("thinkingOnValue", "Thinking on value (JSON)", ProviderConfigurationFieldType.String,
+            HelpText: "Required with an override. JSON scalar, e.g. true or \"high\". Used for normal conversation requests.", MaximumLength: 128),
+        new("thinkingOffValue", "Thinking off value (JSON)", ProviderConfigurationFieldType.String,
+            HelpText: "Required with an override. JSON scalar, e.g. false or \"none\". Used when hidden work requests thinking off.", MaximumLength: 128),
+        new("thinkingTopLevel", "Send thinking override at request top level", ProviderConfigurationFieldType.Boolean,
+            HelpText: "Otherwise sent in chat_template_kwargs. Top-level overrides are limited to recognized reasoning fields.")
     ];
 
     public abstract ProviderPluginDescriptor Descriptor { get; }
