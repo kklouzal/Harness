@@ -19,6 +19,60 @@ public sealed class PersistentGoalLedgerTests
     private static PersistentGoalState Apply(PersistentGoalState state, params Dictionary<string, object?>[] ops) =>
         PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
 
+    [Fact]
+    public void EvidenceFeedbackCoversWholeBatchWithinCorrectionBudgetWithoutPrivateValues()
+    {
+        var ops = Enumerable.Range(0, 64).Select(i => Add("g" + i, "Outcome")).ToArray();
+        for (var i = 0; i < ops.Length; i++)
+            ops[i]["evidenceRefs"] = (i % 3) switch
+            {
+                0 => new[] { "d117", "e1" },
+                1 => new[] { "PRIVATE_UNAVAILABLE_REFERENCE" },
+                _ => Array.Empty<string>()
+            };
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, ops));
+        Assert.True(error.ProposalRejected);
+        Assert.Contains("ledger aliases used as evidence: [0,3,6", error.Message);
+        Assert.Contains("unavailable event references: [1,4,7", error.Message);
+        Assert.Contains("missing/empty/malformed list: [2,5,8", error.Message);
+        Assert.Contains("63]", error.Message);
+        Assert.Contains("requests.detailRefs", error.Message);
+        Assert.Contains("Repair ALL", error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message);
+        Assert.True(error.Message.Length <= 1000, error.Message);
+        var correction = GoalLedgerObserver.CreateCorrectionPrompt([], "{}", error.Message);
+        Assert.Contains(error.Message, correction[0].Content);
+        Assert.Empty(Empty.Goals);
+    }
+
+    [Fact]
+    public void MalformedEvidenceListsAreReportedTogetherWithoutThrowingParserErrors()
+    {
+        var ops = Enumerable.Range(0, 6).Select(i => Add("g" + i, "Outcome")).ToArray();
+        ops[0].Remove("evidenceRefs");
+        ops[1]["evidenceRefs"] = "PRIVATE";
+        ops[2]["evidenceRefs"] = new object?[] { null };
+        ops[3]["evidenceRefs"] = new[] { "e1", "e1" };
+        ops[4]["evidenceRefs"] = new[] { " padded " };
+        ops[5]["evidenceRefs"] = Enumerable.Repeat("e1", 33).ToArray();
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, ops));
+        Assert.Contains("missing/empty/malformed list: [0,1,2,3,4,5]", error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message);
+        Assert.True(error.ProposalRejected);
+    }
+
+    [Fact]
+    public void CorrectingOnlyFirstAliasStillReportsEveryRemainingInvalidOperation()
+    {
+        var ops = Enumerable.Range(0, 4).Select(i => Add("g" + i, "Outcome")).ToArray();
+        foreach (var op in ops) op["evidenceRefs"] = new[] { "d117" };
+        ops[0]["evidenceRefs"] = new[] { "e1" };
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, ops));
+        Assert.Contains("ledger aliases used as evidence: [1,2,3]", error.Message);
+        foreach (var op in ops) op["evidenceRefs"] = new[] { "e1" };
+        Assert.Equal(4, Apply(Empty, ops).Goals.Count);
+    }
+
     [Theory]
     [InlineData(768, true)]
     [InlineData(769, false)]

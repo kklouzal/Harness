@@ -1,4 +1,5 @@
 using System.Text.Json;
+using System.Text.Json.Nodes;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
@@ -68,6 +69,9 @@ public sealed class GoalProposalCorrectionTests
 
     [PostgreSqlFact]
     public Task CorrectedProposalRetainsOriginalAndAggregatesBothUsageReceipts() => Verify("correct");
+
+    [PostgreSqlFact]
+    public Task BatchEvidenceFeedbackCorrectsEveryInvalidOperationBeforeApplying() => Verify("batch_evidence");
 
     [PostgreSqlFact]
     public Task ImportedPendingFocusG3IsRejectedThenClearedWithoutLosingPendingSupport() => Verify("pending_focus");
@@ -148,7 +152,7 @@ public sealed class GoalProposalCorrectionTests
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()),
                 new GoalLedgerStore(config), registry, new ProviderAdapterCatalog([plugin]), broadcast,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));
-            var success = scenario is "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill" or "missing_call" or "multiple_calls" or "unexpected_call";
+            var success = scenario is "batch_evidence" or "success" or "correct" or "unknown_usage" or "pending_focus" or "overspill" or "missing_call" or "multiple_calls" or "unexpected_call";
             if (success)
             {
                 var result = await observer.ObserveAsync(owner.Id, conversation, run, false, token);
@@ -198,6 +202,11 @@ public sealed class GoalProposalCorrectionTests
             await reader.DisposeAsync();
             command.CommandText = "SELECT count(*) FROM goal_nodes WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run)";
             Assert.Equal(scenario == "pending_focus" ? 2L : success ? 1L : 0L, await command.ExecuteScalarAsync(token));
+            if (scenario == "batch_evidence")
+            {
+                command.CommandText = "SELECT sum(jsonb_array_length(payload->'details'))::bigint FROM goal_nodes WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run)";
+                Assert.Equal(2L, await command.ExecuteScalarAsync(token));
+            }
             if (scenario == "pending_focus")
             {
                 command.CommandText = "SELECT focus_goal_id FROM goal_ledgers WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run)";
@@ -295,6 +304,14 @@ public sealed class GoalProposalCorrectionTests
                 Assert.Equal(3, messages.Count);
                 using var correction = ParseCorrection(messages[2]);
                 Assert.Equal(FirstProposal, correction.RootElement.GetProperty("rejectedProposal").GetString());
+                if (scenario == "batch_evidence")
+                {
+                    var feedback = correction.RootElement.GetProperty("validationError").GetString()!;
+                    Assert.Contains("ledger aliases used as evidence: [2,3]", feedback);
+                    Assert.Contains("evidenceRefs", feedback);
+                    Assert.Contains("need_context", feedback);
+                    Assert.Contains("detailRefs", feedback);
+                }
                 if (scenario == "overspill")
                     Assert.Contains("spillover ceiling 20480", correction.RootElement.GetProperty("validationError").GetString());
             }
@@ -323,6 +340,26 @@ public sealed class GoalProposalCorrectionTests
                         reason = "Preserve pending evidence without claiming verification",
                         evidenceRefs = new[] { payload.RootElement.GetProperty("events")[0].GetProperty("evidenceRef").GetString() } } }
                 });
+            }
+            if (scenario == "batch_evidence")
+            {
+                var proposal = JsonNode.Parse(GoalLedgerTestDelta.FromPrompt(messages[1].Content!,
+                    "Parser work", "Authorized parser change"))!.AsObject();
+                var operations = proposal["operations"]!.AsArray();
+                var goalRef = operations[0]!["newRef"]!.GetValue<string>();
+                var evidence = operations[0]!["evidenceRefs"]![0]!.GetValue<string>();
+                for (var i = 0; i < 2; i++)
+                    operations.Add(JsonSerializer.SerializeToNode(new
+                    {
+                        op = "add_detail",
+                        newRef = $"new:progress{i}",
+                        goalRef,
+                        kind = "progress",
+                        text = i == 0 ? "Parser implementation completed" : "Parser regression checks passed",
+                        reason = "Supplied event supports this progress",
+                        evidenceRefs = new[] { Calls == 1 ? $"d{117 + i}" : evidence }
+                    }));
+                content = proposal.ToJsonString();
             }
             if (Calls == 1) FirstProposal = content;
             return new(content, HarnessFinishReason.Completed,

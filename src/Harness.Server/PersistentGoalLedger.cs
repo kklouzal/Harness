@@ -71,7 +71,7 @@ internal static class PersistentGoalLedgerContract
     internal static readonly string OperationInstructions =
         "For decision=apply, supply operations (empty only when no justified change). Detail text is limited to 768 Unicode characters; condense older progress into current-state summaries, not an activity log. Other free-text fields are limited to 500 characters. Each operation requires op, reason and evidenceRefs plus these fields (? means optional): "
         + string.Join("; ", Fields.Select(entry => entry.Key + "(" + string.Join(",", entry.Value) + ")"))
-        + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites. Harness automatically clears existing focus when its goal changes to paused, satisfied or cancelled, unless this batch explicitly sets focus. Set focus only to an eligible active goal; clear or reassign it in the same batch when other changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied event evidenceRef fields, not IDs mentioned inside content; use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
+        + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites. Harness automatically clears existing focus when its goal changes to paused, satisfied or cancelled, unless this batch explicitly sets focus. Set focus only to an eligible active goal; clear or reassign it in the same batch when other changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied events/contextEvidence evidenceRef fields; never use gN, dN, new:name, or IDs merely mentioned inside content. Ledger rows are not source events. Before consolidating historical rows, use need_context with requests.detailRefs to retrieve their backing events if those events are not supplied. Use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
 
 
     internal static PersistentGoalState Apply(string json, PersistentGoalState state,
@@ -122,6 +122,7 @@ internal static class PersistentGoalLedgerContract
                 throw Invalid("Too many operations; maximum 64 per atomic batch. Submit a smaller coherent batch.");
             var operations = array.EnumerateArray().ToArray();
             if (operations.Length == 0) return state;
+            ValidateBatchEvidence(operations, suppliedEvidenceRefs);
             if (state.Goals.Count + state.Goals.Sum(g => g.Details.Count + g.ConstraintRefs.Count) > MaximumEntities)
                 throw Invalid("Goal validation capacity exceeds 1024 entities and constraint bindings. Avoid adding entities; if the work cannot be represented, return decision=capacity_exceeded.");
             if (state.NextAlias < 1) throw Invalid("Invalid stored alias frontier.");
@@ -152,9 +153,6 @@ internal static class PersistentGoalLedgerContract
                 foreach (var field in fields.Select(f => f.TrimEnd('?')).Where(f => f is "text" or "outcome" or "explanation"))
                     _ = Text(op, field, field == "text" ? MaximumDetailTextCharacters : 500);
                 _ = Text(op, "reason");
-                var evidence = Strings(op.GetProperty("evidenceRefs"), 32, "evidenceRefs");
-                if (evidence.Count == 0 || evidence.Any(e => !suppliedEvidenceRefs.Contains(e)))
-                    throw Invalid("evidenceRefs must contain at least one available event evidenceRef. Copy supplied references exactly; request missing evidence with need_context.");
                 if (name is not ("add_goal" or "add_detail")) continue;
                 var local = Text(op, "newRef", 64);
                 if (!Regex.IsMatch(local, @"^new:[a-z][a-z0-9_-]{0,39}\z", RegexOptions.CultureInvariant)
@@ -500,6 +498,46 @@ internal static class PersistentGoalLedgerContract
         && a.Origin == b.Origin && a.IntentEvidenceRefs.SequenceEqual(b.IntentEvidenceRefs) && a.SupportPending == b.SupportPending && a.EvidenceRefs.SequenceEqual(b.EvidenceRefs)
         && a.ConstraintRefs.ToHashSet().SetEquals(b.ConstraintRefs) && a.Details.Count == b.Details.Count
         && a.Details.Zip(b.Details).All(pair => SameDetail(pair.First, pair.Second));
+    // The operation bound keeps this complete report below the correction prompt's
+    // 1000-character diagnostic limit. Never echo model-authored reference values.
+    private static void ValidateBatchEvidence(JsonElement[] operations, IReadOnlySet<string> supplied)
+    {
+        var malformed = new List<int>();
+        var aliases = new List<int>();
+        var unavailable = new List<int>();
+        for (var index = 0; index < operations.Length; index++)
+        {
+            var op = operations[index];
+            if (op.ValueKind != JsonValueKind.Object || !op.TryGetProperty("evidenceRefs", out var value))
+            {
+                malformed.Add(index);
+                continue;
+            }
+            IReadOnlyList<string> evidence;
+            try { evidence = Strings(value, 32, "evidenceRefs"); }
+            catch (GoalLedgerUnavailableException error) when (error.ProposalRejected)
+            {
+                malformed.Add(index);
+                continue;
+            }
+            if (evidence.Count == 0) malformed.Add(index);
+            else if (evidence.Any(reference => !supplied.Contains(reference)
+                && Regex.IsMatch(reference, @"^(?:[gd][1-9][0-9]*|new:[a-z][a-z0-9_-]{0,39})\z", RegexOptions.CultureInvariant)))
+                aliases.Add(index);
+            else if (evidence.Any(reference => !supplied.Contains(reference))) unavailable.Add(index);
+        }
+        if (malformed.Count + aliases.Count + unavailable.Count == 0) return;
+        var issues = new List<string>();
+        if (malformed.Count > 0) issues.Add($"missing/empty/malformed list: [{string.Join(",", malformed)}]");
+        if (aliases.Count > 0) issues.Add($"ledger aliases used as evidence: [{string.Join(",", aliases)}]");
+        if (unavailable.Count > 0) issues.Add($"unavailable event references: [{string.Join(",", unavailable)}]");
+        throw Invalid("Invalid evidenceRefs across operations (zero-based indices): " + string.Join("; ", issues) +
+            ". Repair ALL affected operations. Each list needs 1-32 distinct, trimmed, nonempty strings, at most 128 Unicode characters each, without NUL. " +
+            "Every reference must exactly match a supplied event evidenceRef. gN/dN/new:name are ledger aliases, not evidence. " +
+            "For historical consolidation, submit decision=need_context with requests.detailRefs=[existing dN aliases] or goalRefs=[existing gN aliases] to load backing events; then cite their evidenceRef values. " +
+            "Do not invent references or substitute unrelated evidence.");
+    }
+
     private static string State(JsonElement op)
     {
         var state = Text(op, "state");
@@ -597,7 +635,7 @@ internal static class PersistentGoalLedgerContract
             {
                 ["op"] = new { @const = name },
                 ["reason"] = TextSchema(),
-                ["evidenceRefs"] = new { type = "array", minItems = 1, maxItems = 32, items = TextSchema(128) }
+                ["evidenceRefs"] = new { type = "array", minItems = 1, maxItems = 32, items = TextSchema(128), description = "Supplied source-event evidenceRef values only, never gN/dN/new:name. Request missing historical evidence with need_context." }
             };
             foreach (var field in fields)
             {

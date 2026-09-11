@@ -647,9 +647,10 @@ export function App() {
   )
   const activeToolExecution = activeRun && toolExecutions.some((tool) =>
     tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
-  const providerActivityVisible = Boolean(activeRun &&
+  const goalAnalysisActive = activeRun?.status === 'running' && goalLedger?.status === 'pending'
+  const providerActivityVisible = Boolean(activeRun && (goalAnalysisActive ||
     !hasVisiblePartialReasoning && !hasVisiblePartialAssistant &&
-    visibleToolCallStarts.length === 0 && !activeToolExecution && !pendingCompaction)
+    visibleToolCallStarts.length === 0 && !activeToolExecution && !pendingCompaction))
 
   useEffect(() => {
     if (authenticationPluginType !== authenticationPlugin?.type) {
@@ -4427,9 +4428,11 @@ export function App() {
                   <div className="message-header"><strong>Assistant working…</strong></div>
                   <p>{activeRun.status === 'queued'
                     ? 'Waiting to start…'
-                    : visibleProviderProgress
-                      ? providerProgressLabel(visibleProviderProgress)
-                      : 'Waiting for provider output…'}</p>
+                    : goalAnalysisActive
+                      ? 'Processing goal ledger…'
+                      : visibleProviderProgress
+                        ? providerProgressLabel(visibleProviderProgress)
+                        : 'Waiting for provider output…'}</p>
                 </article>
               )}
             </div>
