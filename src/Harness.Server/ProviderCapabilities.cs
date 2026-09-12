@@ -477,9 +477,13 @@ internal sealed record HarnessTextCompletionOptions(
 internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
 
 internal sealed class ProviderFunctionSubmissionException(
-    string providerLabel, string failureCategory, HarnessTextUsage? usage, HarnessFinishReason? finishReason = null)
+    string providerLabel, string failureCategory, HarnessTextUsage? usage, HarnessFinishReason? finishReason = null,
+    IReadOnlyList<HarnessToolCall>? receivedCalls = null)
     : ProviderProtocolException($"{providerLabel} returned an invalid function submission ({failureCategory}).")
 {
+    // Observation-local provenance, never executed or included in diagnostics. Empty
+    // means no complete unambiguous call group could safely be retained.
+    internal IReadOnlyList<HarnessToolCall> ReceivedCalls { get; } = receivedCalls?.ToArray() ?? [];
     internal string FailureCategory { get; } = failureCategory;
     internal HarnessTextUsage? Usage { get; } = usage;
     internal HarnessFinishReason? FinishReason { get; } = finishReason;

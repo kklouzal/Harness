@@ -232,7 +232,8 @@ internal static class OpenAiNonStreamingCompletionParser
     private static HarnessToolCall? ReadFunctionCall(JsonElement message, string expectedName,
         string? additionalName, HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
     {
-        ProviderFunctionSubmissionException Failure(string category) => new(providerLabel, category, usage, finishReason);
+        ProviderFunctionSubmissionException Failure(string category) =>
+            new(providerLabel, category, usage, finishReason, ReadReplayableCalls(message));
         // Ordinary assistant prose is not a submission; null/absent content is normal for tool calls.
         if (CountProperties(message, "content") > 1
             || TryGetUnique(message, "content", out var content)
@@ -270,6 +271,31 @@ internal static class OpenAiNonStreamingCompletionParser
             || !TextBounds.IsPersistable(result.ArgumentsJson))
             throw Failure("invalid_call");
         return result;
+    }
+
+    // Capture only a complete, bounded group. Ambiguous properties or absent call
+    // identities cannot be repaired by inventing a call or dropping its siblings.
+    private static IReadOnlyList<HarnessToolCall> ReadReplayableCalls(JsonElement message)
+    {
+        if (!TryGetUnique(message, "tool_calls", out var calls) || calls.ValueKind != JsonValueKind.Array
+            || calls.GetArrayLength() is 0 or > PrivateToolFeedback.MaximumCalls) return [];
+        var received = new List<HarnessToolCall>(calls.GetArrayLength());
+        var characters = 0L;
+        foreach (var call in calls.EnumerateArray())
+        {
+            if (call.ValueKind != JsonValueKind.Object
+                || !TryGetUnique(call, "id", out var id) || id.ValueKind != JsonValueKind.String
+                || !TryGetUnique(call, "type", out var type) || type.ValueKind != JsonValueKind.String || type.GetString() != "function"
+                || !TryGetUnique(call, "function", out var function) || function.ValueKind != JsonValueKind.Object
+                || !TryGetUnique(function, "name", out var name) || name.ValueKind != JsonValueKind.String
+                || !TryGetUnique(function, "arguments", out var arguments) || arguments.ValueKind != JsonValueKind.String) return [];
+            var item = new HarnessToolCall(id.GetString()!, name.GetString()!, arguments.GetString()!);
+            if (!PrivateToolFeedback.HasValidIdentity(item) || !TextBounds.IsPersistable(item.ArgumentsJson)) return [];
+            characters += item.CallId.Length + item.Name.Length + item.ArgumentsJson.Length;
+            if (characters > HarnessProviderLimits.MaxProviderResponseBytes) return [];
+            received.Add(item);
+        }
+        return received;
     }
 
     private static HarnessTextUsage? ReadUsage(JsonElement root, string providerLabel)

@@ -53,6 +53,8 @@ scripts/with-kubernetes-test-postgres \
   dotnet test --solution Harness.slnx --no-build
 ```
 
+Run one database test process at a time against this shared test database. Separate test processes can conflict during fixture setup and cleanup, leaving rows that interfere with tests of global work selection.
+
 The wrapper validates the test-only secret’s host, port, database, username and password selectors against its metadata, refuses the production secret, and supplies credentials to the validator over standard input rather than printing them. Use nonsecret namespace/secret-name overrides only when they select another deliberately provisioned test target. Do not place a test connection string in `.env`, shell startup, history or committed fixtures.
 
 Test fresh bootstrap and repeat upgrades, active-run exclusion, request/attachment identity, scope isolation, source/version races, cancellation/settlement, summary input/admission, and role-specific providers. Use deterministic barriers instead of sleeps for lock races, controlled clocks for retention, and real saved output for outcome checks. A mock response proves only the mocked contract.

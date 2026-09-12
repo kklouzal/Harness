@@ -3336,6 +3336,13 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal("malformed_arguments", execution.Status);
             Assert.Null(execution.Command);
             Assert.Contains("nonblank", execution.Error, StringComparison.Ordinal);
+            var correctionMessages = requests[1].RootElement.GetProperty("messages").EnumerateArray().ToArray();
+            Assert.Equal("assistant", correctionMessages[^2].GetProperty("role").GetString());
+            Assert.Equal("bad_1", correctionMessages[^2].GetProperty("tool_calls")[0].GetProperty("id").GetString());
+            Assert.Equal("tool", correctionMessages[^1].GetProperty("role").GetString());
+            Assert.Equal("bad_1", correctionMessages[^1].GetProperty("tool_call_id").GetString());
+            using (var failure = JsonDocument.Parse(correctionMessages[^1].GetProperty("content").GetString()!))
+                Assert.Equal(execution.Error, failure.RootElement.GetProperty("error").GetString());
             Assert.Equal(execution.ProviderResultContent,
                 requests[1].RootElement.GetProperty("messages").EnumerateArray().Last()
                     .GetProperty("content").GetString());

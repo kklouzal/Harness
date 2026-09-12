@@ -484,9 +484,13 @@ public sealed class GoalSummaryObservationTests
             Assert.Equal(calls.Length, calls.Select(call => call.CallId).Distinct().Count());
             foreach (var result in results)
             {
-                Assert.Contains(calls, call => call.CallId == result.ToolCallId && call.Name == GoalProgressSummary.Name);
+                var received = Assert.Single(calls, call => call.CallId == result.ToolCallId);
+                if (received.Name != GoalProgressSummary.Name) continue;
                 using var resultBody = JsonDocument.Parse(result.Content!);
-                Assert.False(resultBody.RootElement.GetProperty("ledgerChanged").GetBoolean());
+                if (resultBody.RootElement.TryGetProperty("ledgerChanged", out var changed))
+                    Assert.False(changed.GetBoolean());
+                else
+                    Assert.Equal("error", resultBody.RootElement.GetProperty("status").GetString());
             }
             if (scenario is "repeat" or "exhausted" && GoalCalls == 2)
                 return Call(GoalProgressSummary.Name, "{\"detailRefs\":[\"d3\",\"d2\"]}");
@@ -499,10 +503,16 @@ public sealed class GoalSummaryObservationTests
                 return Call(PersistentGoalLedgerContract.SubmissionFunction.Name, "{\"decision\":\"apply\",\"operations\":{}}");
             if (scenario is "invalid" or "malformed_summary" or "missing" or "output_limit" or "too_long")
                 return Call(PersistentGoalLedgerContract.SubmissionFunction.Name, GoalLedgerTestDelta.Empty);
-            using var last = JsonDocument.Parse(results[^1].Content!);
+            using var last = JsonDocument.Parse(results.Last(result => calls.Any(call => call.CallId == result.ToolCallId && call.Name == GoalProgressSummary.Name)
+                && HasSummary(result.Content!)).Content!);
             Assert.Equal("summarized", last.RootElement.GetProperty("status").GetString());
             Assert.Equal(Evidence, Assert.Single(last.RootElement.GetProperty("evidenceRefs").EnumerateArray()).GetString());
             var text = last.RootElement.GetProperty("summary").GetString()!;
+            static bool HasSummary(string content)
+            {
+                using var document = JsonDocument.Parse(content);
+                return document.RootElement.TryGetProperty("summary", out _);
+            }
             object Operation(string op, string alias, string? value = null)
             {
                 var fields = new Dictionary<string, object?>

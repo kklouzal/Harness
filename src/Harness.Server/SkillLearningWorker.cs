@@ -222,9 +222,10 @@ internal sealed class SkillLearningWorker(
                             unresolved = job.State.Unresolved,
                             evidence
                         });
-                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.DiscoveryFunction, token);
-                        if (await ExpandAsync(job, output, token)) break;
-                        var discovery = SkillLearningContract.Discovery(output, evidence);
+                        var submission = await CompleteAsync(job, provider, source, SkillLearningContract.DiscoveryFunction,
+                            output => SkillLearningContract.Discovery(output, evidence), token);
+                        if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
+                        var discovery = submission.Value!;
                         var state = job.State with { Routines = discovery.Routines, Unresolved = discovery.Unresolved };
                         await store.SaveAsync(job, discovery.Routines.Length == 0 ? "done" : "distill", state, token);
                         break;
@@ -248,11 +249,15 @@ internal sealed class SkillLearningWorker(
                                 retirementReason = item.RetirementReason
                             })
                         });
-                        var output = await CompleteAsync(job, provider, source, DistillationFunction, token);
-                        if (await ExpandAsync(job, output, token)) break;
-                        var parsed = ParseCandidate(output, evidence);
-                        if (parsed.ExistingSkillId is { } existing && !related.Any(s => s.Id == existing && s.Revision == parsed.ExpectedRevision))
-                            throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement did not match a supplied current revision.");
+                        var submission = await CompleteAsync(job, provider, source, DistillationFunction, output =>
+                        {
+                            var candidate = ParseCandidate(output, evidence);
+                            if (candidate.ExistingSkillId is { } existing && !related.Any(s => s.Id == existing && s.Revision == candidate.ExpectedRevision))
+                                throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement did not match a supplied current revision.");
+                            return candidate;
+                        }, token);
+                        if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
+                        var parsed = submission.Value;
                         if (parsed.Candidate is null)
                         {
                             var next = SkillLearningStore.NextRoutine(job.State);
@@ -292,11 +297,16 @@ internal sealed class SkillLearningWorker(
                                 retirementReason = item.RetirementReason
                             })
                         });
-                        var output = await CompleteAsync(job, provider, source, SkillLearningContract.ReviewFunction, token);
-                        if (await ExpandAsync(job, output, token)) break;
-                        if (SkillLearningContract.Review(output, reviewToken, evidence))
+                        var submission = await CompleteAsync(job, provider, source, SkillLearningContract.ReviewFunction, output =>
                         {
-                            var reviewedRefs = SkillLearningContract.Refs(SkillLearningContract.Parse(output).GetProperty("evidenceRefs"), evidence, true);
+                            var approved = SkillLearningContract.Review(output, reviewToken, evidence);
+                            var refs = approved ? SkillLearningContract.Refs(SkillLearningContract.Parse(output).GetProperty("evidenceRefs"), evidence, true) : [];
+                            return (Approved: approved, Refs: refs);
+                        }, token);
+                        if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
+                        if (submission.Value.Approved)
+                        {
+                            var reviewedRefs = submission.Value.Refs;
                             await store.SaveAsync(job, "publish", job.State with
                             { CandidateEvidence = job.State.CandidateEvidence.Concat(reviewedRefs).Distinct().ToArray() }, token);
                         }
@@ -336,7 +346,7 @@ internal sealed class SkillLearningWorker(
         }
     }
 
-    private async Task<bool> ExpandAsync(SkillLearningJob job, string output, CancellationToken token)
+    private static SkillLearningState? ReadExpansion(SkillLearningJob job, string output)
     {
         var root = SkillLearningContract.Parse(output);
         string[] fields = job.Stage switch
@@ -347,23 +357,72 @@ internal sealed class SkillLearningWorker(
             _ => throw new InvalidOperationException("This stage cannot expand source evidence.")
         };
         SkillLearningContract.Shape(root, fields);
-        var expanded = SkillLearningContract.Expand(output, job.State);
+        return SkillLearningContract.Expand(output, job.State);
+    }
+
+    private async Task<bool> SaveExpansionAsync(SkillLearningJob job, SkillLearningState? expanded, CancellationToken token)
+    {
         if (expanded is null) return false;
         await store.SaveAsync(job, job.Stage, expanded, token);
         return true;
     }
 
-    private async Task<string> CompleteAsync(SkillLearningJob job, ProviderConfig provider,
-        string source, HarnessFunctionDefinition function, CancellationToken token)
+    private async Task<(T Value, SkillLearningState? Expansion)> CompleteAsync<T>(SkillLearningJob job, ProviderConfig provider,
+        string source, HarnessFunctionDefinition function, Func<string, T> validate, CancellationToken token)
     {
         if (Encoding.UTF8.GetByteCount(source) > SkillLearningContract.MaxInputBytes + 32768)
             throw new ProviderContextUnavailableException("Skill learning prompt exceeded its byte limit.");
-        HarnessMessage[] messages = [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(source)];
+        IReadOnlyList<HarnessMessage> messages = [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(source)];
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
+        timeout.CancelAfter(provider.RequestTimeout);
+        for (var attempt = job.Attempts; ; attempt++)
+        {
+            timeout.Token.ThrowIfCancellationRequested();
+            HarnessToolCall? receivedCall = null;
+            T value = default!;
+            SkillLearningState? expansion = null;
+            try
+            {
+                await CompleteCallAsync(job, provider, messages, function, result =>
+                {
+                    receivedCall = result.FunctionCall;
+                    expansion = ReadExpansion(job, result.Content);
+                    if (expansion is null) value = validate(result.Content);
+                }, timeout.Token, token);
+                return (value, expansion);
+            }
+            catch (Exception rejected) when (attempt + 1 < SkillLearningContract.MaxAttempts
+                && (rejected is SkillLearningResponseException correctable && IsCorrectable(correctable) && receivedCall is not null
+                    || rejected is ProviderFunctionSubmissionException { ReceivedCalls.Count: > 0, FinishReason: not HarnessFinishReason.OutputLimit, FailureCategory: "multiple_calls" or "unexpected_call" }))
+            {
+                var calls = rejected is ProviderFunctionSubmissionException submission ? submission.ReceivedCalls : [receivedCall!];
+                var response = rejected as SkillLearningResponseException;
+                var error = JsonSerializer.Serialize(new
+                {
+                    status = "error",
+                    code = response?.Category ?? "invalid_function_submission",
+                    function = function.Name,
+                    path = response?.SchemaPath ?? "$",
+                    reason = response?.Message ?? "The provider returned an invalid function submission: " + ((ProviderFunctionSubmissionException)rejected).FailureCategory,
+                    correctiveAction = $"The submission was not accepted and no learning state was changed. Call {function.Name} exactly once with a corrected complete result for this stage using the same original evidence. Fix the indicated field, honor all schema bounds, and preserve supported procedure details. Do not invent evidence or remove necessary steps merely to fit."
+                });
+                messages = PrivateToolFeedback.Append(messages, calls, error);
+                if (HarnessTranscript.MeasureUtf8(messages) > SkillLearningContract.MaxInputBytes + 32768L)
+                    throw new ProviderContextUnavailableException("Skill learning correction exceeded its unchanged prompt byte limit.");
+            }
+        }
+    }
+
+    private static bool IsCorrectable(SkillLearningResponseException exception) => exception.Failure is
+        SkillLearningFailure.InvalidJson or SkillLearningFailure.InvalidSchema or SkillLearningFailure.InvalidEvidence
+        or SkillLearningFailure.CandidateMismatch;
+
+    private async Task CompleteCallAsync(SkillLearningJob job, ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages, HarnessFunctionDefinition function, Action<HarnessTextCompletion> validate, CancellationToken deadline, CancellationToken token)
+    {
         var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
         var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
         var options = new HarnessTextCompletionOptions(EnableThinking: false, Function: function);
-        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-        timeout.CancelAfter(provider.RequestTimeout);
         var callId = await store.BeginCallAsync(job, provider.Id, token)
             ?? throw new SkillLearningStaleException();
         HarnessTextUsage? usage = new(0, 0, 0);
@@ -371,11 +430,11 @@ internal sealed class SkillLearningWorker(
         Exception? failure = null;
         try
         {
-            var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, timeout.Token));
+            var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, deadline));
             if (metadata.Capability.ContextMaximum is not int maximum
                 || metadata.Compatibility.State != ProviderCompatibilityState.Compatible)
                 throw new ProviderContextUnavailableException("Skill learner requires known compatible context capability.");
-            var input = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPlainPromptTokensAsync(provider, messages, options, timeout.Token));
+            var input = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPlainPromptTokensAsync(provider, messages, options, deadline));
             if ((long)input + SkillLearningContract.CompletionTokens > maximum)
                 throw new ProviderContextUnavailableException("Skill learning prompt leaves insufficient completion reserve.");
             // Preflight awaits can admit foreground work after the initial stage gate.
@@ -388,15 +447,15 @@ internal sealed class SkillLearningWorker(
             usage = null;
             var result = await completion.CompleteNonStreamingAsync(provider, messages,
                 SkillLearningContract.CompletionTokens, 0, SkillLearningContract.MaxResponseBytes,
-                HarnessPromptCaching.PreferReuse, options, timeout.Token);
+                HarnessPromptCaching.PreferReuse, options, deadline);
             // Preserve actual usage even when the returned content or finish reason is invalid.
             if (result?.Usage is { } reported && (reported.PromptTokens < 0 || reported.CompletionTokens < 0
                 || (long)reported.PromptTokens + reported.CompletionTokens != reported.TotalTokens))
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidUsage, "Skill learner returned invalid token usage.");
             usage = result?.Usage;
             result = ValidateCompletion(result);
+            validate(result);
             success = true;
-            return result.Content;
         }
         catch (Exception exception)
         {
@@ -429,7 +488,9 @@ internal sealed class SkillLearningWorker(
             throw new SkillLearningResponseException(result.FinishReason == HarnessFinishReason.OutputLimit
                 ? SkillLearningFailure.IncompleteOutputLimit : SkillLearningFailure.IncompleteToolCalls,
                 "Skill learner returned an incomplete result.");
-        if (string.IsNullOrWhiteSpace(result.Content))
+        // An identified tool call with empty arguments is a correctable argument
+        // failure; absent calls retain the terminal empty-completion diagnostic.
+        if (string.IsNullOrWhiteSpace(result.Content) && result.FunctionCall is null)
             throw new SkillLearningResponseException(SkillLearningFailure.EmptyCompleted, "Skill learner returned empty content.");
         return result;
     }

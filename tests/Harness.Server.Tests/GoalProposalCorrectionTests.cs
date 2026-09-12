@@ -39,6 +39,26 @@ public sealed class GoalProposalCorrectionTests
         Assert.Contains("Do not merely shave", data.RootElement.GetProperty("repair").GetString());
     }
 
+    [Fact]
+    public void RejectedFunctionReceivesPairedErrorWithoutDuplicatingItsArguments()
+    {
+        var original = GoalLedgerObserver.CreatePrompt(null, []);
+        var call = new HarnessToolCall("call_0", "submit_goal_delta", Rejected);
+        var first = GoalLedgerObserver.CreateCorrectionPrompt(original, Rejected, "Invalid operations", receivedCalls: [call]);
+        var second = GoalLedgerObserver.CreateCorrectionPrompt(first, Rejected, "Still invalid", receivedCalls: [call]);
+        Assert.Equal(6, second.Count);
+        Assert.Same(first[^1], second[^3]);
+        Assert.Equal(HarnessMessageKind.Assistant, second[^2].Kind);
+        Assert.Equal(HarnessMessageKind.ToolResult, second[^1].Kind);
+        Assert.Equal(Rejected, Assert.Single(second[^2].ToolCalls).ArgumentsJson);
+        Assert.Equal(second[^2].ToolCalls[0].CallId, second[^1].ToolCallId);
+        Assert.NotEqual(first[^1].ToolCallId, second[^1].ToolCallId);
+        using var error = ParseCorrection(second[^1]);
+        Assert.Equal("error", error.RootElement.GetProperty("status").GetString());
+        Assert.Equal("Still invalid", error.RootElement.GetProperty("validationError").GetString());
+        Assert.False(error.RootElement.TryGetProperty("rejectedProposal", out var duplicated));
+    }
+
     [PostgreSqlFact]
     public Task SecondCorrectionCanSucceedWithinSameObservation() => Verify("correct_third");
 
@@ -309,7 +329,7 @@ public sealed class GoalProposalCorrectionTests
     }
 
     private static JsonDocument ParseCorrection(HarnessMessage message) =>
-        JsonDocument.Parse(message.Content![(message.Content!.IndexOf('\n') + 1)..]);
+        JsonDocument.Parse(message.Content!.StartsWith('{') ? message.Content : message.Content[(message.Content.IndexOf('\n') + 1)..]);
 
     private sealed class CorrectionPlugin(string type, string scenario) : IProviderPlugin,
         IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
@@ -349,7 +369,7 @@ public sealed class GoalProposalCorrectionTests
             Assert.Equal(PersistentGoalLedgerContract.SubmissionFunction, options.Function);
             Assert.False(options.EnableThinking);
             counted = messages;
-            return Task.FromResult(scenario == "no_room" && messages.Count == 3 ? 32700 : 100);
+            return Task.FromResult(scenario == "no_room" && messages.Count > 2 ? 32700 : 100);
         }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken token) =>
@@ -366,9 +386,16 @@ public sealed class GoalProposalCorrectionTests
             if (scenario == "output_limit") return new("", HarnessFinishReason.OutputLimit, new HarnessTextUsage(100, 10, 110));
             if (Calls > 1 && !scenario.StartsWith("context_", StringComparison.Ordinal) && scenario != "invalid_then_context")
             {
-                Assert.Equal(Calls + 1, messages.Count);
+                Assert.Equal(Calls - 1, messages.Skip(2).Count(message => message.Kind is HarnessMessageKind.User or HarnessMessageKind.Assistant));
                 using var correction = ParseCorrection(messages[^1]);
-                if (Calls == 2) Assert.Equal(FirstProposal, correction.RootElement.GetProperty("rejectedProposal").GetString());
+                if (Calls == 2)
+                {
+                    if (messages[^1].Kind == HarnessMessageKind.ToolResult)
+                        Assert.Equal(scenario is "multiple_calls" or "unexpected_call" ? "{}" : FirstProposal,
+                            messages.Last(message => message.Kind == HarnessMessageKind.Assistant).ToolCalls[0].ArgumentsJson);
+                    else
+                        Assert.Equal(FirstProposal, correction.RootElement.GetProperty("rejectedProposal").GetString());
+                }
                 if (scenario == "batch_evidence")
                 {
                     var feedback = correction.RootElement.GetProperty("validationError").GetString()!;
@@ -388,7 +415,12 @@ public sealed class GoalProposalCorrectionTests
             {
                 if (Calls == 1) FirstProposal = "";
                 throw new ProviderFunctionSubmissionException("Fixture", scenario is "missing_twice" or "tool_then_invalid" or "invalid_then_tool" ? "missing_call" : scenario,
-                    new HarnessTextUsage(100, 10, 110));
+                    new HarnessTextUsage(100, 10, 110), receivedCalls: scenario switch
+                    {
+                        "multiple_calls" => [new("call_0", "submit_goal_delta", "{}"), new("call_1", "submit_goal_delta", "{}")],
+                        "unexpected_call" => [new("call_0", "wrong_tool", "{}")],
+                        _ => []
+                    });
             }
             if (BeforeResult is not null) await BeforeResult();
             var content = scenario is "success" or "stale_valid" or "overspill" || Calls > 1 && scenario is not ("reject_twice" or "tool_then_invalid")
@@ -434,14 +466,19 @@ public sealed class GoalProposalCorrectionTests
                     || scenario == "context_exhausted" && Calls == 3;
                 if (Calls > (scenario == "invalid_then_context" ? 2 : 1))
                 {
-                    var feedback = messages.Skip(2).Select(message => message.Content!).ToArray();
+                    var feedback = messages.Skip(2).Where(message => message.Content is not null).Select(message => message.Content!).ToArray();
                     Assert.Contains(feedback, item => item.Contains("remainingLookups", StringComparison.Ordinal));
+                    foreach (var contextReply in messages.Where(message => message.Content?.Contains("remainingLookups", StringComparison.Ordinal) == true))
+                    {
+                        Assert.Equal(HarnessMessageKind.ToolResult, contextReply.Kind);
+                        Assert.Contains(messages, message => message.ToolCalls.Any(call => call.CallId == contextReply.ToolCallId));
+                    }
                     Assert.Contains(feedback, item => item.Contains(scenario == "context_supplied"
                         ? "already_supplied" : scenario == "context_missing" ? "does not exist in this scope" : "query_returned_no_additional_context", StringComparison.Ordinal));
                     if (scenario is "context_repeat" or "context_exhausted" && Calls == 3)
                     {
                         Assert.Contains(feedback, item => item.Contains("repeat", StringComparison.OrdinalIgnoreCase));
-                        var lastFeedback = messages.Last(message => message.Content!.Contains("remainingLookups", StringComparison.Ordinal));
+                        var lastFeedback = messages.Last(message => message.Content?.Contains("remainingLookups", StringComparison.Ordinal) == true);
                         using var data = ParseCorrection(lastFeedback);
                         Assert.Equal(0, data.RootElement.GetProperty("remainingLookups").GetInt32());
                     }
@@ -463,7 +500,8 @@ public sealed class GoalProposalCorrectionTests
             }
             if (Calls == 1) FirstProposal = content;
             return new(content, HarnessFinishReason.Completed,
-                scenario == "unknown_usage" && Calls == 2 ? null : new HarnessTextUsage(100, 10, 110));
+                scenario == "unknown_usage" && Calls == 2 ? null : new HarnessTextUsage(100, 10, 110),
+                new HarnessToolCall("call_0", "submit_goal_delta", content));
         }
     }
 }

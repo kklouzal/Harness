@@ -1,0 +1,151 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class GoalCorrectionTransportTests
+{
+    [PostgreSqlFact]
+    public async Task ObserverCorrectionsReachFreshHttpRequestsAndApplyOnlyTheCorrectedResponse()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-wire-{Guid.NewGuid():N}", "Goal wire");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        var run = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var requests = new List<string>();
+        var proposals = new List<string>();
+        JsonElement counted = default;
+        try
+        {
+            var registry = new ProviderRegistryStore(config);
+            var provider = (await registry.GetDefaultChatAsync(owner.Id, token))!;
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var setup = new NpgsqlCommand("""
+                    UPDATE providers SET type='vllm',base_url='http://goal-wire.invalid/',model='wire-model',
+                        configuration=@configuration::jsonb WHERE id=@provider;
+                    UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner;
+                    INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Wire','Do the work');
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Wire');
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status,started_at) VALUES(@run,@owner,@conversation,'running',clock_timestamp());
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                        VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Implement the authorized parser change.');
+                    """, connection);
+                setup.Parameters.AddWithValue("configuration", ThinkingTestConfiguration.Boolean);
+                setup.Parameters.AddWithValue("provider", provider.Id);
+                setup.Parameters.AddWithValue("owner", owner.Id);
+                setup.Parameters.AddWithValue("agent", Guid.NewGuid());
+                setup.Parameters.AddWithValue("conversation", conversation);
+                setup.Parameters.AddWithValue("run", run);
+                await setup.ExecuteNonQueryAsync(token);
+            }
+            using var handler = new Handler(async request =>
+            {
+                if (request.RequestUri!.AbsolutePath == "/v1/models")
+                    return Json("{\"data\":[{\"id\":\"wire-model\",\"max_model_len\":32768}]}");
+                var bytes = await request.Content!.ReadAsStringAsync(token);
+                using var document = JsonDocument.Parse(bytes);
+                var root = document.RootElement;
+                if (request.RequestUri.AbsolutePath == "/tokenize")
+                {
+                    if (bytes.Contains("runtime-system-message capability probe", StringComparison.Ordinal))
+                        return new HttpResponseMessage(HttpStatusCode.BadRequest);
+                    if (root.TryGetProperty("tools", out var tools) && tools.GetArrayLength() > 0
+                        && tools[0].GetProperty("function").GetProperty("name").GetString() == "submit_goal_delta")
+                        counted = root.Clone();
+                    return Json("{\"count\":100}");
+                }
+                Assert.Equal("/v1/chat/completions", request.RequestUri.AbsolutePath);
+                requests.Add(bytes);
+                foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
+                    Assert.True(JsonElement.DeepEquals(counted.GetProperty(field), root.GetProperty(field)), field);
+                Assert.False(root.GetProperty("parallel_tool_calls").GetBoolean());
+                Assert.False(root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+                Assert.Equal("submit_goal_delta", root.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString());
+                Assert.Single(root.GetProperty("tools").EnumerateArray());
+                var messages = root.GetProperty("messages");
+                Assert.Equal(2 * requests.Count, messages.GetArrayLength());
+                if (requests.Count > 1)
+                {
+                    var correction = messages[messages.GetArrayLength() - 1];
+                    Assert.Equal("tool", correction.GetProperty("role").GetString());
+                    var failedCall = messages[messages.GetArrayLength() - 2].GetProperty("tool_calls")[0];
+                    Assert.Equal("assistant", messages[messages.GetArrayLength() - 2].GetProperty("role").GetString());
+                    Assert.Equal(failedCall.GetProperty("id").GetString(), correction.GetProperty("tool_call_id").GetString());
+                    Assert.Equal(proposals[^1], failedCall.GetProperty("function").GetProperty("arguments").GetString());
+                    var text = correction.GetProperty("content").GetString()!;
+                    using var feedback = JsonDocument.Parse(text);
+                    Assert.Equal("error", feedback.RootElement.GetProperty("status").GetString());
+                    var previousCount = requests.Count == 2 ? 838 : 837;
+                    Assert.Contains($"{previousCount} Unicode characters", feedback.RootElement.GetProperty("validationError").GetString());
+                    Assert.Equal(previousCount, feedback.RootElement.GetProperty("lengthViolation").GetProperty("actualCharacters").GetInt32());
+                    Assert.Equal(500, feedback.RootElement.GetProperty("lengthViolation").GetProperty("rewriteTargetCharacters").GetInt32());
+                }
+                var proposal = JsonNode.Parse(GoalLedgerTestDelta.FromPrompt(messages[1].GetProperty("content").GetString()!,
+                    "Parser work", "Authorized parser change"))!;
+                var operations = proposal["operations"]!.AsArray();
+                operations.Add(JsonSerializer.SerializeToNode(new
+                {
+                    op = "add_detail",
+                    newRef = "new:progress",
+                    goalRef = operations[0]!["newRef"]!.GetValue<string>(),
+                    kind = "progress",
+                    text = requests.Count < 3 ? new string('x', requests.Count == 1 ? 838 : 837) : "Parser implemented; verification pending.",
+                    reason = "Record supported progress.",
+                    evidenceRefs = new[] { operations[0]!["evidenceRefs"]![0]!.GetValue<string>() }
+                }));
+                var arguments = proposal.ToJsonString();
+                proposals.Add(arguments);
+                return Json(JsonSerializer.Serialize(new
+                {
+                    choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new
+                    { role = "assistant", tool_calls = new[] { new { id = $"response-{requests.Count}", type = "function", function = new
+                    { name = "submit_goal_delta", arguments } } } } } },
+                    usage = new { prompt_tokens = 100, completion_tokens = 10, total_tokens = 110 }
+                }));
+            });
+            var factory = new Factory(handler);
+            var adapters = new ProviderAdapterCatalog([new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory))]);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()), new(config), registry,
+                adapters, broadcaster, NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));
+            var result = await observer.ObserveAsync(owner.Id, conversation, run, false, token);
+            Assert.NotNull(result);
+            Assert.Contains("Parser implemented; verification pending.", result.Content);
+            Assert.Equal(3, requests.Count);
+            Assert.Equal(3, requests.Distinct(StringComparer.Ordinal).Count());
+            await using var verifyConnection = new NpgsqlConnection(cs);
+            await verifyConnection.OpenAsync(token);
+            await using var verify = new NpgsqlCommand("SELECT status,rejected_proposals::text,operations::text FROM conversation_goal_ledger_updates WHERE run_id=@run", verifyConnection);
+            verify.Parameters.AddWithValue("run", run);
+            await using var reader = await verify.ExecuteReaderAsync(token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal("succeeded", reader.GetString(0));
+            using var rejections = JsonDocument.Parse(reader.GetString(1));
+            Assert.Equal(2, rejections.RootElement.GetArrayLength());
+            for (var index = 0; index < 2; index++)
+                Assert.Equal(proposals[index], rejections.RootElement[index].GetProperty("proposal").GetString());
+            Assert.Contains("Parser implemented; verification pending.", reader.GetString(2));
+            Assert.DoesNotContain(new string('x', 837), reader.GetString(2));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)
+    { Content = new StringContent(content, System.Text.Encoding.UTF8, "application/json") };
+    private sealed class Handler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => send(request);
+    }
+    private sealed class Factory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+}
