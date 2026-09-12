@@ -36,7 +36,9 @@ internal static class GoalProgressSummary
         {
             detailRefs = new
             {
-                type = "array", minItems = 1, maxItems = MaximumDetails,
+                type = "array",
+                minItems = 1,
+                maxItems = MaximumDetails,
                 items = new { type = "string", minLength = 2, maxLength = 20, pattern = "^d[1-9][0-9]*$" },
                 description = "Distinct existing progress-detail aliases from the current ledger view, all under one goal. Supply identifiers only, not text or evidence IDs."
             }
@@ -189,15 +191,22 @@ internal static class GoalProgressSummary
         var count = result.CharacterCount;
         var content = JsonSerializer.Serialize(new
         {
-            result.Status, result.DetailRefs, result.GoalRef, result.Summary, result.CharacterCount,
+            result.Status,
+            result.DetailRefs,
+            result.GoalRef,
+            result.Summary,
+            result.CharacterCount,
             maximumCharactersPerDetail = EntryMaximum,
             suggestedTargetCharactersPerDetail = TargetCharacters,
             splitRequired = count > EntryMaximum,
             minimumEntriesByCharacterCount = count is int length ? (int?)((length + EntryMaximum - 1) / EntryMaximum) : null,
             fitsTwoEntriesByCharacterCount = count is int size ? (bool?)(size <= 2 * EntryMaximum) : null,
             maximumSuggestedEntries = 2,
-            result.EvidenceRefs, result.SourceDetails, result.Note,
-            remainingSummaryRequests = remainingRequests, cached,
+            result.EvidenceRefs,
+            result.SourceDetails,
+            result.Note,
+            remainingSummaryRequests = remainingRequests,
+            cached,
             ledgerChanged = false
         }, Json);
         if (Encoding.UTF8.GetByteCount(content) > MaximumResultBytes)

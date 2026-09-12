@@ -391,7 +391,8 @@ public sealed class GoalLedgerCadenceTests
                         """, concurrent);
                     conflict.Parameters.AddWithValue("run", run);
                     Assert.Equal(1, await conflict.ExecuteNonQueryAsync(token));
-                } : null,
+                }
+                : null,
                 BeforeCompletion = async (call, token) =>
                 {
                     entered[call - 1].TrySetResult();

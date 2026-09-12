@@ -495,7 +495,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var registry = new ProviderRegistryStore(configuration);
             var provider = Assert.IsType<ProviderConfig>(
                 await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type);
+            // This verifies slot routing, not summarizer chunking. Keep foreground
+            // pressure at 200 while allowing the full summarizer contract and source.
+            var plugin = new ExactCompactionPlugin(provider.Type, summaryContextMaximum: 1_000);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
             var compactionService = new ProviderCompactionService(
@@ -1137,7 +1139,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         Guid? limitedProviderId = null,
         int limitedContextMaximum = 200,
         int contextMaximum = 200,
-        int? measurementLimit = null) :
+        int? measurementLimit = null,
+        int? summaryContextMaximum = null) :
         IProviderPlugin,
         IProviderPromptMetricsCapability,
         IProviderTextCompletionCapability
@@ -1164,7 +1167,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     ProviderContextState.Available,
                     provider.Id == limitedProviderId
                         ? limitedContextMaximum
-                        : contextMaximum + (provider.Model == "test-summary-model" ? DefaultSummaryReserveIncrease : 0)),
+                        : provider.Model == "test-summary-model"
+                            ? (summaryContextMaximum ?? contextMaximum) + DefaultSummaryReserveIncrease
+                            : contextMaximum),
                 new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
 
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(

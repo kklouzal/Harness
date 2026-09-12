@@ -56,13 +56,13 @@ internal static partial class PlaywrightPageTool
                     @enum = Actions
                 },
                 url = new { type = "string", minLength = 1, maxLength = MaxUrlLength, description = "For open, goto, or tab_new." },
-                device = new { type = "string", minLength = 1, maxLength = 128, description = "Playwright device name for open; mutually exclusive with mobile." },
+                device = new { type = "string", minLength = 1, maxLength = 128, description = "Playwright device for open; excludes mobile." },
                 target = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = MaxTargetLength,
-                    description = "Element ref from find/snapshot, or a unique selector."
+                    description = "find/snapshot element ref or unique selector."
                 },
                 target2 = new { type = "string", minLength = 1, maxLength = MaxTargetLength, description = "Drag destination." },
                 text = new { type = "string", maxLength = MaxTextLength, description = "Text, prompt, or mocked response body." },
@@ -81,7 +81,7 @@ internal static partial class PlaywrightPageTool
                     items = new { type = "string", minLength = 1, maxLength = MaxPathLength },
                     description = "Workspace-relative files for upload or drop."
                 },
-                index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "Zero-based tab index, or 1-based request number from requests." },
+                index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "Zero-based tab index or 1-based requests number." },
                 width = new { type = "integer", minimum = 1, maximum = MaximumDimension },
                 height = new { type = "integer", minimum = 1, maximum = MaximumDimension },
                 depth = new { type = "integer", minimum = 1, maximum = MaximumSnapshotDepth, @default = DefaultSnapshotDepth },
@@ -96,7 +96,7 @@ internal static partial class PlaywrightPageTool
                 },
                 level = new { type = "string", @enum = ConsoleLevels, description = "Minimum console severity (default info)." },
                 state = new { type = "string", @enum = NetworkStates },
-                mobile = new { type = "boolean", @default = false, description = "Use lightweight generic mobile emulation for open." },
+                mobile = new { type = "boolean", @default = false, description = "Lightweight generic mobile emulation for open." },
                 idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load; omission retains existing lifetime." },
                 submit = new { type = "boolean", @default = false },
                 full_page = new { type = "boolean", @default = false },
@@ -110,7 +110,7 @@ internal static partial class PlaywrightPageTool
                     minLength = 1,
                     maxLength = MaxSessionLength,
                     pattern = "^[A-Za-z0-9][A-Za-z0-9_-]*$",
-                    description = "Optional conversation-local session alias."
+                    description = "Conversation-local session alias."
                 }
             },
             required = new[] { "action" },

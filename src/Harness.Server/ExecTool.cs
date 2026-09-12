@@ -29,7 +29,7 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Fresh Bash at workspace root; cwd/variables reset. Native paths share root; HOME=.home (git-ignored). Umask 002. Use $TMPDIR; /tmp is a shared volatile 1 GiB tmpfs. CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
+        "Fresh Bash at workspace root; cwd/variables reset. Native paths share root; HOME=.home (git-ignored), umask 002. Use $TMPDIR; /tmp is a shared volatile 1 GiB tmpfs. CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -40,25 +40,25 @@ internal static class ExecTool
                     type = "string",
                     minLength = 1,
                     maxLength = MaxCommandLength,
-                    description = "Dependent steps: set -e -o pipefail; check preconditions. Failure leaves prior changes."
+                    description = "Dependent steps: set -e -o pipefail; check preconditions. Failures retain changes."
                 },
                 background = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Queue a tracked job. Keep servers in its foreground; children stop when the command exits. Restart survival is not guaranteed."
+                    description = "Queue a tracked job; keep servers foreground. Command exit stops children. May not survive restart."
                 },
                 parallel = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Independent foreground execs only; runs with parallel=true siblings in this batch. Shared-file or dependency conflicts are not coordinated."
+                    description = "Independent foreground execs run with parallel=true siblings in this batch; file/dependency conflicts are uncoordinated."
                 },
                 steer_on_complete = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Background only. Request native steering when supported; otherwise deliver at the next safe boundary or follow-up."
+                    description = "Background only: request native steering when supported, else delivery at next safe boundary or follow-up."
                 },
                 timeout_seconds = new
                 {
@@ -72,7 +72,7 @@ internal static class ExecTool
                             maximum = RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds
                         }
                     },
-                    description = "Optional per-call timeout in whole seconds. Foreground values must be 1..86400; background values must be 1..604800, or -1 to disable the timeout."
+                    description = "Timeout seconds: foreground 1..86400; background 1..604800 or -1 (disabled)."
                 }
             },
             required = new[] { "command" },

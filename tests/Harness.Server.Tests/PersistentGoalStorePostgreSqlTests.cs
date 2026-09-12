@@ -487,8 +487,15 @@ public sealed class PersistentGoalStorePostgreSqlTests
             Assert.Empty(tools);
             token.ThrowIfCancellationRequested();
             Calls++;
-            Assert.Single(messages);
-            if (Calls == 1) return 10;
+            if (Calls == 1)
+            {
+                Assert.Equal(HarnessMessageKind.User, Assert.Single(messages).Kind);
+                return 10;
+            }
+            Assert.Collection(messages,
+                guidance => Assert.Equal(HarnessMessageKind.GoalGuidance, guidance.Kind),
+                user => Assert.Equal(HarnessMessageKind.User, user.Kind));
+            Assert.Single(GoalGuidance.ForProvider(messages));
             if (duringProjection is not null) await duringProjection(token);
             return 10 + delta;
         }

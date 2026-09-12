@@ -13,7 +13,7 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "List agent jobs (limit 1..50, default 20; offset 0..10000). Use job_id alone for definition/revision; otherwise follow next_offset when has_more.",
+        "List agent jobs: limit 1..50 (default 20), offset 0..10000. job_id alone: definition/revision; else next_offset when has_more.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -28,7 +28,7 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Create only needed/requested schedules. create: prompt + interval_seconds (60..31536000); omit job_id and expected_revision. It schedules the first run one interval from now; recurring times advance by exactly interval_seconds. Uses this run's provider/model/thinking. edit/remove: copy job_id + expected_revision from cron_list; re-read conflicts, never guess. edit sends changed fields only. isolated separates occurrences; one_shot cleans up the job/history after completion.",
+        "Only needed/requested schedules. create: prompt + interval_seconds (60..31536000), no job_id/expected_revision. It schedules the first run one interval from now; recurrences advance by exactly interval_seconds. Inherits run provider/model/thinking. edit/remove: copy job_id + expected_revision from cron_list; re-read conflicts, never guess. edit: changed fields only. isolated separates occurrences; one_shot removes job/history after completion.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -220,7 +220,9 @@ internal sealed class GoalGuidanceSession
                 DeliveredViewGoalIds = sent.ViewGoalIds ?? sent.Ledger.Goals.Where(goal => goal.Id is not null)
                     .Select(goal => goal.Id!.Value).ToArray(),
                 DeliveredRevision = sent.Frame.Revision,
-                DeliveredAt = time.GetUtcNow(), NeedsSnapshot = false, Status = "delivered"
+                DeliveredAt = time.GetUtcNow(),
+                NeedsSnapshot = false,
+                Status = "delivered"
             };
         }
         if (next != state) await SaveAsync(next, null, token);
@@ -232,7 +234,7 @@ internal sealed class GoalGuidanceSession
     {
         if (stopped || state.Pending is not { } pending) return;
         await SaveAsync(IncludePending(state, pending) with
-            { NeedsSnapshot = true, RetentionUnknown = true, Status = "delivery_unknown" }, null, token);
+        { NeedsSnapshot = true, RetentionUnknown = true, Status = "delivery_unknown" }, null, token);
         potentiallySubmitted = null;
         candidate = null;
         stopped = true; // no repeated uncertain steer within this invocation
@@ -300,7 +302,8 @@ internal sealed class GoalGuidanceSession
 
     private static GoalGuidanceState IncludePending(GoalGuidanceState current, GoalGuidancePending pending) => current with
     {
-        Frames = current.Frames.Append(pending.Frame).ToArray(), Pending = null,
+        Frames = current.Frames.Append(pending.Frame).ToArray(),
+        Pending = null,
         RoutineUsed = pending.Frame.Critical ? current.RoutineUsed : checked(current.RoutineUsed + pending.Frame.Cost),
         LastProgressAt = pending.Frame.Critical ? current.LastProgressAt : pending.Frame.CreatedAt
     };

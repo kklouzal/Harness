@@ -67,8 +67,14 @@ public sealed class GoalSummaryObservationTests
         var current = source.PersistentState!;
         // A bounded working view can lack a requested row. Keep another progress
         // row visible so the nonterminal helper remains an eligible private action.
-        var restricted = source with { PersistentState = current with { Goals = current.Goals.Select(goal =>
-            goal with { Details = goal.Details.Where(detail => detail.Alias != 2).ToArray() }).ToArray() } };
+        var restricted = source with
+        {
+            PersistentState = current with
+            {
+                Goals = current.Goals.Select(goal =>
+            goal with { Details = goal.Details.Where(detail => detail.Alias != 2).ToArray() }).ToArray()
+            }
+        };
         var registry = new SummaryRegistry(fixture.Registry, fixture.SummaryProvider, false);
         var session = new GoalSummarySession(fixture.Store, new(registry, new([fixture.Plugin])));
         var missing = await session.ExecuteAsync(restricted, fixture.Owner.Id, fixture.Conversation,
@@ -325,13 +331,18 @@ public sealed class GoalSummaryObservationTests
                 var summary = main with { Id = Guid.NewGuid(), Name = "Summary fixture", Model = "summary-model" };
                 var fixture = new Fixture
                 {
-                    ConnectionString = cs, Configuration = configuration, Owner = owner, Registry = registry,
-                    MainProvider = main, SummaryProvider = summary, Store = new(configuration),
+                    ConnectionString = cs,
+                    Configuration = configuration,
+                    Owner = owner,
+                    Registry = registry,
+                    MainProvider = main,
+                    SummaryProvider = summary,
+                    Store = new(configuration),
                     Plugin = new(main.Type, summary.Id, scenario)
                 };
                 await fixture.Sql("""
-                    INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,sort_order,configuration)
-                    SELECT @summary,owner_user_id,'Summary fixture',type,base_url,'summary-model',request_timeout_seconds,TRUE,sort_order,'{}'::jsonb
+                    INSERT INTO providers(id,owner_user_id,name,type,base_url,model,request_timeout_seconds,enabled,display_order,configuration)
+                    SELECT @summary,owner_user_id,'Summary fixture',type,base_url,'summary-model',request_timeout_seconds,TRUE,display_order,'{}'::jsonb
                     FROM providers WHERE id=@main;
                     UPDATE provider_defaults SET default_goal_ledger_provider_id=@main,default_compaction_provider_id=@summary WHERE owner_user_id=@owner;
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Goal summary','Do authorized work only.');
@@ -343,14 +354,18 @@ public sealed class GoalSummaryObservationTests
                     """);
                 fixture.Scope = Assert.IsType<Guid>(await fixture.Scalar("SELECT execution_scope_id FROM runs WHERE id=@run"));
                 var seed = await fixture.Store.BeginAsync(owner.Id, fixture.Conversation, fixture.Run, false, main, fixture.Token);
-                string Delta() => JsonSerializer.Serialize(new { decision = "apply", operations = new[]
+                string Delta() => JsonSerializer.Serialize(new
+                {
+                    decision = "apply",
+                    operations = new[]
                 {
                     fixture.Operation("add_goal", ("newRef", "new:fix"), ("parentRef", null), ("outcome", "Correct coordinate conversion"), ("state", "active"), ("origin", "user_explicit")),
                     fixture.Operation("add_detail", ("newRef", "new:found"), ("goalRef", "new:fix"), ("kind", "progress"), ("text", "The coordinate mismatch was identified; live verification is pending.")),
                     fixture.Operation("add_detail", ("newRef", "new:fixed"), ("goalRef", "new:fix"), ("kind", "progress"), ("text", "The fix was implemented and targeted tests passed; live verification is pending.")),
                     fixture.Operation("add_detail", ("newRef", "new:restriction"), ("goalRef", "new:fix"), ("kind", "constraint"), ("text", "Never deploy without explicit user approval.")),
                     fixture.Operation("set_focus", ("goalRef", "new:fix"), ("explanation", "Finish verification."))
-                }});
+                }
+                });
                 await fixture.Store.ApplyAsync(seed, owner.Id, fixture.Conversation, Delta(), null, fixture.Token);
                 fixture.SeedPayload = await fixture.Payload(); fixture.SeedProgress = await fixture.Progress();
                 await fixture.Sql("""
@@ -490,8 +505,13 @@ public sealed class GoalSummaryObservationTests
             var text = last.RootElement.GetProperty("summary").GetString()!;
             object Operation(string op, string alias, string? value = null)
             {
-                var fields = new Dictionary<string, object?> { ["op"] = op, ["detailRef"] = alias,
-                    ["evidenceRefs"] = new[] { Evidence }, ["reason"] = "Consolidate supported progress; preserve uncertainty." };
+                var fields = new Dictionary<string, object?>
+                {
+                    ["op"] = op,
+                    ["detailRef"] = alias,
+                    ["evidenceRefs"] = new[] { Evidence },
+                    ["reason"] = "Consolidate supported progress; preserve uncertainty."
+                };
                 if (value is not null) fields["text"] = value;
                 return fields;
             }

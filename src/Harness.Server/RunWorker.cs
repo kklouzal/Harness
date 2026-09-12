@@ -662,9 +662,12 @@ internal sealed class RunWorker(
             goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
                 connectionString, claim, provider, promptMetrics, context, false, null, null, false,
                 logger, timeProvider, cancellationToken);
-            context = context with { Messages = await PrepareGoalInputAsync(goalSession, context.Messages, goalSystemRole, false,
+            context = context with
+            {
+                Messages = await PrepareGoalInputAsync(goalSession, context.Messages, goalSystemRole, false,
                 goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-                logger, claim.Id, cancellationToken) };
+                logger, claim.Id, cancellationToken)
+            };
             var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
@@ -1021,9 +1024,12 @@ internal sealed class RunWorker(
                 goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
                     connectionString, claim, provider, promptMetrics, context, false, null, null, false,
                     logger, timeProvider, cancellationToken);
-                context = context with { Messages = await PrepareGoalInputAsync(goalSession, context.Messages, goalSystemRole, false,
+                context = context with
+                {
+                    Messages = await PrepareGoalInputAsync(goalSession, context.Messages, goalSystemRole, false,
                     goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-                    logger, claim.Id, cancellationToken) };
+                    logger, claim.Id, cancellationToken)
+                };
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,

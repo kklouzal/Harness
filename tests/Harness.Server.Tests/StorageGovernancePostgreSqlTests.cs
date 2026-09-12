@@ -156,9 +156,18 @@ public sealed class StorageGovernancePostgreSqlTests
     [PostgreSqlFact]
     public async Task OnlyUnattachedFilesBeyondTheSafetyFloorAreRemoved()
     {
-        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
-        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
-            connectionString, $"staged-governance-{Guid.NewGuid():N}", "Staged Governance"));
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        // Cleanup is database-wide, so a per-user fixture can consume another
+        // concurrently running test's rows. Give this pass its own schema.
+        var schema = $"harness_staged_governance_{Guid.NewGuid():N}";
+        var connectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema,
+            Pooling = false
+        }.ConnectionString;
+        await using var administrativeConnection = new NpgsqlConnection(administrativeConnectionString);
+        await administrativeConnection.OpenAsync();
+        var schemaCreated = false;
         var agent = Guid.NewGuid();
         var conversation = Guid.NewGuid();
         var message = Guid.NewGuid();
@@ -177,6 +186,11 @@ public sealed class StorageGovernancePostgreSqlTests
         var workspaceRoot = Path.Combine(Path.GetTempPath(), $"harness-governance-{Guid.NewGuid():N}");
         try
         {
+            await using (var create = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await create.ExecuteNonQueryAsync();
+            schemaCreated = true;
+            var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+                connectionString, $"staged-governance-{Guid.NewGuid():N}", "Staged Governance"));
             foreach (var (id, name) in new[]
             {
                 (oldStaged, "old.txt"), (recentStaged, "recent.txt"), (attached, "attached.txt")
@@ -321,8 +335,18 @@ public sealed class StorageGovernancePostgreSqlTests
         }
         finally
         {
-            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
-            if (Directory.Exists(workspaceRoot)) Directory.Delete(workspaceRoot, recursive: true);
+            try
+            {
+                if (schemaCreated)
+                {
+                    await using var drop = new NpgsqlCommand($"DROP SCHEMA {schema} CASCADE", administrativeConnection);
+                    await drop.ExecuteNonQueryAsync();
+                }
+            }
+            finally
+            {
+                if (Directory.Exists(workspaceRoot)) Directory.Delete(workspaceRoot, recursive: true);
+            }
         }
     }
 

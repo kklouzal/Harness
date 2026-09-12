@@ -198,9 +198,16 @@ internal static class GoalGuidance
         Guid? compaction, string? continuationScope) => Convert.ToHexStringLower(SHA256.HashData(
             JsonSerializer.SerializeToUtf8Bytes(new
             {
-                contract = 1, provider.Id, provider.Type, provider.Model, provider.ConfigurationJson,
-                url = provider.BaseUrl?.AbsoluteUri, reasoningEffort,
-                instructions = HarnessTranscript.WithCompactionAwareness(instructions), compaction, continuationScope
+                contract = 1,
+                provider.Id,
+                provider.Type,
+                provider.Model,
+                provider.ConfigurationJson,
+                url = provider.BaseUrl?.AbsoluteUri,
+                reasoningEffort,
+                instructions = HarnessTranscript.WithCompactionAwareness(instructions),
+                compaction,
+                continuationScope
             })));
 
     // The wire role is chosen only after Core's typed filtering and validation.

@@ -152,8 +152,12 @@ internal static class OpenAiCompatibleRequestBuilder
                 || string.IsNullOrWhiteSpace(item.Description) || !TextBounds.IsPersistable(item.Description)
                 || item.Parameters.ValueKind != JsonValueKind.Object)
                 throw new ArgumentException("A function submission requires a valid name, description and parameter schema.");
-            return new { type = "function", function = new
-            { name = item.Name, description = item.Description, parameters = item.Parameters, strict = true } };
+            return new
+            {
+                type = "function",
+                function = new
+                { name = item.Name, description = item.Description, parameters = item.Parameters, strict = true }
+            };
         }
         if (additionalFunction?.Name == function.Name)
             throw new ArgumentException("Private function names must be distinct.", nameof(additionalFunction));

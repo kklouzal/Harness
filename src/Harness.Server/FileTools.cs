@@ -37,7 +37,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "List bounded sorted workspace paths; * or ? glob. Hidden names excluded unless requested; no symlink following. Truncated/skipped means incomplete.",
+        "List bounded sorted workspace paths; * or ? glob. Hidden excluded unless requested; symlinks not followed. Truncated/skipped: incomplete.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -79,7 +79,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search bounded UTF-8 lines; literal/case-sensitive default. Optional .NET nonbacktracking regex (not rg), * or ? glob. Hidden needs include_hidden unless explicit; no symlinks. Limited scans do not prove absence.",
+        "Search bounded UTF-8 lines, literal/case-sensitive by default; .NET nonbacktracking regex (not rg syntax), * or ? glob. Hidden needs include_hidden unless explicit; no symlinks. Limits do not prove absence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -133,7 +133,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ReadToolDefinition = new(
         ReadName,
-        "Read workspace text (UTF-8 default) or binary (encoding: hex/base64). Lines are 1-based; binary permits only byte offsets. Results include whole-file SHA-256; continue with next_byte as start_byte.",
+        "Read workspace UTF-8 (default) or hex/base64. Lines: 1-based; binary: byte offsets only. Returns whole-file SHA-256; continue using next_byte as start_byte.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -165,7 +165,7 @@ internal static class FileTools
                 {
                     type = "integer",
                     minimum = 0,
-                    description = "Cannot be combined with start_line or end_line."
+                    description = "Excludes start_line/end_line."
                 }
             },
             required = new[] { "path" },
@@ -174,7 +174,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        $"Read first; copy whole-file hash. Replace unique exact old_text in UTF-8, max {MaxMutationFileBytes} bytes. Stale hash permits a unique match unless require_sha256_match=true.",
+        $"Read/copy whole-file hash first. Replace unique exact old_text in UTF-8, max {MaxMutationFileBytes} bytes. Stale hash allowed unless require_sha256_match=true.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -217,7 +217,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        $"Atomic UTF-8 create (30,000 chars; target max {MaxMutationFileBytes} bytes). Existing files require whole-file expected_sha256 from file_read. Prefer file_edit for local changes.",
+        $"Atomic UTF-8 create (30,000 chars, target max {MaxMutationFileBytes} bytes). Replacement needs whole-file expected_sha256 from file_read; prefer file_edit for local changes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

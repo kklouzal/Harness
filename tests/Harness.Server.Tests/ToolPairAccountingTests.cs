@@ -23,7 +23,7 @@ public sealed class ToolPairAccountingTests
         CheckAsync(assistantBytes: 1, resultBytes: 5_000, expectedSummaries: 1, native: true);
 
     [PostgreSqlFact]
-    public Task ActiveLedgerIsProjectedIntoTheUserAtomWithoutAnActiveCompaction() =>
+    public Task ActiveLedgerIsCountedOnceAsGuidanceWithoutAnActiveCompaction() =>
         CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, ledger: true);
 
     private static async Task CheckAsync(
@@ -117,10 +117,18 @@ public sealed class ToolPairAccountingTests
             Assert.Equal(assistantBytes >= 15_000 ? 2 : 0, plugin.Completions);
             if (ledger)
             {
+                var occupancy = Assert.Single(plugin.Counted, messages => messages.Any(message =>
+                    message.Kind == HarnessMessageKind.GoalGuidance));
+                var guidance = Assert.Single(occupancy, message => message.Kind == HarnessMessageKind.GoalGuidance);
+                Assert.Contains(marker, guidance.Content, StringComparison.Ordinal);
+                Assert.False(guidance.GoalSystemRole);
+                Assert.Contains(GoalGuidance.ForProvider(occupancy), message =>
+                    message.Kind == HarnessMessageKind.User
+                    && message.Content!.Contains(marker, StringComparison.Ordinal));
                 Assert.Contains(plugin.Counted, messages => messages.Any(message =>
                     message.Kind == HarnessMessageKind.User
-                    && message.Content!.Contains(marker, StringComparison.Ordinal)
-                    && message.Content.Contains("latest request", StringComparison.Ordinal)));
+                    && message.Content!.Contains("latest request", StringComparison.Ordinal)
+                    && !message.Content.Contains(marker, StringComparison.Ordinal)));
                 plugin.Counted.Clear();
                 await using var edit = new NpgsqlCommand("""
                     UPDATE messages SET content='Edited source' WHERE run_id=@run AND role='user';

@@ -48,11 +48,9 @@ public sealed class BoundedReadStreamTests
         await using var bounded = new BoundedReadStream(source, 2, () => failure, leaveOpen: true);
         var buffer = new byte[4];
         Assert.Equal(2, await bounded.ReadAsync(buffer.AsMemory(0, 2), TestContext.Current.CancellationToken));
-        async Task ReadMore()
-        {
-            if (array) await bounded.ReadAsync(buffer, 0, buffer.Length, TestContext.Current.CancellationToken);
-            else await bounded.ReadAsync(buffer.AsMemory(), TestContext.Current.CancellationToken);
-        }
+        Task<int> ReadMore() => array
+            ? bounded.ReadAsync(buffer, 0, buffer.Length, TestContext.Current.CancellationToken)
+            : bounded.ReadAsync(buffer.AsMemory(), TestContext.Current.CancellationToken).AsTask();
         Assert.Same(failure, await Record.ExceptionAsync(ReadMore));
         Assert.Equal(3, source.ReadBytes);
         var calls = source.ReadCalls;
@@ -76,12 +74,12 @@ public sealed class BoundedReadStreamTests
             accepted += await bounded.ReadAsync(buffer.AsMemory(0, count), TestContext.Current.CancellationToken);
         }
         Assert.Equal(int.MaxValue, accepted);
-        await Assert.ThrowsAsync<IOException>(async () =>
-            await bounded.ReadAsync(buffer.AsMemory(0, 1), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<IOException>(() =>
+            bounded.ReadAsync(buffer.AsMemory(0, 1), TestContext.Current.CancellationToken).AsTask());
         Assert.Equal((long)int.MaxValue + 1, source.ReadBytes);
         var calls = source.ReadCalls;
-        await Assert.ThrowsAsync<IOException>(async () =>
-            await bounded.ReadAsync(buffer.AsMemory(0, 1), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<IOException>(() =>
+            bounded.ReadAsync(buffer.AsMemory(0, 1), TestContext.Current.CancellationToken).AsTask());
         Assert.Equal(calls, source.ReadCalls);
     }
 
@@ -95,8 +93,8 @@ public sealed class BoundedReadStreamTests
         Assert.Equal(0, await emptyBound.ReadAsync(new byte[1].AsMemory(), TestContext.Current.CancellationToken));
         using var nonempty = new TestSource([1]);
         await using var bound = new BoundedReadStream(nonempty, 0, () => new IOException("limit"));
-        await Assert.ThrowsAsync<IOException>(async () =>
-            await bound.ReadAsync(new byte[1], 0, 1, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<IOException>(() =>
+            bound.ReadAsync(new byte[1], 0, 1, TestContext.Current.CancellationToken));
         Assert.Equal(1, nonempty.ReadBytes);
     }
 
@@ -141,10 +139,10 @@ public sealed class BoundedReadStreamTests
         await using var bounded = new BoundedReadStream(source, 1, () => new IOException());
         using var cancelled = new CancellationTokenSource();
         cancelled.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await bounded.ReadAsync(new byte[length].AsMemory(), cancelled.Token));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(async () =>
-            await bounded.ReadAsync(new byte[length], 0, length, cancelled.Token));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            bounded.ReadAsync(new byte[length].AsMemory(), cancelled.Token).AsTask());
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            bounded.ReadAsync(new byte[length], 0, length, cancelled.Token));
         Assert.Equal(0, source.ReadCalls);
     }
 
@@ -165,10 +163,10 @@ public sealed class BoundedReadStreamTests
         Assert.False(bounded.CanRead);
         Assert.Equal(leaveOpen, source.CanRead);
         Assert.Equal(leaveOpen ? 0 : 1, source.DisposeCalls);
-        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
-            await bounded.ReadAsync(Memory<byte>.Empty, TestContext.Current.CancellationToken));
-        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
-            await bounded.ReadAsync(new byte[1], 0, 1, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            bounded.ReadAsync(Memory<byte>.Empty, TestContext.Current.CancellationToken).AsTask());
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            bounded.ReadAsync(new byte[1], 0, 1, TestContext.Current.CancellationToken));
         Assert.Equal(1, source.ReadCalls);
         if (leaveOpen) Assert.Equal(1, await source.ReadAsync(new byte[1].AsMemory(), TestContext.Current.CancellationToken));
     }
@@ -192,8 +190,8 @@ public sealed class BoundedReadStreamTests
         bounded.Dispose();
         await bounded.DisposeAsync();
         Assert.Equal(1, source.DisposeCalls);
-        await Assert.ThrowsAsync<ObjectDisposedException>(async () =>
-            await bounded.ReadAsync(new byte[1].AsMemory(), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() =>
+            bounded.ReadAsync(new byte[1].AsMemory(), TestContext.Current.CancellationToken).AsTask());
     }
 
     private abstract class AsyncSource : Stream

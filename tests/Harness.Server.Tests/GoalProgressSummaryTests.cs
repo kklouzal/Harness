@@ -14,7 +14,8 @@ public sealed class GoalProgressSummaryTests
             new(Guid.NewGuid(), 2, "progress", "Parser mismatch found; a correction is implemented.", null, false, 1) { EvidenceRefs = [Evidence] },
             new(Guid.NewGuid(), 3, "progress", "Targeted tests pass; live verification is pending.", null, false, 1) { EvidenceRefs = [Evidence] },
             new(Guid.NewGuid(), 4, "constraint", "Do not change production data.", null, false, 1) { EvidenceRefs = [Evidence] }
-        ], []) { EvidenceRefs = [Evidence] };
+        ], [])
+        { EvidenceRefs = [Evidence] };
         return new(1, 5, goal.Id, "Verify parser behavior", [goal]);
     }
 
@@ -104,8 +105,12 @@ public sealed class GoalProgressSummaryTests
             var altered = state with { Goals = [state.Goals[0] with { Details = [changed] }] };
             Assert.Throws<GoalSummaryRequestException>(() => GoalProgressSummary.Select(altered, ["d2"]));
         }
-        var other = state.Goals[0] with { Id = Guid.NewGuid(), Alias = 8,
-            Details = [state.Goals[0].Details[0] with { Id = Guid.NewGuid(), Alias = 9 }] };
+        var other = state.Goals[0] with
+        {
+            Id = Guid.NewGuid(),
+            Alias = 8,
+            Details = [state.Goals[0].Details[0] with { Id = Guid.NewGuid(), Alias = 9 }]
+        };
         Assert.Throws<GoalSummaryRequestException>(() => GoalProgressSummary.Select(state with { Goals = [state.Goals[0], other] }, ["d2", "d9"]));
         Assert.Equal("active", state.Goals[0].State);
         Assert.False(state.Goals[0].Details[0].Retracted);
@@ -116,8 +121,11 @@ public sealed class GoalProgressSummaryTests
     {
         var state = State();
         var goal = state.Goals[0];
-        var incomplete = state with { Goals = [goal with { Details =
-            [goal.Details[0] with { EvidenceRefs = [] }, goal.Details[1], goal.Details[2]] }] };
+        var incomplete = state with
+        {
+            Goals = [goal with { Details =
+            [goal.Details[0] with { EvidenceRefs = [] }, goal.Details[1], goal.Details[2]] }]
+        };
         Assert.Throws<GoalSummaryRequestException>(() => GoalProgressSummary.Select(incomplete, ["d2", "d3"]));
     }
 
@@ -126,8 +134,11 @@ public sealed class GoalProgressSummaryTests
     {
         var state = State();
         var goal = state.Goals[0];
-        state = state with { Goals = [goal with { Details = [goal.Details[0] with
-            { EvidenceRefs = [Evidence.ToUpperInvariant(), "{" + Evidence + "}"] }] }] };
+        state = state with
+        {
+            Goals = [goal with { Details = [goal.Details[0] with
+            { EvidenceRefs = [Evidence.ToUpperInvariant(), "{" + Evidence + "}"] }] }]
+        };
         var selection = GoalProgressSummary.Select(state, ["d2"]);
         Assert.Equal(Evidence, Assert.Single(selection.EvidenceRefs));
         var result = GoalProgressSummary.Success(selection, "Implementation complete; verification pending.");
@@ -238,8 +249,11 @@ public sealed class GoalProgressSummaryTests
         {
             var child = goal with
             {
-                Id = Guid.NewGuid(), Alias = 5, ParentId = owner.Id,
-                Details = [goal.Details[0] with { Id = Guid.NewGuid(), Alias = 6 }], ConstraintRefs = []
+                Id = Guid.NewGuid(),
+                Alias = 5,
+                ParentId = owner.Id,
+                Details = [goal.Details[0] with { Id = Guid.NewGuid(), Alias = 6 }],
+                ConstraintRefs = []
             };
             state = state with { Goals = [owner, child] };
         }

@@ -22,8 +22,13 @@ public sealed partial class CodexAppServerClientTests
             Assert.Equal("turn/start", turn.RootElement.GetProperty("method").GetString());
             await ReplyAsync(process, turn, new { turn = new { id = "goal-turn", status = "inProgress", items = Array.Empty<object>() } });
             await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await process.WriteServerMessageAsync(new { id = "tool", method = "item/tool/call", @params = new
-            { threadId = "goal-thread", turnId = "goal-turn", callId = "call", tool = "exec", arguments = new { command = "true" } } });
+            await process.WriteServerMessageAsync(new
+            {
+                id = "tool",
+                method = "item/tool/call",
+                @params = new
+                { threadId = "goal-thread", turnId = "goal-turn", callId = "call", tool = "exec", arguments = new { command = "true" } }
+            });
             using var result = await process.ReadClientMessageAsync();
             Assert.Equal("tool", result.RootElement.GetProperty("id").GetString());
             Assert.True(result.RootElement.GetProperty("result").GetProperty("success").GetBoolean());
@@ -72,11 +77,19 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, thread, new { thread = new { id = "final-thread" } });
             using var turn = await process.ReadClientMessageAsync();
             await ReplyAsync(process, turn, new { turn = new { id = "final-turn", status = "inProgress", items = Array.Empty<object>() } });
-            await process.WriteServerMessageAsync(new { method = "item/completed", @params = new
-            { threadId = "final-thread", turnId = "final-turn", item = new { id = "answer", type = "agentMessage", phase = "final_answer", text = "Finished the requested work." } } });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "item/completed",
+                @params = new
+                { threadId = "final-thread", turnId = "final-turn", item = new { id = "answer", type = "agentMessage", phase = "final_answer", text = "Finished the requested work." } }
+            });
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            await process.WriteServerMessageAsync(new { method = "turn/completed", @params = new
-            { threadId = "final-thread", turn = new { id = "final-turn", status = "completed", items = Array.Empty<object>() } } });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "turn/completed",
+                @params = new
+                { threadId = "final-thread", turn = new { id = "final-turn", status = "completed", items = Array.Empty<object>() } }
+            });
             await process.ServerLifetime;
         });
         await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));

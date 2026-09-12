@@ -12,7 +12,7 @@ public sealed class GoalGuidanceTests
     internal static GoalLedger Ledger(string progress = "Targeted tests pass; live verification is pending.") => new(
         "Verify the authorized change", [new("Verify without deploying", "active", [new("progress", progress)
         { Id = Detail, DetailRef = "d2" }]) { Id = Node, GoalRef = "g1" }])
-        { Version = 3, ScopeId = Scope, PrimaryGoalId = Node };
+    { Version = 3, ScopeId = Scope, PrimaryGoalId = Node };
 
     [Fact]
     public void InitialSnapshotAndUnchangedStateHaveDifferentMeaning()
@@ -195,10 +195,21 @@ public sealed class GoalGuidanceTests
     {
         var before = Ledger();
         var otherId = Guid.NewGuid();
-        var other = before.Goals[0] with { Id = otherId, GoalRef = "g3", Outcome = "Verify another part",
-            Details = [new("progress", "Independent checks remain pending.") { Id = Guid.NewGuid(), DetailRef = "d4" }] };
-        var bounded = before with { Goals = [other], PrimaryGoalId = otherId,
-            Focus = "Verify another part", HistoryAvailable = true, OmittedGoalCount = 1 };
+        var other = before.Goals[0] with
+        {
+            Id = otherId,
+            GoalRef = "g3",
+            Outcome = "Verify another part",
+            Details = [new("progress", "Independent checks remain pending.") { Id = Guid.NewGuid(), DetailRef = "d4" }]
+        };
+        var bounded = before with
+        {
+            Goals = [other],
+            PrimaryGoalId = otherId,
+            Focus = "Verify another part",
+            HistoryAvailable = true,
+            OmittedGoalCount = 1
+        };
         var notice = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before, bounded));
         Assert.Contains("g3", notice.Content);
         var acknowledged = GoalGuidance.AfterDelivery(before, bounded, []);
@@ -221,14 +232,17 @@ public sealed class GoalGuidanceTests
     {
         var initial = Ledger();
         var oldConstraint = new GoalLedgerDetail("constraint", "An explicitly withdrawn restriction.")
-            { Id = Guid.NewGuid(), DetailRef = "d8" };
-        var before = initial with { Goals = [initial.Goals[0] with
-            { Details = [.. initial.Goals[0].Details, oldConstraint] }] };
+        { Id = Guid.NewGuid(), DetailRef = "d8" };
+        var before = initial with
+        {
+            Goals = [initial.Goals[0] with
+            { Details = [.. initial.Goals[0].Details, oldConstraint] }]
+        };
         var added = before.Goals[0] with { Id = Guid.NewGuid(), GoalRef = "g5", Details = [] };
         var limited = before with { Goals = [added], PrimaryGoalId = added.Id, Focus = "Continue the selected task" };
         var known = GoalGuidance.AfterDelivery(before, limited, []);
         var constraint = new GoalLedgerDetail("constraint", "Never deploy without approval.")
-            { Id = Guid.NewGuid(), DetailRef = "d6" };
+        { Id = Guid.NewGuid(), DetailRef = "d6" };
         var currentNode = before.Goals[0] with { Details = [initial.Goals[0].Details[0], constraint] };
         var current = limited with { Goals = [added, currentNode] };
         var change = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(known, current,
@@ -276,7 +290,7 @@ public sealed class GoalGuidanceTests
             Assert.Throws<GoalGuidanceChangedException>(() => GoalGuidanceStore.Parse(JsonSerializer.Serialize(
                 state with { Delivered = Ledger() with { Goals = goals! }, DeliveredViewGoalIds = [Node] }, GoalGuidance.Json)));
         var pending = new GoalGuidancePending(Frame(Guid.NewGuid(), "proposal"), Ledger())
-            { ViewGoalIds = [Guid.NewGuid()] };
+        { ViewGoalIds = [Guid.NewGuid()] };
         Assert.Throws<GoalGuidanceChangedException>(() => GoalGuidanceStore.Parse(
             JsonSerializer.Serialize(state with { Pending = pending }, GoalGuidance.Json)));
     }
@@ -322,7 +336,8 @@ public sealed class GoalGuidanceTests
         var after = before with
         {
             Goals = [before.Goals[0], selected with { Details = [] }],
-            PrimaryGoalId = selected.Id, Focus = "Verify the independent work"
+            PrimaryGoalId = selected.Id,
+            Focus = "Verify the independent work"
         };
         var change = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before, after, previousViewGoalIds: [Node]));
         Assert.True(change.Critical);

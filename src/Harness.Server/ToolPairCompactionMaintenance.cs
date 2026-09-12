@@ -39,8 +39,11 @@ internal sealed class ToolPairCompactionMaintenance(
             ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId);
         if (loaded is null) return;
         if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
-            loaded = loaded with { GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
-                contextProvider, providerAdapters, roleSupport, cancellationToken) };
+            loaded = loaded with
+            {
+                GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
+                contextProvider, providerAdapters, roleSupport, cancellationToken)
+            };
         if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                      && tool.Status is not ("pending" or "running")))
             return;
