@@ -629,7 +629,7 @@ public sealed class OpenAiCompatibleContextServiceTests
             Assert.Equal("/prefix/apply-template", request.RequestUri!.AbsolutePath);
             body = await request.Content!.ReadAsStringAsync();
             return Json("{\"prompt\":\"Harness runtime-system-message capability probe base instruction. " +
-                "[Harness runtime-system-message capability probe: late instruction]\"}");
+                "[Harness runtime-system-message capability probe: late instruction] [Harness runtime-system-message capability probe: completed-tool instruction]\"}");
         }));
 
         Assert.True(await service.ProbeRuntimeSystemMessageAsync(
@@ -637,7 +637,7 @@ public sealed class OpenAiCompatibleContextServiceTests
 
         using var document = JsonDocument.Parse(body!);
         Assert.Equal(
-            ["system", "user", "assistant", "system", "user"],
+            ["system", "user", "assistant", "system", "user", "assistant", "tool", "system"],
             document.RootElement.GetProperty("messages").EnumerateArray()
                 .Select(message => message.GetProperty("role").GetString()));
     }
@@ -659,7 +659,7 @@ public sealed class OpenAiCompatibleContextServiceTests
                         .Select(token => token.GetInt64()));
                 return Json(
                     "{\"prompt\":\"Harness runtime-system-message capability probe base instruction. " +
-                    "[Harness runtime-system-message capability probe: late instruction]\"}");
+                    "[Harness runtime-system-message capability probe: late instruction] [Harness runtime-system-message capability probe: completed-tool instruction]\"}");
             }
             return request.RequestUri.AbsolutePath == "/prefix/tokenize"
                 ? Json("{\"count\":3,\"tokens\":[11,12,13]}")

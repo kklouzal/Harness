@@ -33,7 +33,7 @@ public sealed class GoalLedgerTokenBudgetTests
         new Uri("http://unused.invalid"), "selected-main-model", TimeSpan.FromSeconds(30), true, 0);
 
     [Fact]
-    public async Task MeasuresActualRenderedPrefixWithSelectedMainModelAndReusesUnchangedCounts()
+    public async Task MeasuresActualGuidanceCarrierWithSelectedMainModelAndReusesUnchangedCounts()
     {
         var provider = Provider;
         var metrics = new Metrics();
@@ -141,6 +141,21 @@ public sealed class GoalLedgerTokenBudgetTests
                 .MeasureAsync("", "user", cancellation.Token));
     }
 
+    [Fact]
+    public async Task NativeFallbackIsExplicitBytesAndStillEnforcesConfiguredSpillover()
+    {
+        var meter = new GoalLedgerTokenBudget(Provider, null, 100, NullLogger.Instance, nativeBytePolicy: true);
+        var measured = await meter.MeasureAsync("é😀", "task", TestContext.Current.CancellationToken);
+        Assert.Equal(6, measured.CurrentTokens);
+        Assert.Equal("utf8_bytes", measured.Unit);
+        Assert.Contains("utf8_bytes", measured.Instruction);
+        Assert.Equal(0, (await meter.MeasureAsync(" ", "task", TestContext.Current.CancellationToken)).CurrentTokens);
+        var error = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => meter.ValidateAsync(
+            GoalGuidanceTests.Ledger(new string('é', 100)), "task", TestContext.Current.CancellationToken));
+        Assert.True(error.ProposalRejected);
+        Assert.Contains("utf8_bytes", error.Message);
+    }
+
     private sealed class Metrics : IProviderPromptMetricsCapability
     {
         internal readonly List<(ProviderConfig Provider, string Content)> Requests = [];
@@ -153,7 +168,8 @@ public sealed class GoalLedgerTokenBudgetTests
             Assert.Empty(tools);
             Assert.Equal(HarnessToolChoice.Auto, choice);
             token.ThrowIfCancellationRequested();
-            var content = Assert.Single(messages).Content!;
+            Assert.All(messages, message => Assert.True(message.Kind is HarnessMessageKind.User or HarnessMessageKind.GoalGuidance));
+            var content = Assert.Single(GoalGuidance.ForProvider(messages)).Content!;
             Requests.Add((provider, content));
             if (Fail) throw new ProviderUnavailableException("Fixture unavailable");
             return Task.FromResult(10 + content.Length);

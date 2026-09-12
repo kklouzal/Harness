@@ -13,7 +13,7 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "List this agent's scheduled jobs. job_id returns one full definition; otherwise use next_offset when has_more is true.",
+        "List agent jobs (limit 1..50, default 20; offset 0..10000). Use job_id alone for definition/revision; otherwise follow next_offset when has_more.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -28,7 +28,7 @@ internal static class CronTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Create, edit, or remove this agent's scheduled jobs. Create requires prompt and interval_seconds, schedules the first run one interval from now, and inherits this run's provider/model/thinking. Recurring times then advance by exactly interval_seconds (60..31536000). Edit/remove require job_id and expected_revision from cron_list; edit accepts only changed fields. isolated starts fresh context; one_shot removes the job and history after its run. Create only when requested or genuinely necessary.",
+        "Create only needed/requested schedules. create: prompt + interval_seconds (60..31536000); omit job_id and expected_revision. It schedules the first run one interval from now; recurring times advance by exactly interval_seconds. Uses this run's provider/model/thinking. edit/remove: copy job_id + expected_revision from cron_list; re-read conflicts, never guess. edit sends changed fields only. isolated separates occurrences; one_shot cleans up the job/history after completion.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -39,7 +39,7 @@ internal static class CronTools
                 expected_revision = new { type = "integer" },
                 prompt = new { type = "string" },
                 interval_seconds = new { type = "integer" },
-                max_run_duration_seconds = new { type = "integer" },
+                max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds; not the schedule interval." },
                 isolated = new { type = "boolean" },
                 one_shot = new { type = "boolean" }
             },

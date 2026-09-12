@@ -31,6 +31,9 @@ internal sealed class OpenAiCompatibleContextService
     private const string RuntimeProbeLateInstruction =
         "[Harness runtime-system-message capability probe: late instruction]";
 
+    private const string RuntimeProbeToolInstruction =
+        "[Harness runtime-system-message capability probe: completed-tool instruction]";
+
     internal async Task<bool> ProbeRuntimeSystemMessageAsync(
         ProviderConfig provider,
         bool isVllm,
@@ -45,7 +48,10 @@ internal sealed class OpenAiCompatibleContextService
             HarnessMessage.User("Earlier user message."),
             HarnessMessage.Assistant("Earlier assistant message."),
             HarnessMessage.RuntimeInstruction(RuntimeProbeLateInstruction),
-            HarnessMessage.User("Current user message.")
+            HarnessMessage.User("Current user message."),
+            HarnessMessage.Assistant(null, [new HarnessToolCall("harness_probe", ContextTools.StatusName, "{}")]),
+            HarnessMessage.ToolResult("harness_probe", "The probe tool group is complete."),
+            HarnessMessage.GoalGuidance(RuntimeProbeToolInstruction, systemRole: true)
         ];
         var requestBytes = isVllm
             ? OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
@@ -185,7 +191,8 @@ internal sealed class OpenAiCompatibleContextService
             RuntimeProbeBaseInstruction, StringComparison.Ordinal);
         var lateIndex = rendered.IndexOf(
             RuntimeProbeLateInstruction, StringComparison.Ordinal);
-        return baseIndex >= 0 && lateIndex > baseIndex;
+        var toolIndex = rendered.IndexOf(RuntimeProbeToolInstruction, StringComparison.Ordinal);
+        return baseIndex >= 0 && lateIndex > baseIndex && toolIndex > lateIndex;
     }
 
     private static bool IsDefinitiveTemplateRejection(HttpStatusCode statusCode) => statusCode is
@@ -373,12 +380,13 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken,
         bool? enableThinking = null,
-        HarnessFunctionDefinition? function = null)
+        HarnessFunctionDefinition? function = null,
+        HarnessFunctionDefinition? additionalFunction = null)
     {
         var control = enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking);
         return await CountVllmPromptTokensAsync(
             provider,
-            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, control),
+            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, control, additionalFunction),
             cancellationToken);
     }
 
@@ -467,11 +475,12 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken,
         bool? enableThinking = null,
-        HarnessFunctionDefinition? function = null) => await CountPlainPromptTokensAsync(
+        HarnessFunctionDefinition? function = null,
+        HarnessFunctionDefinition? additionalFunction = null) => await CountPlainPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             cancellationToken, enableThinking, function,
-            enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking));
+            enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking), additionalFunction);
 
     private async Task<int> CountPromptTokensAsync(
         OpenAiCompatibleEndpoint provider,
@@ -519,7 +528,8 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
-        ThinkingControl? thinkingControl = null)
+        ThinkingControl? thinkingControl = null,
+        HarnessFunctionDefinition? additionalFunction = null)
     {
         try
         {
@@ -531,7 +541,7 @@ internal sealed class OpenAiCompatibleContextService
                 ["add_generation_prompt"] = true
             };
             (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
-            OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function);
+            OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             using var applied = await SendJsonAsync(
                 provider,
@@ -568,7 +578,8 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         bool? enableThinking,
         HarnessFunctionDefinition? function,
-        ThinkingControl? thinkingControl)
+        ThinkingControl? thinkingControl,
+        HarnessFunctionDefinition? additionalFunction = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -578,7 +589,7 @@ internal sealed class OpenAiCompatibleContextService
             ["add_special_tokens"] = false
         };
         (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
-        OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function);
+        OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {

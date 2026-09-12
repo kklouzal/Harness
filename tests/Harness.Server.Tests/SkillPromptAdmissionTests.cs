@@ -74,9 +74,13 @@ public sealed class SkillPromptAdmissionTests
             new Metrics(1000, 100), new StaticRuntimeSettingsAccessor(16), null, null,
             CancellationToken.None, goalLedgerProjection: goals);
         Assert.DoesNotContain(prepared.Messages, message => message.OptionalSkill);
-        var projected = Assert.Single(prepared.Messages);
-        Assert.Contains(user.Content!, projected.Content!);
-        Assert.Contains(goals.Content, projected.Content!);
+        // Core must retain typed provenance for summary exclusion; combining
+        // user-role text happens only in the provider projection.
+        Assert.Same(user, Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.User));
+        var goal = Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.GoalGuidance);
+        Assert.Equal(goals.Content, goal.Content);
+        var projected = Assert.Single(GoalGuidance.ForProvider(prepared.Messages));
+        Assert.Equal(goals.Content + "\n\n" + user.Content, projected.Content);
         Assert.True(HarnessTranscript.MeasureUtf8(prepared.Messages) <= HarnessProviderLimits.MaxAggregateContextContentBytes);
     }
 
@@ -88,6 +92,67 @@ public sealed class SkillPromptAdmissionTests
         List<HarnessMessage> messages = [optional, user];
         RunWorker.DropOptionalSkillsForTransport(messages);
         Assert.Same(user, Assert.Single(messages));
+    }
+
+    [Theory]
+    [InlineData(true, false, 600, 3)]
+    [InlineData(false, false, 800, 2)]
+    [InlineData(true, true, 620, 3)]
+    [InlineData(false, true, 820, 3)]
+    public async Task MixedGuidancePressureUsesTheCountOfExactlyTheSuppliedMaintenanceInput(
+        bool pendingGoal, bool retainedSkill, int expectedBase, int expectedCounts)
+    {
+        var user = HarnessMessage.User("Actual task evidence");
+        var skill = Guidance(50, true);
+        var goal = HarnessMessage.GoalGuidance(new string('l', 200), false, Guid.NewGuid(), pendingGoal);
+        List<HarnessMessage> input = [HarnessMessage.Instruction("Policy")];
+        if (retainedSkill) input.Add(Guidance(20, false));
+        input.AddRange([skill, goal, user]);
+        var metrics = new MixedMetrics();
+        var tokenBoundaries = 0;
+        var prepared = await RunWorker.PreparePromptAsync(Provider(), input, HarnessToolChoice.Auto,
+            metrics, new StaticRuntimeSettingsAccessor(16), null, null, TestContext.Current.CancellationToken,
+            maintainContext: (actual, measurement) =>
+            {
+                Assert.DoesNotContain(actual, message => message.OptionalSkill || message.PendingGoalGuidance);
+                Assert.Contains(user, actual);
+                if (measurement.UsageUnit == "tokens")
+                {
+                    tokenBoundaries++;
+                    Assert.Equal(expectedBase, measurement.PromptUsage);
+                    Assert.Equal(MixedMetrics.Cost(actual), measurement.PromptUsage);
+                }
+                return Task.FromResult<RunWorker.PreparedPrompt?>(null);
+            });
+        Assert.Equal(1, tokenBoundaries);
+        Assert.Equal(expectedCounts, metrics.Calls);
+        Assert.Contains(skill, prepared.Messages);
+        Assert.Contains(goal, prepared.Messages);
+        Assert.Same(user, Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.User));
+        Assert.Equal(1000 - MixedMetrics.Cost(prepared.Messages) - 16, prepared.MaxCompletionTokens);
+    }
+
+    private sealed class MixedMetrics : IProviderPromptMetricsCapability
+    {
+        internal int Calls;
+        internal static int Cost(IReadOnlyList<HarnessMessage> messages) => 600 + messages
+            .Where(message => message.Kind is HarnessMessageKind.SkillGuidance or HarnessMessageKind.GoalGuidance)
+            .Sum(message => message.Content!.Length);
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) =>
+            GetOrchestrationMetadataAsync(provider, token);
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken token) =>
+            Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available, 1000),
+                new(ProviderCompatibilityState.Compatible, null)));
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            HarnessTranscript.Validate(messages);
+            Calls++;
+            return Task.FromResult(Cost(messages));
+        }
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            CancellationToken token) => CountPromptTokensAsync(provider, messages, HarnessToolChoice.Auto, token);
     }
 
     private static HarnessMessage Guidance(int tokens, bool optional) => HarnessMessage.SkillGuidance(new string('g', tokens),

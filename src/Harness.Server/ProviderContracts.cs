@@ -8,6 +8,7 @@ internal interface IProviderTurnExecutor
     // its context through its native continuation or multimodal admission path.
     bool SupportsImageToolResults => false;
     bool SupportsVideoToolResults => false;
+    bool SupportsGoalGuidance => false;
 
     Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,
@@ -216,6 +217,15 @@ internal static class ProviderResultContract
                         != usage.TotalTokens))
             throw new ProviderProtocolException(
                 "Provider returned an invalid text-completion envelope.");
+        if (completion.FunctionCall is { } call)
+        {
+            // Private submissions use their caller's response bound, not the
+            // foreground tool-argument cap (large goal deltas can exceed it).
+            if (!ValidText(call.CallId, HarnessProviderLimits.MaxToolCallIdLength)
+                || !ValidText(call.Name, HarnessProviderLimits.MaxToolNameLength)
+                || !string.Equals(completion.Content, call.ArgumentsJson, StringComparison.Ordinal))
+                throw new ProviderProtocolException("Provider private-function arguments disagree with its text completion.");
+        }
         return completion;
     }
 

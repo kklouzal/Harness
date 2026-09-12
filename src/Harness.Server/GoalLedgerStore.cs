@@ -12,6 +12,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     internal const int MaxRejectedProposalStorageBytes = (GoalLedgerSettings.MaxProposalCorrections + 1) * (GoalLedgerSettings.MaxProviderResponseBytes * 6 + 1000 * 6 + 1024);
     internal static readonly string RejectedProposalConstraintSql = $"""
         ALTER TABLE conversation_goal_ledger_updates ADD COLUMN IF NOT EXISTS context_requests jsonb NOT NULL DEFAULT '[]'::jsonb;
+        ALTER TABLE conversation_goal_ledger_updates ADD COLUMN IF NOT EXISTS summary_requests jsonb NOT NULL DEFAULT '[]'::jsonb;
         DO $migration$
         BEGIN
             IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_rejected_proposals_bound_v2_check'
@@ -26,6 +27,14 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                 ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_context_requests_bound_check
                     CHECK(jsonb_typeof(context_requests)='array' AND jsonb_array_length(context_requests)<=3
                         AND octet_length(context_requests::text)<=393216);
+            END IF;
+
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_summary_requests_bound_check'
+                AND conrelid='conversation_goal_ledger_updates'::regclass) THEN
+                ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_summary_requests_bound_check
+                    CHECK(jsonb_typeof(summary_requests)='array'
+                        AND jsonb_array_length(summary_requests)<={GoalProgressSummary.MaximumRequests}
+                        AND octet_length(summary_requests::text)<={GoalProgressSummary.MaximumAuditBytes});
             END IF;
         END $migration$;
         """;
@@ -299,7 +308,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     }
 
     internal async Task<GoalLedgerObservationSource> ExpandAsync(GoalLedgerObservationSource source,
-        Guid owner, Guid conversation, PersistentGoalContextRequestException request, CancellationToken token)
+        Guid owner, Guid conversation, PersistentGoalContextRequestException request, CancellationToken token,
+        bool preserveEvidenceWindow = false)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
@@ -399,15 +409,110 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (evidence.Any(item => item.Origins.Count > 1024))
             throw new GoalLedgerUnavailableException("Requested evidence has excessive append provenance.");
         if (evidence.Count > 32) throw ContextUnavailable("Request would exceed 32 recalled evidence events. Request fewer specific detailRefs instead of a whole goal, or proceed with supplied evidence.");
-        if (persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
+        if (!preserveEvidenceWindow && persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
             && evidence.Count == source.ContextEvidence.Count
             && historicalAliases.Length == source.PersistentState.RequestedHistoricalDetailAliases.Count)
             throw ContextUnavailable(NoAdditionalContextReason(source, request) + " Query searches saved goal outcomes only, not transcripts. Narrow the request or decide using supplied evidence; do not invent missing support.");
         await transaction.CommitAsync(token);
         var expanded = source with { PersistentState = expandedState, ContextEvidence = evidence };
+        // A private summary is part of the same admitted observation. It must not
+        // silently consume or shrink the chronological evidence window.
+        if (preserveEvidenceWindow) return expanded;
         var resized = await ResizeAsync(expanded, owner, conversation,
             DefaultInputBudget(expanded.PreviousLedger, expanded.PersistentState, expanded.ContextEvidence), token);
         return resized;
+    }
+
+    internal async Task<(GoalLedgerObservationSource Source, GoalSummarySelection Selection)> PrepareSummaryAsync(
+        GoalLedgerObservationSource source, Guid owner, Guid conversation,
+        IReadOnlyList<string> detailRefs, CancellationToken token)
+    {
+        _ = GoalProgressSummary.Select(source.PersistentState
+            ?? throw new InvalidOperationException("Missing canonical goal view."), detailRefs);
+        // This reuses scope/revision checks and bounded source recall without
+        // charging the goal model a context lookup or changing the input frontier.
+        var expanded = await ExpandAsync(source, owner, conversation,
+            new PersistentGoalContextRequestException(detailRefs, null), token, preserveEvidenceWindow: true);
+        var selected = GoalProgressSummary.Select(expanded.PersistentState!, detailRefs);
+        var supplied = expanded.Events.Concat(expanded.ContextEvidence).Select(item => item.Id).ToHashSet();
+        if (selected.EvidenceRefs.Any(reference => !supplied.Contains(Guid.Parse(reference))))
+            throw new GoalSummaryRequestException(
+                "Some backing evidence is unavailable at this observation frontier. Keep the originals; do not invent support for a consolidated replacement.");
+        // Avoid spending a summarizer call when its required backing evidence
+        // already cannot fit the observer's fixed transport envelope. Exact
+        // continuation admission still counts the actual returned result later.
+        try
+        {
+            _ = GoalLedgerObserver.CreatePrompt(expanded.PreviousLedger, expanded.Events,
+                expanded.EarlierEventsOmitted, expanded.PersistentState, expanded.ContextEvidence);
+        }
+        catch (GoalLedgerUnavailableException)
+        {
+            throw new GoalSummaryRequestException(
+                "The required backing context cannot fit this observation. Select a smaller group or preserve the originals.");
+        }
+        return (expanded, selected);
+    }
+
+    // Summary audit is separate from rejected submissions and context lookups.
+    // The goal model's usage is never attributed to the compaction model or vice versa.
+    internal async Task RecordSummaryAsync(GoalLedgerObservationSource source, Guid owner,
+        Guid conversation, int index, string auditJson, bool append, Guid? runningProviderId, CancellationToken token)
+    {
+        if (index is < 0 or >= GoalProgressSummary.MaximumRequests
+            || Encoding.UTF8.GetByteCount(auditJson) > GoalProgressSummary.MaximumAuditBytes / GoalProgressSummary.MaximumRequests)
+            throw new InvalidOperationException("Goal summary audit exceeded its bounded contract.");
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        if (runningProviderId is Guid providerId)
+        {
+            // Provider deletion serializes its check-and-delete under this owner
+            // lock. Register before releasing it so deletion cannot inspect an
+            // empty audit and then delete the provider across our registration.
+            // No lock survives the remote generation call.
+            await using (var ownerLock = new NpgsqlCommand(
+                "SELECT id FROM users WHERE id=@owner FOR KEY SHARE", connection, transaction))
+            {
+                ownerLock.Parameters.AddWithValue("owner", owner);
+                if (await ownerLock.ExecuteScalarAsync(token) is not Guid)
+                    throw new InvalidOperationException("Goal observation owner is unavailable.");
+            }
+            await using var provider = new NpgsqlCommand(
+                "SELECT id FROM providers WHERE id=@provider AND owner_user_id=@owner AND enabled FOR KEY SHARE", connection, transaction);
+            provider.Parameters.AddWithValue("provider", providerId);
+            provider.Parameters.AddWithValue("owner", owner);
+            if (await provider.ExecuteScalarAsync(token) is not Guid)
+                throw new ProviderUnavailableException("The compaction provider changed before summary dispatch; no summary was requested.");
+        }
+        await LockAsync(connection, transaction, owner, conversation, token);
+        var expression = append ? "summary_requests || jsonb_build_array(@audit::jsonb)"
+            : "jsonb_set(summary_requests,ARRAY[@index::text],@audit::jsonb,FALSE)";
+        await using var command = new NpgsqlCommand($"""
+            UPDATE conversation_goal_ledger_updates attempt SET summary_requests={expression}
+            WHERE attempt.id=@id AND attempt.owner_user_id=@owner AND attempt.conversation_id=@conversation
+                AND attempt.status='pending' AND jsonb_array_length(attempt.summary_requests)=@expected
+            RETURNING COALESCE(attempt.source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
+                    FROM messages WHERE id=attempt.source_message_id)
+                AND EXISTS(SELECT 1 FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id
+                    WHERE ledger.scope_id=@scope AND ledger.progress_revision=@progress
+                        AND ledger.semantic_revision=@revision AND scope.evidence_epoch=@epoch), FALSE);
+            """, connection, transaction);
+        Identity(command, owner, conversation);
+        command.Parameters.AddWithValue("id", source.AttemptId);
+        command.Parameters.AddWithValue("audit", auditJson);
+        command.Parameters.AddWithValue("index", index);
+        command.Parameters.AddWithValue("expected", append ? index : index + 1);
+        command.Parameters.AddWithValue("scope", source.ScopeId);
+        command.Parameters.AddWithValue("progress", source.ProgressRevision);
+        command.Parameters.AddWithValue("revision", source.PersistentState!.Revision);
+        command.Parameters.AddWithValue("epoch", source.EvidenceEpoch);
+        var current = await command.ExecuteScalarAsync(token);
+        if (current is not bool)
+            throw new InvalidOperationException("Goal observation changed before its summary could be recorded.");
+        await transaction.CommitAsync(token);
+        if (current is false)
+            throw new GoalLedgerUnavailableException("Goal state or evidence changed during summarization; no goal update was applied.");
     }
 
     private static GoalLedgerUnavailableException ContextUnavailable(string message) => new(message) { ContextRequestRejected = true };

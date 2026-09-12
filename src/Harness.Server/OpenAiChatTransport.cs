@@ -105,13 +105,15 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
         OpenAiCompatibleCacheOptions cacheOptions = default,
         bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null,
-        HarnessFunctionDefinition? function = null)
+        HarnessFunctionDefinition? function = null,
+        HarnessFunctionDefinition? additionalFunction = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             provider.Model, messages, maxCompletionTokens, temperature, cacheOptions,
             enableThinking, jsonSchema, function,
-            enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking));
+            enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking),
+            additionalFunction);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
@@ -149,7 +151,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
                 MaxDepth = 32
             }, timeout.Token);
             return OpenAiNonStreamingCompletionParser.Parse(
-                document.RootElement, providerLabel, function);
+                document.RootElement, providerLabel, function, additionalFunction);
         }
         catch (JsonException exception)
         {
@@ -163,7 +165,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
 internal static class OpenAiNonStreamingCompletionParser
 {
     internal static HarnessTextCompletion Parse(
-        JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null)
+        JsonElement root, string providerLabel, HarnessFunctionDefinition? function = null,
+        HarnessFunctionDefinition? additionalFunction = null)
     {
         HarnessTextUsage? usage = null;
         try
@@ -196,8 +199,11 @@ internal static class OpenAiNonStreamingCompletionParser
                 _ => throw Invalid(providerLabel)
             };
             if (function is not null)
-                return new(ReadFunctionArguments(message, function.Name, normalizedFinishReason,
-                    providerLabel, usage), normalizedFinishReason, usage);
+            {
+                var call = ReadFunctionCall(message, function.Name, additionalFunction?.Name,
+                    normalizedFinishReason, providerLabel, usage);
+                return new(call?.ArgumentsJson ?? "", normalizedFinishReason, usage, call);
+            }
 
             if (!TryGetUnique(message, "content", out var content))
                 throw new ProviderTextCompletionException("missing_or_duplicate_content", normalizedFinishReason, usage);
@@ -223,8 +229,8 @@ internal static class OpenAiNonStreamingCompletionParser
         }
     }
 
-    private static string ReadFunctionArguments(JsonElement message, string expectedName,
-        HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
+    private static HarnessToolCall? ReadFunctionCall(JsonElement message, string expectedName,
+        string? additionalName, HarnessFinishReason finishReason, string providerLabel, HarnessTextUsage? usage)
     {
         ProviderFunctionSubmissionException Failure(string category) => new(providerLabel, category, usage, finishReason);
         // Ordinary assistant prose is not a submission; null/absent content is normal for tool calls.
@@ -238,7 +244,7 @@ internal static class OpenAiNonStreamingCompletionParser
         {
             // An exhausted response may end before the call starts. Preserve its finish/usage
             // so callers hold it as output exhaustion instead of losing billed tokens.
-            if (finishReason == HarnessFinishReason.OutputLimit) return "";
+            if (finishReason == HarnessFinishReason.OutputLimit) return null;
             throw Failure("missing_call");
         }
         if (calls.ValueKind != JsonValueKind.Array) throw Failure("invalid_call");
@@ -252,13 +258,18 @@ internal static class OpenAiNonStreamingCompletionParser
             || !TryGetUnique(call, "function", out var definition) || definition.ValueKind != JsonValueKind.Object
             || !TryGetUnique(definition, "name", out var name) || name.ValueKind != JsonValueKind.String)
             throw Failure("invalid_call");
-        if (name.GetString() != expectedName) throw Failure("unexpected_call");
+        if (name.GetString() != expectedName && (additionalName is null || name.GetString() != additionalName))
+            throw Failure("unexpected_call");
         if (!TryGetUnique(definition, "arguments", out var arguments)
             || arguments.ValueKind != JsonValueKind.String)
             throw Failure("invalid_call");
         // Domain validators parse the argument schema. Partial JSON on length finishes
         // must reach their existing output-limit handling without being executed.
-        return arguments.GetString()!;
+        var result = new HarnessToolCall(id.GetString()!, name.GetString()!, arguments.GetString()!);
+        if (!TextBounds.IsPersistable(result.CallId) || result.CallId.Length > HarnessProviderLimits.MaxToolCallIdLength
+            || !TextBounds.IsPersistable(result.ArgumentsJson))
+            throw Failure("invalid_call");
+        return result;
     }
 
     private static HarnessTextUsage? ReadUsage(JsonElement root, string providerLabel)
@@ -326,6 +337,7 @@ internal sealed class ProviderTextCompletionException(
     : ProviderProtocolException($"Provider completion rejected: {category}; finish={finishReason}; prompt_tokens={usage?.PromptTokens}; completion_tokens={usage?.CompletionTokens}.")
 {
     internal string Diagnostic => Message;
+    internal HarnessTextUsage? Usage { get; } = usage;
 }
 
 internal sealed class ProviderTransientCompletionException(int statusCode)

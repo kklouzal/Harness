@@ -37,7 +37,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "List sorted workspace paths. Optional recursive and * or ? glob; discovered hidden names are excluded by default; symlinks are listed, never followed.",
+        "List bounded sorted workspace paths; * or ? glob. Hidden names excluded unless requested; no symlink following. Truncated/skipped means incomplete.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -79,7 +79,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search UTF-8 lines. Literal/case-sensitive default; optional .NET nonbacktracking regex (not rg syntax) and relative * or ? filter. Hidden paths require include_hidden unless path is explicit. No symlinks.",
+        "Search bounded UTF-8 lines; literal/case-sensitive default. Optional .NET nonbacktracking regex (not rg), * or ? glob. Hidden needs include_hidden unless explicit; no symlinks. Limited scans do not prove absence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -174,7 +174,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        $"Replace one exact old_text in a UTF-8 file up to {MaxMutationFileBytes} bytes. Stale hashes require uniqueness unless strict.",
+        $"Read first; copy whole-file hash. Replace unique exact old_text in UTF-8, max {MaxMutationFileBytes} bytes. Stale hash permits a unique match unless require_sha256_match=true.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -217,7 +217,7 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        $"Atomic UTF-8 create (30,000 chars). Read + SHA-256 to replace; prefer file_edit. Targets: {MaxMutationFileBytes} bytes.",
+        $"Atomic UTF-8 create (30,000 chars; target max {MaxMutationFileBytes} bytes). Existing files require whole-file expected_sha256 from file_read. Prefer file_edit for local changes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

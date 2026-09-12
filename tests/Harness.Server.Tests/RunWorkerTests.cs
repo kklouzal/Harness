@@ -966,6 +966,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Contains("command", callbackResults[6].Result.Content, StringComparison.OrdinalIgnoreCase);
             Assert.False(callbackResults[7].Result.Success);
             Assert.Contains("unknown tool", callbackResults[7].Result.Content, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains("advertised in this request", callbackResults[7].Result.Content, StringComparison.Ordinal);
+            Assert.Contains("do not infer names", callbackResults[7].Result.Content, StringComparison.Ordinal);
             Assert.False(callbackResults[8].Result.Success);
             var browserCall = Assert.Single(execRuntime.PlaywrightCalls);
             Assert.Equal(fixture.AgentId, browserCall.AgentId);

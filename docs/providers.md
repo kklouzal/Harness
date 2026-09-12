@@ -25,7 +25,7 @@ On upgrade, the skill-learning selection can be seeded from the prior goal selec
 
 ## OpenAI-compatible transports
 
-llama.cpp and vLLM adapters translate the shared transcript/tool catalogue into their supported chat APIs. Ordinary conversational generation streams with automatic tool selection. Background goal/skill work uses non-streaming private named-function submissions; it does not add those submission functions to the public agent tool catalogue.
+llama.cpp and vLLM adapters translate the shared transcript/tool catalogue into their supported chat APIs. Ordinary conversational generation streams with automatic tool selection. Goal/skill work uses non-streaming private function submissions; eligible goal observations can choose between their bounded helper and terminal submission. These functions are not added to the public agent catalogue.
 
 The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
 
@@ -80,9 +80,9 @@ Cache-read/write and prompt/completion counts are recorded only where the provid
 
 ## Private goal and skill submissions
 
-Goal observation uses `submit_goal_delta`. Learning uses one of `submit_skill_discovery`, `submit_skill_candidate`, or `submit_skill_review` for its current stage. Each invocation exposes only its intended private function, includes the schema in token admission, and validates exactly the required call on receipt. A wrong, missing or multiple submission is a bounded failure; models do not calculate database proof hashes or choose ownership.
+Goal observation terminates through `submit_goal_delta`. While supported current progress and its helper allowance are available, it also advertises `goal_summarize`: the request uses required selection from those two functions and disables parallel tool calls. Its paired result continues the same observation before final submission. Without eligible progress or after the allowance is consumed, the terminal function is forced by name. Learning still exposes exactly one of `submit_skill_discovery`, `submit_skill_candidate`, or `submit_skill_review` for its stage. Both exact counting and generation receive identical messages, schemas, tool choice and thinking policy. An unadvertised, missing or multiple call is rejected; models do not calculate database proof hashes or choose ownership.
 
-Some engines treat named function choice or strictness as advisory. Harness still validates the returned arguments; a declared request capability does not guarantee model quality or grammar enforcement. The goal observer has its implemented single bounded correction for a rejected apply proposal. Do not generalize that into a retry loop for capacity declines, source races, or skill-learning semantic failures.
+Some engines treat named function choice or strictness as advisory. Harness still validates the returned arguments; a declared request capability does not guarantee model quality or grammar enforcement. The goal observer permits at most two corrective continuations shared by eligible submission/proposal errors. Its at-most-two nonterminal summary requests per evidence batch are separate, but use the same observation deadline. Do not generalize that into a retry loop for capacity declines, source races, or skill-learning semantic failures.
 
 Current operational diagnostics exclude arbitrary model/provider bodies. For parser incompatibility, inspect the pinned adapter contract and effective server configuration. Historic Qwen/Gemma whitespace, thinking, schema and parser investigations are available in the [archive](../review/documentation-history/README.md), not active instructions to change a live engine blindly.
 
@@ -99,3 +99,9 @@ See the [API catalogue](api.md) for authentication, capability, model discovery,
 [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`ProviderCapabilities.cs`](../src/Harness.Server/ProviderCapabilities.cs); [`ProviderContracts.cs`](../src/Harness.Server/ProviderContracts.cs); [`ProviderDeletion.cs`](../src/Harness.Server/ProviderDeletion.cs); [`CodexAppServerRuntime.cs`](../src/Harness.Server/CodexAppServerRuntime.cs); [`OpenAiCompatibleContextService.cs`](../src/Harness.Server/OpenAiCompatibleContextService.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
+
+Goal consolidation reuses the configured compaction provider as a tool-free plain-text writer. It does not use the conversation-summary truncation path or change any public tool or native thread. Complete oversized output returns with exact counts for the observer to split; the final ledger remains subject to its original field, scope and total-budget validators. See [reference-based progress consolidation](goals-and-skills.md#reference-based-progress-consolidation).
+
+## Live internal goal input
+
+Goal delivery uses the same model-specific role translation for counting and generation. The late-system probe includes both pre-user and post-tool-group positions; rejection falls back to user-role guidance without inventing assistant speech. Codex's supported active-turn steering carries internal advisory text under the expected turn ID, not a synthetic human request or restart fallback. Exact token measurement is never inferred from another model; the native fallback is an explicit byte safety policy. See [delivery state and cadence](goals-and-skills.md#live-delivery-during-a-long-task).

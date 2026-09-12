@@ -143,8 +143,8 @@ internal sealed class RuntimeContextStatusService(
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";
         return status +
             "This snapshot is not refreshed during tool exchanges and excludes later output. " +
-            "Harness considers automatic maintenance between runs, not at a token countdown; " +
-            "the active run stays protected. Continue normal work. " +
+            "Harness considers automatic maintenance at completed tool-group or turn boundaries, not at a token countdown; " +
+            "the current task, pending work and recent suffix stay protected. Continue normal work. " +
             "Use context_status when newer last-request usage, thresholds or summary boundaries would help; " +
             "context_compact requests a safe checkpoint when useful, not on a schedule.\n" +
             "[/Harness context status]";

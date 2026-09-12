@@ -16,7 +16,8 @@ internal sealed record CodexAppServerExecution(
     IRunSteeringSource? Steering = null,
     Func<IReadOnlyList<CodexAppServerOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
     Func<bool, ValueTask>? ToolCompositionCallback = null,
-    Action<HarnessTurnUsage>? UsageUpdatedCallback = null);
+    Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
+    GoalGuidanceTransport? GoalGuidance = null);
 
 internal sealed record CodexAppServerEvent(
     string Kind,
@@ -240,6 +241,9 @@ internal sealed class CodexAppServerRuntime(
             if (!string.Equals(startedTurn.Status, "inProgress", StringComparison.Ordinal))
                 throw new CodexAppServerProtocolException("Codex app-server turn/start returned a non-running turn.");
 
+            if (execution.GoalGuidance is { } guidance)
+                await guidance.Started(threadId, cancellationToken);
+            using var additiveInputGate = new SemaphoreSlim(1, 1);
             using var steeringLifetime = CancellationTokenSource.CreateLinkedTokenSource(
                 cancellationToken);
             Exception? steeringFailure = null;
@@ -247,7 +251,7 @@ internal sealed class CodexAppServerRuntime(
                 ? Task.CompletedTask
                 : PumpSteeringAsync(
                     connection, execution.Steering, threadId, turnId,
-                    executionTimeout, steeringLifetime.Token).ContinueWith(task =>
+                    executionTimeout, steeringLifetime.Token, additiveInputGate).ContinueWith(task =>
                     {
                         if (task.Exception is { } failure)
                         {
@@ -270,7 +274,9 @@ internal sealed class CodexAppServerRuntime(
                     execution.ToolCompositionCallback,
                     execution.UsageUpdatedCallback,
                     executionTimeout, steeringLifetime.Token,
-                    onContextCheckpoint: () => checkpointRequested = true);
+                    onContextCheckpoint: () => checkpointRequested = true,
+                    goalGuidance: execution.GoalGuidance, steering: execution.Steering,
+                    additiveInputGate: additiveInputGate);
             }
             catch (OperationCanceledException) when (steeringFailure is not null)
             {
@@ -330,7 +336,8 @@ internal sealed class CodexAppServerRuntime(
         string threadId,
         string turnId,
         TimeSpan timeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        SemaphoreSlim additiveInputGate)
     {
         RunSteeringInstruction? current = null;
         try
@@ -338,18 +345,23 @@ internal sealed class CodexAppServerRuntime(
             await foreach (var instruction in steering.ReadAllAsync(cancellationToken))
             {
                 current = instruction;
-                var response = await connection.RequestAsync<
-                    CodexAppServerProtocol.TurnSteerResponse>(
-                    CodexAppServerProtocol.TurnSteerMethod,
-                    new CodexAppServerProtocol.TurnSteerParams(
-                        threadId,
-                        [CodexAppServerProtocol.TextUserInput.FromText(instruction.Content)],
-                        turnId),
-                    timeout,
-                    cancellationToken);
-                RequireMatchingId(response.TurnId, turnId, "steered turn");
-                instruction.Accept();
-                current = null;
+                await additiveInputGate.WaitAsync(cancellationToken);
+                try
+                {
+                    var response = await connection.RequestAsync<
+                        CodexAppServerProtocol.TurnSteerResponse>(
+                        CodexAppServerProtocol.TurnSteerMethod,
+                        new CodexAppServerProtocol.TurnSteerParams(
+                            threadId,
+                            [CodexAppServerProtocol.TextUserInput.FromText(instruction.Content)],
+                            turnId),
+                        timeout,
+                        cancellationToken);
+                    RequireMatchingId(response.TurnId, turnId, "steered turn");
+                    instruction.Accept();
+                    current = null;
+                }
+                finally { additiveInputGate.Release(); }
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -382,7 +394,10 @@ internal sealed class CodexAppServerRuntime(
         Action<HarnessTurnUsage>? onUsageUpdated,
         TimeSpan inactivityTimeout,
         CancellationToken cancellationToken,
-        Action onContextCheckpoint)
+        Action onContextCheckpoint,
+        GoalGuidanceTransport? goalGuidance = null,
+        IRunSteeringSource? steering = null,
+        SemaphoreSlim? additiveInputGate = null)
     {
         var assistant = new StringBuilder();
         var reasoning = new StringBuilder();
@@ -400,6 +415,11 @@ internal sealed class CodexAppServerRuntime(
         long terminalSequence = 0;
         HarnessTurnUsage? usage = null;
         var contextCheckpoint = false;
+        var guidanceBoundary = false;
+        var guidanceStopped = false;
+        var nativeCompacting = false;
+        var finalAnswer = false;
+        var assistantItemStarted = false;
         var composingTools = new HashSet<string>(StringComparer.Ordinal);
         CodexAppServerRemoteException? checkpointInterruptRejection = null;
 
@@ -509,6 +529,23 @@ internal sealed class CodexAppServerRuntime(
                                     ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
                                     await PublishSubagentActivityAsync(
                                         item.Item, onSubagentActivity);
+                                    if (item.Item.TryGetProperty("type", out var compactingType)
+                                        && compactingType.ValueKind == JsonValueKind.String && compactingType.GetString() == "contextCompaction")
+                                    {
+                                        nativeCompacting = true;
+                                        guidanceBoundary = false;
+                                    }
+                                    if (item.Item.TryGetProperty("type", out var agentType)
+                                        && agentType.ValueKind == JsonValueKind.String && agentType.GetString() == "agentMessage")
+                                    {
+                                        assistantItemStarted = true;
+                                        if (item.Item.TryGetProperty("phase", out var phase)
+                                            && phase.ValueKind == JsonValueKind.String && phase.GetString() == "final_answer")
+                                        {
+                                            finalAnswer = true;
+                                            guidanceBoundary = false;
+                                        }
+                                    }
                                     // Native versions may emit this only after argument
                                     // generation. Do not infer composition from reasoning
                                     // or generic provider activity when it is absent.
@@ -540,6 +577,13 @@ internal sealed class CodexAppServerRuntime(
                                     await PublishSubagentActivityAsync(
                                         item.Item, onSubagentActivity);
                                     if (contextCheckpoint) break;
+                                    if (item.Item.TryGetProperty("type", out var compactingType)
+                                        && compactingType.ValueKind == JsonValueKind.String && compactingType.GetString() == "contextCompaction")
+                                    {
+                                        nativeCompacting = false;
+                                        if (goalGuidance is not null) await goalGuidance.Compacted(cancellationToken);
+                                        guidanceBoundary = !finalAnswer;
+                                    }
                                     if (!item.Item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String)
                                         throw new CodexAppServerProtocolException("Codex app-server item/completed omitted a valid item ID.");
                                     var itemId = RequireId(idElement.GetString(), "item");
@@ -552,6 +596,11 @@ internal sealed class CodexAppServerRuntime(
                                         await onToolComposition(false);
                                     if (item.Item.TryGetProperty("type", out var type) && type.GetString() == "agentMessage")
                                     {
+                                        assistantItemStarted = false;
+                                        var phase = item.Item.TryGetProperty("phase", out var declaredPhase)
+                                            && declaredPhase.ValueKind == JsonValueKind.String ? declaredPhase.GetString() : null;
+                                        finalAnswer |= phase == "final_answer";
+                                        guidanceBoundary = !finalAnswer && phase == "commentary";
                                         if (!item.Item.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
                                             throw new CodexAppServerProtocolException("Codex app-server completed agent message omitted valid text.");
                                         var completedText = text.GetString();
@@ -756,6 +805,7 @@ internal sealed class CodexAppServerRuntime(
                         request, response, timeout: inactivityTimeout,
                         cancellationToken: pendingWaits.Token);
                     RetainEvent(events, new("toolCall", threadId, turnId, CallId: toolCall.CallId));
+                    guidanceBoundary = !response.ContextCheckpointRequested && !finalAnswer;
                     if (response.ContextCheckpointRequested)
                     {
                         try
@@ -773,6 +823,21 @@ internal sealed class CodexAppServerRuntime(
                             checkpointInterruptRejection = exception;
                         }
                     }
+                }
+                if (guidanceBoundary && !guidanceStopped && !terminal && !contextCheckpoint && !nativeCompacting
+                    && !finalAnswer && !assistantItemStarted && activeAssistantItemId is null && composingTools.Count == 0
+                    && !notificationWait.IsCompleted && !requestWait.IsCompleted && !notifications.HasUnprocessedRequests
+                    && steering?.HasPendingInput != true && goalGuidance is not null && additiveInputGate is not null)
+                {
+                    guidanceBoundary = false;
+                    // This is the provider's legal additive-input route, not a
+                    // claim that Core can pause unseen native inference. Never
+                    // create a turn or fall back to interrupt/reconstruction.
+                    guidanceStopped = !await DeliverGoalGuidanceAsync(connection, threadId, turnId, goalGuidance,
+                        steering, additiveInputGate, cancellationToken,
+                        () => !terminal && !finalAnswer && !nativeCompacting && !contextCheckpoint
+                            && !assistantItemStarted && activeAssistantItemId is null && composingTools.Count == 0
+                            && !notificationWait.IsCompleted && !requestWait.IsCompleted && !notifications.HasUnprocessedRequests);
                 }
             }
         }
@@ -809,6 +874,62 @@ internal sealed class CodexAppServerRuntime(
         }
 
         throw new InvalidOperationException("Codex app-server collection ended without a terminal result.");
+    }
+
+    internal static async Task<bool> DeliverGoalGuidanceAsync(CodexAppServerConnection connection,
+        string threadId, string turnId, GoalGuidanceTransport guidance, IRunSteeringSource? steering,
+        SemaphoreSlim additiveInputGate, CancellationToken callerToken, Func<bool>? boundaryStillSafe = null)
+    {
+        GoalGuidanceOffer? offer = null;
+        var attempted = false;
+        var accepted = false;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            offer = await guidance.Prepare(deadline.Token);
+            if (offer is null || steering?.HasPendingInput == true || boundaryStillSafe?.Invoke() == false
+                || !await additiveInputGate.WaitAsync(0, callerToken)) return true;
+            try
+            {
+                if (steering?.HasPendingInput == true || boundaryStillSafe?.Invoke() == false
+                    || !await offer.BeforeSend(deadline.Token)) return true;
+                attempted = true;
+                // A notice audited while input arrived remains uncertain rather
+                // than being acknowledged by an unrelated later model response.
+                if (steering?.HasPendingInput == true || boundaryStillSafe?.Invoke() == false) return false;
+                var response = await connection.RequestAsync<CodexAppServerProtocol.TurnSteerResponse>(
+                    CodexAppServerProtocol.TurnSteerMethod,
+                    new CodexAppServerProtocol.TurnSteerParams(threadId,
+                        [CodexAppServerProtocol.TextUserInput.FromText(offer.Content)], turnId),
+                    TimeSpan.FromSeconds(5), deadline.Token);
+                RequireMatchingId(response.TurnId, turnId, "goal-guidance turn");
+                accepted = true;
+                return true;
+            }
+            finally { additiveInputGate.Release(); }
+        }
+        catch (Exception error) when (!callerToken.IsCancellationRequested
+            && (error is CodexAppServerProtocolException or TimeoutException or IOException or GoalGuidanceChangedException
+                or Npgsql.NpgsqlException || error is OperationCanceledException && deadline.IsCancellationRequested))
+        {
+            // Optional input rejection/uncertainty does not abort the current
+            // task. Stop attempts after a potentially transmitted write.
+            return !attempted;
+        }
+        finally
+        {
+            if (attempted && offer is not null)
+            {
+                using var receiptDeadline = CancellationTokenSource.CreateLinkedTokenSource(callerToken);
+                receiptDeadline.CancelAfter(TimeSpan.FromSeconds(2));
+                try { await offer.Settled(accepted, receiptDeadline.Token); }
+                catch (Exception error) when (!callerToken.IsCancellationRequested
+                    && (error is GoalGuidanceChangedException or Npgsql.NpgsqlException or TimeoutException
+                        || error is OperationCanceledException && receiptDeadline.IsCancellationRequested))
+                { /* Persisted pending state remains unknown; it is never a confirmed comparison baseline. */ }
+            }
+        }
     }
 
     internal static async ValueTask PublishSubagentActivityAsync(

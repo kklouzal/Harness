@@ -23,8 +23,10 @@ internal sealed class ConversationCompactionMaintenance(
     ProviderCompactionService compactionService,
     AssistantDeltaBroadcaster deltaBroadcaster,
     ILogger<ConversationCompactionMaintenance> logger,
-    GoalLedgerSettings? goalLedgerSettings = null)
+    GoalLedgerSettings? goalLedgerSettings = null,
+    RuntimeContextStatusService? runtimeContextStatusService = null)
 {
+    private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
     private const string InterruptedError =
         "Conversation compaction was interrupted before it completed.";
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -86,6 +88,10 @@ internal sealed class ConversationCompactionMaintenance(
             var loaded = await LoadAsync(
                 ownerUserId, conversationId, triggerRunId, cancellationToken);
             if (loaded is null) return new("deferred", "The conversation no longer has this active run.");
+            var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
+                contextProvider, providerAdapters, roleSupport, cancellationToken);
+            var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
+                loaded.ReasoningEffort, loaded.SystemPrompt, loaded.ActiveCompaction?.Id);
             var projected = ConversationCompactionProjection.Apply(
                 loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             var groups = ConversationCompactionProjection.BuildGroups(
@@ -133,7 +139,7 @@ internal sealed class ConversationCompactionMaintenance(
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics!.CountPromptTokensAsync(contextProvider,
                         CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                            projected.Messages, projected.Tools, loaded.GoalLedger), cancellationToken));
+                            projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole), cancellationToken));
             }
             else
             {
@@ -141,9 +147,9 @@ internal sealed class ConversationCompactionMaintenance(
                 currentUsage = HarnessTranscript.MeasureUtf8(byteAnalysis
                     ? CreateMaintenanceTranscript(
                         HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
-                        groups, loaded.GoalLedger)
+                        groups, loaded.GoalLedger, goalFrames, goalSystemRole)
                     : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                        projected.Messages, projected.Tools, loaded.GoalLedger));
+                        projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole));
             }
             if (!manual && !pressureRequested && currentUsage < ConversationCompactionPlanner.TriggerTokens(
                     contextMaximum, settings.TriggerPercentage))
@@ -289,14 +295,14 @@ internal sealed class ConversationCompactionMaintenance(
             var compactedTranscript = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt,
-                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, loaded.GoalLedger)
+                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole)
                 : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 archiveResult.Content,
                 recentResult.Content,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(),
-                loaded.GoalLedger);
+                loaded.GoalLedger, systemRole: goalSystemRole);
             var contextUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics!.CountPromptTokensAsync(
@@ -319,12 +325,12 @@ internal sealed class ConversationCompactionMaintenance(
             var withReceipt = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt, candidateCompaction, [], []),
-                    retainedGroups, loaded.GoalLedger)
+                    retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole)
                 : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 candidateCompaction,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
-                retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger);
+                retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger, systemRole: goalSystemRole);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetrics!.CountPromptTokensAsync(contextProvider, withReceipt, cancellationToken))
@@ -417,7 +423,8 @@ internal sealed class ConversationCompactionMaintenance(
                    cc.context_usage_unit,
                    gl.revision, gl.ledger::text, cc.completed_at,
                    EXISTS (SELECT 1 FROM subagent_tasks task
-                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
+                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
+                   scope.id, r.provider_reasoning_effort
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
@@ -469,7 +476,10 @@ internal sealed class ConversationCompactionMaintenance(
         await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(_connectionString) : null;
         var connection = existingConnection ?? ownedConnection!;
         if (existingConnection is null) await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        await using var ownedTransaction = transaction is null
+            ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
+        var snapshot = transaction ?? ownedTransaction;
+        await using var command = new NpgsqlCommand(sql, connection, snapshot);
         command.Parameters.AddWithValue("run_id", triggerRunId);
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -480,6 +490,8 @@ internal sealed class ConversationCompactionMaintenance(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var isSubagent = reader.GetBoolean(14);
+        var scopeId = reader.GetGuid(15);
+        var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var systemPrompt = reader.GetString(0);
         if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
         var active = ActiveConversationCompaction.Read(reader, 1);
@@ -488,9 +500,7 @@ internal sealed class ConversationCompactionMaintenance(
         if (!reader.IsDBNull(11) && !reader.IsDBNull(12))
         {
             var revision = reader.GetInt64(11);
-            goalLedger = new(
-                GoalLedgerContract.Render(GoalLedgerContract.ParseStored(reader.GetString(12)), revision),
-                revision);
+            goalLedger = GoalLedgerProjection.From(GoalLedgerContract.ParseStored(reader.GetString(12)), revision);
         }
 
         var messages = new List<HarnessDurableMessage>();
@@ -504,7 +514,10 @@ internal sealed class ConversationCompactionMaintenance(
         {
             tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
         }
-        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent);
+        await reader.DisposeAsync();
+        var goalState = await GoalGuidanceStore.ReadAsync(connection, snapshot, ownerUserId, scopeId, cancellationToken);
+        if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
+        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort);
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -514,7 +527,7 @@ internal sealed class ConversationCompactionMaintenance(
     private static List<HarnessMessage> CreateMaintenanceTranscript(
         IReadOnlyList<HarnessMessage> prefix,
         IReadOnlyList<ConversationHistoryGroup> groups,
-        GoalLedgerProjection? goalLedger = null)
+        GoalLedgerProjection? goalLedger = null, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false)
     {
         var result = prefix.ToList();
         var bytes = HarnessTranscript.MeasureUtf8(result);
@@ -544,18 +557,9 @@ internal sealed class ConversationCompactionMaintenance(
             RequireBounded();
             result.AddRange(fragment);
         }
-        if (goalLedger is not null)
-        {
-            var userIndex = result.FindLastIndex(message => message.Kind == HarnessMessageKind.User);
-            if (userIndex < 0 || !TransientPromptEnvelope.TryProject(
-                    [result[userIndex]], [goalLedger.Content], useSystemRole: false, out var projected))
-                throw new ProviderContextUnavailableException("Goal-ledger projection exceeded the provider transcript limit.");
-            bytes = checked(bytes - HarnessTranscript.MeasureUtf8([result[userIndex]])
-                + HarnessTranscript.MeasureUtf8(projected));
-            RequireBounded();
-            result[userIndex] = projected[0];
-        }
-        HarnessTranscript.Validate(result);
+        result = GoalGuidance.Current(result, frames ?? [], goalLedger, systemRole);
+        bytes = HarnessTranscript.MeasureUtf8(result);
+        RequireBounded();
         return result;
     }
 
@@ -564,15 +568,13 @@ internal sealed class ConversationCompactionMaintenance(
         ActiveConversationCompaction? compaction,
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
-        GoalLedgerProjection? goalLedger)
+        GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false)
     {
         var transcript = HarnessTranscript.CreateConversation(
             systemPrompt, compaction, messages, tools);
-        if (goalLedger is null) return transcript;
-        if (!TransientPromptEnvelope.TryProject(
-                transcript, [goalLedger.Content], useSystemRole: false, out var projected))
-            throw new ProviderContextUnavailableException(
-                "Goal-ledger projection exceeded the provider transcript limit.");
+        var projected = GoalGuidance.Current(transcript, frames ?? [], goalLedger, systemRole);
+        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxAggregateContextContentBytes)
+            throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return projected;
     }
 
@@ -582,15 +584,13 @@ internal sealed class ConversationCompactionMaintenance(
         string recentContent,
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
-        GoalLedgerProjection? goalLedger)
+        GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false)
     {
         var transcript = HarnessTranscript.CreateConversation(
             systemPrompt, archiveContent, recentContent, messages, tools);
-        if (goalLedger is null) return transcript;
-        if (!TransientPromptEnvelope.TryProject(
-                transcript, [goalLedger.Content], useSystemRole: false, out var projected))
-            throw new ProviderContextUnavailableException(
-                "Goal-ledger projection exceeded the provider transcript limit.");
+        var projected = GoalGuidance.Current(transcript, frames ?? [], goalLedger, systemRole);
+        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxAggregateContextContentBytes)
+            throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return projected;
     }
 
@@ -862,7 +862,7 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         GoalLedgerProjection? GoalLedger,
-        bool IsSubagent);
+        bool IsSubagent, GoalGuidanceState? GoalState, string? ReasoningEffort);
 
     private sealed record PreparedPrefix(
         int GroupCount,

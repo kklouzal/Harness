@@ -134,6 +134,13 @@ public sealed class HarnessTranscriptTests
         Assert.NotEqual(
             baseline,
             HarnessToolCatalog.ContinuationFingerprint(provider, "account-b", "policy"));
+        var revisedToolDescriptions = HarnessToolCatalog.All.Select((tool, index) => index == 0
+            ? tool with { Description = tool.Description + " Additional model-facing guidance." }
+            : tool).ToArray();
+        Assert.NotEqual(baseline, HarnessToolCatalog.ContinuationFingerprint(
+            provider, "account-a", "policy", revisedToolDescriptions));
+        Assert.Equal(baseline, HarnessToolCatalog.ContinuationFingerprint(
+            provider, "account-a", "policy", HarnessToolCatalog.All.ToArray()));
     }
 
     private static ProviderConfig Provider(

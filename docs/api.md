@@ -30,16 +30,16 @@ Each entry links the concrete registration. Request/response descriptions summar
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
-| `GET /api/health/live` | — | Server liveness and runtime identity; no model generation. | [handler](../src/Harness.Server/Program.cs#L177) |
-| `GET /api/health/ready` | — | Database readiness; does not certify provider/execution success. | [handler](../src/Harness.Server/Program.cs#L205) |
+| `GET /api/health/live` | — | Server liveness and runtime identity; no model generation. | [handler](../src/Harness.Server/Program.cs#L179) |
+| `GET /api/health/ready` | — | Database readiness; does not certify provider/execution success. | [handler](../src/Harness.Server/Program.cs#L207) |
 | `GET /api/https` | — | managed HTTPS support, hostname, certificate readiness/validity, renewal time, and public-CA availability | [handler](../src/Harness.Server/HttpsAutomation.cs#L749) |
 | `PUT /api/https` | `{ hostname }` | normalizes one DNS hostname and reconciles the fixed-name cert-manager private CA, 825-day leaf certificate, and ingress route | [handler](../src/Harness.Server/HttpsAutomation.cs#L750) |
 | `DELETE /api/https` | — | removes the managed route and leaf Certificate while retaining the private CA for trust continuity | [handler](../src/Harness.Server/HttpsAutomation.cs#L751) |
 | `GET /api/https/ca-certificate` | — | downloads only the public Harness CA certificate; `409` while issuance is pending | [handler](../src/Harness.Server/HttpsAutomation.cs#L752) |
-| `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L295) |
-| `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L178) |
-| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L297) |
-| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?` | Validated full update with a stale-revision conflict; omitted optional goal budget preserves the saved value. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L302) |
+| `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L297) |
+| `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L180) |
+| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L299) |
+| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?` | Validated full update with a stale-revision conflict; omitted optional goal budget preserves the saved value. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L304) |
 | `GET /api/storage` | — | owner-scoped logical storage counts/bytes, database size, dream backlog, the hard 120-day floor, and currently eligible staged-file/vector housekeeping counts; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
 
 ### Providers and defaults
@@ -48,11 +48,11 @@ Each entry links the concrete registration. Request/response descriptions summar
 |---|---|---|---|
 | `PUT /api/conversations/{conversationId}/provider-selection` | { providerId, model, reasoningEffort } | Validate and replace the owned idle conversation selection; use actual discovered/allowed values. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L70) |
 | `PUT /api/conversations/{conversationId}/provider/{providerId}` | empty | switches to an enabled owned provider (`204`); missing conversation/provider or not-owned resources return `404`; disabled providers or queued/running conversation work return `409` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L69) |
-| `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L289) |
+| `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L291) |
 | `GET /api/provider-plugins/{providerType}/authentication` | — | capability-driven plugin authentication status; authenticated reads reconcile managed provider records | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L9) |
 | `POST /api/provider-plugins/{providerType}/authentication/login` | — | starts the plugin's interactive authentication flow and returns its bounded browser challenge | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L10) |
 | `GET /api/provider-plugins/{providerType}/authentication/login/{loginId}` | `waitSeconds?` | polls an opaque authentication session for up to 25 seconds | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L11) |
-| `GET /api/provider/status` | — | `{ provider, model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests | [handler](../src/Harness.Server/Program.cs#L235) |
+| `GET /api/provider/status` | — | `{ provider, model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests | [handler](../src/Harness.Server/Program.cs#L237) |
 | `GET /api/providers` | — | ordered owned `[{ id, ownerUserId, name, type, baseUrl, model, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions, configuration, isDefaultChat, isDefaultCompaction, isDefaultMemoryCurator, isDefaultEmbedding, isDefaultSpeechToText, isDefaultTextToSpeech, isDefaultGoalLedger, isDefaultImageGeneration, isDefaultSkillLearning }]`; typed transport fields remain compatibility projections of plugin-defined `configuration` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L43) |
 | `POST /api/providers` | `{ name, type, model, requestTimeoutSeconds, enabled, displayOrder, configuration }` | created provider for an installed plugin; normalizes its descriptor-defined configuration and clamps insertion order; legacy `baseUrl`/`embeddingDimensions` inputs remain accepted; invalid fields return `400` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L44) |
 | `PUT /api/providers/default-chat/{providerId}` | empty | selects an enabled owned chat default; `204`, `404` when absent/not owned, or `409` when disabled | [handler](../src/Harness.Server/FeatureEndpoints.cs#L49) |
@@ -182,7 +182,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/channel-bindings/{bindingId}/voice` | — | no-store sanitized account voice membership and roster state; never returns media credentials | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L32) |
 | `POST /api/channel-bindings/{bindingId}/voice/join` | — | joins that voice binding unmuted and undeafened, leaving a different active voice room on the same account first | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L34) |
 | `POST /api/channel-bindings/{bindingId}/voice/leave` | — | leaves the account's active voice membership; safe when already disconnected | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L36) |
-| `GET /api/channel-plugins` | — | installed external-channel plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames }]`; currently includes `cloak`, while Web Chat remains first-party and is not listed | [handler](../src/Harness.Server/Program.cs#L292) |
+| `GET /api/channel-plugins` | — | installed external-channel plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames }]`; currently includes `cloak`, while Web Chat remains first-party and is not listed | [handler](../src/Harness.Server/Program.cs#L294) |
 
 ### Attention and push
 
@@ -212,3 +212,7 @@ Use Settings/plugin descriptors for installed capabilities rather than hardcodin
 Tests belong against the disposable test environment. See [Development](development.md#verification) and the feature guides before automating side-effectful routes.
 
 [Documentation index](README.md) · [Project README](../README.md)
+
+## Goal-delivery metadata
+
+The existing conversation-state response can include `goalLedger.delivery` with `status`, `windowId`, nullable `observedRevision` and `deliveredRevision` decimal strings, nullable `deliveredAt`, `retainedBytes`, `routineUsed`, `unit` (`tokens` or `utf8_bytes`) and `retentionUnknown`. These are delivery observations, not completion or new goal mutation APIs. The canonical goal update still has its own scope/revision/status. Pending/submitted state is not acknowledged delivery; uncertainty does not establish erased native history. No new HTTP route is added.

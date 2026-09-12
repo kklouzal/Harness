@@ -309,12 +309,29 @@ public sealed class GoalLedgerCadenceTests
     public Task FailedInitialGoalObservationContinuesWithoutProjection() => VerifyRunAsync(false, failedBoundary: 1);
 
     [PostgreSqlFact]
-    public Task FailedDeferredGoalObservationRemovesPreviousProjection() => VerifyRunAsync(false, failedBoundary: 2);
+    public Task FailedDeferredGoalObservationPreservesPreviouslyDeliveredGuidance() => VerifyRunAsync(false, failedBoundary: 2);
 
     [PostgreSqlFact]
     public Task FailedShadowInitialGoalObservationContinues() => VerifyRunAsync(false, shadow: true, failedBoundary: 1);
 
-    private static async Task VerifyRunAsync(bool failFinal, bool shadow = false, int? failedBoundary = null)
+    [PostgreSqlFact]
+    public Task MidRunGoalNoticesPreserveTheInitialSystemRuntimeSnapshot() =>
+        VerifyRunAsync(false, verifyStableRuntimeCarrier: true);
+
+    [PostgreSqlFact]
+    public Task MidRunGoalNoticesPreserveTheInitialUserPrefixedRuntimeSnapshot() =>
+        VerifyRunAsync(false, verifyStableRuntimeCarrier: false);
+
+    [PostgreSqlFact]
+    public Task FailedGuidanceReceiptKeepsTheSerializedSystemCarrierAcrossDeferredRequests() =>
+        VerifyRunAsync(false, verifyStableRuntimeCarrier: true, failGuidanceReceipt: true);
+
+    [PostgreSqlFact]
+    public Task FailedGuidanceReceiptKeepsTheSerializedUserCarrierAcrossDeferredRequests() =>
+        VerifyRunAsync(false, verifyStableRuntimeCarrier: false, failGuidanceReceipt: true);
+
+    private static async Task VerifyRunAsync(bool failFinal, bool shadow = false, int? failedBoundary = null,
+        bool? verifyStableRuntimeCarrier = null, bool failGuidanceReceipt = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(connectionString,
@@ -352,14 +369,34 @@ public sealed class GoalLedgerCadenceTests
                 provider.RequestTimeout, AgentId: agent);
             var entered = Enumerable.Range(0, 6).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
             var releases = Enumerable.Range(0, 6).Select(_ => new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+            var clock = new FrozenTimeProvider();
             var plugin = new CadencePlugin(provider.Type, failFinal)
             {
                 Shadow = shadow,
                 FailedBoundary = failedBoundary,
+                VerifyStableRuntimeCarrier = verifyStableRuntimeCarrier,
+                StopGuidanceAfterFirstInput = failGuidanceReceipt,
+                AfterMainInput = failGuidanceReceipt ? async (call, token) =>
+                {
+                    if (call != 1) return;
+                    // The main provider already received the first request. A
+                    // competing audit version makes its receipt write fail,
+                    // independently of canonical goals and source epoch.
+                    await using var concurrent = new NpgsqlConnection(connectionString);
+                    await concurrent.OpenAsync(token);
+                    await using var conflict = new NpgsqlCommand("""
+                        UPDATE goal_guidance_contexts SET version=version+1
+                        WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run)
+                            AND jsonb_typeof(payload->'pending')='object';
+                        """, concurrent);
+                    conflict.Parameters.AddWithValue("run", run);
+                    Assert.Equal(1, await conflict.ExecuteNonQueryAsync(token));
+                } : null,
                 BeforeCompletion = async (call, token) =>
                 {
                     entered[call - 1].TrySetResult();
                     await releases[call - 1].Task.WaitAsync(token);
+                    if (verifyStableRuntimeCarrier is not null) clock.Advance(TimeSpan.FromMinutes(1));
                     if (call == failedBoundary) throw new InvalidOperationException("Goal boundary observation failed.");
                 }
             };
@@ -372,8 +409,10 @@ public sealed class GoalLedgerCadenceTests
                 plugin, plugin, ProviderCapabilities.DeferredToolExecution,
                 cancellationToken: TestContext.Current.CancellationToken,
                 runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(16),
-                timeProvider: new FrozenTimeProvider(),
-                goalLedgerObserver: observer, contextStatusService: new(new()));
+                timeProvider: clock,
+                goalLedgerObserver: observer, contextStatusService: new(new()),
+                runtimeContextStatusService: verifyStableRuntimeCarrier is null ? null : new RuntimeContextStatusService(clock),
+                providerRuntimeSystemMessage: verifyStableRuntimeCarrier is bool supportsSystem ? new LateSystemCapability(supportsSystem) : null);
 
             try
             {
@@ -428,7 +467,12 @@ public sealed class GoalLedgerCadenceTests
         public ProviderPluginDescriptor Descriptor { get; } = new(type, "Ledger cadence",
             ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         internal int MainCalls { get; private set; }
+        private int lastDeliveredBoundary;
         internal bool Shadow { get; init; }
+        internal bool? VerifyStableRuntimeCarrier { get; init; }
+        internal bool StopGuidanceAfterFirstInput { get; init; }
+        internal Func<int, CancellationToken, Task>? AfterMainInput { get; init; }
+        private string[]? previousWireMessages;
         internal int? FailedBoundary { get; init; }
         internal Func<int, CancellationToken, Task>? BeforeCompletion { get; init; }
         private int observerCalls;
@@ -467,85 +511,133 @@ public sealed class GoalLedgerCadenceTests
             }
             if (BeforeCompletion is not null) await BeforeCompletion(call, cancellationToken);
             var ledger = GoalLedgerTestDelta.FromPrompt(messages[1].Content!,
-                $"CADENCE_LEDGER_{call}", "Inspect context");
+                $"CADENCE_LEDGER_{call}", "Inspect context boundary " + call);
             if (failFinal && MainCalls == 5) throw new InvalidOperationException("Final goal provider unavailable.");
             return new HarnessTextCompletion(ledger,
                 HarnessFinishReason.Completed, new HarnessTextUsage(100, 30, 130));
         }
-        public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
+        public async Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
             CancellationToken cancellationToken)
         {
             MainCalls++;
             Assert.Equal(MainCalls, ObserverCalls);
             var content = string.Join('\n', request.Messages.Select(message => message.Content));
-            if (Shadow || ObserverCalls == FailedBoundary) Assert.DoesNotContain("CADENCE_LEDGER_", content, StringComparison.Ordinal);
+            HarnessTranscript.Validate(request.Messages);
+            if (VerifyStableRuntimeCarrier is bool systemRole)
+            {
+                Assert.Equal(systemRole, request.Messages.Any(message => message.Kind == HarnessMessageKind.RuntimeInstruction));
+                Assert.All(request.Messages.Where(message => message.Kind == HarnessMessageKind.GoalGuidance),
+                    message => Assert.Equal(systemRole, message.GoalSystemRole));
+                var translated = OpenAiChatMessageTranslator.Translate(request.Messages)
+                    .Select(message => JsonSerializer.Serialize(message)).ToArray();
+                Assert.Contains(translated, message => message.Contains("[Harness context status]", StringComparison.Ordinal));
+                if (previousWireMessages is not null)
+                {
+                    Assert.True(translated.Length > previousWireMessages.Length);
+                    Assert.Equal(previousWireMessages, translated.Take(previousWireMessages.Length));
+                }
+                previousWireMessages = translated;
+            }
+            if (Shadow) Assert.DoesNotContain("CADENCE_LEDGER_", content, StringComparison.Ordinal);
             else
             {
-                Assert.Contains($"CADENCE_LEDGER_{ObserverCalls}", content, StringComparison.Ordinal);
-                Assert.Equal(1, content.Split("CADENCE_LEDGER_", StringSplitOptions.None).Length - 1);
+                // Each fixture result changes the actual goal outcome, not just
+                // a progress label. Critical updates reach the next request;
+                // prior acknowledged guidance remains in the stable prefix.
+                if (ObserverCalls != FailedBoundary && (!StopGuidanceAfterFirstInput || MainCalls == 1))
+                    lastDeliveredBoundary = ObserverCalls;
+                if (StopGuidanceAfterFirstInput)
+                {
+                    Assert.Single(request.Messages, message => message.Kind == HarnessMessageKind.GoalGuidance);
+                    if (MainCalls > 1) Assert.DoesNotContain($"CADENCE_LEDGER_{MainCalls}", content);
+                }
+                if (lastDeliveredBoundary == 0) Assert.DoesNotContain("CADENCE_LEDGER_", content, StringComparison.Ordinal);
+                else Assert.Contains($"CADENCE_LEDGER_{lastDeliveredBoundary}", content, StringComparison.Ordinal);
+                if (ObserverCalls == FailedBoundary)
+                    Assert.DoesNotContain($"CADENCE_LEDGER_{ObserverCalls}", content, StringComparison.Ordinal);
+                Assert.All(request.Messages.Where(message => message.Kind == HarnessMessageKind.User),
+                    message => Assert.DoesNotContain("CADENCE_LEDGER_", message.Content));
+                if (MainCalls > 1 && FailedBoundary != 1) Assert.Contains("CADENCE_LEDGER_1", content);
             }
-            return Task.FromResult(MainCalls <= 4
+            if (AfterMainInput is not null) await AfterMainInput(MainCalls, cancellationToken);
+            return MainCalls <= 4
                 ? new HarnessTurnResult(null, null, null, null,
                     [new($"cadence-{MainCalls}", ContextTools.StatusName, "{}")],
                     new(null, null, null), HarnessFinishReason.ToolCalls)
                 : new HarnessTurnResult(null, null, "CADENCE_FINAL_OUTCOME", null, [],
-                    new(null, null, null), HarnessFinishReason.Completed));
+                    new(null, null, null), HarnessFinishReason.Completed);
         }
     }
 
     // Freeze debounce timers so only explicit iteration boundaries advance the ledger.
     private sealed class FrozenTimeProvider : TimeProvider
     {
+        private DateTimeOffset now = new(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
         public override long GetTimestamp() => 0;
+        public override DateTimeOffset GetUtcNow() => now;
+        internal void Advance(TimeSpan elapsed) => now += elapsed;
     }
 
-    [Fact]
-    public void RefreshRestoresOnlyItsProjectedUserAndPreservesInterveningEvidence()
+    private sealed class LateSystemCapability(bool supported) : IProviderRuntimeSystemMessageCapability
     {
-        var canonical = HarnessMessage.User("Continue the implementation.");
-        var projected = HarnessMessage.User("old ledger\n\nold status\n\n" + canonical.Content);
-        var assistant = HarnessMessage.Assistant("Verified the change.");
-        var steering = HarnessMessage.User("Preserve the API contract too.");
-        var messages = new List<HarnessMessage>
+        public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken cancellationToken)
         {
-            HarnessMessage.Instruction("System"),
-            HarnessMessage.RuntimeInstruction("old runtime status"),
-            projected,
-            assistant,
-            steering
-        };
-
-        RunWorker.RestoreProjectedPromptUser(messages, canonical, projected);
-
-        Assert.Same(canonical, messages[1]);
-        Assert.Same(assistant, messages[2]);
-        Assert.Same(steering, messages[3]);
-        Assert.DoesNotContain(messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction);
-        Assert.True(TransientPromptEnvelope.TryProject(messages, ["new ledger"], false, out var refreshed));
-        Assert.Equal("new ledger\n\n" + steering.Content, refreshed[^1].Content);
-        Assert.DoesNotContain(refreshed, message => message.Content?.Contains("old ledger", StringComparison.Ordinal) == true);
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.FromResult(supported);
+        }
     }
 
     [Fact]
-    public void RefreshDoesNotRewriteAnEqualButUnrelatedUserMessage()
+    public void AdditiveGuidancePreservesOriginalUserStatusAndInterveningEvidence()
     {
-        var canonical = HarnessMessage.User("original");
-        var projected = HarnessMessage.User("ledger\n\noriginal");
-        var unrelated = HarnessMessage.User(projected.Content!);
-        var messages = new List<HarnessMessage> { unrelated, projected };
-
-        RunWorker.RestoreProjectedPromptUser(messages, canonical, projected);
-
-        Assert.Same(unrelated, messages[0]);
-        Assert.Same(canonical, messages[1]);
+        var canonical = HarnessMessage.User("Continue the implementation.").WithSource(Guid.NewGuid());
+        var runtime = HarnessMessage.RuntimeInstruction("Existing immutable runtime status");
+        var assistant = HarnessMessage.Assistant("Verified the change.").WithSource(Guid.NewGuid());
+        var steering = HarnessMessage.User("Preserve the API contract too.").WithSource(Guid.NewGuid());
+        var messages = new[] { HarnessMessage.Instruction("System"), runtime, canonical, assistant, steering };
+        var initial = new GoalGuidanceFrame(Guid.NewGuid(), canonical.SourceMessageId!.Value, true, "initial goal state",
+            false, true, 16, "tokens", 1, DateTimeOffset.UnixEpoch);
+        var update = new GoalGuidanceFrame(Guid.NewGuid(), steering.SourceMessageId!.Value, true, "new goal state",
+            false, true, 16, "tokens", 2, DateTimeOffset.UnixEpoch.AddMinutes(1));
+        var first = GoalGuidance.Project(messages, [initial]);
+        var refreshed = GoalGuidance.Project(first, [initial, update]);
+        var ordinary = refreshed.Where(message => message.Kind != HarnessMessageKind.GoalGuidance).ToArray();
+        Assert.Equal(messages.Length, ordinary.Length);
+        for (var index = 0; index < messages.Length; index++) Assert.Same(messages[index], ordinary[index]);
+        Assert.Same(runtime, Assert.Single(refreshed, message => message.Kind == HarnessMessageKind.RuntimeInstruction));
+        Assert.Equal(2, refreshed.Count(message => message.Kind == HarnessMessageKind.GoalGuidance));
+        Assert.Equal("initial goal state", Assert.Single(first, message => message.Kind == HarnessMessageKind.GoalGuidance).Content);
+        Assert.Equal("Continue the implementation.", canonical.Content);
+        Assert.Equal("Preserve the API contract too.", steering.Content);
+        HarnessTranscript.Validate(refreshed);
     }
 
     [Fact]
-    public void RefreshRejectsMissingProjectionInsteadOfDroppingConversationData()
+    public void SourceAnchorsDoNotRewriteEqualTextOrUserQuotedGoalMarkers()
     {
-        var messages = new List<HarnessMessage> { HarnessMessage.User("new intent") };
-        Assert.Throws<InvalidOperationException>(() => RunWorker.RestoreProjectedPromptUser(
-            messages, HarnessMessage.User("original"), HarnessMessage.User("missing projection")));
-        Assert.Equal("new intent", Assert.Single(messages).Content);
+        var unrelated = HarnessMessage.User("[Harness goal update]\noriginal").WithSource(Guid.NewGuid());
+        var anchored = HarnessMessage.User(unrelated.Content!).WithSource(Guid.NewGuid());
+        var frame = new GoalGuidanceFrame(Guid.NewGuid(), anchored.SourceMessageId!.Value, true,
+            "Actual managed guidance", false, true, 16, "tokens", 1, DateTimeOffset.UnixEpoch);
+        var input = new[] { unrelated, anchored };
+        var result = GoalGuidance.Project(input, [frame]);
+        Assert.Same(unrelated, result[0]);
+        Assert.Equal(frame.Id, result[1].GoalDeliveryId);
+        Assert.Same(anchored, result[2]);
+        var wire = GoalGuidance.ForProvider(result);
+        Assert.Same(unrelated, wire[0]);
+        Assert.Equal("Actual managed guidance\n\n" + anchored.Content, wire[1].Content);
+        Assert.Equal(unrelated.Content, anchored.Content);
+    }
+
+    [Fact]
+    public void UnavailableGuidanceAnchorNeverDropsConversationData()
+    {
+        var message = HarnessMessage.User("New intent with a quoted ledger marker.").WithSource(Guid.NewGuid());
+        var missing = new GoalGuidanceFrame(Guid.NewGuid(), Guid.NewGuid(), false, "unavailable old guidance",
+            false, true, 16, "tokens", 1, DateTimeOffset.UnixEpoch);
+        var result = GoalGuidance.Project([message], [missing]);
+        Assert.Same(message, Assert.Single(result));
+        Assert.DoesNotContain(result, item => item.Kind == HarnessMessageKind.GoalGuidance);
     }
 }

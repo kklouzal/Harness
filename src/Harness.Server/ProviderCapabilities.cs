@@ -458,8 +458,10 @@ internal interface IProviderTextCompletionCapability
 // non-streaming text completion rather than merely accepting advisory text.
 internal interface IProviderStructuredOutputCapability;
 
-// Marker capability: supports named-function requests for private non-streaming submissions.
-// Harness validates the submission; provider-side constraint enforcement is not implied.
+// Marker capability: supports private non-streaming function submissions, including
+// the bounded optional helper choice in HarnessTextCompletionOptions. Counting and
+// generation must honor the same options. Harness still validates every submission;
+// provider-side constraint enforcement or semantic quality is not implied.
 internal interface IProviderFunctionSubmissionCapability;
 
 internal sealed record HarnessTextCompletionOptions(
@@ -467,7 +469,10 @@ internal sealed record HarnessTextCompletionOptions(
     // mode for exact prompt counting and generation.
     bool? EnableThinking,
     HarnessJsonSchema? JsonSchema = null,
-    HarnessFunctionDefinition? Function = null);
+    HarnessFunctionDefinition? Function = null,
+    // Private goal observation can select one nonterminal helper or its terminal
+    // submission. Other hidden workflows retain their single forced function.
+    HarnessFunctionDefinition? AdditionalFunction = null);
 
 internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
 

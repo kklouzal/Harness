@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class CodexAppServerClientTests
+public sealed partial class CodexAppServerClientTests
 {
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "test", "Harness tests");

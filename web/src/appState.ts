@@ -1,3 +1,4 @@
+import { validGoalDelivery } from './goalGuidance.ts'
 import { isRecord } from './jsonValues.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
@@ -344,7 +345,7 @@ const isBoundedTrimmedText = (value: unknown, maximum: number): value is string 
 
 const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger | null => {
   if (value === null) return true
-  if (!isRecord(value) || !isId(value.updateId) ||
+  if (!isRecord(value) || !validGoalDelivery(value.delivery) || !isId(value.updateId) ||
       !Number.isSafeInteger(value.attemptRevision) || (value.attemptRevision as number) < 1 ||
       typeof value.status !== 'string' || !goalLedgerStatuses.has(value.status) ||
       typeof value.isolated !== 'boolean' || !isId(value.attemptSourceMessageId) ||

@@ -480,7 +480,7 @@ internal static class ConversationEvents
                    latest.error, latest.started_at, latest.completed_at,
                    latest.provider_name, latest.provider_model,
                    successful.revision, successful.source_message_id,
-                   successful.source_message_created_at, successful.ledger::text
+                   successful.source_message_created_at, successful.ledger::text, latest.execution_scope_id
             FROM latest
             LEFT JOIN LATERAL (
                 SELECT revision, source_message_id, source_message_created_at, ledger
@@ -507,6 +507,7 @@ internal static class ConversationEvents
         var execJobs = new List<ExecJobState>();
         var compactions = new List<ConversationCompactionResponse>();
         GoalLedgerState? goalLedger = null;
+        Guid? goalScope = null;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
@@ -575,6 +576,7 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         if (await reader.ReadAsync(cancellationToken))
         {
+            goalScope = reader.GetGuid(15);
             var ledger = reader.IsDBNull(14)
                 ? null
                 : GoalLedgerContract.ParseStored(reader.GetString(14));
@@ -592,6 +594,11 @@ internal static class ConversationEvents
         }
 
         await reader.DisposeAsync();
+        if (goalLedger is not null && goalScope is { } deliveryScope)
+        {
+            var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
+            goalLedger = goalLedger with { Delivery = delivery is null ? null : GoalGuidanceStore.Status(delivery) };
+        }
         await transaction.CommitAsync(cancellationToken);
         var listedInteractiveSessions = await TryListInteractiveSessionsAsync(
             execRuntime, agentId, runs, logger, cancellationToken);
@@ -662,7 +669,7 @@ internal static class ConversationEvents
         long? Revision,
         Guid? ProcessedThroughMessageId,
         DateTime? ProcessedThroughCreatedAt,
-        GoalLedger? Ledger);
+        GoalLedger? Ledger, GoalGuidanceStatus? Delivery = null);
 
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,

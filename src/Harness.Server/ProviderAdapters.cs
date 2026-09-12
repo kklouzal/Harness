@@ -223,14 +223,14 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (options.JsonSchema is not null && options.Function is not null)
+        if (options.JsonSchema is not null && (options.Function is not null || options.AdditionalFunction is not null))
             throw new ArgumentException("A completion cannot combine JSON output and function submission.", nameof(options));
         return await OpenAiCompatibleFailureBoundary.InvokeAsync(
             () => IsVllm
                 ? contextService.CountPlainVllmPromptTokensAsync(
-                    provider, messages, cancellationToken, options.EnableThinking, options.Function)
+                    provider, messages, cancellationToken, options.EnableThinking, options.Function, options.AdditionalFunction)
                 : contextService.CountPlainPromptTokensAsync(
-                    provider, messages, cancellationToken, options.EnableThinking, options.Function),
+                    provider, messages, cancellationToken, options.EnableThinking, options.Function, options.AdditionalFunction),
             $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
     }
 
@@ -264,7 +264,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
             maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
             enableThinking: options.EnableThinking,
-            jsonSchema: options.JsonSchema, function: options.Function),
+            jsonSchema: options.JsonSchema, function: options.Function, additionalFunction: options.AdditionalFunction),
             $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
     }
 

@@ -336,7 +336,7 @@ public sealed class GoalProposalCorrectionTests
         {
             // The same provider also meters the ledger's user-message injection.
             // Goal generation must still use the function-aware overload below.
-            var message = Assert.Single(messages);
+            var message = Assert.Single(GoalGuidance.ForProvider(messages));
             Assert.Equal(HarnessMessageKind.User, message.Kind);
             if (scenario == "count_unavailable") throw new ProviderUnavailableException("Controlled tokenizer failure");
             if (scenario == "overspill" && Calls == 1 && message.Content!.StartsWith("[Harness goal ledger]", StringComparison.Ordinal))

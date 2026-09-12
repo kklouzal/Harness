@@ -7,8 +7,10 @@ internal sealed class ToolPairCompactionMaintenance(
     ProviderAdapterCatalog providerAdapters,
     ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger,
-    GoalLedgerSettings? goalLedgerSettings = null)
+    GoalLedgerSettings? goalLedgerSettings = null,
+    RuntimeContextStatusService? runtimeContextStatusService = null)
 {
+    private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
 
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
@@ -36,6 +38,9 @@ internal sealed class ToolPairCompactionMaintenance(
         var loaded = await LoadAsync(
             ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId);
         if (loaded is null) return;
+        if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
+            loaded = loaded with { GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
+                contextProvider, providerAdapters, roleSupport, cancellationToken) };
         if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                      && tool.Status is not ("pending" or "running")))
             return;
@@ -286,7 +291,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, gl.revision, gl.ledger::text
+                   cc.context_usage_unit, gl.revision, gl.ledger::text, scope.id, c.reasoning_effort
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
@@ -338,7 +343,8 @@ internal sealed class ToolPairCompactionMaintenance(
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -347,15 +353,15 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
+        var scopeId = reader.GetGuid(14);
+        var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
         GoalLedgerProjection? goalLedger = null;
         if (!reader.IsDBNull(12) && !reader.IsDBNull(13))
         {
             var revision = reader.GetInt64(12);
-            goalLedger = new(
-                GoalLedgerContract.Render(GoalLedgerContract.ParseStored(reader.GetString(13)), revision),
-                revision);
+            goalLedger = GoalLedgerProjection.From(GoalLedgerContract.ParseStored(reader.GetString(13)), revision);
         }
 
         var messages = new List<LoadedMessage>();
@@ -410,22 +416,12 @@ internal sealed class ToolPairCompactionMaintenance(
             tools = tools.Where(tool => toolIds.Contains(tool.Id)
                                         || tool.Status is "pending" or "running").ToList();
         }
-        if (goalLedger is not null)
-        {
-            var userIndex = messages.FindLastIndex(message => message.Role == "user");
-            if (userIndex < 0)
-                throw new InvalidOperationException("A goal ledger requires an active user message.");
-            var user = messages[userIndex];
-            if (!TransientPromptEnvelope.TryProject(
-                    HarnessTranscript.Create("", [("user", user.Content)]),
-                    [goalLedger.Content], useSystemRole: false, out var projected))
-                throw new ProviderContextUnavailableException(
-                    "Goal-ledger projection exceeded the provider transcript limit.");
-            messages[userIndex] = user with { Content = projected[^1].Content! };
-        }
-        return new LoadedConversation(
-            systemPrompt, activeCompaction,
-            contextProvider, activeRunId, messages, tools);
+        await reader.DisposeAsync();
+        var state = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
+        var frames = GoalGuidance.Retained(state, contextProvider, effort, systemPrompt, activeCompaction?.Id);
+        await transaction.CommitAsync(cancellationToken);
+        return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
+            goalLedger, frames, false);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -561,12 +557,20 @@ internal sealed class ToolPairCompactionMaintenance(
     private static int Utf8Bytes(string value) =>
         (int)Math.Min(int.MaxValue, Encoding.UTF8.GetByteCount(value));
 
-    private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(
-        LoadedConversation loaded) => HarnessTranscript.CreateConversation(
-            loaded.SystemPrompt,
-            loaded.ActiveCompaction,
-            [],
-            []);
+    private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(LoadedConversation loaded)
+    {
+        var result = HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []);
+        // A planning-only user anchor keeps the late-system form valid. It is
+        // counted conservatively here, not stored or sent to the summarizer.
+        if (loaded.GoalFrames.Count > 0 || loaded.GoalLedger is not null)
+        {
+            result.Add(HarnessMessage.User("Continue the current task."));
+            if (loaded.GoalFrames.Count > 0)
+                result.AddRange(loaded.GoalFrames.Select(frame => GoalGuidance.Message(frame)));
+            else result = GoalGuidance.WithSnapshot(result, loaded.GoalLedger, loaded.GoalSystemRole);
+        }
+        return result;
+    }
 
     internal static bool ProvidesUsefulSavings(
         int rawCost,
@@ -591,7 +595,8 @@ internal sealed class ToolPairCompactionMaintenance(
     private sealed record LoadedConversation(
         string SystemPrompt, ActiveConversationCompaction? ActiveCompaction,
         ProviderConfig Provider, Guid? ActiveRunId,
-        IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools);
+        IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
+        GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record LoadedTool(

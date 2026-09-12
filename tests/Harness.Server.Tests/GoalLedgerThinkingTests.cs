@@ -63,6 +63,56 @@ public sealed class GoalLedgerThinkingTests
         Assert.True(checkedCompletion);
     }
 
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    public async Task HelperAndSubmissionShareExactCountedToolsAndPairedContinuation(string type)
+    {
+        JsonElement counted = default;
+        using var handler = new Handler(async request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            if (path.EndsWith("/apply-template", StringComparison.Ordinal)
+                || type == ProviderTypes.Vllm && path.EndsWith("/tokenize", StringComparison.Ordinal))
+            {
+                counted = payload.RootElement.Clone();
+                Assert.Equal("required", counted.GetProperty("tool_choice").GetString());
+                Assert.Equal(2, counted.GetProperty("tools").GetArrayLength());
+                return Json(path.EndsWith("/apply-template", StringComparison.Ordinal) ? "{\"prompt\":\"rendered\"}" : "{\"count\":100}");
+            }
+            if (path.EndsWith("/tokenize", StringComparison.Ordinal)) return Json("{\"tokens\":[1]}");
+            Assert.EndsWith("/v1/chat/completions", path, StringComparison.Ordinal);
+            foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
+                Assert.True(JsonElement.DeepEquals(counted.GetProperty(field), payload.RootElement.GetProperty(field)));
+            return Json(JsonSerializer.Serialize(new
+            {
+                choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new
+                { role = "assistant", tool_calls = new[] { new { id = "next", type = "function", function = new
+                { name = "submit_goal_delta", arguments = "{\"decision\":\"apply\",\"operations\":[]}" } } } } } },
+                usage = new { prompt_tokens = 100, completion_tokens = 10, total_tokens = 110 }
+            }));
+        });
+        var factory = new Factory(handler);
+        var context = new OpenAiCompatibleContextService(factory);
+        var probe = new ProviderStatusProbe(factory);
+        var chat = new OpenAiChatTransport(factory);
+        var embeddings = new OpenAiEmbeddingTransport(factory);
+        var adapters = new ProviderAdapterCatalog([new LlamaCppProviderAdapter(context, probe, chat, embeddings),
+            new VllmProviderAdapter(context, probe, chat, embeddings)]);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Test", type, new Uri("http://private.invalid/"),
+            "model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+        var options = new HarnessTextCompletionOptions(false, Function: PersistentGoalLedgerContract.SubmissionFunction,
+            AdditionalFunction: GoalProgressSummary.Function);
+        IReadOnlyList<HarnessMessage> messages = [HarnessMessage.Instruction("private observation"), HarnessMessage.User("current task"),
+            .. GoalLedgerObserver.CreateSummaryFeedback(Guid.NewGuid(), 1,
+                new("call_0", GoalProgressSummary.Name, "{\"detailRefs\":[\"d2\"]}"), "{\"summary\":\"Validated; deployment pending.\"}")];
+        await adapters.ResolveCapability<IProviderPromptMetricsCapability>(type).CountPlainPromptTokensAsync(provider, messages, options, TestContext.Current.CancellationToken);
+        var result = await adapters.ResolveCapability<IProviderTextCompletionCapability>(type).CompleteNonStreamingAsync(provider,
+            messages, 1024, 0, 16384, HarnessPromptCaching.PreferReuse, options, TestContext.Current.CancellationToken);
+        Assert.Equal("submit_goal_delta", result.FunctionCall!.Name);
+    }
+
     [Fact]
     public void DefaultThinkingDoesNotOverrideProviderPolicy()
     {

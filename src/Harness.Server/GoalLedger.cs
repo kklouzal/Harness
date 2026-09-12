@@ -438,7 +438,16 @@ internal static class TransientPromptEnvelope
     }
 }
 
-internal sealed record GoalLedgerProjection(string Content, long Revision);
+internal sealed record GoalLedgerProjection(string Content, long Revision)
+{
+    // Structured state accompanies a projection without changing content/revision
+    // equality used by existing observers and tests.
+    internal GoalLedger? Ledger { get; init; }
+    public bool Equals(GoalLedgerProjection? other) => other is not null && Content == other.Content && Revision == other.Revision;
+    public override int GetHashCode() => HashCode.Combine(Content, Revision);
+    internal static GoalLedgerProjection From(GoalLedger ledger, long revision) =>
+        new(GoalLedgerContract.Render(ledger, revision), revision) { Ledger = ledger };
+}
 
 internal sealed record GoalLedgerTextLengthViolation(string Path, int ActualCharacters,
     int MaximumCharacters, int RewriteTargetCharacters);

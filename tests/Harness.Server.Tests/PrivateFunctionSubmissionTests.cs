@@ -181,6 +181,54 @@ public sealed class PrivateFunctionSubmissionTests
         Assert.Null(exception.Usage);
     }
 
+    [Theory]
+    [InlineData("submit_test")]
+    [InlineData("goal_summarize")]
+    public void TwoPrivateActionsPreserveSelectedIdentityAndDisallowParallelCalls(string selected)
+    {
+        var additional = GoalProgressSummary.Function;
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("task")], 100, function: Function, additionalFunction: additional));
+        Assert.Equal("required", request.RootElement.GetProperty("tool_choice").GetString());
+        Assert.Equal(2, request.RootElement.GetProperty("tools").GetArrayLength());
+        Assert.False(request.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
+        using var response = Envelope(Call(selected), "tool_calls");
+        var result = OpenAiNonStreamingCompletionParser.Parse(response.RootElement, "test", Function, additional);
+        Assert.Equal(selected, result.FunctionCall!.Name);
+        Assert.Equal("call_1", result.FunctionCall.CallId);
+        Assert.Equal(result.Content, result.FunctionCall.ArgumentsJson);
+        Assert.Equal(new HarnessTextUsage(7, 3, 10), result.Usage);
+        using var parallel = Envelope("[" + Call()[1..^1] + "," + Call(additional.Name)[1..^1] + "]", "tool_calls");
+        Assert.Equal("multiple_calls", Assert.Throws<ProviderFunctionSubmissionException>(() =>
+            OpenAiNonStreamingCompletionParser.Parse(parallel.RootElement, "test", Function, additional)).FailureCategory);
+    }
+
+    [Fact]
+    public void PrivateChoiceDoesNotAdmitForegroundToolsOrMixedOutputModes()
+    {
+        using var wrong = Envelope(Call("exec"), "tool_calls");
+        Assert.Equal("unexpected_call", Assert.Throws<ProviderFunctionSubmissionException>(() =>
+            OpenAiNonStreamingCompletionParser.Parse(wrong.RootElement, "test", Function, GoalProgressSummary.Function)).FailureCategory);
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [], 100, additionalFunction: GoalProgressSummary.Function));
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [], 100, function: Function, additionalFunction: Function));
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [], 100, jsonSchema: new("shape", Function.Parameters), function: Function, additionalFunction: GoalProgressSummary.Function));
+    }
+
+    [Fact]
+    public void LargeTerminalPrivateArgumentsRetainTheirOwnResponseBound()
+    {
+        var arguments = "{\"value\":\"" + new string('x', 70_000) + "\"}";
+        using var response = Envelope(Call(arguments: arguments), "tool_calls");
+        var parsed = OpenAiNonStreamingCompletionParser.Parse(response.RootElement, "test", Function, GoalProgressSummary.Function);
+        Assert.Equal(arguments, parsed.Content);
+        ProviderResultContract.ValidateTextCompletion(parsed, GoalLedgerSettings.MaxProviderResponseBytes);
+        Assert.Throws<ProviderProtocolException>(() => ProviderResultContract.ValidateTextCompletion(
+            parsed with { FunctionCall = parsed.FunctionCall! with { ArgumentsJson = "different" } }, GoalLedgerSettings.MaxProviderResponseBytes));
+    }
+
     private sealed class NoHttpFactory : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => throw new InvalidOperationException("Unexpected provider access.");

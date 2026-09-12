@@ -20,7 +20,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search this agent's durable memory for relevant information.",
+        "Ranked agent recall, not a complete inventory. No match does not prove absence; use memory_get on a returned ID.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -46,7 +46,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
-        "Get memory or receipt by ID; curated does not guarantee retention.",
+        "Read a returned memory:<uuid> or receipt. Check status; curated does not guarantee retention.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -64,7 +64,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Remember verified facts: searchable immediately. Revise/forget: asynchronous curation; quote obsolete fact/ID and correction in content.",
+        "Remember verified durable facts: searchable immediately, not guaranteed ranking. Revise/forget needs asynchronous curation: name the obsolete fact/ID and correction; check its receipt.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -58,6 +58,7 @@ internal sealed class CodexProviderAdapter(
         []);
 
     public string ProviderType => ProviderTypes.Codex;
+    public bool SupportsGoalGuidance => true;
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;
     public IProviderTurnExecutor TurnExecutor => this;
     public bool SupportsImageToolResults => true;
@@ -322,7 +323,8 @@ internal sealed class CodexProviderAdapter(
                         output.Select(item => new HarnessOutputItem(item.Reasoning, item.Text)).ToArray(),
                         token),
                 ToolCompositionCallback: request.ToolCompositionCallback,
-                UsageUpdatedCallback: request.UsageUpdatedCallback);
+                UsageUpdatedCallback: request.UsageUpdatedCallback,
+                GoalGuidance: request.GoalGuidance);
 
         async Task<CodexAppServerProtocol.DynamicToolCallResponse> HandleLegacyAsync(
             CodexAppServerProtocol.DynamicToolCallParams call,
@@ -424,8 +426,9 @@ internal sealed record CodexMessageProjection(
 internal static class CodexMessageTranslator
 {
     internal const string ContextCheckpointResumeInput =
-        "Harness context maintenance has finished. Continue the current task from the recorded "
-        + "context-maintenance tool result and conversation history; do not repeat completed tools.";
+        "Harness reached a context-maintenance boundary. Continue the authorized task from the recorded "
+        + "tool outcome and history; a deferred or no-op result is not a completed compaction. "
+        + "Do not repeat completed tools or unchanged compaction requests.";
 
     internal static CodexMessageProjection Translate(
         IReadOnlyList<HarnessMessage> messages,
@@ -434,7 +437,11 @@ internal static class CodexMessageTranslator
     {
         ArgumentNullException.ThrowIfNull(messages);
         HarnessTranscript.Validate(messages);
-        messages = SkillContextProjection.ForProvider(messages);
+        // Native guidance is always user-role input, never forged assistant or
+        // developer authority. Merge beside the actual live user copy where possible.
+        messages = GoalGuidance.ForProvider(SkillContextProjection.ForProvider(messages))
+            .Select(message => message.Kind == HarnessMessageKind.GoalGuidance
+                ? HarnessMessage.User(message.Content!) : message).ToArray();
         if (contextCheckpointResume && resumedThread)
             throw new InvalidOperationException(
                 "A context checkpoint must rebuild a new Codex thread from canonical history.");

@@ -135,10 +135,12 @@ internal sealed class SkillContextSession(string connectionString, SkillStore st
         { compactionId, provider.Id, provider.Model, provider.ConfigurationJson, reasoningEffort })));
 
     internal static async Task<List<(SkillGuidanceReference Reference, StoredSkill Skill)>> LoadRetainedAsync(
-        string connectionString, Guid owner, Guid agent, Guid scope, string window, CancellationToken token)
+        string connectionString, Guid owner, Guid agent, Guid scope, string window, CancellationToken token,
+        NpgsqlConnection? existingConnection = null, NpgsqlTransaction? transaction = null)
     {
-        await using var connection = new NpgsqlConnection(connectionString);
-        await connection.OpenAsync(token);
+        await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(connectionString) : null;
+        var connection = existingConnection ?? ownedConnection!;
+        if (existingConnection is null) await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT d.skill_id,d.revision,d.anchor_message_id,r.content_hash,r.document::text,r.body,r.validation
             FROM skill_context_deliveries d JOIN skills s ON s.id=d.skill_id
@@ -152,7 +154,7 @@ internal sealed class SkillContextSession(string connectionString, SkillStore st
                 AND s.retirement_reason IS DISTINCT FROM 'source_corrected'
                 AND s.retirement_reason IS DISTINCT FROM 'privacy'
             ORDER BY d.delivery_order,d.created_at,d.skill_id LIMIT 13
-            """, connection);
+            """, connection, transaction);
         command.Parameters.AddWithValue("scope", scope); command.Parameters.AddWithValue("window", window);
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         var result = new List<(SkillGuidanceReference Reference, StoredSkill Skill)>();

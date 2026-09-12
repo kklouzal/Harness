@@ -59,6 +59,7 @@ builder.Services.AddSingleton<SkillProviderActivity>();
 builder.Services.AddSingleton<SkillLearningStore>();
 builder.Services.AddHostedService<SkillLearningWorker>();
 builder.Services.AddSingleton<GoalLedgerStore>();
+builder.Services.AddSingleton<GoalProgressSummarizer>();
 builder.Services.AddSingleton<GoalLedgerObserver>();
 builder.Services.AddSingleton<ICodexProviderReconciler, CodexProviderReconciler>();
 builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthenticationReconciler>();

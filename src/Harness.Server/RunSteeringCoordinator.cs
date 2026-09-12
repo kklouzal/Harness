@@ -2,6 +2,7 @@ using System.Threading.Channels;
 
 internal interface IRunSteeringSource
 {
+    bool HasPendingInput => false;
     IAsyncEnumerable<RunSteeringInstruction> ReadAllAsync(
         CancellationToken cancellationToken);
 }
@@ -165,6 +166,11 @@ internal sealed class RunSteeringCoordinator
             _owner = owner;
             _runId = runId;
             _entry = entry;
+        }
+
+        public bool HasPendingInput
+        {
+            get { lock (_owner._gate) return _entry.Offers.Values.Any(offer => !offer.Delivery.IsCompleted); }
         }
 
         public IAsyncEnumerable<RunSteeringInstruction> ReadAllAsync(

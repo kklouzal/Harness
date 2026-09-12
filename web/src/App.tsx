@@ -1,3 +1,4 @@
+import { goalDeliveryContextKey, goalDeliveryLabel } from './goalGuidance.ts'
 import { TurnTimer } from './TurnTimer.tsx'
 import {
   FormEvent,
@@ -703,7 +704,7 @@ export function App() {
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
   const durableContextRevision = useMemo(
-    () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}|${goalLedger?.updateId ?? ''}:${goalLedger?.status ?? ''}`,
+    () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}|${goalDeliveryContextKey(goalLedger)}`,
     [compactions, goalLedger, messages, runs],
   )
   const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
@@ -3925,7 +3926,7 @@ export function App() {
                   <legend>Goal ledger</legend>
                   <label htmlFor="settings-goal-ledger-max-tokens">Goal ledger token target</label>
                   <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
-                  <small id="settings-goal-ledger-max-tokens-help">Target for the ledger injected into the main model, with 25% spillover while progress is consolidated. Proposed updates are counted by the main provider; updates above the spillover ceiling receive one consolidation correction before saving. Existing evidence is preserved if correction fails.</small>
+                  <small id="settings-goal-ledger-max-tokens-help">Target for the rendered ledger, with 25% spillover. Supported main providers count the actual guidance carrier; native providers without exact counting use the same numeric bound as explicitly labeled UTF-8 safety bytes. Corrections preserve evidence if they fail. Delivery and retained context have separate limits.</small>
                   {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
                 </fieldset>
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
@@ -4275,6 +4276,11 @@ export function App() {
               </div>
               {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
               {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh before it can guide a new response.</p>}
+              {goalLedger.delivery && <p className="goal-ledger-meta" role="status">
+                {goalDeliveryLabel(goalLedger.delivery)}{' '}
+                Retained guidance: {goalLedger.delivery.retainedBytes.toLocaleString()} bytes.{' '}
+                Routine allowance used: {goalLedger.delivery.routineUsed.toLocaleString()} {goalLedger.delivery.unit === 'tokens' ? 'measured marginal tokens' : 'UTF-8 safety bytes (not exact tokens)'}.
+              </p>}
               {goalLedger.ledger && <GoalLedgerTree ledger={goalLedger.ledger} />}
               {goalLedger.ledger?.scopeId && <GoalHistory key={goalLedger.ledger.scopeId}
                 conversationId={selectedConversation.id} scopeId={goalLedger.ledger.scopeId} runId={latestRun?.id} />}

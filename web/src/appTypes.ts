@@ -360,7 +360,20 @@ export type GoalLedgerGoal = {
   details: GoalLedgerDetail[]
 }
 
+export type GoalGuidanceDelivery = {
+  status: string
+  windowId: string
+  observedRevision: string | null
+  deliveredRevision: string | null
+  deliveredAt: string | null
+  retainedBytes: number
+  routineUsed: number
+  unit: 'tokens' | 'utf8_bytes'
+  retentionUnknown: boolean
+}
+
 export type ConversationGoalLedger = {
+  delivery?: GoalGuidanceDelivery | null
   updateId: string
   attemptRevision: number
   status: 'pending' | 'succeeded' | 'failed'

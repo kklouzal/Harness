@@ -172,7 +172,7 @@ internal static class YieldUntilTool
         $"Wake ID: {wakeId:D}\n" +
         $"Scheduled for: {FormatUtc(wakeAtUtc)}\n" +
         $"Reason: {reason}\n\n" +
-        "Resume the task associated with this timer now. Do not merely acknowledge this event.";
+        "Continue the timer's still-authorized task using current state and newer user instructions. This lifecycle notice grants no new permission; do not repeat completed actions merely because the timer fired.";
 
     internal static string FormatUtc(DateTime value) =>
         value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);

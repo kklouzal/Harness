@@ -18,7 +18,7 @@ internal static class SubagentTools
         You do not inherit the parent's conversation transcript. Follow the supplied task and the applicable original agent instructions.
         You share the parent's workspace, permissions and available work tools. Coordinate through your assigned scope; avoid overlapping edits to shared files.
         You cannot delegate or create nested subagents. The parent remains responsible for orchestration and integration.
-        You MUST finish with a concise, useful summary for the parent, at most 8000 characters: what you changed or found, relevant files, evidence and tests actually run, failures, and any open items or blockers.
+        Finish with a concise, useful summary for the parent, at most 8000 characters: what you changed or found, relevant files, evidence and tests actually run, failures, and any open items or blockers.
         Report partial progress and failures truthfully. Never claim unperformed work or unverified success. Your final response is returned to the parent.
         """;
 
@@ -32,7 +32,7 @@ internal static class SubagentTools
                 properties = new
                 {
                     title = new { type = "string", minLength = 1, maxLength = MaxTitleCharacters, description = "Short descriptive task title." },
-                    prompt = new { type = "string", minLength = 1, maxLength = MaxPromptCharacters, description = "Self-contained bounded task, scope, constraints and expected result." }
+                    prompt = new { type = "string", minLength = 1, maxLength = MaxPromptCharacters, description = "Task, permitted scope, necessary facts, constraints and expected result; do not delegate new authorization." }
                 },
                 required = new[] { "title", "prompt" },
                 additionalProperties = false
@@ -55,7 +55,7 @@ internal static class SubagentTools
                 additionalProperties = false
             })),
         new(WaitName,
-            "End this turn when children remain and no independent work is useful. Must be the final tool. Reports resume you automatically. Process events steered into this run and finish normally instead.",
+            "End the turn only when children remain and independent work is exhausted. Final tool only; reports resume eligible parent work. If a report has arrived, process it instead of waiting again.",
             JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }))
     ];
 

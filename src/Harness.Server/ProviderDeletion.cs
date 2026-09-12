@@ -146,7 +146,9 @@ internal static class ProviderDeletion
                         SELECT 1 FROM conversations c WHERE c.id=cc.conversation_id AND c.provider_id=p.id)))
                 OR EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.owner_user_id=@owner
                     AND gl.status='pending' AND (gl.provider_id=p.id OR EXISTS (
-                        SELECT 1 FROM conversations c WHERE c.id=gl.conversation_id AND c.provider_id=p.id)))
+                        SELECT 1 FROM conversations c WHERE c.id=gl.conversation_id AND c.provider_id=p.id)
+                        OR EXISTS(SELECT 1 FROM jsonb_array_elements(gl.summary_requests) summary
+                            WHERE summary->>'state'='running' AND summary->>'providerId'=p.id::text)))
             FROM providers p
             LEFT JOIN provider_defaults d ON d.owner_user_id=p.owner_user_id
             LEFT JOIN providers replacement ON replacement.id=d.default_chat_provider_id

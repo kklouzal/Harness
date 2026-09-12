@@ -30,8 +30,8 @@ public sealed class RuntimeContextStatusTests
             Assert.DoesNotContain("threshold reached", notice, StringComparison.Ordinal);
             Assert.Contains("not refreshed during tool exchanges", notice, StringComparison.Ordinal);
             Assert.Contains("excludes later output", notice, StringComparison.Ordinal);
-            Assert.Contains("between runs, not at a token countdown", notice, StringComparison.Ordinal);
-            Assert.Contains("active run stays protected", notice, StringComparison.Ordinal);
+            Assert.Contains("at completed tool-group or turn boundaries, not at a token countdown", notice, StringComparison.Ordinal);
+            Assert.Contains("current task, pending work and recent suffix stay protected", notice, StringComparison.Ordinal);
         }
         Assert.Contains("context_status", reached, StringComparison.Ordinal);
         Assert.Contains("context_compact", reached, StringComparison.Ordinal);
@@ -313,7 +313,7 @@ public sealed class RuntimeContextStatusTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public async Task RunAdmissionKeepsGoalLedgerAtUserAuthorityAndProjectsRuntimeStatus(
+    public async Task RunAdmissionKeepsTypedGoalGuidanceSeparateFromRuntimeStatus(
         bool supportsSystemRole)
     {
         var status = new RuntimeContextStatusService();
@@ -337,8 +337,9 @@ public sealed class RuntimeContextStatusTests
         Assert.Equal(2, metrics.CountCalls);
         Assert.Equal(supportsSystemRole ? 1 : 0, prepared.Messages.Count(item =>
             item.Kind == HarnessMessageKind.RuntimeInstruction));
-        Assert.Contains("[Harness goal ledger revision 3]", prepared.Messages[^1].Content,
-            StringComparison.Ordinal);
+        var goal = Assert.Single(prepared.Messages, message => message.Kind == HarnessMessageKind.GoalGuidance);
+        Assert.Contains("[Harness goal ledger revision 3]", goal.Content, StringComparison.Ordinal);
+        Assert.Equal(supportsSystemRole, goal.GoalSystemRole);
         var statusEnvelope = supportsSystemRole
             ? prepared.Messages.Single(item => item.Kind == HarnessMessageKind.RuntimeInstruction)
                 .Content

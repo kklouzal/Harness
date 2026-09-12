@@ -17,7 +17,7 @@ The current lexical path ranks Wiki pages and eligible explicit remembers in one
 
 ## Curation
 
-One worker resolves the memory-curator default, falling back to compaction and then chat. It claims lease-safe ordered batches per owner/agent, retrieves relevant allowed pages/sources, and asks for bounded changes. Only supplied version-matched pages and recall IDs may be changed or suppressed. Page changes, suppression and queue completion commit together.
+One worker resolves the memory-curator default, falling back to compaction and then chat. It claims lease-safe ordered batches per owner/agent, retrieves relevant allowed pages/sources, and asks for bounded changes. Replacement/deletion of existing pages and suppression of recall records use only supplied version-matched identities. A new page uses a create-only upsert with both existing identity fields null; Core checks path collisions. Upserts supply the complete replacement page and must retain unaffected valid knowledge. Page changes, suppression and queue completion commit together.
 
 Opposite actions remain ordered; deduplication does not turn remember and forget into the same request. Pending/failed status is observable. The worker waits 15 minutes after completing its sweep; this is not a guaranteed end-to-end curation deadline. Provider availability, other maintenance and retries also affect when work completes.
 

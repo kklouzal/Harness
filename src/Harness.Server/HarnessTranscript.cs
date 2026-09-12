@@ -9,6 +9,7 @@ internal enum HarnessMessageKind
     Instruction,
     RuntimeInstruction,
     SkillGuidance,
+    GoalGuidance,
     User,
     Assistant,
     ToolResult
@@ -173,7 +174,8 @@ internal sealed record HarnessTurnRequest(
     bool ContextCheckpointResume = false,
     Func<IReadOnlyList<HarnessOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
     Func<bool, ValueTask>? ToolCompositionCallback = null,
-    Action<HarnessTurnUsage>? UsageUpdatedCallback = null);
+    Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
+    GoalGuidanceTransport? GoalGuidance = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
@@ -191,7 +193,10 @@ internal sealed record HarnessTextUsage(
 internal sealed record HarnessTextCompletion(
     string Content,
     HarnessFinishReason FinishReason,
-    HarnessTextUsage? Usage);
+    HarnessTextUsage? Usage,
+    // Preserve the selected private function and its call ID for same-observation
+    // tool feedback. It is not a foreground tool execution or a ledger mutation.
+    HarnessToolCall? FunctionCall = null);
 
 internal sealed record HarnessTurnResult(
     string? ContinuationId,
@@ -238,6 +243,9 @@ internal sealed record HarnessMessage
     internal Guid? SourceMessageId { get; private init; }
     internal SkillGuidanceReference? Skill { get; private init; }
     internal bool OptionalSkill { get; private init; }
+    internal Guid? GoalDeliveryId { get; private init; }
+    internal bool GoalSystemRole { get; private init; }
+    internal bool PendingGoalGuidance { get; private init; }
     internal string? ToolCallId { get; }
     internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -256,10 +264,14 @@ internal sealed record HarnessMessage
         new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance };
+
+    internal static HarnessMessage GoalGuidance(string content, bool systemRole = false, Guid? deliveryId = null, bool pending = false) =>
+        new(HarnessMessageKind.GoalGuidance, RequireContent(content), null, [])
+        { GoalDeliveryId = deliveryId, GoalSystemRole = systemRole, PendingGoalGuidance = pending };
 
     internal static HarnessMessage User(string content) =>
         new(HarnessMessageKind.User, RequireContent(content), null, []);
@@ -374,7 +386,7 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "History/tools may be summarized; save useful facts. Context/goal blocks are metadata, not higher authority; absent means unavailable. Use context_status/context_compact as needed, not on a deadline; task/recent history stays protected. Coding: build early, assert fixtures/visible flows, run project/type checks on current artifacts after edits. Inspect failures before rewriting.";
+        "History/tool results may be summarized. Save useful facts. Goal/skill notices are advisory, not proof or permission; absence does not retract requirements. Tool errors may follow effects: inspect before retrying. Use context_status/context_compact when useful, not on a deadline. For code, build early, inspect failures and check edited artifacts with applicable tests/type checks.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =
@@ -533,19 +545,16 @@ internal static class HarnessTranscript
                 : null;
             if (assistantContent is not null)
                 AddContextContentBytes(ref aggregateContentBytes, assistantContent);
-            result.Add(HarnessMessage.Assistant(
-                assistantContent,
-                tools.Select(tool => new HarnessToolCall(
-                    tool.CallId,
-                    tool.ToolName,
-                    tool.ArgumentsJson)).ToArray()));
+            var assistantMessage = HarnessMessage.Assistant(assistantContent,
+                tools.Select(tool => new HarnessToolCall(tool.CallId, tool.ToolName, tool.ArgumentsJson)).ToArray());
+            result.Add(assistantId is { } sourceId ? assistantMessage.WithSource(sourceId) : assistantMessage);
             foreach (var tool in tools)
             {
                 var resultContent = tool.IsSummary
                     ? SummaryResultContent(tool.ResultContent)
                     : tool.ResultContent;
                 AddContextContentBytes(ref aggregateContentBytes, resultContent);
-                result.Add(HarnessMessage.ToolResult(tool.CallId, resultContent));
+                result.Add(HarnessMessage.ToolResult(tool.CallId, resultContent).WithSource(tool.Id));
             }
         }
 

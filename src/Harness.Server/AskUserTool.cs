@@ -96,7 +96,7 @@ internal static class AskUserTool
                 || !TryBoolean(root, "allow_multiple", out var allowMultiple)
                 || !TryBoolean(root, "allow_custom_response", out var allowCustom))
             {
-                error = "ask_user requires a prompt, 2 to 12 choices, and optional boolean flags.";
+                error = $"ask_user requires a trimmed prompt of 1 to {ChannelPresentationContract.MaxQuestionPromptCharacters} characters and 2 to {ChannelPresentationContract.MaxQuestionChoices} choices. Optional allow_multiple and allow_custom_response must be booleans; omit unknown or duplicate fields.";
                 return false;
             }
 
@@ -114,7 +114,7 @@ internal static class AskUserTool
                         ChannelPresentationContract.MaxChoiceDescriptionCharacters,
                         out var description))
                 {
-                    error = "Each ask_user choice requires a label and may have one description.";
+                    error = $"Each ask_user choice requires a trimmed label of 1 to {ChannelPresentationContract.MaxChoiceLabelCharacters} characters. Its optional description must be trimmed and contain 1 to {ChannelPresentationContract.MaxChoiceDescriptionCharacters} characters; omit it when empty. No other or duplicate fields are accepted.";
                     return false;
                 }
                 choices.Add(new(label!, description));

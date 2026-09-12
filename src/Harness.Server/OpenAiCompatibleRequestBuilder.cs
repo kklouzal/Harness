@@ -97,9 +97,10 @@ internal static class OpenAiCompatibleRequestBuilder
         bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null,
         HarnessFunctionDefinition? function = null,
-        ThinkingControl? thinkingControl = null)
+        ThinkingControl? thinkingControl = null,
+        HarnessFunctionDefinition? additionalFunction = null)
     {
-        if (jsonSchema is not null && function is not null)
+        if (jsonSchema is not null && (function is not null || additionalFunction is not null))
             throw new ArgumentException("A completion cannot combine JSON output and function submission.");
         var payload = new Dictionary<string, object?>
         {
@@ -130,22 +131,40 @@ internal static class OpenAiCompatibleRequestBuilder
                 }
             };
         }
-        AddPrivateFunction(payload, function);
+        AddPrivateFunction(payload, function, additionalFunction);
         return SerializeAndBound(payload);
     }
 
     // Shared by generation and exact prompt measurement so the model sees the same contract.
-    internal static void AddPrivateFunction(Dictionary<string, object?> payload, HarnessFunctionDefinition? function)
+    internal static void AddPrivateFunction(Dictionary<string, object?> payload,
+        HarnessFunctionDefinition? function, HarnessFunctionDefinition? additionalFunction = null)
     {
-        if (function is null) return;
-        if (string.IsNullOrEmpty(function.Name) || function.Name.Length > 64
-            || function.Name.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
-            || string.IsNullOrWhiteSpace(function.Description)
-            || function.Parameters.ValueKind != JsonValueKind.Object)
-            throw new ArgumentException("A function submission requires a valid name, description and parameter schema.", nameof(function));
-        payload["tools"] = new[] { new { type = "function", function = new
-        { name = function.Name, description = function.Description, parameters = function.Parameters, strict = true } } };
-        payload["tool_choice"] = new { type = "function", function = new { name = function.Name } };
+        if (function is null)
+        {
+            if (additionalFunction is not null)
+                throw new ArgumentException("An additional private function requires a primary submission function.", nameof(additionalFunction));
+            return;
+        }
+        static object Definition(HarnessFunctionDefinition item)
+        {
+            if (string.IsNullOrEmpty(item.Name) || item.Name.Length > 64
+                || item.Name.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '_' or '-'))
+                || string.IsNullOrWhiteSpace(item.Description) || !TextBounds.IsPersistable(item.Description)
+                || item.Parameters.ValueKind != JsonValueKind.Object)
+                throw new ArgumentException("A function submission requires a valid name, description and parameter schema.");
+            return new { type = "function", function = new
+            { name = item.Name, description = item.Description, parameters = item.Parameters, strict = true } };
+        }
+        if (additionalFunction?.Name == function.Name)
+            throw new ArgumentException("Private function names must be distinct.", nameof(additionalFunction));
+        payload["tools"] = additionalFunction is null
+            ? new[] { Definition(function) }
+            : new[] { Definition(function), Definition(additionalFunction) };
+        // A choice between two explicitly advertised private actions, not access
+        // to the main agent's catalog or parallel execution.
+        payload["tool_choice"] = additionalFunction is null
+            ? new { type = "function", function = new { name = function.Name } }
+            : (object)"required";
         payload["parallel_tool_calls"] = false;
     }
 
@@ -197,7 +216,7 @@ internal static class OpenAiChatMessageTranslator
     {
         ArgumentNullException.ThrowIfNull(messages);
         HarnessTranscript.Validate(messages);
-        messages = SkillContextProjection.ForProvider(messages);
+        messages = GoalGuidance.ForProvider(SkillContextProjection.ForProvider(messages));
         var result = new List<object>(messages.Count);
         var images = new List<object>();
         for (var index = 0; index < messages.Count; index++)
@@ -232,6 +251,7 @@ internal static class OpenAiChatMessageTranslator
         {
             HarnessMessageKind.Instruction => Text("system", message.Content!),
             HarnessMessageKind.RuntimeInstruction => Text("system", message.Content!),
+            HarnessMessageKind.GoalGuidance => Text(message.GoalSystemRole ? "system" : "user", message.Content!),
             HarnessMessageKind.User => Text("user", message.Content!),
             HarnessMessageKind.Assistant => Assistant(message),
             HarnessMessageKind.ToolResult => new Dictionary<string, object?>

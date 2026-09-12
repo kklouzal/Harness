@@ -81,7 +81,7 @@ internal static partial class PlaywrightPageTool
                     items = new { type = "string", minLength = 1, maxLength = MaxPathLength },
                     description = "Workspace-relative files for upload or drop."
                 },
-                index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "Tab index, or 1-based request number." },
+                index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "Zero-based tab index, or 1-based request number from requests." },
                 width = new { type = "integer", minimum = 1, maximum = MaximumDimension },
                 height = new { type = "integer", minimum = 1, maximum = MaximumDimension },
                 depth = new { type = "integer", minimum = 1, maximum = MaximumSnapshotDepth, @default = DefaultSnapshotDepth },

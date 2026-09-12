@@ -52,7 +52,7 @@ internal static class ExecTool
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Run this foreground command concurrently with sibling exec calls in the same assistant tool-call batch that also set parallel=true."
+                    description = "Independent foreground execs only; runs with parallel=true siblings in this batch. Shared-file or dependency conflicts are not coordinated."
                 },
                 steer_on_complete = new
                 {

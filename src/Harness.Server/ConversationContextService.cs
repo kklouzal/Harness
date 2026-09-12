@@ -4,8 +4,11 @@ internal sealed class ConversationContextService(
     IConfiguration configuration,
     ProviderAdapterCatalog providerAdapters,
     ProviderPluginDescriptorCatalog providerPlugins,
-    GoalLedgerSettings? goalLedgerSettings = null)
+    GoalLedgerSettings? goalLedgerSettings = null,
+    RuntimeContextStatusService? runtimeContextStatusService = null)
 {
+    private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
+
     internal async Task<ConversationContextEstimate?> EstimateAsync(
         Guid conversationId,
         Guid ownerUserId,
@@ -39,15 +42,17 @@ internal sealed class ConversationContextService(
                     : $"{providerLabel} context metadata was unavailable.");
         }
 
-        var retainedSkills = await SkillContextSession.LoadRetainedAsync(
-            configuration.GetConnectionString("Postgres")!, ownerUserId, loaded.AgentId, loaded.ScopeId,
-            SkillContextSession.WindowKey(loaded.Compaction?.Id, loaded.Provider, loaded.ReasoningEffort), cancellationToken);
+        var retainedSkills = loaded.Skills;
+        var useSystem = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
+            loaded.Provider, providerAdapters, roleSupport, cancellationToken);
+        var retainedGoals = GoalGuidance.Retained(loaded.GoalState, loaded.Provider,
+            loaded.ReasoningEffort, loaded.SystemPrompt, loaded.Compaction?.Id);
         var currentMessages = HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
             loaded.Compaction,
             loaded.Messages,
             loaded.Tools);
-        currentMessages = ProjectGoalLedger(currentMessages, loaded.GoalLedger);
+        currentMessages = GoalGuidance.Current(currentMessages, retainedGoals, loaded.GoalLedger, useSystem);
         currentMessages = SkillContextSession.Project(currentMessages, retainedSkills);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await adapter.CountPromptTokensAsync(
@@ -61,7 +66,7 @@ internal sealed class ConversationContextService(
                 loaded.Messages,
                 loaded.Tools,
                 candidateUserMessage);
-            candidateMessages = ProjectGoalLedger(candidateMessages, loaded.GoalLedger);
+            candidateMessages = GoalGuidance.Current(candidateMessages, retainedGoals, loaded.GoalLedger, useSystem);
             candidateMessages = SkillContextSession.Project(candidateMessages, retainedSkills);
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await adapter.CountPromptTokensAsync(
@@ -149,15 +154,16 @@ internal sealed class ConversationContextService(
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken);
         // Resolve once: separate result sets must not switch occurrences if a
         // run starts or finishes while the context estimate is being loaded.
-        await using var selectScope = new NpgsqlCommand($"SELECT {ExecutionScopes.ContextSelectionSql}", connection);
+        await using var selectScope = new NpgsqlCommand($"SELECT {ExecutionScopes.ContextSelectionSql}", connection, transaction);
         selectScope.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)resumeRunId ?? DBNull.Value);
         selectScope.Parameters.AddWithValue("owner_user_id", ownerUserId);
         selectScope.Parameters.AddWithValue("conversation_id", conversationId);
         if (await selectScope.ExecuteScalarAsync(cancellationToken) is not Guid scopeId)
             return null;
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -179,9 +185,7 @@ internal sealed class ConversationContextService(
         if (!reader.IsDBNull(22) && !reader.IsDBNull(23))
         {
             var revision = reader.GetInt64(22);
-            goalLedger = new(
-                GoalLedgerContract.Render(GoalLedgerContract.ParseStored(reader.GetString(23)), revision),
-                revision);
+            goalLedger = GoalLedgerProjection.From(GoalLedgerContract.ParseStored(reader.GetString(23)), revision);
         }
         var agentId = reader.GetGuid(24);
         var reasoningEffort = reader.IsDBNull(25) ? null : reader.GetString(25);
@@ -200,21 +204,15 @@ internal sealed class ConversationContextService(
             tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
         }
 
+        await reader.DisposeAsync();
+        var goals = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
+        var skills = await SkillContextSession.LoadRetainedAsync(configuration.GetConnectionString("Postgres")!,
+            ownerUserId, agentId, scopeId, SkillContextSession.WindowKey(compaction?.Id, provider, reasoningEffort),
+            cancellationToken, connection, transaction);
         var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
-        return new(
-            systemPrompt, provider, compaction, projected.Messages, projected.Tools, goalLedger, scopeId, agentId, reasoningEffort, isSubagent);
-    }
-
-    private static List<HarnessMessage> ProjectGoalLedger(
-        List<HarnessMessage> messages,
-        GoalLedgerProjection? goalLedger)
-    {
-        if (goalLedger is null) return messages;
-        if (!TransientPromptEnvelope.TryProject(
-                messages, [goalLedger.Content], useSystemRole: false, out var projected))
-            throw new ProviderContextUnavailableException(
-                "Goal-ledger projection exceeded the provider transcript limit.");
-        return projected;
+        await transaction.CommitAsync(cancellationToken);
+        return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
+            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills);
     }
 
     private sealed record LoadedConversation(
@@ -223,7 +221,8 @@ internal sealed class ConversationContextService(
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
-        GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent);
+        GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent,
+        GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills);
 }
 
 internal sealed record ConversationContextEstimate(

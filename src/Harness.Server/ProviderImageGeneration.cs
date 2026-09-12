@@ -86,7 +86,7 @@ internal static class ImageGenerateTool
     internal const string Name = "image_generate";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Use for images, not scripts/direct API calls unless explicitly requested. 1024x1024, random seed, A1111 tuning. Auto-attaches; don't attach_file again. Cancellation may leave generation running; don't blindly retry.",
+        "Generate 1024x1024 via configured defaults, not scripts/direct API calls unless explicitly requested. Auto-attaches; do not attach_file again. Inspect with media_view. Cancellation may leave work running; avoid blind retries.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -1,18 +1,19 @@
+using System.Text;
 using System.Globalization;
 
-internal sealed record GoalLedgerBudget(int MaximumTokens, int? CurrentTokens, string Status)
+internal sealed record GoalLedgerBudget(int MaximumTokens, int? CurrentTokens, string Status, string Unit = "tokens")
 {
     internal int SpilloverTokens => checked(MaximumTokens + (MaximumTokens + 3) / 4);
     internal string Instruction => CurrentTokens is int current
-        ? FormattableString.Invariant($"Goal ledger token budget (main provider, rendered user-message injection delta): current={current}; maximum={MaximumTokens}; spillover ceiling={SpilloverTokens}; used={100d * current / MaximumTokens:F1}%; free={100d * (MaximumTokens - current) / MaximumTokens:F1}%. Negative free means over target: prioritize consolidation. This measures the prior projection; Core counts proposed changes before saving.")
-        : $"Goal ledger token budget: maximum={MaximumTokens.ToString(CultureInfo.InvariantCulture)}; spillover ceiling={SpilloverTokens.ToString(CultureInfo.InvariantCulture)}; current, used% and free% unavailable ({Status}). Do not guess token counts; keep the ledger concise.";
+        ? FormattableString.Invariant($"Goal ledger budget ({Unit}; rendered guidance carrier): current={current}; maximum={MaximumTokens}; spillover ceiling={SpilloverTokens}; used={100d * current / MaximumTokens:F1}%; free={100d * (MaximumTokens - current) / MaximumTokens:F1}%. Negative free means over target: prioritize consolidation. This measures the prior projection; Core counts proposed changes before saving.")
+        : $"Goal ledger budget ({Unit}): maximum={MaximumTokens.ToString(CultureInfo.InvariantCulture)}; spillover ceiling={SpilloverTokens.ToString(CultureInfo.InvariantCulture)}; current, used% and free% unavailable ({Status}). Do not guess counts; keep the ledger concise.";
 }
 
 // Owned by one observation. Reuse unchanged measurements across evidence expansion;
 // retain no process-wide cache, transcript, or provider configuration.
 internal sealed class GoalLedgerTokenBudget(
     ProviderConfig? provider, IProviderPromptMetricsCapability? metrics, int maximum,
-    ILogger logger)
+    ILogger logger, bool nativeBytePolicy = false, bool systemRole = false)
 {
     internal const int MaximumInstructionBytes = 512;
     private string? previousProjection;
@@ -23,12 +24,12 @@ internal sealed class GoalLedgerTokenBudget(
 
     internal async Task ValidateAsync(GoalLedger ledger, string user, CancellationToken token)
     {
-        var budget = await MeasureAsync(GoalLedgerContract.Render(ledger, 0), user, token);
+        var budget = await MeasureAsync(GoalGuidance.Snapshot(ledger), user, token);
         if (budget.CurrentTokens is not int current)
             throw new GoalLedgerUnavailableException("The main provider could not measure the proposed goal ledger; pending evidence was preserved.");
         if (current > budget.SpilloverTokens)
             throw new GoalLedgerUnavailableException(
-                $"Proposed goal ledger uses {current} main-provider tokens: target {maximum}, spillover ceiling {budget.SpilloverTokens}. " +
+                $"Proposed goal ledger uses {current} {budget.Unit}: target {maximum}, spillover ceiling {budget.SpilloverTokens}. " +
                 "Consolidate superseded progress by revising a supported summary and retracting its replaced entries; preserve essential obligations and unresolved evidence.")
             { ProposalRejected = true };
     }
@@ -44,7 +45,10 @@ internal sealed class GoalLedgerTokenBudget(
         // The envelope omits blank sections. Its additive cost is exactly zero,
         // even when no tokenizer is available or an earlier measurement failed.
         if (string.IsNullOrWhiteSpace(projection))
-            return previousBudget = new(maximum, 0, "empty");
+            return previousBudget = new(maximum, 0, "empty", nativeBytePolicy && metrics is null ? "utf8_bytes" : "tokens");
+        if (provider is { Enabled: true } && metrics is null && nativeBytePolicy)
+            return previousBudget = new(maximum, Encoding.UTF8.GetByteCount(projection),
+                "native exact count unavailable; conservative UTF-8 byte ceiling", "utf8_bytes");
         if (measurementFailed)
             return previousBudget = new(maximum, null, "main provider token measurement failed");
         if (provider is null || !provider.Enabled || metrics is null)
@@ -57,7 +61,8 @@ internal sealed class GoalLedgerTokenBudget(
             // Empty tools keep this projection-only measurement independent of tool-schema size.
             baseline ??= ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPromptTokensAsync(provider, [HarnessMessage.User(user)], HarnessToolChoice.Auto, [], deadline.Token));
-            if (!TransientPromptEnvelope.TryProject([HarnessMessage.User(user)], [projection], false, out var projected))
+            var projected = new[] { HarnessMessage.GoalGuidance(projection, systemRole), HarnessMessage.User(user) };
+            if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxAggregateContextContentBytes)
                 throw new ProviderContextUnavailableException("Goal ledger measurement exceeds the transcript bound.");
             var counted = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPromptTokensAsync(provider, projected, HarnessToolChoice.Auto, [], deadline.Token));
