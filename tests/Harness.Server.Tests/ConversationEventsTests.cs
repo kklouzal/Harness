@@ -335,6 +335,65 @@ public sealed class ConversationEventsTests
     }
 
     [PostgreSqlFact]
+    public async Task CompactionHistoryPagesCoverTimestampTiesAndRejectForeignCursors()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"compaction-pages-{Guid.NewGuid():N}", "Compaction Pages"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var otherConversation = await PostgresTestSupport.CreateConversation(client);
+            var activeId = await InsertActiveCompactionFollowedByFailures(
+                connectionString, user.Id, conversation.Id, 120);
+            var foreignId = await InsertActiveCompactionFollowedByFailures(
+                connectionString, user.Id, otherConversation.Id);
+            var expected = new List<Guid>();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    SELECT id FROM conversation_compactions WHERE conversation_id=@conversation
+                    ORDER BY created_at, id
+                    """, connection);
+                command.Parameters.AddWithValue("conversation", conversation.Id);
+                await using var reader = await command.ExecuteReaderAsync();
+                while (await reader.ReadAsync()) expected.Add(reader.GetGuid(0));
+            }
+
+            var path = $"/api/conversations/{conversation.Id}/compactions";
+            var initial = await client.GetFromJsonAsync<JsonElement[]>(path);
+            Assert.Equal(50, initial!.Length);
+            Assert.Contains(initial, row => row.GetProperty("id").GetGuid() == activeId);
+            var loaded = new List<Guid>();
+            string query = "?history=true";
+            foreach (var count in new[] { 50, 50, 21, 0 })
+            {
+                var page = await client.GetFromJsonAsync<JsonElement[]>(path + query);
+                Assert.Equal(count, page!.Length);
+                var ids = page.Select(row => row.GetProperty("id").GetGuid()).ToArray();
+                Assert.Equal(expected.Skip(Math.Max(0, expected.Count - loaded.Count - count)).Take(count), ids);
+                loaded.InsertRange(0, ids);
+                if (ids.Length > 0) query = $"?beforeId={ids[0]}";
+            }
+            Assert.Equal(expected, loaded);
+            Assert.Equal(121, loaded.Distinct().Count());
+            using var missing = await client.GetAsync(path + $"?beforeId={Guid.NewGuid()}");
+            using var foreign = await client.GetAsync(path + $"?beforeId={foreignId}");
+            using var wrongConversation = await client.GetAsync(
+                $"/api/conversations/{Guid.NewGuid()}/compactions?beforeId={activeId}");
+            using var malformed = await client.GetAsync(path + "?beforeId=invalid");
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+            Assert.Equal(HttpStatusCode.NotFound, wrongConversation.StatusCode);
+            Assert.Equal(HttpStatusCode.BadRequest, malformed.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task RestAndStreamAlwaysIncludeTheActiveCompactionWithinTheBoundedLifecycle()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -902,7 +961,8 @@ public sealed class ConversationEventsTests
     private static async Task<Guid> InsertActiveCompactionFollowedByFailures(
         string connectionString,
         Guid ownerId,
-        Guid conversationId)
+        Guid conversationId,
+        int failureCount = 50)
     {
         var cutoffMessageId = Guid.NewGuid();
         var activeCompactionId = Guid.NewGuid();
@@ -941,10 +1001,11 @@ public sealed class ConversationEventsTests
                    'ordinary_turn', @cutoff, clock_timestamp() - interval '2 hours',
                    1, 100, repeat('b', 64), 150, 200, 'tokens',
                    'summary-model', 'Synthetic compaction failure.',
-                   clock_timestamp() + attempt * interval '1 millisecond',
-                   clock_timestamp() + attempt * interval '1 millisecond'
-            FROM generate_series(1, 50) attempt;
+                   statement_timestamp(),
+                   statement_timestamp()
+            FROM generate_series(1, @failure_count) attempt;
             """, connection);
+        command.Parameters.AddWithValue("failure_count", failureCount);
         command.Parameters.AddWithValue("cutoff", cutoffMessageId);
         command.Parameters.AddWithValue("active", activeCompactionId);
         command.Parameters.AddWithValue("owner", ownerId);

@@ -84,3 +84,13 @@ Actual errors remain bounded and content-safe. Snapshot changes, token-count fai
 [`ConversationContextService.cs`](../src/Harness.Server/ConversationContextService.cs); [`ConversationCompactionMaintenance.cs`](../src/Harness.Server/ConversationCompactionMaintenance.cs); [`ToolPairCompactionMaintenance.cs`](../src/Harness.Server/ToolPairCompactionMaintenance.cs); [`ProviderCompactionService.cs`](../src/Harness.Server/ProviderCompactionService.cs); [`ContextTools.cs`](../src/Harness.Server/ContextTools.cs); [`RuntimeContextStatus.cs`](../src/Harness.Server/RuntimeContextStatus.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
+
+## Browsing long conversations
+
+The chat window initially renders history from the second-most-recent completed summarization boundary through the latest output. Scrolling upward to the top, or choosing **Load older history**, reveals one earlier summary section while keeping the current message in place. Pending and failed summarizations do not shorten the visible history. Conversations with fewer than two completed boundaries retain all available history.
+
+Returning to the bottom releases the older rendered sections again. An unanswered question stays mounted until resolved so an unsent answer is preserved. New summaries advance the window while following live output; browsing older messages pins the current section until returning to the bottom. Switching conversations resets the window. Older summary records are fetched in bounded pages when needed, including conversations with more than 50 summaries; errors leave the current section visible and can be retried.
+
+This is a presentation window: it does not delete stored messages or change model context. Message data still loads through the existing history endpoints for actions and live reconciliation; the window reduces mounted components, markdown rendering, and page layout work.
+
+Current-boundary labels follow live activity information rather than delayed history responses. When a bounded live snapshot cannot establish an older summary’s current activity, the history labels its status unavailable instead of asserting it is current or inactive.

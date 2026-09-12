@@ -37,6 +37,7 @@ export type SequencedCompaction = {
   cutoffSourceId: string
   createdAt: string
   active?: boolean
+  activeKnown?: boolean
 }
 
 type TranscriptItem<Message, Tool> =
@@ -145,7 +146,7 @@ export function insertCompactionBoundaries<
     }
     if (anchor >= 0)
       result.splice(anchor + 1, 0, { kind: 'compaction', compaction })
-    else if (compaction.active)
+    else if (compaction.active && compaction.activeKnown !== false)
       result.unshift({ kind: 'compaction', compaction })
   }
   return result

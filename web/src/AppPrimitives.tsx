@@ -102,16 +102,19 @@ export function ConversationCompactionBubble({
     )
   }
   return (
-    <article className={`compaction-bubble compaction-complete${compaction.active ? ' active' : ''}`} aria-label="Conversation context boundary">
+    <article className={`compaction-bubble compaction-complete${compaction.active && compaction.activeKnown !== false ? ' active' : ''}`} aria-label="Conversation context boundary">
       <details>
         <summary>
-          <strong>{compaction.active ? 'Current context boundary' : 'Earlier context summarization'}</strong>
+          <strong>{compaction.activeKnown === false ? 'Context boundary (current status unavailable)'
+            : compaction.active ? 'Current context boundary' : 'Earlier context summarization'}</strong>
           <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
         </summary>
         <p className="compaction-explanation">
-          {compaction.active
+          {compaction.activeKnown === false
+            ? 'This summary records the context condensed at this point. Its current use by an execution scope is unavailable.'
+            : compaction.active
             ? 'Older model-context messages and tool interactions above this line are represented by the summary below. Newer context below remains verbatim.'
-            : 'At this point, older model-context messages and tool interactions above were replaced by this summary. A later compaction incorporated it into the current boundary; context below this marker was still verbatim at the time.'}
+            : 'At this point, older model-context messages and tool interactions above were replaced by this summary. This summary is no longer active; context below this marker was still verbatim at the time.'}
         </p>
         {compaction.archiveContent && <div className="compaction-summary">
           <strong>Archive summary</strong>

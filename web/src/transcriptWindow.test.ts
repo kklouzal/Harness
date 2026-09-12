@@ -1,0 +1,103 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { renderToStaticMarkup } from 'react-dom/server'
+import { prepareTranscript, renderTranscript } from './transcriptView.ts'
+import { windowTranscript } from './transcriptWindow.ts'
+
+const messages = ['a', 'b', 'c', 'd'].map((id, i) => ({ id, runId: null, runSequence: null, createdAt: `2026-01-01T00:00:0${i}Z` }))
+const compactions = messages.slice(0, 3).map((m) => ({ id: m.id, cutoffKind: 'ordinary_turn' as const, cutoffSourceId: m.id, createdAt: m.createdAt }))
+const rows = prepareTranscript(messages, [], [], [], compactions)
+const keys = (items: { key: string }[]) => items.map((item) => item.key)
+
+test('defaults to second newest exact boundary inclusive and reveals one section at a time', () => {
+  const initial = windowTranscript(rows)
+  assert.deepEqual(keys(initial.rows), ['compaction:b', 'message:c', 'compaction:c', 'message:d'])
+  assert.equal(initial.startKey, 'compaction:b')
+  assert.equal(initial.olderStartKey, 'compaction:a')
+  assert.equal(initial.hasOlder, true)
+  const older = windowTranscript(rows, initial.olderStartKey)
+  assert.deepEqual(keys(older.rows), keys(rows).slice(1))
+  assert.equal(older.olderStartKey, null)
+  assert.equal(older.hasOlder, true)
+  assert.deepEqual(windowTranscript(rows, older.olderStartKey), { rows, startKey: null, olderStartKey: null, hasOlder: false })
+})
+
+test('empty history and fewer than two boundaries keep all rows', () => {
+  assert.deepEqual(windowTranscript([]), { rows: [], startKey: null, olderStartKey: null, hasOlder: false })
+  for (const count of [0, 1]) {
+    const prepared = prepareTranscript(messages, [], [], [], compactions.slice(0, count))
+    assert.equal(windowTranscript(prepared).rows, prepared)
+  }
+})
+
+test('pinned boundary survives new summaries; missing boundaries fall back to latest window', () => {
+  const updated = prepareTranscript(messages, [], [], [], [...compactions, { ...compactions[2]!, id: 'd', cutoffSourceId: 'd' }])
+  assert.equal(windowTranscript(updated).startKey, 'compaction:c')
+  assert.equal(windowTranscript(updated, 'compaction:a').startKey, 'compaction:a')
+  assert.equal(windowTranscript(updated, 'missing').startKey, 'compaction:c')
+  assert.equal(windowTranscript(updated, null).rows, updated)
+})
+
+test('retains at most one interaction row without changing boundaries or duplicating visible rows', () => {
+  for (const startKey of [undefined, null, 'compaction:a', 'compaction:b', 'missing']) {
+    const ordinary = windowTranscript(rows, startKey)
+    for (const retainedKey of [null, 'missing', ...keys(rows)]) {
+      const retained = windowTranscript(rows, startKey, retainedKey)
+      const retainedRow = rows.find((row) => row.key === retainedKey)
+      const expected = retainedRow && !ordinary.rows.includes(retainedRow)
+        ? [retainedRow, ...ordinary.rows] : ordinary.rows
+      assert.deepEqual(retained, { ...ordinary, rows: expected })
+      assert.equal(new Set(keys(retained.rows)).size, retained.rows.length)
+      assert.ok(retained.rows.length <= ordinary.rows.length + 1)
+    }
+  }
+  assert.equal(windowTranscript(rows, null, 'message:a').rows, rows)
+  assert.deepEqual(windowTranscript([], undefined, 'missing').rows, [])
+})
+
+test('retained interaction survives newer summaries and is released when no longer active', () => {
+  const updated = prepareTranscript(messages, [], [], [], [...compactions,
+    { ...compactions[2]!, id: 'd', cutoffSourceId: 'd' }])
+  const retained = windowTranscript(updated, undefined, 'message:a')
+  assert.deepEqual(keys(retained.rows), ['message:a', 'compaction:c', 'message:d', 'compaction:d'])
+  assert.equal(retained.startKey, 'compaction:c')
+  assert.equal(retained.olderStartKey, 'compaction:b')
+  assert.deepEqual(keys(windowTranscript(updated, undefined, null).rows), keys(retained.rows).slice(1))
+})
+
+test('active orphan and repeated cutoff boundaries obey exact boundary insertion', () => {
+  const prepared = prepareTranscript(messages, [], [], [], [
+    { ...compactions[0]!, id: 'orphan', cutoffSourceId: 'missing', active: true },
+    { ...compactions[0]!, id: 'ignored', cutoffSourceId: 'missing' },
+    ...compactions,
+    { ...compactions[2]!, id: 'repeat', createdAt: '2026-01-01T00:01:00Z' },
+  ])
+  assert.equal(prepared[0]!.key, 'compaction:orphan')
+  assert.ok(!keys(prepared).includes('compaction:ignored'))
+  assert.deepEqual(keys(windowTranscript(prepared).rows), ['compaction:c', 'compaction:repeat', 'message:d'])
+})
+
+test('keeps all row kinds and intact tool groups at first tool position; only visible callbacks run', () => {
+  const tools = [1, 3].map((sequence) => ({ id: `t${sequence}`, runId: 'run', runSequence: sequence, requestedAt: messages[sequence]!.createdAt, providerTurnId: 'turn' }))
+  const prepared = prepareTranscript(
+    [{ ...messages[0]!, runId: 'run', runSequence: 0 }], tools,
+    [{ id: 'thought', runId: 'run', runSequence: 2, createdAt: messages[2]!.createdAt }],
+    [{ id: 'run', status: 'failed', error: 'failure', createdAt: messages[0]!.createdAt, completedAt: messages[3]!.createdAt }],
+    [{ id: 'summary', cutoffKind: 'provider_turn', cutoffSourceId: 'turn', createdAt: messages[3]!.createdAt }],
+  )
+  assert.deepEqual(prepared.map((row) => row.kind), ['message', 'tool-group', 'reasoning', 'compaction', 'failure'])
+  const group = prepared[1]!
+  assert.equal(group.kind, 'tool-group')
+  if (group.kind === 'tool-group') assert.deepEqual(group.tools, tools)
+  const rendered: string[] = []
+  const html = renderToStaticMarkup(renderTranscript(prepared.slice(2),
+    () => { rendered.push('message'); return 'message' },
+    () => { rendered.push('tools'); return 'tools' },
+    () => { rendered.push('reasoning'); return 'reasoning' },
+    () => { rendered.push('failure'); return 'failure' },
+    () => { rendered.push('compaction'); return 'compaction' },
+  ))
+  assert.deepEqual(rendered, ['reasoning', 'compaction', 'failure'])
+  assert.match(html, /data-transcript-key="reasoning:thought"/)
+  assert.doesNotMatch(html, /data-transcript-key="message:/)
+})

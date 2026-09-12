@@ -318,6 +318,50 @@ const interactiveSessionStatuses = new Set([
   'output_limit_exceeded', 'execution_failed',
 ])
 const compactionStatuses = new Set(['pending', 'succeeded', 'failed'])
+
+export function isConversationCompaction(compaction: unknown, conversationId: string): compaction is SnapshotConversationCompaction {
+  return isRecord(compaction) &&
+    isId(compaction.id) && compaction.conversationId === conversationId &&
+    (compaction.parentCompactionId === null || isId(compaction.parentCompactionId)) &&
+    (compaction.triggerRunId === null || isId(compaction.triggerRunId)) &&
+    typeof compaction.status === 'string' && compactionStatuses.has(compaction.status) &&
+    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run' || compaction.cutoffKind === 'provider_turn') &&
+    isId(compaction.cutoffSourceId) &&
+    typeof compaction.sourceUnitCount === 'number' &&
+    Number.isSafeInteger(compaction.sourceUnitCount) && compaction.sourceUnitCount > 0 &&
+    typeof compaction.sourceUsage === 'number' &&
+    Number.isSafeInteger(compaction.sourceUsage) && compaction.sourceUsage >= 0 &&
+    isNullableInteger(compaction.outputUsage) &&
+    isNullableInteger(compaction.contextUsageBefore) &&
+    isNullableInteger(compaction.contextUsageAfter) &&
+    isNullableInteger(compaction.contextUsageMaximum) &&
+    (compaction.contextUsageUnit === 'tokens' || compaction.contextUsageUnit === 'utf8_bytes') &&
+    isNullableString(compaction.archiveContent) && isNullableString(compaction.recentContent) &&
+    isNullableString(compaction.error) &&
+    isTimestamp(compaction.createdAt) && isNullableTimestamp(compaction.completedAt) &&
+    isId(compaction.providerName) && isId(compaction.providerModel) &&
+    typeof compaction.active === 'boolean' &&
+    (compaction.outputUsage === null || compaction.outputUsage >= 0) &&
+    (compaction.contextUsageBefore === null || compaction.contextUsageBefore >= 0) &&
+    (compaction.contextUsageAfter === null || compaction.contextUsageAfter >= 0) &&
+    (compaction.contextUsageAfter === null ||
+      (compaction.contextUsageBefore !== null &&
+       compaction.contextUsageAfter < compaction.contextUsageBefore)) &&
+    (compaction.contextUsageMaximum === null || compaction.contextUsageMaximum > 0) &&
+    (compaction.status !== 'pending' ||
+      (compaction.archiveContent === null && compaction.recentContent === null &&
+       compaction.error === null && compaction.completedAt === null &&
+       compaction.contextUsageAfter === null && !compaction.active)) &&
+    (compaction.status !== 'succeeded' ||
+      (typeof compaction.archiveContent === 'string' && typeof compaction.recentContent === 'string' &&
+       compaction.error === null && isTimestamp(compaction.completedAt))) &&
+    (compaction.status !== 'failed' ||
+      (compaction.archiveContent === null && compaction.recentContent === null &&
+       typeof compaction.error === 'string' &&
+       compaction.error.length > 0 && isTimestamp(compaction.completedAt) && !compaction.active)) &&
+    (!compaction.active || compaction.status === 'succeeded')
+}
+
 const goalLedgerStatuses = new Set(['pending', 'succeeded', 'failed'])
 const goalStates = new Set(['active', 'paused', 'satisfied', 'cancelled'])
 const goalDetailKinds = new Set([
@@ -547,46 +591,7 @@ export function isConversationState(
     session.columns >= 1 && session.columns <= 500 && isTimestamp(session.startedAt) &&
     isNullableTimestamp(session.completedAt) && isNullableString(session.error) &&
     (session.status !== 'running' || session.completedAt === null))
-  const compactionsValid = value.compactions.every((compaction) => isRecord(compaction) &&
-    isId(compaction.id) && compaction.conversationId === conversationId &&
-    (compaction.parentCompactionId === null || isId(compaction.parentCompactionId)) &&
-    (compaction.triggerRunId === null || isId(compaction.triggerRunId)) &&
-    typeof compaction.status === 'string' && compactionStatuses.has(compaction.status) &&
-    (compaction.cutoffKind === 'ordinary_turn' || compaction.cutoffKind === 'run' || compaction.cutoffKind === 'provider_turn') &&
-    isId(compaction.cutoffSourceId) &&
-    typeof compaction.sourceUnitCount === 'number' &&
-    Number.isSafeInteger(compaction.sourceUnitCount) && compaction.sourceUnitCount > 0 &&
-    typeof compaction.sourceUsage === 'number' &&
-    Number.isSafeInteger(compaction.sourceUsage) && compaction.sourceUsage >= 0 &&
-    isNullableInteger(compaction.outputUsage) &&
-    isNullableInteger(compaction.contextUsageBefore) &&
-    isNullableInteger(compaction.contextUsageAfter) &&
-    isNullableInteger(compaction.contextUsageMaximum) &&
-    (compaction.contextUsageUnit === 'tokens' || compaction.contextUsageUnit === 'utf8_bytes') &&
-    isNullableString(compaction.archiveContent) && isNullableString(compaction.recentContent) &&
-    isNullableString(compaction.error) &&
-    isTimestamp(compaction.createdAt) && isNullableTimestamp(compaction.completedAt) &&
-    isId(compaction.providerName) && isId(compaction.providerModel) &&
-    typeof compaction.active === 'boolean' &&
-    (compaction.outputUsage === null || compaction.outputUsage >= 0) &&
-    (compaction.contextUsageBefore === null || compaction.contextUsageBefore >= 0) &&
-    (compaction.contextUsageAfter === null || compaction.contextUsageAfter >= 0) &&
-    (compaction.contextUsageAfter === null ||
-      (compaction.contextUsageBefore !== null &&
-       compaction.contextUsageAfter < compaction.contextUsageBefore)) &&
-    (compaction.contextUsageMaximum === null || compaction.contextUsageMaximum > 0) &&
-    (compaction.status !== 'pending' ||
-      (compaction.archiveContent === null && compaction.recentContent === null &&
-       compaction.error === null && compaction.completedAt === null &&
-       compaction.contextUsageAfter === null && !compaction.active)) &&
-    (compaction.status !== 'succeeded' ||
-      (typeof compaction.archiveContent === 'string' && typeof compaction.recentContent === 'string' &&
-       compaction.error === null && isTimestamp(compaction.completedAt))) &&
-    (compaction.status !== 'failed' ||
-      (compaction.archiveContent === null && compaction.recentContent === null &&
-       typeof compaction.error === 'string' &&
-       compaction.error.length > 0 && isTimestamp(compaction.completedAt) && !compaction.active)) &&
-    (!compaction.active || compaction.status === 'succeeded'))
+  const compactionsValid = value.compactions.every((compaction) => isConversationCompaction(compaction, conversationId))
   if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid ||
       !interactiveSessionsValid || !compactionsValid)
     return false

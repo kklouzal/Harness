@@ -586,7 +586,9 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .run-status.failed { color: #fda4af; }
 .run-status.cancelled { color: #cbd5e1; }
 .tool-error { margin: 0.55rem 0 0; color: #fda4af; font-size: 0.75rem; }
-.messages { min-height: 0; padding: 0.55rem var(--space-4); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; }
+.messages { min-height: 0; padding: 0.55rem var(--space-4); overflow-y: auto; flex: 1 1 0; overscroll-behavior: contain; overflow-anchor: none; }
+.history-loader { max-width: 72rem; padding: 0.6rem 0; text-align: center; }
+.history-loader p { color: #fda4af; }
 .messages article { max-width: 72rem; margin: 0 0 0.5rem; padding: 0.62rem var(--space-4); border: 1px solid #28423c; border-radius: 0.5rem; background: var(--color-surface-raised); }
 .messages article .message-header { display: flex; justify-content: space-between; gap: var(--space-5); margin-bottom: 0.3rem; color: #68dac5; font-size: 0.68rem; text-transform: uppercase; }
 .messages article .message-header time, .messages article .message-header span { color: var(--color-muted); text-transform: none; }

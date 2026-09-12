@@ -337,6 +337,8 @@ export type ConversationCompaction = {
   providerName: string
   providerModel: string
   active: boolean
+  /** Browser-local certainty; API values omit this and are known at read time. */
+  activeKnown?: boolean
 }
 
 export type GoalLedgerDetail = {

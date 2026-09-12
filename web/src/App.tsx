@@ -16,13 +16,8 @@ import {
   retainPartialAssistantForRun,
   type PartialAssistant,
 } from './assistantDelta.ts'
-import {
-  applyChatScrollLayout,
-  createChatScrollState,
-  forceChatScrollToBottom,
-  layoutChatScroll,
-  updateChatScrollFromUser,
-} from './chatScroll.ts'
+import { useChatHistory } from './useChatHistory.ts'
+import { compareCompactions, loadCompactionPage, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import {
   appendQueuedTurn,
   composerActionLabel,
@@ -42,7 +37,7 @@ import {
   projectedQuestionExecutionIds,
   questionTerminalMessageIds,
 } from './askUser.ts'
-import { transcriptNodes } from './transcriptView.ts'
+import { prepareTranscript, renderTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic, hasTerminalRunError } from './transcript.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
@@ -518,11 +513,9 @@ export function App() {
   const agentsRef = useRef(agents)
   const explicitNavigationGenerationRef = useRef(0)
   const conversationSelectionVersionRef = useRef(0)
-  const messagesRef = useRef<HTMLDivElement>(null)
-  const messagesContentRef = useRef<HTMLDivElement>(null)
-  const chatScrollStateRef = useRef(createChatScrollState())
-  const chatScrollKeyRef = useRef('')
-  const userScrollPendingRef = useRef(false)
+  const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; hasMore: boolean } | null>(null)
+  const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
+  const compactionSnapshotRef = useRef<ConversationCompaction[] | null>(null)
   const composerSession = useMemo(() => normalizeComposerSession({
     drafts: composerDrafts,
     queues: queuedTurnsByConversation,
@@ -609,7 +602,14 @@ export function App() {
   const latestToastCopy = latestToast ? notificationText(latestToast) : null
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
-  const successfulCompactions = compactions.filter((compaction) => compaction.status === 'succeeded')
+  const successfulCompactions = useMemo(() => {
+    // SSE may include an old active summary outside the chronological REST page.
+    // Do not use that outlier to skip boundaries whose metadata is not loaded yet.
+    const floor = hasEarlierCompactions
+      ? compactions.find((item) => item.id === compactionPagingRef.current?.beforeId) : undefined
+    return compactions.filter((item) => item.status === 'succeeded'
+      && (!floor || compareCompactions(item, floor) >= 0))
+  }, [compactions, hasEarlierCompactions])
   const completedCompactionForActiveRun = activeRun
     ? [...successfulCompactions].reverse().find((compaction) =>
         compaction.triggerRunId === activeRun.id) ?? null
@@ -809,7 +809,6 @@ export function App() {
     selectedConversationIdRef.current = selectedConversationId
     selectedAgentIdRef.current = selectedAgentId
     agentsRef.current = agents
-    chatScrollKeyRef.current = `${selectedConversationId ?? 'none'}:${conversationReload}`
     composerSessionRef.current = composerSession
   })
 
@@ -844,49 +843,40 @@ export function App() {
   const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
   const mutationError = relevantError(errors.mutation, selectedAgentId, selectedConversationId)
 
-  const syncMessagesScroll = () => {
-    const element = messagesRef.current
-    if (!element) return
-    const layout = layoutChatScroll(
-      chatScrollStateRef.current,
-      chatScrollKeyRef.current,
-      element,
-      userScrollPendingRef.current,
-    )
-    userScrollPendingRef.current = false
-    chatScrollStateRef.current = applyChatScrollLayout(layout, element)
-  }
-
-  const forceMessagesScrollToBottom = () => {
-    userScrollPendingRef.current = false
-    const element = messagesRef.current
-    if (!element) {
-      chatScrollStateRef.current = {
-        ...chatScrollStateRef.current,
-        bottomLocked: true,
-      }
-      return
-    }
-    chatScrollStateRef.current = applyChatScrollLayout(
-      forceChatScrollToBottom(
-        chatScrollStateRef.current,
-        chatScrollKeyRef.current,
-        element,
-      ),
-      element,
-    )
-  }
-
-  useLayoutEffect(syncMessagesScroll)
-
-  useLayoutEffect(() => {
-    if (activeView !== 'chat') return
-    const content = messagesContentRef.current
-    if (!content) return
-    const observer = new ResizeObserver(syncMessagesScroll)
-    observer.observe(content)
-    return () => observer.disconnect()
-  }, [activeView])
+  const transcriptRows = useMemo(() => prepareTranscript(
+    messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic), successfulCompactions,
+  ), [messages, toolExecutions, reasoningMessages, runs, successfulCompactions])
+  // An unanswered question owns an unsent answer inside its card. Keep its one
+  // carrier mounted even when background work advances the history window.
+  const retainedQuestionRowKey = useMemo(() => {
+    if (!latestQuestionExecutionId) return null
+    const messageId = terminalMessageIds.get(latestQuestionExecutionId)
+    if (messageId) return `message:${messageId}`
+    return transcriptRows.find((row) => row.kind === 'tool-group'
+      && row.tools.some((tool) => tool.id === latestQuestionExecutionId))?.key ?? null
+  }, [latestQuestionExecutionId, terminalMessageIds, transcriptRows])
+  const chatHistory = useChatHistory(
+    transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`, activeView === 'chat',
+    hasEarlierCompactions,
+    async (signal) => {
+      const paging = compactionPagingRef.current
+      if (!paging?.hasMore || !paging.beforeId || paging.conversationId !== selectedConversationId)
+        throw new Error('Older history is no longer available. Reload the conversation.')
+      const cursor = compactions.find((item) => item.id === paging.beforeId)
+      if (!cursor) throw new Error('The history boundary changed. Reload the conversation.')
+      const page = await loadCompactionPage(paging.conversationId, paging.beforeId, signal)
+      if (page.items.length && compareCompactions(page.items[page.items.length - 1]!, cursor) >= 0)
+        throw new Error('Older history did not advance. Try reloading the conversation.')
+      if (signal.aborted || compactionPagingRef.current !== paging
+        || selectedConversationIdRef.current !== paging.conversationId) return
+      compactionPagingRef.current = { conversationId: paging.conversationId, beforeId: page.beforeId, hasMore: page.hasMore }
+      const snapshot = compactionSnapshotRef.current
+      setCompactions((current) => mergeHistoricalCompactions(current, page.items, snapshot))
+      setHasEarlierCompactions(page.hasMore)
+    },
+    retainedQuestionRowKey,
+  )
+  const forceMessagesScrollToBottom = chatHistory.forceBottom
 
   const tryAcquireAgentMutation = (agentId: string) => {
     const next = acquireRequest(agentMutationsRef.current, agentId)
@@ -1477,6 +1467,9 @@ export function App() {
     setRuns([])
     setToolExecutions([])
     setCompactions([])
+    compactionPagingRef.current = null
+    compactionSnapshotRef.current = null
+    setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
@@ -1546,6 +1539,9 @@ export function App() {
     setRuns([])
     setToolExecutions([])
     setCompactions([])
+    compactionPagingRef.current = null
+    compactionSnapshotRef.current = null
+    setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
     setProviderProgress(null)
@@ -1581,9 +1577,8 @@ export function App() {
       setToolExecutions((current) => merge
         ? reconcileToolExecutions(current, snapshot.toolExecutions)
         : snapshot.toolExecutions)
-      setCompactions((current) => merge
-        ? mergeOrdered(current, snapshot.compactions)
-        : snapshot.compactions)
+      compactionSnapshotRef.current = snapshot.compactions
+      setCompactions((current) => reconcileCompactionSnapshot(merge ? current : [], snapshot.compactions))
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
@@ -1749,9 +1744,7 @@ export function App() {
           api<ExecJob[]>(execJobsPath(conversationId), {
             signal: controller.signal,
           }),
-          api<ConversationCompaction[]>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions`, {
-            signal: controller.signal,
-          }),
+          loadRecentCompactions(conversationId, controller.signal),
           api<Attachment[]>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
             signal: controller.signal,
           }),
@@ -1763,7 +1756,9 @@ export function App() {
           setReasoningMessages(loadedReasoning)
           setRuns(loadedRuns)
           setToolExecutions(loadedTools)
-          setCompactions(loadedCompactions)
+          setCompactions(loadedCompactions.items)
+          compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.beforeId, hasMore: loadedCompactions.hasMore }
+          setHasEarlierCompactions(loadedCompactions.hasMore)
           setExecJobs(loadedExecJobs)
           const queuedAttachmentIds = new Set(
             (composerSessionRef.current.queues[conversationId] ?? [])
@@ -4296,31 +4291,28 @@ export function App() {
           )}
           <div
             className="messages"
-            onScroll={(event) => {
-              userScrollPendingRef.current = false
-              chatScrollStateRef.current = updateChatScrollFromUser(
-                chatScrollStateRef.current,
-                event.currentTarget,
-              )
-            }}
-            onWheel={(event) => {
-              if (event.deltaY < 0) userScrollPendingRef.current = true
-            }}
-            onTouchMove={() => {
-              userScrollPendingRef.current = true
-            }}
-            ref={messagesRef}
+            onScroll={chatHistory.onScroll}
+            onWheel={chatHistory.onWheel}
+            onTouchMove={chatHistory.onTouchMove}
+            ref={chatHistory.messagesRef}
           >
-            <div ref={messagesContentRef}>
+            <div ref={chatHistory.contentRef}>
+              {selectedConversation && chatHistory.hasOlder && (
+                <div className="history-loader">
+                  <button type="button" disabled={chatHistory.loadingOlder} onClick={chatHistory.loadOlder}>
+                    {chatHistory.loadingOlder ? 'Loading older history…' : 'Load older history'}
+                  </button>
+                  {chatHistory.olderError && <p role="alert">{chatHistory.olderError}</p>}
+                </div>
+              )}
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
               {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
               {selectedConversation && !loadingMessages && messages.length === 0
                 && reasoningMessages.length === 0 && toolExecutions.length === 0
                 && visibleToolCallStarts.length === 0
                 && <p className="muted">No messages yet.</p>}
-              {transcriptNodes(
-                messages,
-                toolExecutions,
+              {renderTranscript(
+                chatHistory.rows,
                 (message) => {
                   const usage = messageUsageLabel(message, runs)
                   const questionTool = questionByTerminalMessageId.get(message.id)
@@ -4377,7 +4369,6 @@ export function App() {
                     tools={tools}
                   />
                 ),
-                reasoningMessages,
                 (reasoning) => (
                   <article className="reasoning-bubble">
                     <details>
@@ -4386,7 +4377,6 @@ export function App() {
                     </details>
                   </article>
                 ),
-                runs.filter(hasRunDiagnostic),
                 (run) => (
                   <article className="run-failure" role="alert">
                     {hasTerminalRunError(run) && <>
@@ -4403,7 +4393,6 @@ export function App() {
                     </>}
                   </article>
                 ),
-                successfulCompactions,
                 (compaction) => (
                   <ConversationCompactionBubble compaction={compaction} boundary />
                 ),

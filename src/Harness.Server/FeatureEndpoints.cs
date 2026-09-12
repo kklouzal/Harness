@@ -1235,6 +1235,8 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> ListCompactionsAsync(
         Guid conversationId,
+        Guid? beforeId,
+        bool? history,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
@@ -1243,7 +1245,11 @@ internal static class FeatureEndpoints
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
-            );
+            ) AND (@before_id IS NULL OR EXISTS (
+                SELECT 1 FROM conversation_compactions
+                WHERE id = @before_id AND conversation_id = @conversation_id
+                  AND owner_user_id = @owner_user_id
+            ));
 
             SELECT cc.id, cc.conversation_id, cc.parent_compaction_id, cc.trigger_run_id,
                    cc.status, cc.cutoff_kind, cc.cutoff_source_id,
@@ -1261,7 +1267,12 @@ internal static class FeatureEndpoints
                    AND selected.owner_user_id = candidate.owner_user_id
                 WHERE candidate.conversation_id = @conversation_id
                   AND candidate.owner_user_id = @owner_user_id
-                ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id) DESC,
+                  AND (@before_id IS NULL OR (candidate.created_at, candidate.id) < (
+                      SELECT cursor.created_at, cursor.id FROM conversation_compactions cursor
+                      WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id
+                        AND cursor.owner_user_id = @owner_user_id))
+                ORDER BY (NOT @history AND @before_id IS NULL AND EXISTS (
+                             SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id)) DESC,
                          candidate.created_at DESC, candidate.id DESC
                 LIMIT 50
             ) cc
@@ -1274,6 +1285,8 @@ internal static class FeatureEndpoints
             configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("history", history == true);
+        command.Parameters.Add("before_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)beforeId ?? DBNull.Value;
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
