@@ -23,6 +23,14 @@ The server targets .NET 10; use Node.js 24 and exact npm lockfiles for supported
 
 Agent workspaces are a different environment from this repository’s host build. Keep commands at the intended project root, prefer bounded scripts with verified inputs, inspect actual toolchain availability, and preserve artifacts under the workspace. Do not repeatedly try system package installation in the read-only exec image. See [Execution](execution.md).
 
+## Model-facing tool failures
+
+When a received tool call fails, return its failure through the matching tool response with the specific reason and applicable corrective action. Preserve the call identity, sibling responses, and original failure status through persistence, replay, compaction and provider translation. A follow-up user message must not substitute for that receipt. Use `PrivateToolFeedback` for private model workflows; its replay metadata preserves the original call when provider templates require normalized IDs or safe argument placeholders.
+
+Recovery belongs to the workflow that owns the operation. Keep attempts, deadlines, input bounds and usage accounting explicit; validate before mutation, and distinguish correctable submissions from cancellation, provider failures and uncertain side effects. Do not fabricate a tool response when no trustworthy call was received.
+
+New user requests, task guidance, historical evidence submitted to a separate summarizer, and later notifications for previously accepted background work have their own input contracts. They do not replace the original tool response. For Chat Completions visual attachments, retain the textual tool receipt before adding the provider's separate visual input.
+
 ## Verification
 
 Run from the repository root on the actual intended checkout:

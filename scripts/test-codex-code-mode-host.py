@@ -4,7 +4,7 @@
 Python 3.11+. No model calls, credentials, or workspace files. Pass a direct host
 command, or `docker run --rm -i --network none --entrypoint
 /usr/local/bin/codex-code-mode-host IMAGE`. Overall deadline: 20 seconds.
-This verifies host execution, not provider/model selection of a Harness tool.
+Verifies success and failure callback delivery, not provider/model tool selection.
 Wire contract: openai/codex rust-v0.149.0 code-mode-protocol/src/host.
 """
 import asyncio
@@ -45,47 +45,71 @@ async def smoke(command):
         opened = await receive()
         require(opened.get("result", {}).get("value", {}).get("type") == "session/ready",
                 "Host did not open a session")
-        await send({"type": "operation/request", "id": 2, "request": {
-            "method": "session/execute", "sessionId": "harness-smoke", "request": {
-                "tool_call_id": "smoke", "source": 'text(await tools.harness_smoke({value: "sentinel"}));',
-                "yield_time_ms": 10000, "max_output_tokens": 100,
-                "enabled_tools": [{"name": "harness_smoke", "tool_name": {
-                    "name": "harness_smoke", "namespace": None}, "description": "Echo smoke sentinel",
-                    "kind": "function", "input_schema": {"type": "object", "properties": {
-                        "value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
-                    "output_schema": None}]}}})
         callbacks = 0
-        while True:
-            message = await receive()
-            if message["type"] == "delegate/request":
-                request = message["request"]
-                require(request["type"] == "tool/invoke", "Unexpected delegate request")
-                invocation = request["invocation"]
-                require(invocation["tool_name"]["name"] == "harness_smoke",
-                        "Wrong dynamic tool invoked")
-                require(invocation["input"] == {"value": "sentinel"}, "Wrong callback arguments")
-                callbacks += 1
-                require(callbacks == 1, "Duplicate dynamic tool callback")
-                await send({"type": "delegate/response", "id": message["id"], "result": {
-                    "status": "ok", "value": {"type": "tool/result", "result": "harness-smoke-ok"}}})
-            elif message["type"] == "execute/initialResponse":
-                result = message.get("result", {}).get("value", {}).get("Result", {})
-                require(callbacks == 1 and result.get("error_text") is None
-                        and any(item.get("text") == "harness-smoke-ok" for item in result.get("content_items", [])),
-                        "Host did not return dynamic callback result")
-                break
-        await send({"type": "operation/request", "id": 3,
+        failure_reason = "harness-smoke-invalid: value is unsupported; retry with a supported value."
+        tool_failure = {"status": "error", "reason": "harness-smoke-invalid: value is unsupported",
+                        "correctiveAction": "Retry with a supported value."}
+        # A successful IPC delivery can carry a failed tool receipt; a delegate
+        # transport error instead rejects the JS call. Neither simulates the
+        # separate app-server DynamicToolCallResponse.success flag.
+        cases = [(2, "smoke-success"), (3, "smoke-tool-failure"), (4, "smoke-delegate-error")]
+        for operation_id, case in cases:
+            await send({"type": "operation/request", "id": operation_id, "request": {
+                "method": "session/execute", "sessionId": "harness-smoke", "request": {
+                    "tool_call_id": case, "source": 'text(await tools.harness_smoke({value: "sentinel"}));',
+                    "yield_time_ms": 10000, "max_output_tokens": 100,
+                    "enabled_tools": [{"name": "harness_smoke", "tool_name": {
+                        "name": "harness_smoke", "namespace": None}, "description": "Echo smoke sentinel",
+                        "kind": "function", "input_schema": {"type": "object", "properties": {
+                            "value": {"type": "string"}}, "required": ["value"], "additionalProperties": False},
+                        "output_schema": None}]}}})
+            case_callbacks = 0
+            while True:
+                message = await receive()
+                if message["type"] == "delegate/request":
+                    request = message["request"]
+                    require(request["type"] == "tool/invoke", "Unexpected delegate request")
+                    invocation = request["invocation"]
+                    require(invocation["tool_name"]["name"] == "harness_smoke",
+                            "Wrong dynamic tool invoked")
+                    require(invocation["input"] == {"value": "sentinel"}, "Wrong callback arguments")
+                    callbacks += 1
+                    case_callbacks += 1
+                    require(case_callbacks == 1, "Duplicate dynamic tool callback")
+                    callback_value = tool_failure if case == "smoke-tool-failure" else "harness-smoke-ok"
+                    callback_result = ({"status": "error", "message": failure_reason}
+                                       if case == "smoke-delegate-error" else {
+                                           "status": "ok", "value": {"type": "tool/result", "result": callback_value}})
+                    await send({"type": "delegate/response", "id": message["id"], "result": callback_result})
+                elif message["type"] == "execute/initialResponse":
+                    result = message.get("result", {}).get("value", {}).get("Result", {})
+                    require(case_callbacks == 1, "Host did not invoke the dynamic callback")
+                    if case == "smoke-delegate-error":
+                        require(failure_reason in (result.get("error_text") or ""),
+                                "Host did not preserve the failed callback reason and correction")
+                    elif case == "smoke-tool-failure":
+                        items = result.get("content_items", [])
+                        require(result.get("error_text") is None and len(items) == 1
+                                and json.loads(items[0].get("text", "null")) == tool_failure,
+                                "Host did not preserve the structured tool failure receipt")
+                    else:
+                        require(result.get("error_text") is None
+                                and any(item.get("text") == "harness-smoke-ok" for item in result.get("content_items", [])),
+                                "Host did not return dynamic callback result")
+                    break
+        await send({"type": "operation/request", "id": 5,
                     "request": {"method": "session/shutdown", "sessionId": "harness-smoke"}})
         while True:
             message = await receive()
-            if message.get("id") == 3:
+            if message.get("id") == 5:
                 require(message.get("result", {}).get("value", {}).get("type") == "session/closed",
                         "Host did not close session")
                 break
         process.stdin.close()
         require(await process.wait() == 0, "Host exited unsuccessfully")
         print(json.dumps({"protocol": 1, "dynamic_tool_callbacks": callbacks,
-                          "javascript_execution": "passed", "shutdown": "passed"}))
+                          "javascript_execution": "passed", "structured_tool_failure": "passed",
+                          "delegate_error": "passed", "shutdown": "passed"}))
 
     try:
         await asyncio.wait_for(run(), timeout=20)
