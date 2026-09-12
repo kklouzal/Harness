@@ -36,7 +36,7 @@ public sealed class GoalLedgerTests
         var failure = new NpgsqlException("Storage connection interrupted.", new IOException("Disconnected."));
         Assert.True(failure.IsTransient);
         var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Shadow, new HashSet<Guid>(), new HashSet<Guid>()),
-            null!, new FailingGoalRegistry(failure), null!, null!, NullLogger<GoalLedgerObserver>.Instance, null!);
+            null!, new FailingGoalRegistry(failure), null!, null!, NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
         Assert.Same(failure, await Assert.ThrowsAsync<NpgsqlException>(() => observer.ObserveScopeAsync(
             Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken)));
         // A nonblocking foreground refresh retains its existing error policy.

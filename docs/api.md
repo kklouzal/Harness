@@ -38,8 +38,8 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/https/ca-certificate` | — | downloads only the public Harness CA certificate; `409` while issuance is pending | [handler](../src/Harness.Server/HttpsAutomation.cs#L752) |
 | `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L297) |
 | `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L180) |
-| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L299) |
-| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?` | Validated full update with a stale-revision conflict; omitted optional goal budget preserves the saved value. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L304) |
+| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L299) |
+| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L304) |
 | `GET /api/storage` | — | owner-scoped logical storage counts/bytes, database size, dream backlog, the hard 120-day floor, and currently eligible staged-file/vector housekeeping counts; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
 
 ### Providers and defaults
@@ -124,7 +124,7 @@ Compaction history pages are returned in ascending `(created_at, id)` order. Wit
 | `POST /api/agents/{agentId}/skills/{skillId}/retire` | — | Stop new retrieval while preserving already delivered history until its normal context boundary. | [handler](../src/Harness.Server/SkillEndpoints.cs#L32) |
 | `GET /api/conversations/{conversationId}/goals` | `runId?`, `after?`, `state?`, `limit?` (1–50) | Current persistent nodes in the selected owned scope; cursor remains scope-bound. | [handler](../src/Harness.Server/PersistentGoalEndpoints.cs#L13) |
 | `GET /api/conversations/{conversationId}/goals/{goalId}/history` | `runId?`, `after?`, `limit?` (1–50) | Bounded goal revisions and source references; cursor binds scope and goal. | [handler](../src/Harness.Server/PersistentGoalEndpoints.cs#L14) |
-| `GET /api/goal-ledger/status` | — | Owner rollout/provider availability and observation status; no secret/provider body disclosure. | [handler](../src/Harness.Server/GoalLedgerEndpoints.cs#L5) |
+| `GET /api/goal-ledger/status` | — | Effective runtime rollout/provider availability and observation status; no secret/provider body disclosure. | [handler](../src/Harness.Server/GoalLedgerEndpoints.cs#L5) |
 | `GET /api/skills/settings` | — | Owner-wide `mode`: disabled, shadow, or active. | [handler](../src/Harness.Server/SkillEndpoints.cs#L9) |
 | `PUT /api/skills/settings` | { mode } | Update the separate Skills mode; invalid modes return 400. | [handler](../src/Harness.Server/SkillEndpoints.cs#L11) |
 

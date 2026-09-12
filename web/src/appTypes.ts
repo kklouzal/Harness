@@ -22,6 +22,9 @@ export type RuntimeSettings = {
   interactiveSessionLimit: number
   archiveSummaryTargetCharacters: number
   goalLedgerMaxTokens: number
+  goalLedgerMode: GoalLedgerDeploymentStatus['mode']
+  goalLedgerEnableThinking: boolean
+  compactionEnableThinking: boolean
   recentSummaryTargetCharacters: number
   revision: number
 }

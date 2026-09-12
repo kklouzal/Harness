@@ -492,7 +492,7 @@ internal sealed class RunWorker(
             if (notice is not null)
                 deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         }
-        await using var ledgerRefresh = goalLedgerObserver is { Enabled: true }
+        await using var ledgerRefresh = goalLedgerObserver is not null
             ? new GoalLedgerRefreshSession(
                 token => ObserveGoalLedgerBoundaryAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, token),
                 cancellationToken,
@@ -616,8 +616,8 @@ internal sealed class RunWorker(
             connectionString, claim, provider, promptMetrics, context, false, null, null, false,
             logger, timeProvider, cancellationToken);
         messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
-            goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-            logger, claim.Id, cancellationToken);
+            goalLedgerObserver,
+            logger, claim, cancellationToken);
         var preparedPrompt = await PreparePromptAsync(
             provider,
             messages,
@@ -665,8 +665,8 @@ internal sealed class RunWorker(
             context = context with
             {
                 Messages = await PrepareGoalInputAsync(goalSession, context.Messages, goalSystemRole, false,
-                goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-                logger, claim.Id, cancellationToken)
+                goalLedgerObserver,
+                logger, claim, cancellationToken)
             };
             var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
@@ -1027,8 +1027,8 @@ internal sealed class RunWorker(
                 context = context with
                 {
                     Messages = await PrepareGoalInputAsync(goalSession, context.Messages, goalSystemRole, false,
-                    goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-                    logger, claim.Id, cancellationToken)
+                    goalLedgerObserver,
+                    logger, claim, cancellationToken)
                 };
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
@@ -1040,8 +1040,8 @@ internal sealed class RunWorker(
             else
             {
                 messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
-                    goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-                    logger, claim.Id, cancellationToken);
+                    goalLedgerObserver,
+                    logger, claim, cancellationToken);
                 if (goalSession?.CandidateId is null) continue;
                 // Only append the new goal fragment. Refreshing runtime status
                 // here would rewrite an earlier user/system envelope and defeat
@@ -1137,8 +1137,8 @@ internal sealed class RunWorker(
             logger, timeProvider, cancellationToken);
         messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole,
             supportsNativeContinuation && continuationId is not null,
-            goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-            logger, claim.Id, cancellationToken);
+            goalLedgerObserver,
+            logger, claim, cancellationToken);
         DropOptionalSkillsForTransport(messages);
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
@@ -1190,9 +1190,9 @@ internal sealed class RunWorker(
         async Task<GoalGuidanceOffer?> PrepareNativeGoalAsync(CancellationToken token)
         {
             if (goalSession is null || pendingTerminalContent is not null || contextTools.Pending is not null
-                || goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) != true) return null;
-            var input = await PrepareGoalInputAsync(goalSession, messages, false, true, true,
-                logger, claim.Id, token, midTurn: true);
+                || goalLedgerObserver is null) return null;
+            var input = await PrepareGoalInputAsync(goalSession, messages, false, true, goalLedgerObserver,
+                logger, claim, token, midTurn: true);
             var advice = input.LastOrDefault(message => message.PendingGoalGuidance && message.GoalDeliveryId == goalSession.CandidateId);
             if (advice is null) return null;
             // Native occupancy is reported, not locally exact. A byte-based
@@ -1625,8 +1625,8 @@ internal sealed class RunWorker(
                     connectionString, claim, provider, providerPromptMetrics, context, supportsNativeContinuation,
                     null, continuationScope, supportsNativeContinuation, logger, timeProvider, cancellationToken);
                 messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
-                    goalLedgerObserver?.GuidanceEnabled(claim.OwnerUserId, claim.ConversationId) == true,
-                    logger, claim.Id, cancellationToken);
+                    goalLedgerObserver,
+                    logger, claim, cancellationToken);
                 DropOptionalSkillsForTransport(messages);
                 if (!supportsNativeContinuation)
                 {
@@ -3177,16 +3177,21 @@ internal sealed class RunWorker(
     }
 
     private static async Task<List<HarnessMessage>> PrepareGoalInputAsync(GoalGuidanceSession? session,
-        List<HarnessMessage> messages, bool systemRole, bool nativeInputOnly, bool enabled,
-        ILogger<RunWorker>? logger, Guid run, CancellationToken token, bool midTurn = false)
+        List<HarnessMessage> messages, bool systemRole, bool nativeInputOnly, GoalLedgerObserver? observer,
+        ILogger<RunWorker>? logger, RunClaim claim, CancellationToken token, bool midTurn = false)
     {
         if (session is null) return messages;
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
         deadline.CancelAfter(TimeSpan.FromSeconds(7));
-        try { return await session.PrepareAsync(messages, systemRole, nativeInputOnly, enabled, deadline.Token, midTurn); }
+        try
+        {
+            var enabled = observer is not null && await observer.GuidanceEnabledAsync(
+                claim.OwnerUserId, claim.ConversationId, deadline.Token);
+            return await session.PrepareAsync(messages, systemRole, nativeInputOnly, enabled, deadline.Token, midTurn);
+        }
         catch (Exception error) when (GoalAuxiliaryFailure(error, token))
         {
-            logger?.LogWarning("Goal guidance preparation deferred for run {RunId}: {FailureType}", run, error.GetType().Name);
+            logger?.LogWarning("Goal guidance preparation deferred for run {RunId}: {FailureType}", claim.Id, error.GetType().Name);
             return session.RestoreRetainedInput(messages, nativeInputOnly);
         }
     }

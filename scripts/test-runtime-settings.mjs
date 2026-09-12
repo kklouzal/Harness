@@ -1,0 +1,115 @@
+// Production App integration with isolated HTTP fixtures; never contacts a live service.
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { createHash } from 'node:crypto'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { build, preview } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-runtime-settings-'))
+let server, browser
+const checks = [], failures = []
+try {
+  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const page = await browser.newPage({ viewport: { width: 1300, height: 900 } })
+  page.setDefaultTimeout(15000)
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+  const errors = [], puts = []
+  page.on('pageerror', error => errors.push(error.message))
+  let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false, compactionEnableThinking: false, revision: 7 }
+  let saveFailure = 0, failStatus = false
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url()), pathname = url.pathname
+    if (url.origin !== origin) { errors.push('Unexpected external request: ' + url.origin); return route.abort() }
+    if (!pathname.startsWith('/api/')) return route.continue()
+    if (pathname === '/api/settings') {
+      if (request.method() === 'PUT') {
+        const body = request.postDataJSON(); puts.push(body)
+        if (saveFailure) return route.fulfill({ status: saveFailure, json: { error: saveFailure === 409 ? 'Runtime settings changed; reload before saving.' : 'Controlled settings service failure.' } })
+        assert.equal(body.expectedRevision, settings.revision)
+        const { expectedRevision, ...values } = body
+        settings = { ...values, revision: expectedRevision + 1 }
+      }
+      return route.fulfill({ json: settings })
+    }
+    if (pathname === '/api/goal-ledger/status') return failStatus
+      ? route.fulfill({ status: 503, json: { error: 'Controlled status refresh failure' } })
+      : route.fulfill({ json: { mode: settings.goalLedgerMode, observes: settings.goalLedgerMode !== 'disabled', activeForAll: settings.goalLedgerMode === 'active', canaryConversationCount: 1, canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerName: 'Observer', providerModel: 'Fixture model' } })
+    if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'Fixture model', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible', reservedCompletionTokens: settings.reservedCompletionTokens, exactPromptCountingStatus: 'supported' } })
+    if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
+    if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
+    if (pathname === '/api/me') return route.fulfill({ json: { id: 'fixture-user', displayName: 'Fixture user' } })
+    if (['/api/agents', '/api/providers', '/api/provider-plugins', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
+    if (pathname === '/api/push/configuration') return route.fulfill({ json: { enabled: false, publicKey: null } })
+    if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
+    if (pathname === '/api/notifications/events') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
+    if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
+    if (pathname === '/api/storage') return route.fulfill({ status: 503, json: { error: 'Storage is outside this isolated fixture.' } })
+    if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'shadow' } })
+    errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
+    return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
+  })
+  await page.goto(origin)
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+  const mode = page.locator('#settings-goal-ledger-mode')
+  const goalThinking = page.getByRole('checkbox', { name: 'Request thinking for goal-ledger analysis', exact: true })
+  const compactionThinking = page.getByRole('checkbox', { name: 'Request thinking for summarization and compaction', exact: true })
+  const save = page.getByRole('button', { name: 'Save runtime settings', exact: true })
+  await mode.waitFor()
+  assert.equal(await mode.inputValue(), 'shadow')
+  assert.equal(await goalThinking.isChecked(), false)
+  assert.equal(await compactionThinking.isChecked(), false)
+  checks.push('Actual App initializes shadow mode and both thinking controls from runtime settings')
+  await mode.selectOption('active'); await goalThinking.check(); await compactionThinking.check(); await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'active', goalLedgerEnableThinking: true, compactionEnableThinking: true, expectedRevision: 7 })
+  checks.push('Save sends selected policy, independent thinking flags, existing settings and optimistic revision')
+  const reopen = async () => { await page.reload(); await page.getByRole('button', { name: 'Settings', exact: true }).click(); await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click(); await mode.waitFor() }
+  await reopen()
+  assert.equal(await mode.inputValue(), 'active'); assert.equal(await goalThinking.isChecked(), true); assert.equal(await compactionThinking.isChecked(), true)
+  checks.push('Persisted values survive complete App reload and Settings reopening')
+  saveFailure = 409; await mode.selectOption('disabled'); await save.click()
+  await page.getByRole('alert').filter({ hasText: 'Runtime settings changed' }).waitFor()
+  assert.equal(puts.at(-1).expectedRevision, 8)
+  assert.equal(await page.getByRole('status').filter({ hasText: /saved/i }).count(), 0)
+  assert.equal(settings.goalLedgerMode, 'active')
+  checks.push('Revision conflict remains an error and never reports successful save')
+  saveFailure = 503; await goalThinking.uncheck(); await save.click()
+  await page.getByRole('alert').filter({ hasText: 'Controlled settings service failure' }).waitFor()
+  assert.equal(await page.getByRole('status').filter({ hasText: /saved/i }).count(), 0)
+  assert.equal(await mode.inputValue(), 'disabled'); assert.equal(await goalThinking.isChecked(), false); assert.equal(await compactionThinking.isChecked(), true)
+  checks.push('Service failure preserves unsaved controls and never reports saved')
+  saveFailure = 0; failStatus = true; await compactionThinking.uncheck(); await save.click()
+  await page.getByRole('status').filter({ hasText: 'Settings saved. Live provider status could not be refreshed' }).waitFor()
+  assert.equal(settings.goalLedgerMode, 'disabled'); assert.equal(settings.goalLedgerEnableThinking, false); assert.equal(settings.compactionEnableThinking, false)
+  assert.equal(await page.getByRole('alert').count(), 0)
+  checks.push('Successful persistence followed by status failure remains saved with accurate refresh notice')
+  await reopen(); assert.equal(await mode.inputValue(), 'disabled'); assert.equal(await goalThinking.isChecked(), false); assert.equal(await compactionThinking.isChecked(), false)
+  checks.push('Settings remain editable when their independent deployment-status endpoint is unavailable')
+  failStatus = false; settings = { ...settings, goalLedgerMode: 'activeCanary', revision: settings.revision + 1 }
+  await reopen(); assert.equal(await mode.inputValue(), 'activeCanary')
+  assert.equal(await mode.locator('option[value="activeCanary"]').count(), 1)
+  await goalThinking.check(); await save.click()
+  await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
+  assert.equal(settings.goalLedgerMode, 'activeCanary'); assert.equal(settings.goalLedgerEnableThinking, true); assert.equal(settings.compactionEnableThinking, false)
+  checks.push('Configured canary mode is retained when changing an independent thinking flag')
+  assert.deepEqual(errors, [])
+  const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/appTypes.ts', 'web/src/SkillModeSettings.tsx', 'scripts/test-runtime-settings.mjs'].map(async source => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
+  const report = { environment: { node: process.version, chromium: browser.version(), productionBuild: true, mockedHttp: true }, checks, sources }
+  if (process.env.HARNESS_RUNTIME_SETTINGS_REPORT) await fs.writeFile(process.env.HARNESS_RUNTIME_SETTINGS_REPORT, JSON.stringify(report, null, 2) + '\n')
+  console.log(JSON.stringify(report, null, 2))
+} catch (error) { failures.push(error) }
+finally {
+  try { await browser?.close() } catch (error) { failures.push(error) }
+  try { if (server) await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve())) } catch (error) { failures.push(error) }
+  try { await fs.rm(output, { recursive: true, force: true }) } catch (error) { failures.push(error) }
+}
+if (failures.length) throw new AggregateError(failures, 'Runtime Settings browser verification failed')

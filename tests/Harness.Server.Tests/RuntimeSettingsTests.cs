@@ -117,6 +117,10 @@ public sealed class RuntimeSettingsTests
                 revision bigint NOT NULL DEFAULT 0 CHECK (revision >= 0),
                 updated_at timestamp with time zone NOT NULL DEFAULT clock_timestamp()
             );
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_mode text
+                CHECK (goal_ledger_mode IN ('disabled', 'shadow', 'activeCanary', 'active'));
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_enable_thinking boolean NOT NULL DEFAULT FALSE;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_enable_thinking boolean NOT NULL DEFAULT FALSE;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_max_tokens integer NOT NULL DEFAULT 16384 CHECK (goal_ledger_max_tokens BETWEEN 1 AND 131072);
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer NOT NULL DEFAULT 3600;

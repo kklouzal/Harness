@@ -316,7 +316,7 @@ internal sealed class ToolPairCompactionMaintenance(
                       WHERE id=source_message_id AND owner_user_id=c.owner_user_id
                         AND conversation_id=c.id))
                 ORDER BY revision DESC LIMIT 1
-            ) gl ON @goal_ledger_active
+            ) gl ON {GoalLedgerSettings.ActiveSql}
             WHERE c.id = @conversation_id AND c.owner_user_id = @owner_user_id;
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
@@ -351,8 +351,7 @@ internal sealed class ToolPairCompactionMaintenance(
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
-        command.Parameters.AddWithValue(
-            "goal_ledger_active", goalLedgerSettings?.IsActive(ownerUserId, conversationId) == true);
+        GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);

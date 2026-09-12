@@ -3,12 +3,12 @@ using System.Text.Json;
 
 // Lifetime: one admitted evidence batch. No worker, user-message persistence or
 // independent retries. The final submit_goal_delta remains the sole goal writer.
-internal sealed class GoalSummarySession(GoalLedgerStore store, GoalProgressSummarizer summarizer)
+internal sealed class GoalSummarySession(GoalLedgerStore store, GoalProgressSummarizer summarizer, bool enableThinking = false)
 {
     private readonly Dictionary<string, (GoalSummaryResult Result, ProviderConfig? Provider)> cache = new(StringComparer.Ordinal);
     internal int RequestsUsed { get; private set; }
     internal int Remaining => GoalProgressSummary.MaximumRequests - RequestsUsed;
-    internal HarnessTextCompletionOptions OptionsFor(PersistentGoalState? state) => new(EnableThinking: false,
+    internal HarnessTextCompletionOptions OptionsFor(PersistentGoalState? state) => new(EnableThinking: enableThinking,
         Function: PersistentGoalLedgerContract.SubmissionFunction,
         AdditionalFunction: Remaining > 0 && GoalProgressSummary.HasEligibleProgress(state) ? GoalProgressSummary.Function : null);
 

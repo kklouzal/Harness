@@ -9,7 +9,10 @@ internal sealed record RuntimeSettings(
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     long Revision,
-    int GoalLedgerMaxTokens = RuntimeSettingsDefaults.DefaultGoalLedgerMaxTokens);
+    int GoalLedgerMaxTokens = RuntimeSettingsDefaults.DefaultGoalLedgerMaxTokens,
+    string? GoalLedgerMode = null,
+    bool GoalLedgerEnableThinking = false,
+    bool CompactionEnableThinking = false);
 
 internal sealed record RuntimeSettingsDefaults(
     int ReservedCompletionTokens,
@@ -122,7 +125,10 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         int recentSummaryTargetCharacters,
         int goalLedgerMaxTokens,
         long expectedRevision,
-        CancellationToken cancellationToken = default);
+        CancellationToken cancellationToken = default,
+        string? goalLedgerMode = null,
+        bool? goalLedgerEnableThinking = null,
+        bool? compactionEnableThinking = null);
 }
 
 internal sealed class RuntimeSettingsStore(IConfiguration configuration, RuntimeSettingsDefaults defaults) : IRuntimeSettingsStore
@@ -148,7 +154,8 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
             SELECT reserved_completion_tokens, foreground_exec_timeout_seconds,
                    background_exec_timeout_seconds, interactive_session_limit,
                    archive_summary_target_characters,
-                   recent_summary_target_characters, revision, goal_ledger_max_tokens
+                   recent_summary_target_characters, revision, goal_ledger_max_tokens,
+                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking
             FROM runtime_settings
             WHERE singleton = TRUE;
             """;
@@ -179,8 +186,13 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         int recentSummaryTargetCharacters,
         int goalLedgerMaxTokens,
         long expectedRevision,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        string? goalLedgerMode = null,
+        bool? goalLedgerEnableThinking = null,
+        bool? compactionEnableThinking = null)
     {
+        if (goalLedgerMode is not null && !GoalLedgerSettings.IsValidWireMode(goalLedgerMode))
+            throw new ArgumentOutOfRangeException(nameof(goalLedgerMode));
         ValidateGoalLedgerMaxTokens(goalLedgerMaxTokens);
         ValidateReservedCompletionTokens(reservedCompletionTokens);
         ValidateForegroundExecTimeoutSeconds(foregroundExecTimeoutSeconds);
@@ -199,13 +211,17 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                 archive_summary_target_characters = @archive_summary_target_characters,
                 recent_summary_target_characters = @recent_summary_target_characters,
                 goal_ledger_max_tokens = @goal_ledger_max_tokens,
+                goal_ledger_mode = COALESCE(@goal_ledger_mode, goal_ledger_mode),
+                goal_ledger_enable_thinking = COALESCE(@goal_ledger_enable_thinking, goal_ledger_enable_thinking),
+                compaction_enable_thinking = COALESCE(@compaction_enable_thinking, compaction_enable_thinking),
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
             RETURNING reserved_completion_tokens, foreground_exec_timeout_seconds,
                       background_exec_timeout_seconds, interactive_session_limit,
                       archive_summary_target_characters,
-                      recent_summary_target_characters, revision, goal_ledger_max_tokens;
+                      recent_summary_target_characters, revision, goal_ledger_max_tokens,
+                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking;
             """;
 
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -219,6 +235,9 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.AddWithValue("recent_summary_target_characters", recentSummaryTargetCharacters);
         command.Parameters.AddWithValue("goal_ledger_max_tokens", goalLedgerMaxTokens);
         command.Parameters.AddWithValue("expected_revision", expectedRevision);
+        command.Parameters.Add("goal_ledger_mode", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)goalLedgerMode ?? DBNull.Value;
+        command.Parameters.Add("goal_ledger_enable_thinking", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)goalLedgerEnableThinking ?? DBNull.Value;
+        command.Parameters.Add("compaction_enable_thinking", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)compactionEnableThinking ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? Read(reader)
@@ -265,5 +284,6 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
 
     private static RuntimeSettings Read(NpgsqlDataReader reader) => new(
         reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
-        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6), reader.GetInt32(7));
+        reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6), reader.GetInt32(7),
+        reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetBoolean(9), reader.GetBoolean(10));
 }

@@ -1,4 +1,4 @@
-/** Undefined follows the latest two summaries; null reveals the entire transcript.
+/** Undefined follows the latest summary; null reveals the entire transcript.
  * A key pins an explicitly expanded boundary across incoming transcript updates.
  * One retained row may precede the window to keep an active interaction mounted;
  * it does not change the history boundary or older-section navigation.
@@ -11,9 +11,8 @@ export function windowTranscript<Row extends { key: string; kind: string }>(
   let start = startKey === null ? 0 : startKey === undefined ? -1 : rows.findIndex((row) => row.key === startKey)
   if (start < 0) {
     start = 0
-    let summaries = 0
     for (let index = rows.length - 1; index >= 0; index -= 1) {
-      if (rows[index]!.kind === 'compaction' && ++summaries === 2) {
+      if (rows[index]!.kind === 'compaction') {
         start = index
         break
       }

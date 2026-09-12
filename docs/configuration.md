@@ -6,7 +6,7 @@
 
 **Provider registry state** in PostgreSQL owns providers, role defaults and conversation selections after import. Complete legacy sections import once per owner; markers prevent restart from overwriting later edits. A section absent earlier can be imported later when complete. Use Settings/API to change an already imported record.
 
-**Runtime Settings and feature controls** also persist independently. A settings save is a full validated replacement with its current revision, not a partial JSON patch. Goal rollout is deployment-configured; Skills mode is a separate owner-scoped database setting. Never assume a mode or provider fallback from an older implementation plan.
+**Runtime Settings and feature controls** also persist independently. A settings save is a full validated replacement with its current revision, not a partial JSON patch. Goal rollout uses the deployment mode until explicitly saved in Settings → Runtime; the saved mode then overrides it across the installation. Skills mode is a separate owner-scoped database setting, also available in Settings → Runtime. Never assume a mode or provider fallback from an older implementation plan.
 
 ## Server keys and Compose overrides
 
@@ -49,7 +49,7 @@
 
 | Backend key | Compose override | Behavior |
 |---|---|---|
-| `GoalLedger:Mode` | `HARNESS_GOAL_LEDGER_MODE` | Backend default `disabled`; Compose default `shadow`. Accepts `disabled`, `shadow`, `active-canary`/`activecanary`, or `active`. |
+| `GoalLedger:Mode` | `HARNESS_GOAL_LEDGER_MODE` | Fallback until a runtime mode is saved: backend default `disabled`; Compose default `shadow`. Accepts `disabled`, `shadow`, `active-canary`/`activecanary`, or `active`. |
 | `GoalLedger:ProviderType` | `HARNESS_GOAL_LEDGER_PROVIDER_TYPE` | Legacy import type: `llama.cpp` or `vllm`; default `llama.cpp`. |
 | `GoalLedger:BaseUrl` | `HARNESS_GOAL_LEDGER_BASE_URL` | Legacy explicit observer endpoint import. |
 | `GoalLedger:Model` | `HARNESS_GOAL_LEDGER_MODEL` | Imported observer model, not the selected conversation model. |
@@ -70,9 +70,12 @@ Shadow observation consumes provider resources but injects no goal guidance. The
 | `archiveSummaryTargetCharacters` | 4,096 | 512–32,768. |
 | `recentSummaryTargetCharacters` | 8,192 | 512–32,768 and at least the archive target. |
 | `goalLedgerMaxTokens` | 16,384 | 1–131,072; exact main-provider token target when supported. Native continuation without exact counting applies the same numeric limit as an explicitly labeled UTF-8 byte safety budget. The 25% spillover ceiling is 20,480 by default. See live goal-delivery units and limits. |
+| `goalLedgerMode` | Deployment mode until saved | `disabled`, `shadow`, `activeCanary`, or `active`. Persistent installation-wide override; canary IDs remain deployment-configured. |
+| `goalLedgerEnableThinking` | `false` | Request optional thinking for goal-ledger analysis when supported by the provider. |
+| `compactionEnableThinking` | `false` | Request optional thinking for conversation/tool summarization and goal-progress summarization when supported. |
 | `revision` / request `expectedRevision` | Read current value | Optimistic concurrency; copy the current contract exactly rather than inventing an independent revision. |
 
-The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit.
+The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Mode and thinking changes apply at new observation/provider-call boundaries; in-flight calls retain their admitted options. Enabling thinking can consume response capacity and increase latency. It does not bypass existing output/context limits. Returning goal mode to Shadow or Disabled stops new guidance; previously delivered guidance follows its existing context lifetime. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit.
 
 ## Provider roles
 

@@ -1,5 +1,6 @@
 internal sealed class GoalProgressSummarizer(
-    IProviderRegistryReader providerRegistry, ProviderAdapterCatalog adapters)
+    IProviderRegistryReader providerRegistry, ProviderAdapterCatalog adapters,
+    IRuntimeSettingsAccessor? runtimeSettings = null)
 {
     internal static readonly HarnessTextCompletionOptions Options = new(EnableThinking: false);
 
@@ -25,6 +26,8 @@ internal sealed class GoalProgressSummarizer(
         deadline.CancelAfter(availableTime < provider.RequestTimeout ? availableTime : provider.RequestTimeout);
         try
         {
+            var options = runtimeSettings is not null && (await runtimeSettings.GetAsync(deadline.Token)).CompactionEnableThinking
+                ? Options with { EnableThinking = true } : Options;
             var messages = GoalProgressSummary.CreatePrompt(selection);
             var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
             var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
@@ -32,12 +35,12 @@ internal sealed class GoalProgressSummarizer(
             if (metadata.Capability.ContextMaximum is not int maximum)
                 return Unavailable("Compaction-provider context capacity is unavailable; selected details were preserved.");
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await metrics.CountPlainPromptTokensAsync(provider, messages, Options, deadline.Token));
+                await metrics.CountPlainPromptTokensAsync(provider, messages, options, deadline.Token));
             if ((long)promptTokens + GoalProgressSummary.CompletionTokens > maximum)
                 return Unavailable("Selected details and required context do not fit the summarizer. Choose a smaller group; nothing was changed.");
             var response = await completion.CompleteNonStreamingAsync(provider, messages,
                 GoalProgressSummary.CompletionTokens, 0, GoalProgressSummary.MaximumProviderResponseBytes,
-                HarnessPromptCaching.PreferReuse, Options, deadline.Token);
+                HarnessPromptCaching.PreferReuse, options, deadline.Token);
             // Rejected content can still carry a valid provider usage receipt.
             // Capture only internally consistent counts before envelope validation
             // so discarded output does not silently erase an observed model bill.

@@ -4,6 +4,20 @@ namespace Harness.Server.Tests;
 
 public sealed class GoalProgressSummarizerTests
 {
+    [Fact]
+    public async Task RuntimeReasoningSelectionIsFreshAndMatchesExactCounting()
+    {
+        var runtime = new MutableRuntimeSettingsAccessor
+        { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, CompactionEnableThinking: true) };
+        var adapter = new SummaryAdapter { ExpectedThinking = true };
+        var service = new GoalProgressSummarizer(new SummaryRegistry(adapter.Provider), new([adapter]), runtime);
+        Assert.Equal("summarized", (await service.CompleteAsync(adapter.Provider, Selection(), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).Result.Status);
+        runtime.Value = runtime.Value with { CompactionEnableThinking = false, GoalLedgerEnableThinking = true };
+        adapter.ExpectedThinking = false;
+        Assert.Equal("summarized", (await service.CompleteAsync(adapter.Provider, Selection(), TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken)).Result.Status);
+        Assert.Equal(2, adapter.Calls);
+    }
+
     [Theory]
     [InlineData(500)]
     [InlineData(768)]
@@ -132,6 +146,8 @@ public sealed class GoalProgressSummarizerTests
             new Uri("http://summary.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0);
         public ProviderPluginDescriptor Descriptor { get; } = new("test-summary", "Summary test",
             ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion, []);
+        internal bool ExpectedThinking { get; set; }
+        private HarnessTextCompletionOptions? countedOptions;
         internal string Scenario { get; init; } = "success";
         internal string Text { get; init; } = "The fix is implemented. Targeted tests pass; live verification is pending.";
         internal int MaximumContext { get; set; } = 32768;
@@ -148,8 +164,8 @@ public sealed class GoalProgressSummarizerTests
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token) => throw new InvalidOperationException("Explicit options required.");
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessTextCompletionOptions options, CancellationToken token)
         {
-            Assert.Same(GoalProgressSummarizer.Options, options);
-            Assert.False(options.EnableThinking); Assert.Null(options.Function); Assert.Null(options.AdditionalFunction); Assert.Null(options.JsonSchema);
+            countedOptions = options;
+            Assert.Equal(ExpectedThinking, options.EnableThinking); Assert.Null(options.Function); Assert.Null(options.AdditionalFunction); Assert.Null(options.JsonSchema);
             Assert.Equal(2, messages.Count);
             counted = messages;
             return Task.FromResult(100);
@@ -160,7 +176,7 @@ public sealed class GoalProgressSummarizerTests
             int maximum, double? temperature, int bytes, HarnessPromptCaching caching, HarnessTextCompletionOptions options, CancellationToken token)
         {
             Calls++;
-            Assert.Same(counted, messages); Assert.Same(GoalProgressSummarizer.Options, options);
+            Assert.Same(counted, messages); Assert.Same(countedOptions, options);
             Assert.Equal(GoalProgressSummary.CompletionTokens, maximum);
             Assert.Equal(GoalProgressSummary.MaximumProviderResponseBytes, bytes);
             if (Scenario == "wait") await Task.Delay(Timeout.InfiniteTimeSpan, token);

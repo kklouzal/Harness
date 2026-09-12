@@ -559,11 +559,12 @@ public sealed class GoalLedgerStorePostgreSqlTests
 
             var (shadowConversation, shadowRun) = await InsertRunningConversationAsync(
                 connectionString, owner.Id, "Observe this in shadow.");
+            var runtime = new MutableRuntimeSettingsAccessor();
             var shadow = new GoalLedgerObserver(
                 new GoalLedgerSettings(GoalLedgerRolloutMode.Shadow,
                     new HashSet<Guid>(), new HashSet<Guid>()),
                 store, registry, adapters, broadcaster,
-                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
+                NullLogger<GoalLedgerObserver>.Instance, runtime);
 
             Assert.Null(await shadow.ObserveAsync(
                 owner.Id, shadowConversation, shadowRun, isolated: false,
@@ -577,18 +578,39 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.Equal(GoalLedgerSettings.MaxProviderResponseBytes,
                 plugin.LastMaxResponseBytes);
 
+            // Resolve every observation and guidance boundary on this same observer instance.
+            // No-new-evidence projections must also obey the current mode.
+            runtime.Value = runtime.Value with { GoalLedgerMode = "active", GoalLedgerEnableThinking = true };
+            Assert.True(await shadow.GuidanceEnabledAsync(owner.Id, shadowConversation, CancellationToken.None));
+            Assert.NotNull(await shadow.ObserveAsync(owner.Id, shadowConversation, shadowRun, false, CancellationToken.None));
+            Assert.Equal(1, plugin.CallCount);
+            foreach (var mode in new[] { "shadow", "disabled" })
+            {
+                runtime.Value = runtime.Value with { GoalLedgerMode = mode };
+                Assert.False(await shadow.GuidanceEnabledAsync(owner.Id, shadowConversation, CancellationToken.None));
+                Assert.Null(await shadow.ObserveAsync(owner.Id, shadowConversation, shadowRun, false, CancellationToken.None));
+                Assert.Equal(1, plugin.CallCount);
+            }
+            runtime.Value = runtime.Value with { GoalLedgerMode = "active" };
+            var (thinkingConversation, thinkingRun) = await InsertRunningConversationAsync(
+                connectionString, owner.Id, "Observe this with reasoning enabled.");
+            Assert.NotNull(await shadow.ObserveAsync(owner.Id, thinkingConversation, thinkingRun, false, CancellationToken.None));
+            Assert.True(plugin.LastOptions!.EnableThinking);
+            runtime.Value = runtime.Value with { GoalLedgerMode = "shadow", GoalLedgerEnableThinking = false };
+
             var (activeConversation, activeRun) = await InsertRunningConversationAsync(
                 connectionString, owner.Id, "Observe and inject this.");
             var active = new GoalLedgerObserver(
                 new GoalLedgerSettings(GoalLedgerRolloutMode.Active,
                     new HashSet<Guid>(), new HashSet<Guid>()),
                 store, registry, adapters, broadcaster,
-                NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
+                NullLogger<GoalLedgerObserver>.Instance, new MutableRuntimeSettingsAccessor
+                { Value = runtime.Value with { GoalLedgerMode = "active", GoalLedgerEnableThinking = true } });
 
             var projection = Assert.IsType<GoalLedgerProjection>(await active.ObserveAsync(
                 owner.Id, activeConversation, activeRun, isolated: false,
                 CancellationToken.None));
-            Assert.Equal(2, plugin.CallCount);
+            Assert.Equal(3, plugin.CallCount);
             Assert.Contains("Current focus: Implement the requested feature", projection.Content,
                 StringComparison.Ordinal);
             Assert.Equal(1, projection.Revision);
@@ -613,7 +635,8 @@ public sealed class GoalLedgerStorePostgreSqlTests
             await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => active.ObserveAsync(
                 owner.Id, failedActiveConversation, failedActiveRun, isolated: false,
                 CancellationToken.None));
-            Assert.Equal(8, plugin.CallCount); // Two successful calls and two failed observations with three calls each.
+            Assert.Equal(9, plugin.CallCount); // Three successful calls and two failed observations with three calls each.
+            Assert.True(plugin.LastOptions!.EnableThinking); // Corrective calls preserve the admitted setting.
 
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();

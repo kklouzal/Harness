@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 
-type SkillMode = 'disabled' | 'shadow' | 'active'
 type SkillSummary = { id: string; title: string; status: string; revision: number; retirementReason: string | null }
 type SkillPage = { skills: SkillSummary[]; hasMore: boolean; nextCursor: string | null }
 type MiningStatus = { pending: number; completed: number; failed: number; stale: number; calls: number; promptTokens: number | null; completionTokens: number | null; unknownUsageCalls: number; lastFailure?: string | null }
@@ -64,18 +64,12 @@ export function SkillsPanel({ agentId }: { agentId: string }) {
       <p>Learn reusable procedures from this agent’s settled conversation evidence. Guidance does not replace your instructions or prove that a task succeeded.</p>
       {error && <p className="error" role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
-      <label htmlFor="skill-mode">Skill use across all agents</label>
-      <select id="skill-mode" disabled={busy || mode === null} value={mode ?? 'disabled'} onChange={(event) => {
-        const nextMode = event.target.value as SkillMode
+      <SkillModeControl mode={mode} disabled={busy} onChange={nextMode => {
         void perform(async (signal) => {
           const settings = await api<{ mode: SkillMode }>('/api/skills/settings', { ...jsonRequest({ mode: nextMode }, 'PUT'), signal })
           if (!signal.aborted) setMode(settings.mode)
         })
-      }}>
-        <option value="disabled">Disabled — no new learning or guidance</option>
-        <option value="shadow">Shadow — learn without new guidance</option>
-        <option value="active">Active — learn and use skills</option>
-      </select>
+      }} />
       <div className={workspaceClasses.toolbar}>
         <button type="button" disabled={busy || mode === null || mode === 'disabled'} onClick={() => void perform(async (signal) => {
           const enrolled = await api<number>(`${path}/mine`, { method: 'POST', signal })

@@ -17,6 +17,7 @@ import {
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
+import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { compareCompactions, loadCompactionPage, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import {
   appendQueuedTurn,
@@ -332,6 +333,9 @@ export function App() {
   const [settingsArchiveSummaryCharacters, setSettingsArchiveSummaryCharacters] = useState('')
   const [settingsRecentSummaryCharacters, setSettingsRecentSummaryCharacters] = useState('')
   const [settingsGoalLedgerMaxTokens, setSettingsGoalLedgerMaxTokens] = useState('')
+  const [settingsGoalLedgerMode, setSettingsGoalLedgerMode] = useState<GoalLedgerDeploymentStatus['mode']>('disabled')
+  const [settingsGoalLedgerEnableThinking, setSettingsGoalLedgerEnableThinking] = useState(false)
+  const [settingsCompactionEnableThinking, setSettingsCompactionEnableThinking] = useState(false)
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
@@ -2740,6 +2744,9 @@ export function App() {
       setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
       setSettingsGoalLedgerMaxTokens(String(loaded.goalLedgerMaxTokens))
+      setSettingsGoalLedgerMode(loaded.goalLedgerMode)
+      setSettingsGoalLedgerEnableThinking(loaded.goalLedgerEnableThinking)
+      setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
       setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
     } catch (error) {
@@ -2858,7 +2865,7 @@ export function App() {
 
   async function saveRuntimeSettings(event: FormEvent) {
     event.preventDefault()
-    if (!runtimeSettings) return
+    if (!runtimeSettings || settingsSaving) return
     const tokens = Number(settingsTokens)
     if (settingsValidation) {
       setSettingsError(settingsValidation)
@@ -2879,6 +2886,9 @@ export function App() {
         archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
         recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
         goalLedgerMaxTokens: Number(settingsGoalLedgerMaxTokens),
+        goalLedgerMode: settingsGoalLedgerMode,
+        goalLedgerEnableThinking: settingsGoalLedgerEnableThinking,
+        compactionEnableThinking: settingsCompactionEnableThinking,
         expectedRevision: runtimeSettings.revision,
       }, 'PUT'))
       setRuntimeSettings(saved)
@@ -2889,9 +2899,19 @@ export function App() {
       setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
       setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
       setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
+      setSettingsGoalLedgerMode(saved.goalLedgerMode)
+      setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
+      setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
       setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
-      const status = await api<ProviderStatus>('/api/provider/status')
-      setProviderStatus(status)
+      setGoalLedgerDeployment((current) => current ? { ...current, mode: saved.goalLedgerMode, observes: saved.goalLedgerMode !== 'disabled', activeForAll: saved.goalLedgerMode === 'active' } : null)
+      const refreshed = await Promise.allSettled([
+        api<ProviderStatus>('/api/provider/status'),
+        api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
+      ])
+      if (refreshed[0].status === 'fulfilled') setProviderStatus(refreshed[0].value)
+      if (refreshed[1].status === 'fulfilled') setGoalLedgerDeployment(refreshed[1].value)
+      if (refreshed.some((result) => result.status === 'rejected'))
+        setSettingsStatus('Settings saved. Live provider status could not be refreshed; reopen Settings to retry.')
     } catch (error) {
       setSettingsError(error instanceof Error ? error.message : 'Settings could not be saved.')
     } finally {
@@ -3873,10 +3893,10 @@ export function App() {
                 <p>{goalLedgerDeployment.mode === 'disabled'
                   ? 'Observer calls and prompt projection are disabled.'
                   : goalLedgerDeployment.mode === 'shadow'
-                    ? 'The observer records live replacement ledgers without changing main-model prompts or blocking runs.'
+                    ? 'The observer records goals without adding new goal guidance. Observation still runs at the normal conversation boundaries.'
                     : goalLedgerDeployment.mode === 'activeCanary'
                       ? `Shadow for ordinary conversations; active for ${goalLedgerDeployment.canaryConversationCount} selected conversation${goalLedgerDeployment.canaryConversationCount === 1 ? '' : 's'} and ${goalLedgerDeployment.canaryOwnerCount} selected owner${goalLedgerDeployment.canaryOwnerCount === 1 ? '' : 's'}.`
-                      : 'Every run requires a successful observation and receives the current ledger before its first main-provider call.'}</p>
+                      : 'The observer tracks goals and supplies current goal guidance to new model calls. Observation failures remain visible and preserve accepted goals.'}</p>
                 <small>{goalLedgerDeployment.providerConfigured
                   ? `${goalLedgerDeployment.providerName} · ${goalLedgerDeployment.providerModel}${goalLedgerDeployment.providerEligible ? ' · eligible' : ' · not eligible for goal observation'}`
                   : 'No explicit observer provider is configured. Select one from the Providers registry.'}</small>
@@ -3893,6 +3913,8 @@ export function App() {
                 <p className="settings-conversion"><strong>{Number(settingsTokens || 0).toLocaleString()} tokens</strong>{providerStatus?.contextMaximum ? ` of ${providerStatus.contextMaximum.toLocaleString()} (${reservePercentage(Number(settingsTokens), providerStatus.contextMaximum)?.toFixed(2)}%)` : ' · live percentage unavailable'}</p>
                 <fieldset className="settings-timeouts">
                   <legend>Conversation summary slots</legend>
+                  <label><input checked={settingsCompactionEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for summarization and compaction</label>
+                  <small>Also applies to goal-progress summaries. Used when the selected provider supports thinking; it can increase latency and consume response capacity.</small>
                   <label htmlFor="settings-archive-summary-characters">Archive summary target</label>
                   <div className="settings-input-suffix"><input aria-describedby={settingsArchiveError ? 'settings-archive-summary-characters-error' : undefined} aria-invalid={Boolean(settingsArchiveError)} id="settings-archive-summary-characters" min="512" max="32768" step="1" type="number" value={settingsArchiveSummaryCharacters} onChange={(event) => { setSettingsArchiveSummaryCharacters(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>chars</span></div>
                   {settingsArchiveError && <small className="field-error" id="settings-archive-summary-characters-error">{settingsArchiveError}</small>}
@@ -3919,11 +3941,22 @@ export function App() {
                 </fieldset>
                 <fieldset className="settings-timeouts">
                   <legend>Goal ledger</legend>
+                  <label htmlFor="settings-goal-ledger-mode">Goal-ledger mode</label>
+                  <select id="settings-goal-ledger-mode" disabled={settingsSaving} value={settingsGoalLedgerMode} onChange={(event) => { setSettingsGoalLedgerMode(event.target.value as GoalLedgerDeploymentStatus['mode']); setSettingsError(null); setSettingsStatus(null) }}>
+                    <option value="disabled">Disabled</option>
+                    <option value="shadow">Shadow: observe without new guidance</option>
+                    <option value="active">Active: observe and guide</option>
+                    {runtimeSettings.goalLedgerMode === 'activeCanary' && <option value="activeCanary">Active for configured canaries</option>}
+                  </select>
+                  <small>Applies across this Harness installation after saving. Disabling or returning to Shadow stops new guidance; it does not erase guidance already present in conversation history.</small>
+                  <label><input checked={settingsGoalLedgerEnableThinking} disabled={settingsSaving} onChange={(event) => { setSettingsGoalLedgerEnableThinking(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Request thinking for goal-ledger analysis</label>
+                  <small>Used when the goal provider supports thinking. It can increase latency and consume response capacity.</small>
                   <label htmlFor="settings-goal-ledger-max-tokens">Goal ledger token target</label>
                   <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
                   <small id="settings-goal-ledger-max-tokens-help">Target for the rendered ledger, with 25% spillover. Supported main providers count the actual guidance carrier; native providers without exact counting use the same numeric bound as explicitly labeled UTF-8 safety bytes. Corrections preserve evidence if they fail. Delivery and retained context have separate limits.</small>
                   {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
                 </fieldset>
+                <SkillModeSettings />
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
                 <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}

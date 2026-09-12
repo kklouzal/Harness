@@ -7,20 +7,24 @@ internal sealed class ProviderCompactionService
     private readonly IProviderRegistryReader _providerRegistry;
     private readonly CurrentIdentity _currentIdentity;
     private readonly ProviderAdapterCatalog _providerAdapters;
+    private readonly IRuntimeSettingsAccessor? _runtimeSettings;
 
     public ProviderCompactionService(
         CompactionPolicySettings settings,
         IProviderRegistryReader providerRegistry,
         CurrentIdentity currentIdentity,
-        ProviderAdapterCatalog providerAdapters)
+        ProviderAdapterCatalog providerAdapters,
+        IRuntimeSettingsAccessor? runtimeSettings = null)
     {
         _settings = settings;
         _providerRegistry = providerRegistry;
         _currentIdentity = currentIdentity;
         _providerAdapters = providerAdapters;
+        _runtimeSettings = runtimeSettings;
     }
 
-    private static readonly HarnessTextCompletionOptions CompletionOptions = new(EnableThinking: false);
+    private async Task<HarnessTextCompletionOptions> GetCompletionOptionsAsync(CancellationToken token) =>
+        new(EnableThinking: _runtimeSettings is not null && (await _runtimeSettings.GetAsync(token)).CompactionEnableThinking);
 
     internal const int MaxProviderResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     internal const int MaxSourceTranscriptBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
@@ -83,7 +87,7 @@ internal sealed class ProviderCompactionService
             throw Unavailable("Configured compaction provider was unavailable.");
 
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
-        return new ConversationSummaryAdmission(contextMaximum);
+        return new ConversationSummaryAdmission(contextMaximum, await GetCompletionOptionsAsync(cancellationToken));
     }
 
     internal Task<PreparedConversationSummary?> TryPrepareRecentConversationAsync(
@@ -127,13 +131,14 @@ internal sealed class ProviderCompactionService
         IReadOnlyList<HarnessMessage> messages;
         try { messages = buildMessages(); }
         catch (CompactionSourceTooLargeException) { return null; }
+        var options = admission.Options ?? await GetCompletionOptionsAsync(cancellationToken);
         var promptMetrics = ResolvePromptMetrics(provider);
         int promptTokens;
         try
         {
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await promptMetrics.CountPlainPromptTokensAsync(
-                    provider, messages, CompletionOptions, cancellationToken));
+                    provider, messages, options, cancellationToken));
         }
         catch (ProviderPromptMeasurementTooLargeException)
         {
@@ -149,7 +154,7 @@ internal sealed class ProviderCompactionService
         if (admission.ContextMaximum - (long)promptTokens < requestedCompletionTokens)
             return null;
         return new PreparedConversationSummary(
-            messages, promptTokens, requestedCompletionTokens, targetCharacters);
+            messages, promptTokens, requestedCompletionTokens, targetCharacters, Options: options);
     }
 
     internal async Task<ConversationSummaryResult> SummarizePreparedConversationAsync(
@@ -175,7 +180,7 @@ internal sealed class ProviderCompactionService
             // Reduce ordered partial summaries, never commit a partially processed run.
             var source = string.Join("\n\n", summaries.Select((summary, index) =>
                 $"CHRONOLOGICAL PART {index + 1}:\n{summary}"));
-            var admission = new ConversationSummaryAdmission(prepared.ContextMaximum);
+            var admission = new ConversationSummaryAdmission(prepared.ContextMaximum, prepared.Options);
             var merged = await PrepareFragmentTreeAsync(provider, source, "", ArchiveConversationSystemContract,
                 admission, prepared.TargetCharacters, prepared.Hint, cancellationToken);
             if (merged is null || (merged.Chunks is { } next && next.Count >= chunks.Count))
@@ -199,7 +204,7 @@ internal sealed class ProviderCompactionService
                     await ResolveTextCompletion(provider).CompleteNonStreamingAsync(
                         provider, prepared.Messages, prepared.RequestedCompletionTokens, null,
                         MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
-                        CompletionOptions, cancellationToken),
+                        prepared.Options ?? new(EnableThinking: false), cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseConversationCompletion(
                     response, prepared.PromptTokens, prepared.RequestedCompletionTokens,
@@ -253,6 +258,7 @@ internal sealed class ProviderCompactionService
         var provider = await ResolveProviderAsync(cancellationToken);
         var messages = BuildMessages(source);
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
+        var options = await GetCompletionOptionsAsync(cancellationToken);
         var promptMetrics = ResolvePromptMetrics(provider);
         var completionAdapter = ResolveTextCompletion(provider);
         int promptTokens;
@@ -260,7 +266,7 @@ internal sealed class ProviderCompactionService
         {
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await promptMetrics.CountPlainPromptTokensAsync(
-                    provider, messages, CompletionOptions, cancellationToken));
+                    provider, messages, options, cancellationToken));
         }
         catch (Exception exception) when (IsProviderFailure(exception, cancellationToken))
         {
@@ -283,7 +289,7 @@ internal sealed class ProviderCompactionService
                     await completionAdapter.CompleteNonStreamingAsync(
                         provider, messages, requestedCompletionTokens, null,
                         MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
-                        CompletionOptions, cancellationToken),
+                        options, cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseToolPairCompletion(
                     response, promptTokens, requestedCompletionTokens, source.ResultContent);
@@ -460,6 +466,8 @@ internal sealed class ProviderCompactionService
         ConversationSummaryAdmission admission, int targetCharacters, string? hint, CancellationToken cancellationToken)
     {
         const int maxChunks = 64;
+        if (admission.Options is null)
+            admission = admission with { Options = await GetCompletionOptionsAsync(cancellationToken) };
         var chunks = new List<PreparedConversationSummary>();
         async Task<bool> VisitAsync(int offset, int length, int depth)
         {
@@ -488,7 +496,7 @@ internal sealed class ProviderCompactionService
         if (!await VisitAsync(0, evidence.Length, 0)) return null;
         if (chunks.Count == 1) return chunks[0];
         return new PreparedConversationSummary([], 0, ConversationCompletionTokens(targetCharacters), targetCharacters,
-            chunks, admission.ContextMaximum, hint);
+            chunks, admission.ContextMaximum, hint, Options: admission.Options);
     }
 
     private static IReadOnlyList<HarnessMessage> BuildBoundedConversationRequest(
@@ -764,8 +772,9 @@ internal sealed record PreparedConversationSummary(
     IReadOnlyList<PreparedConversationSummary>? Chunks = null,
     int ContextMaximum = 0,
     string? Hint = null,
-    int ReductionDepth = 0);
+    int ReductionDepth = 0,
+    HarnessTextCompletionOptions? Options = null);
 
 internal sealed record ConversationSummaryResult(string Content, int CompletionTokens);
 
-internal sealed record ConversationSummaryAdmission(int ContextMaximum);
+internal sealed record ConversationSummaryAdmission(int ContextMaximum, HarnessTextCompletionOptions? Options = null);

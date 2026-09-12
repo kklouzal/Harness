@@ -59,7 +59,7 @@ public sealed class RuntimeSettingsEndpointTests
         await using var factory = new SettingsFactory(store, handler);
         using var client = factory.CreateClient();
 
-        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0),
+        Assert.Equal(new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0, GoalLedgerMode: "disabled"),
             await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
 
         using var update = await client.PutAsJsonAsync("/api/settings", new
@@ -233,16 +233,93 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal(0, handler.RequestCount);
     }
 
+    [Fact]
+    public async Task AuxiliaryControlsPreserveDeploymentDefaultAndUpdateStatusWithoutRestart()
+    {
+        var store = new MemoryRuntimeSettingsStore();
+        await using var factory = new SettingsFactory(store, goalMode: "active-canary");
+        using var client = factory.CreateClient();
+        var current = (await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"))!;
+        Assert.Equal("activeCanary", current.GoalLedgerMode);
+        Assert.False(current.GoalLedgerEnableThinking);
+        Assert.False(current.CompactionEnableThinking);
+        foreach (var mode in new[] { "active", "shadow", "disabled", "activeCanary" })
+        {
+            using var response = await client.PutAsJsonAsync("/api/settings", new
+            {
+                current.ReservedCompletionTokens,
+                current.ForegroundExecTimeoutSeconds,
+                current.BackgroundExecTimeoutSeconds,
+                current.InteractiveSessionLimit,
+                current.ArchiveSummaryTargetCharacters,
+                current.RecentSummaryTargetCharacters,
+                expectedRevision = current.Revision,
+                goalLedgerMode = mode,
+                goalLedgerEnableThinking = true,
+                compactionEnableThinking = true
+            });
+            Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+            current = (await response.Content.ReadFromJsonAsync<RuntimeSettings>())!;
+            Assert.Equal(mode, current.GoalLedgerMode);
+            Assert.True(current.GoalLedgerEnableThinking);
+            Assert.True(current.CompactionEnableThinking);
+            var status = await client.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/goal-ledger/status");
+            Assert.Equal(mode, status.GetProperty("mode").GetString());
+            Assert.Equal(mode != "disabled", status.GetProperty("observes").GetBoolean());
+            Assert.Equal(mode == "active", status.GetProperty("activeForAll").GetBoolean());
+        }
+        using var legacyUpdate = await client.PutAsJsonAsync("/api/settings", new
+        {
+            current.ReservedCompletionTokens,
+            current.ForegroundExecTimeoutSeconds,
+            current.BackgroundExecTimeoutSeconds,
+            current.InteractiveSessionLimit,
+            current.ArchiveSummaryTargetCharacters,
+            current.RecentSummaryTargetCharacters,
+            expectedRevision = current.Revision
+        });
+        Assert.Equal(HttpStatusCode.OK, legacyUpdate.StatusCode);
+        var preserved = (await legacyUpdate.Content.ReadFromJsonAsync<RuntimeSettings>())!;
+        Assert.Equal(current with { Revision = current.Revision + 1 }, preserved);
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("ACTIVE")]
+    [InlineData("unknown")]
+    public async Task InvalidGoalModeIsRejectedBeforeProviderLookup(string mode)
+    {
+        var handler = new MetadataHandler();
+        await using var factory = new SettingsFactory(new(), handler);
+        using var client = factory.CreateClient();
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 4096,
+            foregroundExecTimeoutSeconds = 900,
+            backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192,
+            expectedRevision = 0,
+            goalLedgerMode = mode
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, handler.RequestCount);
+    }
+
     private sealed class SettingsFactory(
         MemoryRuntimeSettingsStore store,
         MetadataHandler? handler = null,
-        ProviderConfig? provider = null) : WebApplicationFactory<Program>
+        ProviderConfig? provider = null,
+        string goalMode = "disabled") : WebApplicationFactory<Program>
     {
         protected override void ConfigureWebHost(IWebHostBuilder builder)
         {
             builder.ConfigureAppConfiguration((_, configuration) => configuration.AddInMemoryCollection(
                 new Dictionary<string, string?>
                 {
+                    ["GoalLedger:Mode"] = goalMode,
+                    ["GoalLedger:CanaryOwnerIds"] = TestApplicationFactory.User.Id.ToString(),
                     ["LlamaCpp:BaseUrl"] = "http://provider.invalid/prefix/",
                     ["LlamaCpp:Model"] = "test-model",
                     ["LlamaCpp:RequestTimeoutSeconds"] = "120"
@@ -332,7 +409,10 @@ public sealed class RuntimeSettingsEndpointTests
             int recentSummaryTargetCharacters,
             int goalLedgerMaxTokens,
             long expectedRevision,
-            CancellationToken cancellationToken = default)
+            CancellationToken cancellationToken = default,
+            string? goalLedgerMode = null,
+            bool? goalLedgerEnableThinking = null,
+            bool? compactionEnableThinking = null)
         {
             if (_value.Revision != expectedRevision) return Task.FromResult<RuntimeSettings?>(null);
             _value = new RuntimeSettings(
@@ -343,7 +423,9 @@ public sealed class RuntimeSettingsEndpointTests
                 archiveSummaryTargetCharacters,
                 recentSummaryTargetCharacters,
                 expectedRevision + 1,
-                goalLedgerMaxTokens);
+                goalLedgerMaxTokens, goalLedgerMode ?? _value.GoalLedgerMode,
+                goalLedgerEnableThinking ?? _value.GoalLedgerEnableThinking,
+                compactionEnableThinking ?? _value.CompactionEnableThinking);
             return Task.FromResult<RuntimeSettings?>(_value);
         }
     }

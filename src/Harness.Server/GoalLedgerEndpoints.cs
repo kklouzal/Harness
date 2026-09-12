@@ -7,11 +7,13 @@ internal static class GoalLedgerEndpoints
 
     private static async Task<IResult> GetStatusAsync(
         GoalLedgerSettings settings,
+        IRuntimeSettingsAccessor runtimeSettings,
         IProviderRegistryReader providerRegistry,
         ProviderAdapterCatalog providerAdapters,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
+        settings = settings.Resolve(await runtimeSettings.GetAsync(cancellationToken));
         var provider = await providerRegistry.GetDefaultGoalLedgerAsync(
             currentIdentity.User.Id, cancellationToken);
         var eligible = provider is not null

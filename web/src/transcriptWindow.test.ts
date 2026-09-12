@@ -9,32 +9,37 @@ const compactions = messages.slice(0, 3).map((m) => ({ id: m.id, cutoffKind: 'or
 const rows = prepareTranscript(messages, [], [], [], compactions)
 const keys = (items: { key: string }[]) => items.map((item) => item.key)
 
-test('defaults to second newest exact boundary inclusive and reveals one section at a time', () => {
+test('defaults to newest exact boundary inclusive and reveals one section at a time', () => {
   const initial = windowTranscript(rows)
-  assert.deepEqual(keys(initial.rows), ['compaction:b', 'message:c', 'compaction:c', 'message:d'])
-  assert.equal(initial.startKey, 'compaction:b')
-  assert.equal(initial.olderStartKey, 'compaction:a')
+  assert.deepEqual(keys(initial.rows), ['compaction:c', 'message:d'])
+  assert.equal(initial.startKey, 'compaction:c')
+  assert.equal(initial.olderStartKey, 'compaction:b')
   assert.equal(initial.hasOlder, true)
   const older = windowTranscript(rows, initial.olderStartKey)
-  assert.deepEqual(keys(older.rows), keys(rows).slice(1))
-  assert.equal(older.olderStartKey, null)
+  assert.deepEqual(keys(older.rows), ['compaction:b', 'message:c', 'compaction:c', 'message:d'])
+  assert.equal(older.olderStartKey, 'compaction:a')
   assert.equal(older.hasOlder, true)
-  assert.deepEqual(windowTranscript(rows, older.olderStartKey), { rows, startKey: null, olderStartKey: null, hasOlder: false })
+  const oldest = windowTranscript(rows, older.olderStartKey)
+  assert.deepEqual(keys(oldest.rows), keys(rows).slice(1))
+  assert.equal(oldest.olderStartKey, null)
+  assert.deepEqual(windowTranscript(rows, oldest.olderStartKey), { rows, startKey: null, olderStartKey: null, hasOlder: false })
 })
 
-test('empty history and fewer than two boundaries keep all rows', () => {
+test('empty history and no boundaries keep all rows; a single boundary unloads its prefix', () => {
   assert.deepEqual(windowTranscript([]), { rows: [], startKey: null, olderStartKey: null, hasOlder: false })
-  for (const count of [0, 1]) {
-    const prepared = prepareTranscript(messages, [], [], [], compactions.slice(0, count))
-    assert.equal(windowTranscript(prepared).rows, prepared)
-  }
+  const prepared = prepareTranscript(messages, [], [], [], [])
+  assert.equal(windowTranscript(prepared).rows, prepared)
+  const single = windowTranscript(prepareTranscript(messages, [], [], [], compactions.slice(0, 1)))
+  assert.deepEqual(keys(single.rows), ['compaction:a', 'message:b', 'message:c', 'message:d'])
+  assert.equal(single.hasOlder, true)
+  assert.equal(single.olderStartKey, null)
 })
 
 test('pinned boundary survives new summaries; missing boundaries fall back to latest window', () => {
   const updated = prepareTranscript(messages, [], [], [], [...compactions, { ...compactions[2]!, id: 'd', cutoffSourceId: 'd' }])
-  assert.equal(windowTranscript(updated).startKey, 'compaction:c')
+  assert.equal(windowTranscript(updated).startKey, 'compaction:d')
   assert.equal(windowTranscript(updated, 'compaction:a').startKey, 'compaction:a')
-  assert.equal(windowTranscript(updated, 'missing').startKey, 'compaction:c')
+  assert.equal(windowTranscript(updated, 'missing').startKey, 'compaction:d')
   assert.equal(windowTranscript(updated, null).rows, updated)
 })
 
@@ -59,9 +64,9 @@ test('retained interaction survives newer summaries and is released when no long
   const updated = prepareTranscript(messages, [], [], [], [...compactions,
     { ...compactions[2]!, id: 'd', cutoffSourceId: 'd' }])
   const retained = windowTranscript(updated, undefined, 'message:a')
-  assert.deepEqual(keys(retained.rows), ['message:a', 'compaction:c', 'message:d', 'compaction:d'])
-  assert.equal(retained.startKey, 'compaction:c')
-  assert.equal(retained.olderStartKey, 'compaction:b')
+  assert.deepEqual(keys(retained.rows), ['message:a', 'compaction:d'])
+  assert.equal(retained.startKey, 'compaction:d')
+  assert.equal(retained.olderStartKey, 'compaction:c')
   assert.deepEqual(keys(windowTranscript(updated, undefined, null).rows), keys(retained.rows).slice(1))
 })
 
@@ -74,7 +79,7 @@ test('active orphan and repeated cutoff boundaries obey exact boundary insertion
   ])
   assert.equal(prepared[0]!.key, 'compaction:orphan')
   assert.ok(!keys(prepared).includes('compaction:ignored'))
-  assert.deepEqual(keys(windowTranscript(prepared).rows), ['compaction:c', 'compaction:repeat', 'message:d'])
+  assert.deepEqual(keys(windowTranscript(prepared).rows), ['compaction:repeat', 'message:d'])
 })
 
 test('keeps all row kinds and intact tool groups at first tool position; only visible callbacks run', () => {

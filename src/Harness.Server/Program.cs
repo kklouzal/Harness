@@ -298,12 +298,17 @@ app.MapGet("/api/me", (CurrentIdentity currentIdentity) => Results.Ok(currentIde
 
 app.MapGet("/api/settings", async (
     IRuntimeSettingsStore store,
+    GoalLedgerSettings goalLedgerSettings,
     CancellationToken cancellationToken) =>
-    Results.Ok(await store.GetAsync(cancellationToken)));
+{
+    var current = await store.GetAsync(cancellationToken);
+    return Results.Ok(current with { GoalLedgerMode = goalLedgerSettings.Resolve(current).WireMode });
+});
 
 app.MapPut("/api/settings", async (
     UpdateRuntimeSettingsRequest request,
     IRuntimeSettingsStore store,
+    GoalLedgerSettings goalLedgerSettings,
     IProviderRegistryReader providerRegistry,
     ProviderAdapterCatalog providerAdapters,
     CurrentIdentity currentIdentity,
@@ -342,6 +347,8 @@ app.MapPut("/api/settings", async (
     {
         return Results.BadRequest(new { error = "Maximum goal ledger tokens must be from 1 to 131072." });
     }
+    if (request.GoalLedgerMode is not null && !GoalLedgerSettings.IsValidWireMode(request.GoalLedgerMode))
+        return Results.BadRequest(new { error = "Goal ledger mode must be disabled, shadow, activeCanary, or active." });
     if (request.ExpectedRevision < 0)
     {
         return Results.BadRequest(new { error = "Expected revision must be non-negative." });
@@ -390,10 +397,11 @@ app.MapPut("/api/settings", async (
         request.RecentSummaryTargetCharacters,
         request.GoalLedgerMaxTokens ?? (await store.GetAsync(cancellationToken)).GoalLedgerMaxTokens,
         request.ExpectedRevision,
-        cancellationToken);
+        cancellationToken,
+        request.GoalLedgerMode, request.GoalLedgerEnableThinking, request.CompactionEnableThinking);
     return updated is null
         ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
-        : Results.Ok(updated);
+        : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
 });
 
 app.MapHarnessFeatures();
@@ -419,4 +427,7 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
     long ExpectedRevision,
-    int? GoalLedgerMaxTokens = null);
+    int? GoalLedgerMaxTokens = null,
+    string? GoalLedgerMode = null,
+    bool? GoalLedgerEnableThinking = null,
+    bool? CompactionEnableThinking = null);

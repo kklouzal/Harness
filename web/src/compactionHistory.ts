@@ -68,7 +68,7 @@ export async function loadCompactionPage(
   return { items: validated, beforeId: validated[0]?.id ?? null, hasMore: validated.length === 50 }
 }
 
-/** Fetch past unsuccessful attempts until two successful boundaries are available. */
+/** Fetch past unsuccessful attempts until a successful boundary is available. */
 export async function loadRecentCompactions(
   conversationId: string,
   signal: AbortSignal,
@@ -76,7 +76,7 @@ export async function loadRecentCompactions(
   let result = await loadCompactionPage(conversationId, null, signal)
   let succeeded = result.items.filter((item) => item.status === 'succeeded').length
   const pages = [result.items]
-  while (succeeded < 2 && result.hasMore) {
+  while (succeeded < 1 && result.hasMore) {
     signal.throwIfAborted()
     const older = await loadCompactionPage(conversationId, result.beforeId, signal)
     if (older.items.length && result.items.length && compareCompactions(older.items[older.items.length - 1]!, result.items[0]!) >= 0)

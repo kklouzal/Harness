@@ -35,7 +35,6 @@ internal sealed class GoalLedgerPendingWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        if (!observer.Enabled) return;
         try
         {
             await databaseReadiness.WaitAsync(stoppingToken);
@@ -63,7 +62,7 @@ internal sealed class GoalLedgerPendingWorker(
 
     internal async Task<bool> ProcessOneAsync(CancellationToken token)
     {
-        if (!observer.Enabled) return false;
+        if (!await observer.EnabledAsync(token)) return false;
         var work = await ReadPendingAsync(connectionString, afterScope, token);
         if (work is null)
         {

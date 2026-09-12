@@ -89,20 +89,20 @@ test('rejects malformed, oversized, duplicate, foreign, nonchronological and cur
   for (let i = 0; i < 7; i++) await assert.rejects(loadCompactionPage('conversation-a', 'compaction-3', new AbortController().signal))
 })
 
-test('loads beyond fifty failed attempts until two successes, retaining chronological order', async (t) => {
+test('loads beyond fifty failed attempts until a success, retaining chronological order', async (t) => {
   const requests: string[] = []
-  const pages = [Array.from({ length: 50 }, (_, i) => compaction(i + 50, 'failed')), [compaction(1), compaction(2)]]
+  const pages = [Array.from({ length: 50 }, (_, i) => compaction(i + 50, 'failed')), [compaction(1)]]
   t.mock.method(globalThis, 'fetch', async (url: string) => { requests.push(url); return Response.json(pages.shift()) })
   const result = await loadRecentCompactions('conversation-a', new AbortController().signal)
-  assert.equal(result.items.length, 52)
+  assert.equal(result.items.length, 51)
   assert.equal(result.items[0]!.id, 'compaction-1')
   assert.equal(result.beforeId, 'compaction-1')
   assert.equal(result.hasMore, false)
   assert.equal(requests[1], '/api/conversations/conversation-a/compactions?beforeId=compaction-50')
 })
 
-test('stops at two successes even with more pages; stops on exhaustion; rejects backward cursor progress', async (t) => {
-  let page: ConversationCompaction[] = Array.from({ length: 50 }, (_, i) => compaction(i))
+test('stops at one success even with more pages; stops on exhaustion; rejects backward cursor progress', async (t) => {
+  let page: ConversationCompaction[] = Array.from({ length: 50 }, (_, i) => compaction(i, i === 25 ? 'succeeded' : 'failed'))
   let calls = 0
   t.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json(page) })
   assert.equal((await loadRecentCompactions('conversation-a', new AbortController().signal)).hasMore, true)

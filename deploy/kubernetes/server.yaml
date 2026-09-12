@@ -186,7 +186,7 @@ spec:
             - name: Compaction__RecentSummaryTargetCharacters
               value: "8192"
             - name: GoalLedger__Mode
-              value: shadow
+              value: active
             - name: GoalLedger__ProviderType
               value: llama.cpp
             - name: GoalLedger__BaseUrl

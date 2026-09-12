@@ -54,6 +54,38 @@ internal sealed record GoalLedgerSettings(
                 "GoalLedger:CanaryConversationIds"));
     }
 
+    // A NULL durable override preserves deployment rollout/canary configuration.
+    internal GoalLedgerSettings Resolve(RuntimeSettings runtime) => runtime.GoalLedgerMode is null
+        ? this : this with
+        {
+            Mode = runtime.GoalLedgerMode switch
+            {
+                "disabled" => GoalLedgerRolloutMode.Disabled,
+                "shadow" => GoalLedgerRolloutMode.Shadow,
+                "activeCanary" => GoalLedgerRolloutMode.ActiveCanary,
+                "active" => GoalLedgerRolloutMode.Active,
+                _ => throw new InvalidOperationException("Invalid persisted goal ledger mode.")
+            }
+        };
+
+    // Read mode inside the caller's context snapshot without acquiring another pooled connection.
+    internal const string ActiveSql = """
+        (@goal_ledger_available AND CASE COALESCE(
+            (SELECT goal_ledger_mode FROM runtime_settings WHERE singleton=TRUE), @goal_ledger_configured_mode)
+            WHEN 'active' THEN TRUE WHEN 'activeCanary' THEN @goal_ledger_canary ELSE FALSE END)
+        """;
+
+    internal static void AddActiveParameters(Npgsql.NpgsqlCommand command, GoalLedgerSettings? settings,
+        Guid owner, Guid conversation)
+    {
+        command.Parameters.AddWithValue("goal_ledger_available", settings is not null);
+        command.Parameters.AddWithValue("goal_ledger_configured_mode", settings?.WireMode ?? "disabled");
+        command.Parameters.AddWithValue("goal_ledger_canary", settings is not null
+            && (settings.CanaryOwnerIds.Contains(owner) || settings.CanaryConversationIds.Contains(conversation)));
+    }
+
+    internal static bool IsValidWireMode(string mode) => mode is "disabled" or "shadow" or "activeCanary" or "active";
+
     internal bool Observes => Mode != GoalLedgerRolloutMode.Disabled;
 
     internal bool IsActive(Guid ownerUserId, Guid conversationId) => Mode switch

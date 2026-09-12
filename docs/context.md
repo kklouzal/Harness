@@ -31,7 +31,7 @@ For deferred providers, maintenance is considered before the initial request and
 
 Tool-pair summaries retain paired calls/results and linked assistant text. They use a short output allowance and are saved only when their measured projection offers sufficient savings. Whole-conversation compaction maintains archive and recent slots before the remaining verbatim suffix. Older summaries enter the archive; the newly selected prefix produces the recent slot. Both must succeed and pass source/projection checks before the new cutoff is committed.
 
-Conversation output allowance derives from the configured UTF-16 character targets, including the implemented spill margin and minimum allocation. It is not a claim that one character equals one token. Requests are admitted against the summarizer’s actual capacity, splitting bounded inputs where necessary. Incomplete output fails; partial summary chunks do not replace history. Optional thinking is disabled with matching counting/generation options. Only the defined explicit transient rejections receive their bounded retry.
+Conversation output allowance derives from the configured UTF-16 character targets, including the implemented spill margin and minimum allocation. It is not a claim that one character equals one token. Requests are admitted against the summarizer’s actual capacity, splitting bounded inputs where necessary. Incomplete output fails; partial summary chunks do not replace history. Optional thinking follows runtime `compactionEnableThinking` (off by default), with matching counting/generation options. Only the defined explicit transient rejections receive their bounded retry.
 
 Native Codex may perform its own internal reduction. Harness does not interrupt arbitrary native callbacks on a usage signal: that signal does not prove all siblings settled or media was consumed. Opaque provider-internal summaries and retention are not fully controllable by Harness.
 
@@ -53,7 +53,7 @@ Before/after usage uses the same canonical projection and units. A receipt is a 
 
 The goal ledger is bounded current-task guidance; it is not copied into canonical user history. Meaningful user constraints and actual task outcomes remain source evidence even when projection changes.
 
-Goal analysis requests thinking disabled and uses its provider's context capacity with response headroom, within Harness's normal transport bounds. Ordinary evidence batches stay small; required ledger state and requested historical support can use more space. Looking up a goal/detail alias also retrieves its available supporting evidence within the observation's scope and chronological frontier.
+Goal analysis follows runtime `goalLedgerEnableThinking` (off by default) and uses its provider's context capacity with response headroom, within Harness's normal transport bounds. Ordinary evidence batches stay small; required ledger state and requested historical support can use more space. Looking up a goal/detail alias also retrieves its available supporting evidence within the observation's scope and chronological frontier.
 
 Retracted progress is hidden from ordinary observer prompts. An explicit historical detail lookup can reveal that detail and its available support for the current observation only; it does not reactivate the detail or persist the expanded prompt view.
 
@@ -87,7 +87,7 @@ Actual errors remain bounded and content-safe. Snapshot changes, token-count fai
 
 ## Browsing long conversations
 
-The chat window initially renders history from the second-most-recent completed summarization boundary through the latest output. Scrolling upward to the top, or choosing **Load older history**, reveals one earlier summary section while keeping the current message in place. Pending and failed summarizations do not shorten the visible history. Conversations with fewer than two completed boundaries retain all available history.
+The chat window initially renders history from the most recent completed summarization boundary through the latest output. Scrolling upward to the top, or choosing **Load older history**, reveals one earlier summary section while keeping the current message in place. Pending and failed summarizations do not shorten the visible history. Conversations with no completed boundaries retain all available history.
 
 Returning to the bottom releases the older rendered sections again. An unanswered question stays mounted until resolved so an unsent answer is preserved. New summaries advance the window while following live output; browsing older messages pins the current section until returning to the bottom. Switching conversations resets the window. Older summary records are fetched in bounded pages when needed, including conversations with more than 50 summaries; errors leave the current section visible and can be retried.
 

@@ -122,8 +122,10 @@ public sealed class ProviderCompactionServiceTests
             CreateService(factory).SummarizeToolPairAsync(Source(), CancellationToken.None));
     }
 
-    [Fact]
-    public async Task Summarize_RoutesSelectedVllmProviderThroughCatalogMetadataCountingAndCompletion()
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task Summarize_RoutesSelectedVllmProviderThroughCatalogMetadataCountingAndCompletion(bool thinking)
     {
         var owner = Guid.NewGuid();
         var provider = new ProviderConfig(
@@ -150,7 +152,8 @@ public sealed class ProviderCompactionServiceTests
             Policy(),
             new StaticProviderRegistryReader(provider),
             new CurrentIdentity(new CurrentUser(owner, "Owner")),
-            CreateCatalog(factory));
+            CreateCatalog(factory), new MutableRuntimeSettingsAccessor
+            { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, CompactionEnableThinking: thinking) });
 
         var result = await service.SummarizeToolPairAsync(
             Source(), CancellationToken.None);
@@ -162,9 +165,9 @@ public sealed class ProviderCompactionServiceTests
         using var completion = JsonDocument.Parse(factory.Requests[^1].Body!);
         Assert.Equal("vllm-model", completion.RootElement.GetProperty("model").GetString());
         Assert.False(completion.RootElement.GetProperty("stream").GetBoolean());
-        Assert.False(completion.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        Assert.Equal(thinking, completion.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
         using var tokenization = JsonDocument.Parse(factory.Requests.Single(request => request.Path == "/vllm/tokenize").Body!);
-        Assert.False(tokenization.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        Assert.Equal(thinking, tokenization.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
         Assert.False(completion.RootElement.TryGetProperty("tools", out _));
     }
 
@@ -339,6 +342,72 @@ public sealed class ProviderCompactionServiceTests
         var truncated = ProviderCompactionService.TruncateAtSpillCeiling(nearBoundary, 4_096);
         Assert.Equal(4_710, truncated.Length);
         Assert.False(char.IsHighSurrogate(truncated[^1]));
+    }
+
+    [Fact]
+    public async Task FragmentTreeAndReductionRetainAdmittedReasoningOptions()
+    {
+        var runtime = new MutableRuntimeSettingsAccessor
+        { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, CompactionEnableThinking: true) };
+        var owner = Guid.NewGuid();
+        var provider = new ProviderConfig(Guid.NewGuid(), owner, "Chunk compactor", ProviderTypes.Vllm,
+            new Uri("http://registry.invalid/vllm/"), "vllm-model", TimeSpan.FromSeconds(3), true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+        var factory = new RecordingFactory(async request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/vllm/v1/models")
+                return Json("""{"data":[{"id":"vllm-model","max_model_len":8192}]}""");
+            if (request.RequestUri.AbsolutePath == "/vllm/tokenize")
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                var characters = body.RootElement.GetProperty("messages").EnumerateArray()
+                    .Sum(message => message.GetProperty("content").GetString()!.Length);
+                return Json(JsonSerializer.Serialize(new { count = characters > 10000 ? 12000 : 4 }));
+            }
+            if (request.RequestUri.AbsolutePath == "/vllm/v1/chat/completions")
+                return Json("""{"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"summary"}}],"usage":{"prompt_tokens":4,"completion_tokens":1,"total_tokens":5}}""");
+            return new HttpResponseMessage(HttpStatusCode.NotFound);
+        });
+        var service = new ProviderCompactionService(Policy(), new StaticProviderRegistryReader(provider),
+            new CurrentIdentity(new CurrentUser(owner, "Owner")), CreateCatalog(factory), runtime);
+        var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
+        runtime.Value = runtime.Value with { CompactionEnableThinking = false };
+        var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider,
+            new(null, null, [HarnessMessage.User(new string('x', 12000))]), admission, 512, CancellationToken.None);
+        Assert.NotNull(prepared);
+        Assert.NotNull(prepared.Chunks);
+        Assert.Same(admission.Options, prepared.Options);
+        Assert.All(prepared.Chunks, child => Assert.Same(admission.Options, child.Options));
+        Assert.Equal("summary", (await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None)).Content);
+        var generated = factory.Requests.Where(request => request.Path == "/vllm/v1/chat/completions").ToArray();
+        Assert.Equal(prepared.Chunks.Count + 1, generated.Length);
+        foreach (var request in factory.Requests.Where(request => request.Path is "/vllm/v1/chat/completions" or "/vllm/tokenize"))
+        {
+            using var body = JsonDocument.Parse(request.Body!);
+            Assert.True(body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        }
+    }
+
+    [Fact]
+    public async Task PreparedSummaryRetainsMeasuredReasoningOptionsAcrossSettingsChanges()
+    {
+        var runtime = new MutableRuntimeSettingsAccessor
+        { Value = new(4096, 900, 3600, 3, 4096, 8192, 0, CompactionEnableThinking: true) };
+        var factory = SummaryFactory("summary", 4, 1);
+        var service = CreateService(factory, runtimeSettings: runtime);
+        var provider = await service.ResolveProviderAsync(CancellationToken.None);
+        var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
+        runtime.Value = runtime.Value with { CompactionEnableThinking = false };
+        var prepared = await service.TryPrepareRecentConversationAsync(provider,
+            new(null, null, [HarnessMessage.User("source")]), admission, 512, CancellationToken.None);
+        Assert.NotNull(prepared);
+        Assert.Same(admission.Options, prepared.Options);
+        Assert.True(prepared.Options!.EnableThinking);
+        await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None);
+        using var completion = JsonDocument.Parse(factory.Requests.Last(request => request.Path.EndsWith("/chat/completions", StringComparison.Ordinal)).Body!);
+        Assert.True(completion.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        var next = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
+        Assert.False(next.Options!.EnableThinking);
     }
 
     [Fact]
@@ -733,7 +802,8 @@ public sealed class ProviderCompactionServiceTests
     private static ProviderCompactionService CreateService(
         RecordingFactory factory,
         TimeSpan? timeout = null,
-        int reservedCompletionTokens = 1_024)
+        int reservedCompletionTokens = 1_024,
+        IRuntimeSettingsAccessor? runtimeSettings = null)
     {
         var owner = Guid.NewGuid();
         var settings = Settings(timeout);
@@ -744,7 +814,7 @@ public sealed class ProviderCompactionServiceTests
             Policy(reservedCompletionTokens),
             new StaticProviderRegistryReader(provider),
             new CurrentIdentity(new CurrentUser(owner, "Test owner")),
-            CreateCatalog(factory));
+            CreateCatalog(factory), runtimeSettings);
     }
 
     private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)

@@ -13,9 +13,11 @@ internal sealed class GoalLedgerObserver(
     RuntimeContextStatusService? runtimeContextStatusService = null)
 {
     private readonly RuntimeContextStatusService guidanceRole = runtimeContextStatusService ?? new();
-    private readonly GoalProgressSummarizer progressSummarizer = goalSummarizer ?? new(providerRegistry, providerAdapters);
-    internal bool Enabled => settings.Observes;
-    internal bool GuidanceEnabled(Guid owner, Guid conversation) => settings.IsActive(owner, conversation);
+    private readonly GoalProgressSummarizer progressSummarizer = goalSummarizer ?? new(providerRegistry, providerAdapters, runtimeSettings);
+    internal async Task<bool> EnabledAsync(CancellationToken token) =>
+        settings.Resolve(await runtimeSettings.GetAsync(token)).Observes;
+    internal async Task<bool> GuidanceEnabledAsync(Guid owner, Guid conversation, CancellationToken token) =>
+        settings.Resolve(await runtimeSettings.GetAsync(token)).IsActive(owner, conversation);
     // A terminal run and the next admitted run can overlap. Serialize only their
     // observer work; entries exist only while callers hold or await a lease.
     // This is process-local, matching Harness's single-runtime deployment.
@@ -91,7 +93,6 @@ internal sealed class GoalLedgerObserver(
         CancellationToken cancellationToken, bool failClosed, Guid? executionScopeId,
         GoalLedgerPendingWork? pendingWork)
     {
-        if (!settings.Observes) return null;
         var key = (ownerUserId, conversationId);
         ObservationLease lease;
         lock (observationGate)
@@ -109,9 +110,9 @@ internal sealed class GoalLedgerObserver(
                 cancellationToken, failClosed, executionScopeId);
             // A deterministic pre-attempt failure must publish its hold before
             // another observer can enter. Deferral/cancellation/storage errors bypass this.
-            if (pendingWork is not null)
+            if (pendingWork is not null && !result.Disabled)
                 await store.HoldFailedAdmissionAsync(pendingWork, cancellationToken);
-            return result;
+            return result.Projection;
         }
         finally
         {
@@ -131,25 +132,28 @@ internal sealed class GoalLedgerObserver(
         CancellationToken cancellationToken, bool failClosed = false) =>
         ObserveAsync(owner, conversation, Guid.Empty, false, cancellationToken, failClosed, scope);
 
-    private async Task<GoalLedgerProjection?> ObserveCoreAsync(
+    private async Task<(GoalLedgerProjection? Projection, bool Disabled)> ObserveCoreAsync(
         Guid ownerUserId, Guid conversationId, Guid runId, bool isolated,
         CancellationToken cancellationToken, bool failClosed, Guid? executionScopeId)
     {
-        if (!settings.Observes) return null;
-        var active = settings.IsActive(ownerUserId, conversationId);
+        var effectiveSettings = settings;
         ProviderConfig? provider = null;
         GoalLedgerObservationSource? source = null;
         HarnessTextUsage? failedUsage = null;
         try
         {
+            var runtime = await runtimeSettings.GetAsync(cancellationToken);
+            effectiveSettings = settings.Resolve(runtime);
+            if (!effectiveSettings.Observes) return (null, true);
+            var active = effectiveSettings.IsActive(ownerUserId, conversationId);
             provider = await providerRegistry.GetDefaultGoalLedgerAsync(
                 ownerUserId, cancellationToken);
             source = await store.BeginAsync(
                 ownerUserId, conversationId, runId, isolated, provider, cancellationToken, executionScopeId: executionScopeId);
             if (!source.HasNewEvents)
-                return active && source.PreviousLedger is not null
+                return (active && source.PreviousLedger is not null
                     ? GoalLedgerProjection.From(source.PreviousLedger, source.Revision)
-                    : null;
+                    : null, false);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             if (provider is null)
                 throw new GoalLedgerUnavailableException(
@@ -165,9 +169,8 @@ internal sealed class GoalLedgerObserver(
                 provider.Type);
             var completion = providerAdapters.ResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type);
-            var summaries = new GoalSummarySession(store, progressSummarizer);
+            var summaries = new GoalSummarySession(store, progressSummarizer, runtime.GoalLedgerEnableThinking);
             var options = summaries.OptionsFor(source.PersistentState);
-            var runtime = await runtimeSettings.GetAsync(cancellationToken);
             var mainProvider = await store.ReadMainProviderAsync(ownerUserId, conversationId, runId, cancellationToken);
             IProviderPromptMetricsCapability? mainMetrics = null;
             if (mainProvider is not null)
@@ -280,7 +283,7 @@ internal sealed class GoalLedgerObserver(
                             throw new ProviderProtocolException(
                                 $"Goal-ledger provider {reason} (allowance {allowance} tokens; " +
                                 $"reported output {result.Usage?.CompletionTokens.ToString() ?? "unavailable"}; " +
-                                $"returned argument characters {result.Content.Length}; thinking requested off). Pending evidence was preserved.");
+                                $"returned argument characters {result.Content.Length}; thinking requested {(options.EnableThinking == true ? "on" : "off")}). Pending evidence was preserved.");
                         }
                         lastUsage = result.Usage;
                         if (result.FunctionCall is { } submitted
@@ -419,12 +422,12 @@ internal sealed class GoalLedgerObserver(
                     expansions = 0;
                     contextFeedback.Clear();
                     contextRequests.Clear();
-                    summaries = new GoalSummarySession(store, progressSummarizer);
+                    summaries = new GoalSummarySession(store, progressSummarizer, runtime.GoalLedgerEnableThinking);
                     options = summaries.OptionsFor(source.PersistentState);
                     failedUsage = null;
                     deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
                     if (!source.HasMoreEvents)
-                        return active ? GoalLedgerProjection.From(ledger, source.Revision) : null;
+                        return (active ? GoalLedgerProjection.From(ledger, source.Revision) : null, false);
                     // Earlier batches are durable; an interrupted catch-up resumes there.
                     source = null;
                     // Reaching the bounded batch budget is continuation, not a
@@ -436,9 +439,9 @@ internal sealed class GoalLedgerObserver(
                         provider, timeout.Token, executionScopeId: executionScopeId);
                     inputBytes = GoalLedgerStore.DefaultInputBudget(source.PreviousLedger, source.PersistentState, source.ContextEvidence);
                     if (!source.HasNewEvents)
-                        return active && source.PreviousLedger is not null
+                        return (active && source.PreviousLedger is not null
                             ? GoalLedgerProjection.From(source.PreviousLedger, source.Revision)
-                            : null;
+                            : null, false);
                 }
             }
             catch (OperationCanceledException exception) when (
@@ -452,7 +455,7 @@ internal sealed class GoalLedgerObserver(
         {
             if (failClosed)
                 throw new GoalLedgerUnavailableException(exception.Message, exception);
-            return null;
+            return (null, false);
         }
         catch (GoalLedgerAdmissionDeferredException) { throw; }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -469,7 +472,7 @@ internal sealed class GoalLedgerObserver(
                     holdGeneration: ShouldHoldFailure(exception));
             logger.LogWarning(exception,
                 "Goal-ledger observation failed for run {RunId} in rollout mode {Mode}",
-                runId, settings.WireMode);
+                runId, effectiveSettings.WireMode);
             // The durable drain retries storage outages with backoff. Do not
             // turn a transient database failure into a held interpretation failure.
             if (runId == Guid.Empty && executionScopeId is not null
@@ -477,7 +480,7 @@ internal sealed class GoalLedgerObserver(
             if (failClosed)
                 throw new GoalLedgerUnavailableException(
                     TextBounds.Truncate(FailureText(exception), 1000), exception);
-            return null;
+            return (null, false);
         }
     }
 
