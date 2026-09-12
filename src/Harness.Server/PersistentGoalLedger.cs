@@ -70,7 +70,7 @@ internal static class PersistentGoalLedgerContract
         "Submit one atomic batch of evidence-backed goal changes, request missing context, or report capacity exceeded. Harness validates the entire decision and assigns durable IDs; this does not execute the user's work.",
         BuildSchema());
     internal static readonly string OperationInstructions =
-        "For decision=apply, supply operations (empty only when no justified change). Detail text is limited to 768 Unicode characters; condense older progress into current-state summaries, not an activity log. Other free-text fields are limited to 500 characters. Each operation requires op, reason and evidenceRefs plus these fields (? means optional): "
+        "For decision=apply, supply operations (empty only when no justified change). Detail text is limited to 768 Unicode characters; aim for 400–500 or fewer for progress. Summarize current findings and unresolved checks; replace superseded diagnostic history rather than appending it. Preserve operative constraints and necessary specifics. Other free-text fields are limited to 500 characters. Each operation requires op, reason and evidenceRefs plus these fields (? means optional): "
         + string.Join("; ", Fields.Select(entry => entry.Key + "(" + string.Join(",", entry.Value) + ")"))
         + ". newRef must be unique across all added goals AND details in this batch and match new:[a-z][a-z0-9_-]{0,39}, e.g. new:release and new:check. References can point forward within the same batch. Existing goalRef uses g1, g2, etc.; detailRef uses d1, d2, etc. Never substitute UUIDs for goal/detail aliases. parentRef is null for a root; set_focus.goalRef may be null. Only dependency details may have a nonnull relatedGoalRef; revising a detail preserves its relationship when omitted and clears it with null. New objects must contain their final fields; do not revise them in the same batch or change one field twice. Keep the hierarchy acyclic: active children require active ancestors, and satisfied parents cannot retain unfinished descendants. Dependencies point to prerequisites; completion requires those goals to be supported and satisfied, without cycles. Focus must remain active with supported evidence and resolved prerequisites. Harness automatically clears existing focus when its goal changes to paused, satisfied or cancelled, unless this batch explicitly sets focus. Set focus only to an eligible active goal; clear or reassign it in the same batch when other changes invalidate it. Constraints already apply to their owning goal and descendants; bind_constraint adds an existing constraint to another goal, release_constraint removes that binding, and retract_detail withdraws the constraint itself. Copy evidenceRefs exactly from supplied events/contextEvidence evidenceRef fields; never use gN, dN, new:name, or IDs merely mentioned inside content. Ledger rows are not source events. Before consolidating historical rows, use need_context with requests.detailRefs to retrieve their backing events if those events are not supplied. Use distinct available references. origin is user_explicit or inferred_subgoal; kind is constraint, acceptance, progress, blocker, question or dependency. For decision=need_context, supply requests with existing gN goalRefs, existing dN detailRefs, event UUID evidenceRefs and/or one query; never request new:name references. For decision=capacity_exceeded, supply reason. Example (replace the evidence placeholder with a supplied event reference): {\"decision\":\"apply\",\"operations\":[{\"op\":\"add_goal\",\"newRef\":\"new:release\",\"parentRef\":null,\"outcome\":\"Prepare the requested release checklist\",\"state\":\"active\",\"origin\":\"user_explicit\",\"reason\":\"User explicitly designated this as active; execution is not required now\",\"evidenceRefs\":[\"<supplied evidenceRef>\"]}]}";
 
@@ -456,7 +456,12 @@ internal static class PersistentGoalLedgerContract
         }
         catch (GoalLedgerUnavailableException exception) when (exception.ProposalRejected && operationPath is not null)
         {
-            throw Invalid($"{operationPath}: {exception.Message}");
+            throw new GoalLedgerUnavailableException($"{operationPath}: {exception.Message}", exception)
+            {
+                ProposalRejected = true,
+                TextLengthViolation = exception.TextLengthViolation is { } violation
+                    ? violation with { Path = operationPath + "." + violation.Path } : null
+            };
         }
         catch (JsonException)
         {
@@ -563,7 +568,13 @@ internal static class PersistentGoalLedgerContract
             throw Invalid($"'{field}' has leading or trailing whitespace. Trim it.");
         var length = text.EnumerateRunes().Count();
         if (length > maximum)
-            throw Invalid($"'{field}' contains {length} Unicode characters; maximum {maximum}. Shorten this field while preserving the necessary information.");
+            throw new GoalLedgerUnavailableException($"'{field}' contains {length} Unicode characters; maximum {maximum}. Shorten this field while preserving the necessary information.")
+            {
+                ProposalRejected = true,
+                TextLengthViolation = field is "text" or "outcome" or "explanation" or "reason"
+                    ? new(field, length, maximum, maximum == MaximumDetailTextCharacters ? 500 : maximum * 2 / 3)
+                    : null
+            };
         return text;
     }
     private static IReadOnlyList<string> Strings(JsonElement element, int maximum, string field)

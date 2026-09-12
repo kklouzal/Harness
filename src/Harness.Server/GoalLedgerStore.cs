@@ -8,18 +8,19 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     internal const int MaxObservedEvents = 128;
     internal const int MaxObservedEventCharacters = 16_384;
     // JSON escaping expands one input UTF-8 byte to at most six bytes. Each of
-    // two proposals has a bounded reason and fixed metadata/usage overhead.
-    internal const int MaxRejectedProposalStorageBytes = 2 * (GoalLedgerSettings.MaxProviderResponseBytes * 6 + 1000 * 6 + 1024);
+    // three proposals has a bounded reason and fixed metadata/usage overhead.
+    internal const int MaxRejectedProposalStorageBytes = (GoalLedgerSettings.MaxProposalCorrections + 1) * (GoalLedgerSettings.MaxProviderResponseBytes * 6 + 1000 * 6 + 1024);
     internal static readonly string RejectedProposalConstraintSql = $"""
         ALTER TABLE conversation_goal_ledger_updates ADD COLUMN IF NOT EXISTS context_requests jsonb NOT NULL DEFAULT '[]'::jsonb;
         DO $migration$
         BEGIN
-            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_rejected_proposals_bound_check'
+            IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_rejected_proposals_bound_v2_check'
                 AND conrelid='conversation_goal_ledger_updates'::regclass) THEN
-                ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_rejected_proposals_bound_check
-                    CHECK(jsonb_typeof(rejected_proposals)='array' AND jsonb_array_length(rejected_proposals)<=2
+                ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_rejected_proposals_bound_v2_check
+                    CHECK(jsonb_typeof(rejected_proposals)='array' AND jsonb_array_length(rejected_proposals)<={GoalLedgerSettings.MaxProposalCorrections + 1}
                         AND octet_length(rejected_proposals::text)<={MaxRejectedProposalStorageBytes});
             END IF;
+            ALTER TABLE conversation_goal_ledger_updates DROP CONSTRAINT IF EXISTS goal_rejected_proposals_bound_check;
             IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conname='goal_context_requests_bound_check'
                 AND conrelid='conversation_goal_ledger_updates'::regclass) THEN
                 ALTER TABLE conversation_goal_ledger_updates ADD CONSTRAINT goal_context_requests_bound_check
@@ -552,7 +553,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             UPDATE conversation_goal_ledger_updates attempt SET
                 {column}={column} || jsonb_build_array(@rejected::jsonb)
             WHERE attempt.id=@id AND attempt.owner_user_id=@owner AND attempt.conversation_id=@conversation
-                AND attempt.status='pending' AND jsonb_array_length(attempt.{column})<{(contextRequest ? 3 : 2)}
+                AND attempt.status='pending' AND jsonb_array_length(attempt.{column})<{(contextRequest ? 3 : GoalLedgerSettings.MaxProposalCorrections + 1)}
             RETURNING COALESCE(attempt.source_content_sha256=(SELECT sha256(convert_to(content,'UTF8'))
                     FROM messages WHERE id=attempt.source_message_id)
                 AND EXISTS(SELECT 1 FROM goal_ledgers ledger JOIN execution_scopes scope ON scope.id=ledger.scope_id

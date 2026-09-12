@@ -129,7 +129,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 await using var reader = await command.ExecuteReaderAsync();
                 Assert.True(await reader.ReadAsync());
                 Assert.Equal("failed", reader.GetString(0));
-                Assert.Equal(invalidFunction ? 60 : 30, reader.GetInt32(1));
+                Assert.Equal(invalidFunction ? 90 : 30, reader.GetInt32(1));
                 Assert.Contains(invalidFunction ? "No tool call was submitted" : finishReason == HarnessFinishReason.OutputLimit
                     ? "output limit" : "unexpected tool-call finish reason", reader.GetString(2), StringComparison.Ordinal);
                 if (!invalidFunction && finishReason == HarnessFinishReason.ToolCalls)
@@ -162,7 +162,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                     Assert.NotEqual(scope, pending.Scope);
                     after = pending.Scope;
                 }
-                Assert.Equal(invalidFunction ? 2 : 1, plugin.CallCount);
+                Assert.Equal(invalidFunction ? 3 : 1, plugin.CallCount);
             }
             plugin.InvalidFunction = false;
             var countsBeforeHold = (plugin.CallCount, plugin.MetadataCallCount, plugin.PromptCount);
@@ -186,7 +186,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             Assert.NotNull(recovered);
             var unchanged = await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None);
             Assert.Equal(recovered, unchanged);
-            Assert.Equal(invalidFunction ? 3 : 2, plugin.CallCount);
+            Assert.Equal(invalidFunction ? 4 : 2, plugin.CallCount);
             Assert.Equal(2, plugin.MetadataCallCount);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
@@ -530,7 +530,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task ObserverUsesOneCallForValidProposalsAndOneCorrectionForRejectionsInBothModes()
+    public async Task ObserverUsesOneCallForValidProposalsAndTwoCorrectionsForRejectionsInBothModes()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -613,7 +613,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
             await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => active.ObserveAsync(
                 owner.Id, failedActiveConversation, failedActiveRun, isolated: false,
                 CancellationToken.None));
-            Assert.Equal(6, plugin.CallCount); // Two successful calls and two bounded failed corrections.
+            Assert.Equal(8, plugin.CallCount); // Two successful calls and two failed observations with three calls each.
 
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();

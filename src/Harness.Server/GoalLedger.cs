@@ -32,6 +32,7 @@ internal sealed record GoalLedgerSettings(
     internal const int MaxDetailCharacters = 500;
     internal const int MaxCompletionTokens = 16_384;
     internal const int MaxBatchesPerObservation = 8;
+    internal const int MaxProposalCorrections = 2;
     internal const int MinimumCompletionTokens = 256;
 
     internal static GoalLedgerSettings FromConfiguration(IConfiguration configuration)
@@ -439,9 +440,13 @@ internal static class TransientPromptEnvelope
 
 internal sealed record GoalLedgerProjection(string Content, long Revision);
 
+internal sealed record GoalLedgerTextLengthViolation(string Path, int ActualCharacters,
+    int MaximumCharacters, int RewriteTargetCharacters);
+
 internal sealed class GoalLedgerUnavailableException(string message, Exception? inner = null)
     : Exception(message, inner)
 {
     internal bool ProposalRejected { get; init; }
     internal bool ContextRequestRejected { get; init; }
+    internal GoalLedgerTextLengthViolation? TextLengthViolation { get; init; }
 }

@@ -95,14 +95,26 @@ public sealed class PersistentGoalLedgerTests
             Assert.Contains("$.operations[0]", error.Message);
             Assert.Contains("769 Unicode characters; maximum 768", error.Message);
             Assert.True(error.ProposalRejected);
+            Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].add_detail.text", 769, 768, 500), error.TextLengthViolation);
             var withDetail = Apply(state, Op("add_detail", ("newRef", "new:d"), ("goalRef", "g1"),
                 ("kind", "progress"), ("text", "Original")));
             var revisionError = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(withDetail,
                 Op("revise_detail", ("detailRef", "d2"), ("text", text))));
             Assert.Contains("maximum 768", revisionError.Message);
+            Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].revise_detail.text", 769, 768, 500), revisionError.TextLengthViolation);
             Assert.Equal("Original", Assert.Single(Assert.Single(withDetail.Goals).Details).Text);
         }
         Assert.Empty(Assert.Single(state.Goals).Details);
+    }
+
+    [Fact]
+    public void OversizedOutcomeHasStructuredRewriteGuidanceWithoutEchoingContent()
+    {
+        var text = new string('x', 501);
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(Empty, Add("a", text)));
+        Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].add_goal.outcome", 501, 500, 333), error.TextLengthViolation);
+        Assert.DoesNotContain(text, error.Message);
+        Assert.Empty(Empty.Goals);
     }
 
     [Theory]
