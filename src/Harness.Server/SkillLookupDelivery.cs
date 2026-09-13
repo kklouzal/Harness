@@ -7,7 +7,8 @@ internal static class SkillLookupDelivery
 {
     internal static async Task<string> CompleteAsync(string connectionString, RunWorker.RunClaim claim,
         Guid agentId, Guid executionId, SkillStore? catalog, IReadOnlyList<StoredSkill> selected,
-        CancellationToken cancellationToken, bool searchPerformed = true, IReadOnlyList<HarnessMessage>? currentPrompt = null)
+        CancellationToken cancellationToken, bool searchPerformed = true, IReadOnlyList<HarnessMessage>? currentPrompt = null,
+        IReadOnlySet<SkillRevisionIdentity>? knownProcedures = null)
     {
         if (selected.Count > 3 || selected.Select(skill => skill.Id).Distinct().Count() != selected.Count)
             throw new ArgumentException("Skill lookup delivery requires at most three distinct skills.");
@@ -44,12 +45,11 @@ internal static class SkillLookupDelivery
             var sources = new List<(string Kind, Guid Id)>();
             await using (var evidence = new NpgsqlCommand("""
                 SELECT DISTINCT e.kind,e.source_id FROM skill_revision_sources e JOIN skills s ON s.id=e.skill_id
-                WHERE s.owner_user_id=@owner AND s.agent_id=@agent AND s.id=ANY(@skills)
+                WHERE s.owner_user_id=@owner AND s.id=ANY(@skills)
                   AND e.revision=s.active_revision ORDER BY e.kind,e.source_id LIMIT 193;
                 """, connection, transaction))
             {
                 evidence.Parameters.AddWithValue("owner", claim.OwnerUserId);
-                evidence.Parameters.AddWithValue("agent", agentId);
                 evidence.Parameters.AddWithValue("skills", selected.Select(skill => skill.Id).ToArray());
                 await using var reader = await evidence.ExecuteReaderAsync(cancellationToken);
                 while (await reader.ReadAsync(cancellationToken)) sources.Add((reader.GetString(0), reader.GetGuid(1)));
@@ -76,13 +76,12 @@ internal static class SkillLookupDelivery
             {
                 await using var revision = new NpgsqlCommand("""
                     SELECT r.body FROM skills s JOIN skill_revisions r ON r.skill_id=s.id AND r.revision=s.active_revision
-                    WHERE s.id=@id AND s.owner_user_id=@owner AND s.agent_id=@agent AND s.status='active'
+                    WHERE s.id=@id AND s.owner_user_id=@owner AND s.status='active'
                       AND s.active_revision=@revision AND r.content_hash=@hash
                       AND GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days' FOR UPDATE OF s;
                     """, connection, transaction);
                 revision.Parameters.AddWithValue("id", skill.Id);
                 revision.Parameters.AddWithValue("owner", claim.OwnerUserId);
-                revision.Parameters.AddWithValue("agent", agentId);
                 revision.Parameters.AddWithValue("revision", skill.Revision);
                 revision.Parameters.AddWithValue("hash", skill.ContentHash);
                 if (await revision.ExecuteScalarAsync(cancellationToken) is string body && body == skill.Body)
@@ -93,6 +92,9 @@ internal static class SkillLookupDelivery
             delivered = selected.Where(skill => delivered.Any(valid => valid.Id == skill.Id)).ToList();
         }
         var alreadyAvailable = SkillLookupTool.KnownPresent(delivered, currentPrompt);
+        if (knownProcedures is not null)
+            alreadyAvailable.UnionWith(delivered.Where(skill => knownProcedures.Contains(new(skill.Id, skill.Revision, skill.ContentHash)))
+                .Select(skill => skill.Id));
         var disabled = catalog is null || mode != SkillMode.Active;
         var omitted = false;
         var content = Serialize();

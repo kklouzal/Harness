@@ -548,7 +548,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System, conversationCompactionMaintenance is not null);
         var workspace = workspaceSettings.EnsureAgentWorkspace(context.AgentId);
         SkillContextSession? skillSession = null;
-        if (skillStore is not null)
+        if (skillStore is not null && (providerCapabilities & ProviderCapabilities.InlineToolExecution) == 0)
             skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim,
                 provider, context.AgentId, context.Compaction?.Id,
                 context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
@@ -1042,8 +1042,11 @@ internal sealed class RunWorker(
                 messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
                     goalLedgerObserver,
                     logger, claim, cancellationToken);
-                if (goalSession?.CandidateId is null) continue;
-                // Only append the new goal fragment. Refreshing runtime status
+                if (skillSession is not null)
+                    messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id,
+                        cancellationToken, atBoundary: true, systemRole: goalSystemRole);
+                if (goalSession?.CandidateId is null && !messages.Any(message => message.OptionalSkill)) continue;
+                // Append only new guidance; retained skill and goal fragments stay stable. Refreshing runtime status
                 // here would rewrite an earlier user/system envelope and defeat
                 // stable-prefix reuse on every ledger update. Exact whole-input
                 // admission still counts that retained snapshot and new guidance.
@@ -1127,8 +1130,14 @@ internal sealed class RunWorker(
             ? SelectNativeTurnMessages(
                 context.Messages, context.CurrentRunMessages, continuationId)
             : context.Messages.ToList();
+        if (skillStore is not null)
+            skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                context.AgentId, context.Compaction?.Id,
+                context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                cancellationToken, supportsNativeContinuation, continuationId, continuationScope, context.Messages, timeProvider);
         if (skillSession is not null)
-            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
+            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken,
+                nativeInputOnly: supportsNativeContinuation && continuationId is not null);
         var goalSystemRole = !supportsNativeContinuation && await GoalSystemRoleAsync(provider,
             runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken);
         var goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
@@ -1187,51 +1196,113 @@ internal sealed class RunWorker(
             conversationWakeStore,
             assistantAttachments,
             contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults, Skills: skillStore, Subagents: subagents);
-        async Task<GoalGuidanceOffer?> PrepareNativeGoalAsync(CancellationToken token)
+        async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
-            if (goalSession is null || pendingTerminalContent is not null || contextTools.Pending is not null
-                || goalLedgerObserver is null) return null;
+            if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
             var input = await PrepareGoalInputAsync(goalSession, messages, false, true, goalLedgerObserver,
                 logger, claim, token, midTurn: true);
-            var advice = input.LastOrDefault(message => message.PendingGoalGuidance && message.GoalDeliveryId == goalSession.CandidateId);
-            if (advice is null) return null;
-            // Native occupancy is reported, not locally exact. A byte-based
-            // safety allowance is deliberately conservative and never labelled
-            // as a tokenizer measurement. Missing telemetry defers optional input.
-            var measurement = contextTools.Measurement;
+            if (skillSession is not null)
+                input = await PrepareSkillsAsync(skillSession, input, goalLedgerProjection, logger, claim.Id, token,
+                    atBoundary: true, nativeInputOnly: true);
+            var goal = input.LastOrDefault(message => message.PendingGoalGuidance && message.GoalDeliveryId == goalSession?.CandidateId);
+            var skills = input.Where(message => message.OptionalSkill && message.Skill is not null).ToList();
+            if (goal is null && skills.Count == 0) return null;
             var reserve = runtimeSettingsAccessor is null ? 4096 : (await runtimeSettingsAccessor.GetAsync(token)).ReservedCompletionTokens;
-            if (!GoalGuidance.FitsNativeInput(measurement, goalSession.Status.RetainedBytes, advice.Content!, reserve))
+            var retained = checked((goalSession?.Status.RetainedBytes ?? 0) + (skillSession?.RetainedBytes ?? 0));
+            string Text() => string.Join("\n\n", (goal is null ? Enumerable.Empty<string>() : new[] { goal.Content! })
+                .Concat(skills.Select(message => message.Content!)));
+            while (skills.Count > 0 && !GoalGuidance.FitsNativeInput(contextTools.Measurement, retained, Text(), reserve))
+                skills.RemoveAt(skills.Count - 1);
+            if ((goal is null && skills.Count == 0) || !GoalGuidance.FitsNativeInput(contextTools.Measurement, retained, Text(), reserve))
             {
-                await goalSession.DeferAsync(token);
+                if (goalSession is not null && goal is not null) await goalSession.DeferAsync(token);
                 return null;
             }
-            return new(advice.Content!, async sendToken =>
+            var admitted = input.Where(message => !message.OptionalSkill || skills.Contains(message)).ToList();
+            // One native write, separate identities/receipts. A changed skill
+            // selection cannot mutate the already measured offer's body.
+            return new(Text(), async sendToken =>
             {
-                if (pendingTerminalContent is not null || contextTools.Pending is not null || token.IsCancellationRequested) return false;
-                await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, sendToken);
-                await goalSession.SubmitAsync(input, sendToken);
-                return true;
+                var ready = false;
+                try
+                {
+                    if (pendingTerminalContent is not null || contextTools.Pending is not null || token.IsCancellationRequested) return false;
+                    await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, sendToken);
+                    if (skills.Count > 0 && skillSession is not null)
+                    {
+                        var rechecked = await skillSession.SubmitAsync(admitted, sendToken);
+                        if (!skills.All(skill => rechecked.Any(message => message.Skill == skill.Skill))) return false;
+                    }
+                    if (goal is not null && goalSession is not null) await goalSession.SubmitAsync(admitted, sendToken);
+                    await EnsureClaimExecutionEligibleAsync(connectionString, claim.OwnerUserId, claim.Id, sendToken);
+                    if (skills.Count > 0 && skillSession is not null && !await skillSession.IsCurrentAsync(sendToken)) return false;
+                    ready = true;
+                    return true;
+                }
+                finally
+                {
+                    if (!ready)
+                    {
+                        using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+                        try
+                        {
+                            if (goal is not null && goalSession is not null)
+                                await GoalAuxiliaryAsync(() => goalSession.AbandonUnsentAsync(cleanup.Token), logger, claim.Id, CancellationToken.None);
+                        }
+                        finally
+                        {
+                            if (skills.Count > 0 && skillSession is not null)
+                                await GoalAuxiliaryAsync(() => skillSession.AbandonPreparedAsync(cleanup.Token), logger, claim.Id, CancellationToken.None);
+                        }
+                    }
+                }
             }, async (accepted, receiptToken) =>
             {
-                if (accepted) await goalSession.AcceptAsync(receiptToken);
-                else await goalSession.UnknownAsync(receiptToken);
-                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                try
+                {
+                    if (goal is not null) await SettleGoalInputAsync(goalSession, accepted, logger, claim.Id, receiptToken);
+                }
+                finally
+                {
+                    if (skills.Count > 0 && skillSession is not null)
+                    {
+                        if (accepted) await AcceptSkillsAsync(skillSession, logger, claim.Id, receiptToken);
+                        else await SkillAuxiliaryAsync(skillSession.UnknownAsync, logger, claim.Id, receiptToken);
+                    }
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                }
             });
         }
-        var goalTransport = !providerTurnExecutor.SupportsGoalGuidance || goalSession is null ? null : new GoalGuidanceTransport(
+        // The adapter owns safe boundaries and prioritizes human input. Skills
+        // remain eligible even with goals disabled, unchanged or unavailable.
+        var goalTransport = !providerTurnExecutor.SupportsGoalGuidance || goalSession is null && skillSession is null
+            ? null : new GoalGuidanceTransport(
             async (thread, token) =>
             {
-                await SettleGoalInputAsync(goalSession, true, logger, claim.Id, token, thread);
-                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
-            }, PrepareNativeGoalAsync,
+                try { await SettleGoalInputAsync(goalSession, true, logger, claim.Id, token, thread); }
+                finally
+                {
+                    if (skillSession is not null)
+                        await SkillAuxiliaryAsync(receiptToken => skillSession.StartedAsync(thread, receiptToken), logger, claim.Id, token);
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                }
+            }, PrepareNativeGuidanceAsync,
             async token =>
             {
                 contextTools.ResetMeasurement();
-                if (goalSession is null) return;
                 using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(3));
-                await GoalAuxiliaryAsync(() => goalSession.NativeCompactedAsync(deadline.Token), logger, claim.Id, token);
-                deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                try
+                {
+                    if (goalSession is not null)
+                        await GoalAuxiliaryAsync(() => goalSession.NativeCompactedAsync(deadline.Token), logger, claim.Id, token);
+                }
+                finally
+                {
+                    if (skillSession is not null)
+                        await SkillAuxiliaryAsync(skillSession.NativeCompactedAsync, logger, claim.Id, token);
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                }
             });
 
         while (true)
@@ -1419,7 +1490,10 @@ internal sealed class RunWorker(
                             Success: false);
                     }
                     var toolResult = await ExecuteAcceptedToolAsync(
-                        toolContext, parsedCall, callbackCancellationToken);
+                        toolContext with { CurrentPrompt = skillSession?.KnownInput(messages) ?? messages,
+                            KnownSkillRevisions = skillSession?.KnownRevisions }, parsedCall, callbackCancellationToken);
+                    if (parsedCall.SkillLookup is not null && toolResult.Success)
+                        skillSession?.ObserveLookup(toolResult.Content, parsedCall.ExecutionId);
                     if (toolResult.TerminalContent is not null)
                     {
                         pendingTerminalContent = toolResult.TerminalContent;
@@ -1618,7 +1692,8 @@ internal sealed class RunWorker(
                 if (skillStore is not null)
                 {
                     skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
-                        context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken);
+                        context.AgentId, context.Compaction?.Id, context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "", cancellationToken,
+                        supportsNativeContinuation, continuationId, continuationScope, context.Messages, timeProvider);
                     messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger, claim.Id, cancellationToken);
                 }
                 goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
@@ -2367,7 +2442,7 @@ internal sealed class RunWorker(
                         }
                     }
                     content = await SkillLookupDelivery.CompleteAsync(context.ConnectionString, context.Claim,
-                        context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt);
+                        context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt, knownProcedures: context.KnownSkillRevisions);
                 }
                 catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && lookupDeadline.IsCancellationRequested)
                 {
@@ -3224,7 +3299,7 @@ internal sealed class RunWorker(
     {
         try { await operation(); }
         catch (Exception error) when (GoalAuxiliaryFailure(error, parent))
-        { logger?.LogWarning("Goal guidance receipt remains unconfirmed for run {RunId}: {FailureType}", run, error.GetType().Name); }
+        { logger?.LogWarning("Guidance receipt remains unconfirmed for run {RunId}: {FailureType}", run, error.GetType().Name); }
     }
 
     private static async Task ReleaseSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger, Guid runId)
@@ -3238,23 +3313,30 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task AcceptSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger,
-        Guid runId, CancellationToken token)
+    private static Task AcceptSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger,
+        Guid runId, CancellationToken token) =>
+        SkillAuxiliaryAsync(session.AcceptAsync, logger, runId, token);
+
+    private static async Task SkillAuxiliaryAsync(Func<CancellationToken, Task> operation, ILogger<RunWorker>? logger,
+        Guid runId, CancellationToken parent)
     {
-        try { await session.AcceptAsync(token); }
-        catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(parent);
+        deadline.CancelAfter(TimeSpan.FromSeconds(2));
+        try { await operation(deadline.Token); }
+        catch (Exception exception) when (exception is NpgsqlException or TimeoutException
+            || exception is OperationCanceledException && !parent.IsCancellationRequested && deadline.IsCancellationRequested)
         {
-            // The provider already succeeded. Keep the durable submitted receipt
-            // unconfirmed instead of discarding its output over auxiliary accounting.
-            logger?.LogWarning("Skill acceptance receipt remains unconfirmed for run {RunId}", runId);
+            // The input may already be accepted. Do not discard model output or
+            // retry the input over an auxiliary receipt failure.
+            logger?.LogWarning("Skill receipt remains unconfirmed for run {RunId}", runId);
         }
     }
 
     private static async Task<List<HarnessMessage>> PrepareSkillsAsync(SkillContextSession session,
         List<HarnessMessage> messages, GoalLedgerProjection? goals, ILogger<RunWorker>? logger,
-        Guid runId, CancellationToken token)
+        Guid runId, CancellationToken token, bool atBoundary = false, bool systemRole = false, bool nativeInputOnly = false)
     {
-        try { return await session.PrepareAsync(messages, goals?.Content, token); }
+        try { return await session.PrepareAsync(messages, goals?.Content, token, atBoundary, systemRole, nativeInputOnly); }
         catch (SkillSelectionUnavailableException exception)
         {
             logger?.LogWarning("Skill selection unavailable for run {RunId}; retained guidance preserved", runId);
@@ -3346,13 +3428,6 @@ internal sealed class RunWorker(
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
             await promptMetrics.CountPromptTokensAsync(
                 provider, messages, toolChoice, cancellationToken));
-        if (messages.Any(message => message.PendingGoalGuidance)
-            && (long)promptTokenCount + reservedHeadroom >= contextMaximum)
-        {
-            messages.RemoveAll(message => message.PendingGoalGuidance);
-            promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
-                provider, messages, toolChoice, cancellationToken));
-        }
         int? optionalFreePromptTokens = null;
         if (messages.Any(message => message.OptionalSkill))
         {
@@ -3373,6 +3448,16 @@ internal sealed class RunWorker(
                 promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
                     provider, messages, toolChoice, cancellationToken));
             }
+        }
+        // Procedures are optional additions, not a reason to discard a goal
+        // correction. Only defer pending goal input once whole optional skill
+        // bodies have been considered/removed by the admission loop above.
+        if (messages.Any(message => message.PendingGoalGuidance)
+            && (long)promptTokenCount + reservedHeadroom >= contextMaximum)
+        {
+            messages.RemoveAll(message => message.PendingGoalGuidance);
+            promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
+                provider, messages, toolChoice, cancellationToken));
         }
         if (goalLedgerProjection is not null && unprojectedMessages is not null
             && (long)contextMaximum - promptTokenCount - reservedHeadroom < 1)
@@ -4783,7 +4868,8 @@ internal sealed class RunWorker(
         bool SupportsVideoToolResults = false,
         SkillStore? Skills = null,
         IReadOnlyList<HarnessMessage>? CurrentPrompt = null,
-        SubagentStore? Subagents = null);
+        SubagentStore? Subagents = null,
+        IReadOnlySet<SkillRevisionIdentity>? KnownSkillRevisions = null);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

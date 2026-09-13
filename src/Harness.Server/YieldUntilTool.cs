@@ -15,7 +15,8 @@ internal static class YieldUntilTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Durably pause this conversation until a future time, then stop. This terminal tool must be the final tool call. Set exactly one of delay_seconds or wake_at_utc plus reason. Harness later steers an active compatible run or starts the next turn. Use cron for recurring work.",
+        "Wait until a future check without sleeping/polling in exec. Final tool: stop; Harness resumes eligible " +
+        "work. Exactly one of delay_seconds/wake_at_utc plus reason. cron_edit is for recurring work.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

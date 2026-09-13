@@ -42,7 +42,7 @@ import { prepareTranscript, renderTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic, hasTerminalRunError } from './transcript.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
-import { SkillsPanel } from './SkillsPanel.tsx'
+import { SkillLibraryView } from './SkillLibraryView.tsx'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -318,6 +318,7 @@ export function App() {
   const [selectedWikiPage, setSelectedWikiPage] = useState<MemoryWikiPage | null>(null)
   const [wikiLoading, setWikiLoading] = useState(false)
   const [wikiPageLoading, setWikiPageLoading] = useState(false)
+  const [wikiRefresh, setWikiRefresh] = useState(0)
   const [wikiError, setWikiError] = useState<string | null>(null)
   const [wikiMaintenance, setWikiMaintenance] = useState<MemoryMaintenanceStatus | null>(null)
   const [wikiMaintenanceUnavailable, setWikiMaintenanceUnavailable] = useState(false)
@@ -338,6 +339,8 @@ export function App() {
   const [settingsCompactionEnableThinking, setSettingsCompactionEnableThinking] = useState(false)
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
+  const settingsRequestGenerationRef = useRef(0)
+  const settingsWritePendingRef = useRef(false)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [httpsAutomation, setHttpsAutomation] = useState<HttpsAutomationStatus | null>(null)
@@ -378,7 +381,8 @@ export function App() {
   const [providersLoading, setProvidersLoading] = useState(false)
   const providerLoadGenerationRef = useRef(0)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
-  const providerDeletionPendingRef = useRef(false)
+  const providerMutationPendingRef = useRef(false)
+  const providerEditorGenerationRef = useRef(0)
   const [providerError, setProviderError] = useState<string | null>(null)
   const [providerNotice, setProviderNotice] = useState<string | null>(null)
   const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed')
@@ -946,7 +950,7 @@ export function App() {
     ).then((status) => {
       if (!controller.signal.aborted) setWikiMaintenance(status)
     }).catch((error) => {
-      if ((error as Error).name !== 'AbortError') {
+      if (!controller.signal.aborted && (error as Error).name !== 'AbortError') {
         setWikiMaintenance(null)
         setWikiMaintenanceUnavailable(true)
       }
@@ -965,6 +969,9 @@ export function App() {
     }
     const agentId = selectedAgentId
     const generation = ++wikiListGenerationRef.current
+    // Invalidate an old page immediately, including before React processes the
+    // cleared selection. Late responses cannot restore it during a new list load.
+    wikiPageGenerationRef.current++
     const controller = new AbortController()
     setWikiLoading(true)
     setWikiPages([])
@@ -982,7 +989,7 @@ export function App() {
       setWikiPages(pages)
       setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(current, pages))
     }).catch((error) => {
-      if ((error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {
+      if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {
         setWikiPages([])
         setSelectedWikiPageId(null)
         setSelectedWikiPage(null)
@@ -992,7 +999,7 @@ export function App() {
       if (!controller.signal.aborted && wikiListGenerationRef.current === generation) setWikiLoading(false)
     })
     return () => controller.abort()
-  }, [activeView, selectedAgentId, wikiQuery])
+  }, [activeView, selectedAgentId, wikiQuery, wikiRefresh])
 
   useEffect(() => {
     const generation = ++wikiPageGenerationRef.current
@@ -1012,7 +1019,7 @@ export function App() {
         setSelectedWikiPage(page)
       }
     }).catch((error) => {
-      if ((error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {
+      if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {
         setSelectedWikiPage(null)
         setWikiError((error as Error).message)
       }
@@ -2726,6 +2733,8 @@ export function App() {
   }
 
   async function loadRuntimeSettings() {
+    if (settingsWritePendingRef.current) return
+    const generation = ++settingsRequestGenerationRef.current
     setSettingsLoading(true)
     setSettingsError(null)
     try {
@@ -2733,6 +2742,7 @@ export function App() {
         api<RuntimeSettings>('/api/settings'),
         api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
       ])
+      if (generation !== settingsRequestGenerationRef.current) return
       if (settingsResult.status === 'rejected') throw settingsResult.reason
       const loaded = settingsResult.value
       setRuntimeSettings(loaded)
@@ -2750,9 +2760,10 @@ export function App() {
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
       setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
     } catch (error) {
-      setSettingsError(error instanceof Error ? error.message : 'Settings could not be loaded.')
+      if (generation === settingsRequestGenerationRef.current)
+        setSettingsError(error instanceof Error ? error.message : 'Settings could not be loaded.')
     } finally {
-      setSettingsLoading(false)
+      if (generation === settingsRequestGenerationRef.current) setSettingsLoading(false)
     }
   }
 
@@ -2865,7 +2876,7 @@ export function App() {
 
   async function saveRuntimeSettings(event: FormEvent) {
     event.preventDefault()
-    if (!runtimeSettings || settingsSaving) return
+    if (!runtimeSettings || settingsSaving || settingsWritePendingRef.current) return
     const tokens = Number(settingsTokens)
     if (settingsValidation) {
       setSettingsError(settingsValidation)
@@ -2874,6 +2885,9 @@ export function App() {
       })
       return
     }
+    settingsWritePendingRef.current = true
+    settingsRequestGenerationRef.current += 1
+    setSettingsLoading(false)
     setSettingsSaving(true)
     setSettingsError(null)
     setSettingsStatus(null)
@@ -2903,7 +2917,9 @@ export function App() {
       setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
       setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
       setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
-      setGoalLedgerDeployment((current) => current ? { ...current, mode: saved.goalLedgerMode, observes: saved.goalLedgerMode !== 'disabled', activeForAll: saved.goalLedgerMode === 'active' } : null)
+      // The saved override may be null (deployment fallback). Only the status
+      // endpoint resolves the effective mode, canary policy and provider state.
+      setGoalLedgerDeployment(null)
       const refreshed = await Promise.allSettled([
         api<ProviderStatus>('/api/provider/status'),
         api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
@@ -2911,10 +2927,11 @@ export function App() {
       if (refreshed[0].status === 'fulfilled') setProviderStatus(refreshed[0].value)
       if (refreshed[1].status === 'fulfilled') setGoalLedgerDeployment(refreshed[1].value)
       if (refreshed.some((result) => result.status === 'rejected'))
-        setSettingsStatus('Settings saved. Live provider status could not be refreshed; reopen Settings to retry.')
+        setSettingsStatus('Settings saved. Live provider or goal-ledger status could not be refreshed; reopen Settings to retry.')
     } catch (error) {
       setSettingsError(error instanceof Error ? error.message : 'Settings could not be saved.')
     } finally {
+      settingsWritePendingRef.current = false
       setSettingsSaving(false)
     }
   }
@@ -2929,6 +2946,7 @@ export function App() {
   }
 
   function openProviderForm(provider?: ProviderRecord) {
+    providerEditorGenerationRef.current += 1
     setSettingsRegistry('providers')
     providerFormReturnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
@@ -2955,6 +2973,7 @@ export function App() {
   }
 
   function closeProviderForm() {
+    providerEditorGenerationRef.current += 1
     const returnFocus = providerFormReturnFocusRef.current
     providerFormReturnFocusRef.current = null
     selectedSettingsProviderIdRef.current = null
@@ -2971,6 +2990,7 @@ export function App() {
 
   async function saveProvider(event: FormEvent) {
     event.preventDefault()
+    if (providerMutation !== null || providerMutationPendingRef.current || providerFormMode === 'closed') return
     const validation = validateProviderDraft(providerForm, providerPlugins)
     setProviderFormErrors(validation)
     if (Object.keys(validation).length > 0) {
@@ -2990,7 +3010,15 @@ export function App() {
       return
     }
     const editing = providers.find((provider) => provider.id === editingProviderId)
+    if (editingProviderId !== null && !editing) {
+      setProviderError('The provider being edited is no longer in the current registry. Refresh the list before saving; no new provider was created.')
+      return
+    }
+    const editorGeneration = providerEditorGenerationRef.current
     const operation = editing ? `edit:${editing.id}` : 'add'
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
     setProviderMutation(operation)
     setProviderError(null)
     setProviderNotice(null)
@@ -3004,17 +3032,29 @@ export function App() {
           providerRequest(providerForm, providers.length, providerPlugins),
         ))
       }
-      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
-      closeProviderForm()
+      // Acknowledgement belongs to this write; the list read is ancillary.
+      // Navigation may have opened another form while the request was pending.
+      if (providerEditorGenerationRef.current === editorGeneration) closeProviderForm()
       setProviderNotice(editing ? 'Provider saved.' : 'Provider added.')
+      const refreshed = await Promise.allSettled([loadProviders(), refreshGoalLedgerDeployment()])
+      if (refreshed.some((result) => result.status === 'rejected'))
+        setProviderError('The provider was saved, but its status could not be refreshed. Refresh the registry; do not repeat the creation.')
     } catch (error) {
-      setProviderError(error instanceof Error ? error.message : 'Provider could not be saved.')
+      const message = error instanceof Error ? error.message : 'Provider could not be saved.'
+      setProviderError(providerEditorGenerationRef.current === editorGeneration
+        ? message
+        : `Earlier save for “${providerForm.name.trim()}” failed: ${message}`)
     } finally {
+      providerMutationPendingRef.current = false
       setProviderMutation(null)
     }
   }
 
   async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string) {
+    if (providerMutation !== null || providerMutationPendingRef.current) return false
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
     setProviderMutation(operation)
     setProviderError(null)
     setProviderNotice(null)
@@ -3034,6 +3074,7 @@ export function App() {
       setProviderError(error instanceof Error ? error.message : 'Provider change failed.')
       return false
     } finally {
+      providerMutationPendingRef.current = false
       setProviderMutation(null)
     }
   }
@@ -3047,8 +3088,10 @@ export function App() {
   }
 
   async function deleteProvider(provider: ProviderRecord) {
-    if (providerMutation !== null || providerDeletionPendingRef.current) return
-    providerDeletionPendingRef.current = true
+    if (providerMutation !== null || providerMutationPendingRef.current) return
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
     setProviderMutation(`delete:${provider.id}`)
     setProviderError(null)
     setProviderNotice(null)
@@ -3084,14 +3127,18 @@ export function App() {
       const message = error instanceof Error ? error.message : 'Provider removal failed.'
       setProviderError(removed ? `Provider was removed, but refreshing the updated conversations failed: ${message}` : message)
     } finally {
-      providerDeletionPendingRef.current = false
+      providerMutationPendingRef.current = false
       setProviderMutation(null)
     }
   }
 
   async function reorderProvider(providerId: string, direction: -1 | 1) {
+    if (providerMutation !== null || providerMutationPendingRef.current) return
     const providerIds = reorderedProviderIds(providers, providerId, direction)
     if (!providerIds) return
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
     setProviderMutation(`reorder:${providerId}`)
     setProviderError(null)
     setProviderNotice(null)
@@ -3102,6 +3149,7 @@ export function App() {
     } catch (error) {
       setProviderError(error instanceof Error ? error.message : 'Provider order could not be saved.')
     } finally {
+      providerMutationPendingRef.current = false
       setProviderMutation(null)
     }
   }
@@ -3510,6 +3558,7 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
+        'skill-library': () => <SkillLibraryView />,
         cron: () => (
           <CronJobsView
             agent={selectedAgent}
@@ -3526,7 +3575,10 @@ export function App() {
             rail={(
               <WorkspaceRail labelledBy="memory-wiki-title">
                 <WorkspaceHeader
-                actions={<span className="count-badge" aria-label={`${wikiPages.length} wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`}>{wikiPages.length}</span>}
+                  actions={<>
+                    {selectedAgent && <button aria-label="Refresh memory wiki pages" disabled={wikiLoading} onClick={() => setWikiRefresh((value) => value + 1)} type="button">Refresh pages</button>}
+                    <span className="count-badge" aria-label={`${wikiPages.length} loaded wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`}>{wikiPages.length}</span>
+                  </>}
                   eyebrow={selectedAgent ? `Agent · ${selectedAgent.name}` : 'No agent selected'}
                   title="Memory Wiki"
                   titleId="memory-wiki-title"
@@ -3564,7 +3616,8 @@ export function App() {
                 <div className={workspaceClasses.list} aria-busy={wikiLoading}>
                   {!selectedAgent && <p className="muted">Select an agent to browse its wiki.</p>}
                   {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
-                  {selectedAgent && !wikiLoading && wikiPages.length === 0 && <p className="muted">No matching wiki pages.</p>}
+                  {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">No matching wiki pages.</p>}
+                  {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 50 && <p className="muted">Showing up to 50 matching pages. Refine the search to find other pages.</p>}
                   {wikiPages.map((page) => <button aria-current={page.id === selectedWikiPageId ? 'true' : undefined} className={workspaceClasses.row} key={page.id} onClick={() => setSelectedWikiPageId(page.id)} type="button"><span><strong>{page.title}</strong><small>{page.path}</small></span></button>)}
                 </div>
               </WorkspaceRail>
@@ -3734,8 +3787,8 @@ export function App() {
                     titleId="provider-form-title"
                   />
                   <div className="provider-form-grid">
-                    <label htmlFor="provider-name">Name<input aria-describedby={visibleProviderFormErrors.name ? 'provider-name-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.name)} id="provider-name" maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{visibleProviderFormErrors.name && <small className="field-error" id="provider-name-error">{visibleProviderFormErrors.name}</small>}</label>
-                    <label>Type<select aria-describedby={providerFormMode === 'edit' ? 'provider-type-help' : undefined} aria-label="Type" disabled={providerFormMode === 'edit'} value={providerForm.type} onChange={(event) => {
+                    <label htmlFor="provider-name">Name<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.name ? 'provider-name-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.name)} id="provider-name" maxLength={100} required value={providerForm.name} onChange={(event) => setProviderForm({ ...providerForm, name: event.target.value })} />{visibleProviderFormErrors.name && <small className="field-error" id="provider-name-error">{visibleProviderFormErrors.name}</small>}</label>
+                    <label>Type<select aria-describedby={providerFormMode === 'edit' ? 'provider-type-help' : undefined} aria-label="Type" disabled={providerFormMode === 'edit' || providerMutation !== null} value={providerForm.type} onChange={(event) => {
                       const type = event.target.value
                       const plugin = providerPlugins.find((item) => item.type === type)
                       setProviderForm({
@@ -3748,15 +3801,15 @@ export function App() {
                       })
                     }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
                     {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
-                      ? <label className="provider-checkbox" key={field.key}><input aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
-                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
+                      ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
+                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
                     {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
                     {providerForm.type === 'automatic1111'
                       ? <div className="provider-wide-field"><strong>Settings from A1111</strong><small>Reuses the last completed replayable text-to-image generation, including its checkpoint. Agents supply both prompts; Harness fixes output to one 1024×1024 image with a random seed.</small></div>
-                      : <label>Model<input aria-describedby={[providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') ? 'provider-model-help' : null, visibleProviderFormErrors.model ? 'provider-model-error' : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small id="provider-model-help">Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
-                    <label>Timeout (seconds)<input aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
+                      : <label>Model<input disabled={providerMutation !== null} aria-describedby={[providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') ? 'provider-model-help' : null, visibleProviderFormErrors.model ? 'provider-model-error' : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small id="provider-model-help">Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
+                    <label>Timeout (seconds)<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
                   </div>
-                  <label className="provider-checkbox"><input checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
+                  <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
                   <div className="form-actions"><button disabled={providerMutation !== null} type="submit">{providerMutation ? 'Saving…' : 'Save provider'}</button><button className="secondary-button" onClick={closeProviderForm} type="button">Cancel</button></div>
                 </form>
               )}
@@ -4086,11 +4139,10 @@ export function App() {
                     </section>
                   </WorkspaceBody>
                 </form>
-                <SkillsPanel key={selectedAgent.id} agentId={selectedAgent.id} />
                 <details className="agent-danger-zone">
                   <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
                   <div>
-                    <div><strong>Delete this agent</strong><p>Deletes this agent and all of its conversations and history. You will be asked to confirm before anything is removed.</p></div>
+                    <div><strong>Delete this agent</strong><p>Deletes this agent and its conversations and history. Shared skills remain in the Skill Library; delete a skill there to withdraw it from every agent. You will be asked to confirm before anything is removed.</p></div>
                     <button className="danger-button" disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
                       {deletingAgentId === selectedAgent.id ? 'Deleting…' : `Delete ${selectedAgent.name}`}
                     </button>

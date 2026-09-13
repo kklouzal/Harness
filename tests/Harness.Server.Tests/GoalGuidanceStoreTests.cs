@@ -9,6 +9,22 @@ namespace Harness.Server.Tests;
 public sealed class GoalGuidanceStoreTests
 {
     [PostgreSqlFact]
+    public async Task CombinedOfferRejectedBeforeWriteCannotAcknowledgeItsPreparedGoalLater()
+    {
+        await using var f = await Fixture.Create();
+        var session = await f.Session();
+        var input = await session.PrepareAsync(f.Messages, false, false, true, f.Token);
+        await session.SubmitAsync(input, f.Token);
+        Assert.NotNull((await f.Stored())!.Pending);
+        await session.AbandonUnsentAsync(f.Token);
+        await session.AcceptAsync(f.Token);
+        var stored = (await f.Stored())!;
+        Assert.Null(stored.Pending);
+        Assert.Null(stored.DeliveredRevision);
+        Assert.Empty(stored.Frames);
+    }
+
+    [PostgreSqlFact]
     public async Task SnapshotIsNotADeliveryUntilTheActualInputIsAcknowledged()
     {
         await using var f = await Fixture.Create();

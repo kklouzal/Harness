@@ -201,12 +201,7 @@ internal sealed class CodexAccountService(
         lock (_loginAdmissionGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_activeLoginSlots.Wait(0, cancellationToken)) throw new CodexLoginCapacityException();
-            if (!_retainedLoginSlots.Wait(0, cancellationToken))
-            {
-                _activeLoginSlots.Release();
-                throw new CodexLoginCapacityException();
-            }
+            AcquireLoginSlots(_activeLoginSlots, _retainedLoginSlots, cancellationToken);
             _activeLoginAdmissions++;
         }
 
@@ -465,6 +460,24 @@ internal sealed class CodexAccountService(
         while (_expiredLoginIds.Count > MaxExpiredLoginIds
                && _expiredLoginIdOrder.TryDequeue(out var oldest))
             _expiredLoginIds.TryRemove(oldest, out _);
+    }
+
+    // Both reservations become owned by a login admission together. In
+    // particular, cancellation or disposal observed by the second Wait must
+    // return the first slot before the admission counter is incremented.
+    internal static void AcquireLoginSlots(
+        SemaphoreSlim activeSlots, SemaphoreSlim retainedSlots, CancellationToken cancellationToken)
+    {
+        if (!activeSlots.Wait(0, cancellationToken)) throw new CodexLoginCapacityException();
+        try
+        {
+            if (!retainedSlots.Wait(0, cancellationToken)) throw new CodexLoginCapacityException();
+        }
+        catch
+        {
+            activeSlots.Release();
+            throw;
+        }
     }
 
     private void ReleaseLoginAdmission(bool releaseRetainedSlot)

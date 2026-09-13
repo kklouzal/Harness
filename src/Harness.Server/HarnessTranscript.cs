@@ -97,7 +97,12 @@ internal static class HarnessToolCatalog
     }.Concat(SubagentTools.ToolDefinitions).ToArray());
 
     internal static readonly IReadOnlyList<HarnessToolDefinition> ChildTools =
-        Array.AsReadOnly(All.Where(tool => !tool.Name.StartsWith("subagent_", StringComparison.Ordinal)).ToArray());
+        Array.AsReadOnly(All
+            .Where(tool => !tool.Name.StartsWith("subagent_", StringComparison.Ordinal)
+                && tool.Name != YieldUntilTool.Name)
+            .Select(tool => tool.Name == AskUserTool.Name
+                ? tool with { Description = AskUserTool.ChildDescription }
+                : tool).ToArray());
 
     internal static string ContinuationFingerprint(
         ProviderConfig provider,
@@ -243,6 +248,7 @@ internal sealed record HarnessMessage
     internal Guid? SourceMessageId { get; private init; }
     internal SkillGuidanceReference? Skill { get; private init; }
     internal bool OptionalSkill { get; private init; }
+    internal DateTimeOffset? GuidanceCreatedAt { get; private init; }
     internal Guid? GoalDeliveryId { get; private init; }
     internal bool GoalSystemRole { get; private init; }
     internal bool PendingGoalGuidance { get; private init; }
@@ -261,17 +267,17 @@ internal sealed record HarnessMessage
         new(HarnessMessageKind.RuntimeInstruction, RequireContent(content), null, []);
 
     internal static HarnessMessage SkillGuidance(string content, SkillGuidanceReference? skill = null, bool optional = false) =>
-        new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional };
+        new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
 
-    internal static HarnessMessage GoalGuidance(string content, bool systemRole = false, Guid? deliveryId = null, bool pending = false) =>
+    internal static HarnessMessage GoalGuidance(string content, bool systemRole = false, Guid? deliveryId = null, bool pending = false, DateTimeOffset? createdAt = null) =>
         new(HarnessMessageKind.GoalGuidance, RequireContent(content), null, [])
-        { GoalDeliveryId = deliveryId, GoalSystemRole = systemRole, PendingGoalGuidance = pending };
+        { GoalDeliveryId = deliveryId, GoalSystemRole = systemRole, PendingGoalGuidance = pending, GuidanceCreatedAt = createdAt };
 
     internal static HarnessMessage User(string content) =>
         new(HarnessMessageKind.User, RequireContent(content), null, []);

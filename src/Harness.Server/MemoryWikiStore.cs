@@ -56,8 +56,11 @@ internal sealed class MemoryWikiStore
                 FROM memories
             )
             SELECT id, content
-            FROM scored
-            WHERE matched_terms > 0
+            FROM (
+                SELECT DISTINCT ON (content COLLATE "C") id, content, matched_terms, updated_at
+                FROM scored WHERE matched_terms > 0
+                ORDER BY content COLLATE "C", matched_terms DESC, updated_at DESC, id
+            ) distinct_bodies
             ORDER BY matched_terms DESC, updated_at DESC, id
             LIMIT @limit;
             """;
@@ -313,43 +316,78 @@ internal sealed class MemoryEditQueue
         int limit,
         CancellationToken cancellationToken = default)
     {
-        const string sql = """
-            WITH eligible AS (
-                SELECT owner_user_id, agent_id
-                FROM memory_write_candidates
-                WHERE (status = 'pending' AND available_at <= clock_timestamp())
-                   OR (status = 'processing'
-                       AND locked_at < clock_timestamp() - interval '30 minutes')
-                ORDER BY (origin = 'explicit') DESC,
-                         CASE WHEN origin = 'explicit' THEN created_at ELSE effective_at END,
-                         created_at, id
-                FOR UPDATE SKIP LOCKED
+        if (limit < 1) throw new ArgumentOutOfRangeException(nameof(limit));
+        // A retrying earlier edit must not be overtaken by a later opposite edit.
+        // Lock the owning agent only for this claim, never over provider work.
+        // NO KEY UPDATE serializes claimers without blocking normal FK readers.
+        const string selectScopeSql = """
+            SELECT agent.owner_user_id, agent.id
+            FROM agents agent
+            CROSS JOIN LATERAL (
+                SELECT queued.origin, queued.created_at, queued.effective_at, queued.id,
+                       queued.status, queued.available_at, queued.locked_at
+                FROM memory_write_candidates queued
+                WHERE queued.owner_user_id=agent.owner_user_id AND queued.agent_id=agent.id
+                  AND queued.status IN ('pending','processing')
+                ORDER BY (queued.origin='explicit') DESC,
+                         CASE WHEN queued.origin='explicit' THEN queued.created_at ELSE queued.effective_at END,
+                         queued.created_at, queued.id
                 LIMIT 1
+            ) head
+            WHERE ((head.status='pending' AND head.available_at <= statement_timestamp())
+                OR (head.status='processing' AND head.locked_at < statement_timestamp() - interval '30 minutes'))
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_write_candidates active
+                  WHERE active.owner_user_id=agent.owner_user_id AND active.agent_id=agent.id
+                    AND active.status='processing'
+                    AND active.locked_at >= statement_timestamp() - interval '30 minutes')
+            ORDER BY (head.origin='explicit') DESC,
+                     CASE WHEN head.origin='explicit' THEN head.created_at ELSE head.effective_at END,
+                     head.created_at, head.id
+            FOR NO KEY UPDATE OF agent SKIP LOCKED
+            LIMIT 1;
+            """;
+        const string claimSql = """
+            WITH ordered AS (
+                SELECT queued.id, queued.origin, queued.created_at, queued.effective_at,
+                       ((queued.status='pending' AND queued.available_at <= statement_timestamp())
+                        OR (queued.status='processing'
+                            AND queued.locked_at < statement_timestamp() - interval '30 minutes')) AS ready
+                FROM memory_write_candidates queued
+                WHERE queued.owner_user_id=@owner_user_id AND queued.agent_id=@agent_id
+                  AND queued.status IN ('pending','processing')
+                  AND NOT EXISTS (
+                      SELECT 1 FROM memory_write_candidates active
+                      WHERE active.owner_user_id=@owner_user_id AND active.agent_id=@agent_id
+                        AND active.status='processing'
+                        AND active.locked_at >= statement_timestamp() - interval '30 minutes')
+                ORDER BY (queued.origin='explicit') DESC,
+                         CASE WHEN queued.origin='explicit' THEN queued.created_at ELSE queued.effective_at END,
+                         queued.created_at, queued.id
+                LIMIT @limit
+            ), ready_prefix AS (
+                SELECT id, bool_and(ready) OVER (
+                    ORDER BY (origin='explicit') DESC,
+                             CASE WHEN origin='explicit' THEN created_at ELSE effective_at END,
+                             created_at, id ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW) AS ready
+                FROM ordered
             ), requests AS (
                 SELECT queued.id
-                FROM memory_write_candidates queued
-                JOIN eligible
-                  ON eligible.owner_user_id = queued.owner_user_id
-                 AND eligible.agent_id = queued.agent_id
-                WHERE ((queued.status = 'pending' AND queued.available_at <= clock_timestamp())
-                    OR (queued.status = 'processing'
-                        AND queued.locked_at < clock_timestamp() - interval '30 minutes'))
-                ORDER BY (queued.origin = 'explicit') DESC,
-                         CASE WHEN queued.origin = 'explicit'
-                              THEN queued.created_at ELSE queued.effective_at END,
+                FROM memory_write_candidates queued JOIN ready_prefix prefix ON prefix.id=queued.id
+                WHERE prefix.ready AND queued.owner_user_id=@owner_user_id AND queued.agent_id=@agent_id
+                  AND ((queued.status='pending' AND queued.available_at <= statement_timestamp())
+                    OR (queued.status='processing'
+                        AND queued.locked_at < statement_timestamp() - interval '30 minutes'))
+                ORDER BY (queued.origin='explicit') DESC,
+                         CASE WHEN queued.origin='explicit' THEN queued.created_at ELSE queued.effective_at END,
                          queued.created_at, queued.id
-                FOR UPDATE OF queued SKIP LOCKED
-                LIMIT @limit
-            ), lease AS (
-                SELECT gen_random_uuid() AS id
+                FOR UPDATE OF queued
             )
             UPDATE memory_write_candidates queued
-            SET status = 'processing',
-                locked_at = clock_timestamp(),
-                lease_id = lease.id,
-                updated_at = clock_timestamp()
-            FROM requests, lease
-            WHERE queued.id = requests.id
+            SET status='processing', locked_at=clock_timestamp(), lease_id=@lease_id,
+                updated_at=clock_timestamp()
+            FROM requests
+            WHERE queued.id=requests.id
             RETURNING queued.id, queued.owner_user_id, queued.agent_id,
                       queued.action, queued.content, queued.attempts, queued.available_at,
                       queued.created_at, queued.lease_id, queued.origin,
@@ -358,25 +396,58 @@ internal sealed class MemoryEditQueue
         var results = new List<MemoryEditRequest>();
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("limit", limit);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken))
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        Guid owner;
+        Guid agent;
+        await using (var select = new NpgsqlCommand(selectScopeSql, connection, transaction))
+        await using (var reader = await select.ExecuteReaderAsync(cancellationToken))
         {
-            results.Add(new MemoryEditRequest(
-                reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-                ParseStoredAction(reader.GetString(3)), reader.GetString(4),
-                reader.GetInt32(5), reader.GetDateTime(6), reader.GetDateTime(7), reader.GetGuid(8),
-                ParseStoredOrigin(reader.GetString(9)), reader.GetDateTime(10),
-                reader.GetFieldValue<Guid[]>(11)));
+            if (!await reader.ReadAsync(cancellationToken)) return results;
+            owner = reader.GetGuid(0);
+            agent = reader.GetGuid(1);
         }
-        // Explicit work is admitted first above, but dreamed observations are presented first
-        // so an admitted intentional edit is also the final authority in the model sequence.
+        // Revoke expired ownership before starting a different batch. Otherwise
+        // newly queued explicit work could outrank an expired Dream batch while
+        // that old worker still retains a lease capable of committing later.
+        await using (var expire = new NpgsqlCommand("""
+            UPDATE memory_write_candidates
+            SET status='pending', locked_at=NULL, lease_id=NULL,
+                available_at=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND status='processing'
+              AND locked_at < statement_timestamp() - interval '30 minutes';
+            """, connection, transaction))
+        {
+            expire.Parameters.AddWithValue("owner_user_id", owner);
+            expire.Parameters.AddWithValue("agent_id", agent);
+            await expire.ExecuteNonQueryAsync(cancellationToken);
+        }
+        // Fresh read-committed snapshot after the scope lock/expiry step. A
+        // concurrently renewed old lease still blocks this scope. Only the
+        // contiguous ready prefix can advance; retrying rows are not skipped.
+        await using (var command = new NpgsqlCommand(claimSql, connection, transaction))
+        {
+            command.Parameters.AddWithValue("owner_user_id", owner);
+            command.Parameters.AddWithValue("agent_id", agent);
+            command.Parameters.AddWithValue("lease_id", Guid.NewGuid());
+            command.Parameters.AddWithValue("limit", limit);
+            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                results.Add(new MemoryEditRequest(
+                    reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
+                    ParseStoredAction(reader.GetString(3)), reader.GetString(4),
+                    reader.GetInt32(5), reader.GetDateTime(6), reader.GetDateTime(7), reader.GetGuid(8),
+                    ParseStoredOrigin(reader.GetString(9)), reader.GetDateTime(10),
+                    reader.GetFieldValue<Guid[]>(11)));
+            }
+        }
+        await transaction.CommitAsync(cancellationToken);
+        // Admission prioritizes intentional requests; in the model sequence,
+        // admitted explicit edits are the final authority over dreamed material.
         return results.OrderBy(item => item.Origin == MemoryEditOrigin.Explicit)
-            .ThenBy(item => item.Origin == MemoryEditOrigin.Explicit
-                ? item.CreatedAt : item.EffectiveAt)
-            .ThenBy(item => item.CreatedAt)
-            .ThenBy(item => item.Id).ToArray();
+            .ThenBy(item => item.Origin == MemoryEditOrigin.Explicit ? item.CreatedAt : item.EffectiveAt)
+            .ThenBy(item => item.CreatedAt).ThenBy(item => item.Id).ToArray();
     }
 
     internal async Task<MemoryWriteReceipt?> GetReceiptAsync(
@@ -525,6 +596,10 @@ internal sealed class MemoryEditQueue
     {
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
+        if (suppliedContext.Select(page => page.Path).Distinct(StringComparer.Ordinal).Count() != suppliedContext.Count
+            || suppliedContext.Select(page => page.Id).Distinct().Count() != suppliedContext.Count
+            || suppliedMemories.Select(memory => memory.Id).Distinct().Count() != suppliedMemories.Count)
+            return false;
         var contextByPath = suppliedContext.ToDictionary(page => page.Path, StringComparer.Ordinal);
         var suppliedMemoryIds = suppliedMemories.Select(memory => memory.Id).ToHashSet();
         if (suppressedMemoryIds.Count != suppressedMemoryIds.Distinct().Count()
@@ -534,6 +609,32 @@ internal sealed class MemoryEditQueue
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        // Source corrections lock message rows before invalidating dreamed
+        // candidates. Acquire source-message read locks before the candidate
+        // lease, rather than invert that order while checking suppression proof.
+        var remainingMemories = suppliedMemories.ToDictionary(memory => memory.Id);
+        await using (var sources = new NpgsqlCommand("""
+            SELECT message.id, message.content
+            FROM messages message JOIN conversations conversation ON conversation.id=message.conversation_id
+            WHERE message.id=ANY(@memory_ids) AND message.owner_user_id=@owner_user_id
+              AND conversation.owner_user_id=@owner_user_id AND conversation.agent_id=@agent_id
+              AND message.role IN ('user','assistant')
+            ORDER BY message.id
+            FOR SHARE OF message;
+            """, connection, transaction))
+        {
+            sources.Parameters.AddWithValue("memory_ids", suppliedMemoryIds.ToArray());
+            sources.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            sources.Parameters.AddWithValue("agent_id", first.AgentId);
+            await using var reader = await sources.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var id = reader.GetGuid(0);
+                if (!remainingMemories.Remove(id, out var expected)
+                    || !string.Equals(reader.GetString(1), expected.Content, StringComparison.Ordinal)) return false;
+            }
+        }
+
         await using (var lease = new NpgsqlCommand("""
             SELECT id
             FROM memory_write_candidates
@@ -554,6 +655,49 @@ internal sealed class MemoryEditQueue
                 await transaction.RollbackAsync(cancellationToken);
                 return false;
             }
+        }
+
+        await using (var candidates = new NpgsqlCommand("""
+            SELECT id, content FROM memory_write_candidates
+            WHERE id=ANY(@memory_ids) AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+              AND origin='explicit' AND action='remember'
+            ORDER BY id FOR SHARE;
+            """, connection, transaction))
+        {
+            candidates.Parameters.AddWithValue("memory_ids", remainingMemories.Keys.ToArray());
+            candidates.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            candidates.Parameters.AddWithValue("agent_id", first.AgentId);
+            await using var reader = await candidates.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var id = reader.GetGuid(0);
+                if (!remainingMemories.Remove(id, out var expected)
+                    || !string.Equals(reader.GetString(1), expected.Content, StringComparison.Ordinal)) return false;
+            }
+        }
+        if (remainingMemories.Count != 0) return false;
+
+        // A new page or a no-op can depend on any supplied existing page, not
+        // just the path being mutated. Keep that bounded evidence current until
+        // the candidate completion and all page/suppression writes commit.
+        await using (var pages = new NpgsqlCommand("""
+            SELECT id, path, updated_at FROM agent_memory_wiki_pages
+            WHERE id=ANY(@page_ids) AND owner_user_id=@owner_user_id AND agent_id=@agent_id
+            ORDER BY path, id FOR UPDATE;
+            """, connection, transaction))
+        {
+            pages.Parameters.AddWithValue("page_ids", suppliedContext.Select(page => page.Id).ToArray());
+            pages.Parameters.AddWithValue("owner_user_id", first.OwnerUserId);
+            pages.Parameters.AddWithValue("agent_id", first.AgentId);
+            var matched = 0;
+            await using var reader = await pages.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                if (!contextByPath.TryGetValue(reader.GetString(1), out var expected)
+                    || reader.GetGuid(0) != expected.Id || reader.GetDateTime(2) != expected.UpdatedAt) return false;
+                matched++;
+            }
+            if (matched != suppliedContext.Count) return false;
         }
 
         foreach (var operation in operations.OrderBy(operation => operation.Path, StringComparer.Ordinal))
@@ -767,7 +911,7 @@ internal sealed class MemoryEditQueue
         if (maximumAttempts is not null)
             command.Parameters.AddWithValue("maximum_attempts", maximumAttempts.Value);
         if (error is not null)
-            command.Parameters.AddWithValue("error", TextBounds.Truncate(error, 1_000));
+            command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, 1_000));
         var transitioned = await command.ExecuteNonQueryAsync(cancellationToken);
         if (transitioned != requests.Count)
         {
@@ -828,7 +972,7 @@ internal sealed class MemoryEditQueue
         internal IReadOnlyList<Guid> EvidenceMessageIds => EvidenceMessageIdsValue ?? [];
     }
     internal sealed record ContextPage(string Path, Guid Id, DateTime UpdatedAt);
-    internal sealed record ContextMemory(Guid Id);
+    internal sealed record ContextMemory(Guid Id, string Content);
     internal sealed record CuratorPageOperation(
         CuratorPageAction Action, string Path, string? Title, string? Markdown,
         Guid? ExistingPageId, DateTime? ExistingUpdatedAt);

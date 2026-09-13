@@ -1,0 +1,233 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Source/wire contract checks, not a test that an LLM will choose a tool or use it
+// successfully. No example invokes a provider, modifies files or schedules work.
+public sealed class ToolAdvertisingTests
+{
+    public static IEnumerable<object[]> Examples()
+    {
+        const string id = "11111111-1111-4111-8111-111111111111";
+        var hash = new string('a', 64);
+        (string Name, string Trigger, string Json)[] examples = [
+            ("exec", "builds", "{\"command\":\"printf ready\"}"),
+            ("playwright_page", "web UIs", "{\"action\":\"open\",\"url\":\"https://example.org\"}"),
+            ("exec_interactive", "interactive", "{\"action\":\"start\",\"command\":\"python3 -i\"}"),
+            ("exec_status", "output tails", "{\"job_id\":\"" + id + "\",\"wait_seconds\":30}"),
+            ("exec_history", "prior failures", "{}"),
+            ("exec_cancel", "Cancel", "{\"job_id\":\"" + id + "\"}"),
+            ("context_status", "capacity", "{}"),
+            ("context_compact", "continuing", "{\"hint\":\"Keep current restrictions and unverified checks.\"}"),
+            ("file_list", "workspace paths", "{\"path\":\".\",\"glob\":\"*.cs\",\"recursive\":true}"),
+            ("file_search", "text/code", "{\"query\":\"HandleAsync\",\"path\":\"src\"}"),
+            ("file_read", "before edits", "{\"path\":\"src/app.cs\",\"start_line\":1,\"end_line\":30}"),
+            ("file_edit", "unique exact", "{\"path\":\"src/app.cs\",\"old_text\":\"old\",\"new_text\":\"new\",\"expected_sha256\":\"" + hash + "\"}"),
+            ("file_create", "create/replace", "{\"path\":\"out/report.md\",\"content\":\"Verified findings.\"}"),
+            ("attach_file", "attachment", "{\"path\":\"out/report.md\"}"),
+            ("tts", "spoken output", "{\"text\":\"Here are the verified results.\"}"),
+            ("image_generate", "Create or transform", "{\"prompt\":\"A blue ceramic cup on a wooden table\",\"negative_prompt\":\"blur, watermark\"}"),
+            ("media_view", "visual input", "{\"path\":\"out/screenshot.png\"}"),
+            ("skill_lookup", "unfamiliar work", "{\"query\":\"PostgreSQL migration failure recovery\"}"),
+            ("memory_search", "past decisions", "{\"query\":\"Preferred test deployment environment\"}"),
+            ("memory_get", "verify an edit receipt", "{\"id\":\"memory:" + id + "\"}"),
+            ("memory_list", "without a query", "{}"),
+            ("memory_edit", "future tasks", "{\"action\":\"remember\",\"content\":\"The user prefers isolated test databases.\"}"),
+            ("cron_list", "schedules", "{}"),
+            ("cron_edit", "recurring work", "{\"action\":\"create\",\"prompt\":\"Perform the requested daily report.\",\"interval_seconds\":86400}"),
+            ("yield_until", "future check", "{\"delay_seconds\":60,\"reason\":\"Check the requested remote result.\"}"),
+            ("ask_user", "blocking choice", "{\"prompt\":\"Which deployment scope is authorized?\",\"choices\":[{\"label\":\"Test only\"},{\"label\":\"Do not deploy\"}],\"allow_custom_response\":true}"),
+            ("subagent_create", "verification", "{\"title\":\"Review parser\",\"prompt\":\"Read the parser and its tests; report edge cases without editing files.\"}"),
+            ("subagent_status", "progress/results", "{}"),
+            ("subagent_cancel", "conflicting", "{\"subagent_id\":\"" + id + "\"}"),
+            ("subagent_wait", "independent work", "{}")
+        ];
+        return examples.Select(row => new object[] { row.Name, row.Trigger, row.Json });
+    }
+
+    [Theory]
+    [MemberData(nameof(Examples))]
+    public void EachToolAdvertisesAnActionableTriggerAndItsExampleParses(string name, string trigger, string json)
+    {
+        var tool = Assert.Single(HarnessToolCatalog.All, item => item.Name == name);
+        Assert.Contains(trigger, tool.Description, StringComparison.Ordinal);
+        Assert.True(Parse(name, json), $"The selection example for {name} must satisfy the real argument parser.");
+    }
+
+    [Fact]
+    public void EveryCurrentForegroundToolHasExactlyOneSelectionExample()
+    {
+        Assert.Equal(HarnessToolCatalog.All.Select(tool => tool.Name), Examples().Select(row => (string)row[0]));
+        Assert.Equal(30, HarnessToolCatalog.All.Count);
+    }
+
+    [Fact]
+    public void ChildCatalogOmitsUnsupportedContinuationsAndDescribesItsActualQuestionRecipient()
+    {
+        Assert.Equal(25, HarnessToolCatalog.ChildTools.Count);
+        var expected = HarnessToolCatalog.All.Where(tool => !SubagentTools.IsKnown(tool.Name) && tool.Name != YieldUntilTool.Name);
+        Assert.Equal(expected.Select(tool => tool.Name), HarnessToolCatalog.ChildTools.Select(tool => tool.Name));
+        foreach (var child in HarnessToolCatalog.ChildTools)
+        {
+            var parent = Assert.Single(HarnessToolCatalog.All, tool => tool.Name == child.Name);
+            Assert.True(JsonElement.DeepEquals(parent.InputSchema, child.InputSchema));
+            if (child.Name == AskUserTool.Name)
+            {
+                Assert.Equal(AskUserTool.ChildDescription, child.Description);
+                Assert.Contains("parent", child.Description);
+                Assert.Contains("Final tool", child.Description);
+                Assert.Contains("do not assume direct user interaction", child.Description);
+                Assert.NotEqual(parent.Description, child.Description);
+            }
+            else Assert.Same(parent, child);
+        }
+        // The parent still has normal timer/clarification capability.
+        Assert.Contains(HarnessToolCatalog.All, tool => tool.Name == YieldUntilTool.Name);
+        Assert.Contains("blocking choice", AskUserTool.ToolDefinition.Description);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void ActualHttpChatAndBothCountersAdvertiseIdenticalEffectiveTools(bool child)
+    {
+        var tools = child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All;
+        HarnessMessage[] messages = [HarnessMessage.User("Inspect the current work and choose any needed tools.")];
+        using var chat = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, true, 128, tools: tools));
+        using var llama = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: tools));
+        using var vllm = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "auto", tools));
+        var wire = chat.RootElement.GetProperty("tools");
+        Assert.Equal(tools.Count, wire.GetArrayLength());
+        Assert.True(JsonElement.DeepEquals(wire, llama.RootElement.GetProperty("tools")));
+        Assert.True(JsonElement.DeepEquals(wire, vllm.RootElement.GetProperty("tools")));
+        Assert.Equal("auto", chat.RootElement.GetProperty("tool_choice").GetString());
+        for (var index = 0; index < tools.Count; index++)
+        {
+            var definition = wire[index].GetProperty("function");
+            Assert.Equal(tools[index].Name, definition.GetProperty("name").GetString());
+            Assert.Equal(tools[index].Description, definition.GetProperty("description").GetString());
+            Assert.True(definition.GetProperty("strict").GetBoolean());
+            Assert.True(JsonElement.DeepEquals(tools[index].InputSchema, definition.GetProperty("parameters")));
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child)
+    {
+        var tools = child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All;
+        var runtime = new CaptureRuntime();
+        var adapter = new CodexProviderAdapter(runtime, new("/test/codex", "/test/state", "codex-cli 0.149.0"));
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
+            null, "test-model", TimeSpan.FromSeconds(30), true, 0);
+        await adapter.ExecuteTurnAsync(provider, new HarnessTurnRequest([HarnessMessage.User("Task")], provider.Model,
+            Tools: tools, ToolCallback: (_, _) => throw new InvalidOperationException("No example tool executes in this test.")),
+            TestContext.Current.CancellationToken);
+        var execution = Assert.IsType<CodexAppServerExecution>(runtime.Execution);
+        Assert.NotNull(execution.DynamicTools);
+        Assert.Equal(tools.Count, execution.DynamicTools.Count);
+        var request = JsonSerializer.SerializeToElement(new CodexAppServerProtocol.ThreadStartParams(DynamicTools: execution.DynamicTools));
+        var wire = request.GetProperty("dynamicTools");
+        for (var index = 0; index < tools.Count; index++)
+        {
+            Assert.Equal(tools[index].Name, wire[index].GetProperty("name").GetString());
+            Assert.Equal(tools[index].Description, wire[index].GetProperty("description").GetString());
+            Assert.True(JsonElement.DeepEquals(tools[index].InputSchema, wire[index].GetProperty("inputSchema")));
+            Assert.False(execution.DynamicTools[index].DeferLoading);
+            Assert.False(wire[index].TryGetProperty("deferLoading", out _));
+        }
+    }
+
+    [Fact]
+    public void PrivateSubmissionFunctionsStayStageSpecificAndAreNotForegroundDiscoveryTools()
+    {
+        HarnessFunctionDefinition[] privateFunctions = [PersistentGoalLedgerContract.SubmissionFunction,
+            GoalProgressSummary.Function, SkillLearningContract.DiscoveryFunction,
+            SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction];
+        Assert.Equal(5, privateFunctions.Select(function => function.Name).Distinct(StringComparer.Ordinal).Count());
+        foreach (var function in privateFunctions)
+        {
+            Assert.False(string.IsNullOrWhiteSpace(function.Description));
+            Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == function.Name);
+            Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name == function.Name);
+            using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model",
+                [HarnessMessage.User("Supplied stage evidence")], 512, function: function));
+            var advertised = Assert.Single(request.RootElement.GetProperty("tools").EnumerateArray());
+            Assert.Equal(function.Name, advertised.GetProperty("function").GetProperty("name").GetString());
+            Assert.Equal(function.Description, advertised.GetProperty("function").GetProperty("description").GetString());
+            Assert.Equal(function.Name, request.RootElement.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString());
+        }
+        using var observer = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest("model",
+            [HarnessMessage.User("Eligible goal progress")], 512, function: PersistentGoalLedgerContract.SubmissionFunction,
+            additionalFunction: GoalProgressSummary.Function));
+        Assert.Equal(new[] { "submit_goal_delta", "goal_summarize" }, observer.RootElement.GetProperty("tools")
+            .EnumerateArray().Select(tool => tool.GetProperty("function").GetProperty("name").GetString()));
+        Assert.Equal("required", observer.RootElement.GetProperty("tool_choice").GetString());
+        Assert.False(observer.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
+    }
+
+    [Theory]
+    [InlineData("submit", "fill", "{\"target\":\"e1\",\"text\":\"query\"}", "snapshot")]
+    [InlineData("full_page", "screenshot", "{}", "pdf")]
+    [InlineData("high_resolution", "screenshot", "{}", "snapshot")]
+    [InlineData("boxes", "snapshot", "{}", "screenshot")]
+    [InlineData("include_static", "requests", "{}", "find")]
+    [InlineData("clear", "console", "{}", "status")]
+    public void BrowserBooleanAnnotationsMatchActionDependentParserRules(string flag, string action, string fields, string invalidAction)
+    {
+        var options = JsonSerializer.Deserialize<Dictionary<string, object>>(fields)!;
+        options["action"] = action; options[flag] = true;
+        Assert.True(PlaywrightPageTool.TryParseArguments(JsonSerializer.Serialize(options), out _, out var error), error);
+        Assert.Contains(action, PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty(flag).GetProperty("description").GetString());
+        options["action"] = invalidAction;
+        Assert.False(PlaywrightPageTool.TryParseArguments(JsonSerializer.Serialize(options), out _, out _));
+    }
+
+    private static bool Parse(string name, string json) => name switch
+    {
+        "exec" => ExecTool.TryParseArguments(json, out _, out _, out _, out _, out _, out _),
+        "exec_interactive" => ExecInteractiveTool.TryParseArguments(json, out _, out _),
+        "playwright_page" => PlaywrightPageTool.TryParseArguments(json, out _, out _),
+        "exec_status" => ExecStatusTool.TryParseArguments(json, out _, out _),
+        "exec_history" => ExecHistoryTool.TryParseArguments(json, out _, out _),
+        "exec_cancel" => ExecCancelTool.TryParseArguments(json, out _, out _),
+        "context_status" => ContextTools.TryParseStatusArguments(json, out _),
+        "context_compact" => ContextTools.TryParseCompactArguments(json, out _, out _),
+        "file_list" => FileTools.TryParseListArguments(json, out _, out _),
+        "file_search" => FileTools.TryParseSearchArguments(json, out _, out _),
+        "file_read" => FileTools.TryParseReadArguments(json, out _, out _),
+        "file_edit" => FileTools.TryParseEditArguments(json, out _, out _),
+        "file_create" => FileTools.TryParseCreateArguments(json, out _, out _),
+        "attach_file" => AttachFileTool.TryParseArguments(json, out _, out _),
+        "tts" => TextToSpeechTool.TryParseArguments(json, out _, out _),
+        "image_generate" => ImageGenerateTool.TryParseArguments(json, out _, out _),
+        "media_view" => MediaViewTool.TryParseArguments(json, out _, out _),
+        "skill_lookup" => SkillLookupTool.TryParseArguments(json, out _, out _),
+        "memory_search" => MemoryTools.TryParseSearchArguments(json, out _, out _),
+        "memory_get" => MemoryTools.TryParseGetArguments(json, out _, out _),
+        "memory_list" => MemoryTools.TryParseListArguments(json, out _, out _),
+        "memory_edit" => MemoryTools.TryParseEditArguments(json, out _, out _),
+        "cron_list" => CronTools.TryParseListArguments(json, out _, out _),
+        "cron_edit" => CronTools.TryParseEditArguments(json, out _, out _),
+        "yield_until" => YieldUntilTool.TryParseArguments(json, out _, out _),
+        "ask_user" => AskUserTool.TryParseArguments(json, out _, out _),
+        _ when SubagentTools.IsKnown(name) => SubagentTools.TryParseArguments(name, json, out _, out _),
+        _ => throw new InvalidOperationException("No parser test exists for the advertised tool.")
+    };
+
+    private sealed class CaptureRuntime : ICodexAppServerRuntime
+    {
+        internal CodexAppServerExecution? Execution { get; private set; }
+        public Task<CodexAppServerResult> ExecuteAsync(CodexAppServerLaunchOptions launchOptions,
+            CodexAppServerProtocol.ClientInfo clientInfo, CodexAppServerExecution execution,
+            Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken, Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler = null,
+            TimeSpan? timeout = null, Func<string, ValueTask>? onContentDelta = null,
+            Func<string, ValueTask>? onReasoningDelta = null, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested(); Execution = execution;
+            return Task.FromResult(new CodexAppServerResult("thread", "turn", "completed", "Ready", "", []));
+        }
+    }
+}

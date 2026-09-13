@@ -311,8 +311,16 @@ export function CronJobsView({
       return false
     }
     const isCurrent = latestRequestGuard(loadGenerationRef)
-    const loaded = await request<CronJob[]>(
-      `/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
+    let loaded: CronJob[]
+    try {
+      loaded = await request<CronJob[]>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`)
+    } catch (reason) {
+      // A poll may replace this refresh while it is in flight. Its older
+      // failure must not overwrite the result of that newer read.
+      if (!isCurrent() || !cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return false
+      throw reason
+    }
     if (!cronAgentRequestIsCurrent(
       agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
       return false
@@ -323,6 +331,21 @@ export function CronJobsView({
       setLoading(false)
     }
     return true
+  }
+
+  async function refreshAfterMutation(agentId: string, agentGeneration: number, success: string) {
+    // A successful write and a failed read are different outcomes. Preserve the
+    // accepted identity/revision and success receipt; never suggest repeating a
+    // schedule creation merely because its follow-up list request failed.
+    try {
+      await refreshJobs(agentId, agentGeneration)
+    } catch (reason) {
+      if (cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
+        const detail = reason instanceof Error ? reason.message : 'Scheduled jobs could not be loaded.'
+        setLoadError(`${success} The job list could not be refreshed: ${detail}`)
+      }
+    }
   }
 
   async function save(event: FormEvent) {
@@ -365,10 +388,17 @@ export function CronJobsView({
       const saved = formMode === 'edit'
         ? await request<CronJob>(`/api/cron-jobs/${encodeURIComponent(editRevision!.id)}`, jsonRequest(body, 'PUT'))
         : await request<CronJob>(`/api/agents/${encodeURIComponent(agentId)}/cron-jobs`, jsonRequest(body, 'POST'))
-      if (!await refreshJobs(agentId, agentGeneration)) return
-      if (editorGeneration !== editorGenerationRef.current) return
-      openEdit(saved)
-      setNotice(formMode === 'edit' ? 'Scheduled job updated.' : 'Scheduled job created.')
+      if (!cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
+      setJobs((current) => current.some((job) => job.id === saved.id)
+        ? current.map((job) => job.id === saved.id ? saved : job)
+        : [...current, saved])
+      const success = formMode === 'edit' ? 'Scheduled job updated.' : 'Scheduled job created.'
+      if (editorGeneration === editorGenerationRef.current) {
+        openEdit(saved)
+        setNotice(success)
+      }
+      await refreshAfterMutation(agentId, agentGeneration, success)
     } catch (reason) {
       if (editorGeneration === editorGenerationRef.current && cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
@@ -393,8 +423,13 @@ export function CronJobsView({
     setNotice(null)
     try {
       await request(`/api/cron-jobs/${encodeURIComponent(job.id)}/cancel`, { method: 'POST' })
-      if (!await refreshJobs(agentId, agentGeneration)) return
-      setNotice('Cancellation requested. Future cadence remains active.')
+      if (!cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
+      const success = job.oneShot
+        ? 'Cancellation requested for the one-shot job. No recurring cadence is created.'
+        : 'Cancellation requested. Future cadence remains active.'
+      setNotice(success)
+      await refreshAfterMutation(agentId, agentGeneration, success)
     } catch (reason) {
       if (cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
@@ -421,12 +456,17 @@ export function CronJobsView({
     setNotice(null)
     try {
       await request(`/api/cron-jobs/${encodeURIComponent(job.id)}`, { method: 'DELETE' })
-      if (!await refreshJobs(agentId, agentGeneration)) return
-      if (editorGeneration !== editorGenerationRef.current) return
-      editorGenerationRef.current += 1
-      setSelectedJobId(null)
-      setFormMode('closed')
-      setNotice('Scheduled job and its execution history deleted.')
+      if (!cronAgentRequestIsCurrent(
+        agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) return
+      setJobs((current) => current.filter((item) => item.id !== job.id))
+      if (editorGeneration === editorGenerationRef.current && selectedJobIdRef.current === job.id) {
+        editorGenerationRef.current += 1
+        setSelectedJobId(null)
+        setFormMode('closed')
+      }
+      const success = 'Scheduled job and its execution history deleted.'
+      setNotice(success)
+      await refreshAfterMutation(agentId, agentGeneration, success)
     } catch (reason) {
       if (cronAgentRequestIsCurrent(
         agentId, agentGeneration, currentAgentIdRef.current, currentAgentGenerationRef.current)) {
@@ -461,7 +501,7 @@ export function CronJobsView({
         <div className={workspaceClasses.list} aria-busy={loading}>
           {!agent && <WorkspaceEmptyState description="Select an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>}
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}
-          {agent && !loading && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
+          {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
             <button aria-current={job.id === selectedJobId ? 'true' : undefined} className={`${workspaceClasses.row} cron-job-row`} key={job.id} onClick={() => openEdit(job)} type="button">
               <span><strong>{cronPromptPreview(job.prompt)}</strong><small>{cronJobStatus(job)} · {job.isolated ? 'isolated' : 'continuous'} · {job.oneShot ? 'one-shot' : `every ${formatCronDuration(job.intervalSeconds)}`}</small></span>

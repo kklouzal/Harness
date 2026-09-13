@@ -10,7 +10,7 @@ These guides describe the supplied Harness source, not a future implementation p
 | [Providers](providers.md) | Plugins, independent defaults, native Codex, compatibility, caching, and removal. |
 | [Execution](execution.md) | Shell/file/terminal tools, jobs, timers, Cron, subagents, and cleanup. |
 | [Context and compaction](context.md) | Exact versus estimated usage, protected history, summary admission, native checkpoints, and skill exclusion. |
-| [Goals and skills](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
+| [Goals and Skill Library](goals-and-skills.md) | Incremental hierarchical intent, observer controls, procedural mining, delivery, and inactivity retention. |
 | [Memory and attachments](memory.md) | Explicit memory, Wiki, indexing, dreaming, consolidation, and source retention. |
 | [Channels](channels.md) | Provider-neutral authorization/delivery contracts, Cloak operations, commands, and voice. |
 | [Browser automation](browser.md) | Native Playwright actions, sessions, local pages, lifecycle, and security. |

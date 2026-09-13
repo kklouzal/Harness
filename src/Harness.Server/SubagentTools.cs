@@ -25,7 +25,9 @@ internal static class SubagentTools
     internal static readonly IReadOnlyList<HarnessToolDefinition> ToolDefinitions =
     [
         new(CreateName,
-            "Delegate a self-contained bounded task while continuing independent work. Child shares workspace/provider, not parent transcript or delegation tools. Avoid overlapping edits; verify and integrate reports. Limits: 4 active/scope, 32 creations/turn, 1h/child. Reports arrive automatically.",
+            "Delegate scoped research, implementation or verification while doing independent work. Shares " +
+            "workspace/provider, not parent history; avoid overlapping edits. Reports arrive automatically; " +
+            "verify/integrate them. Limits: 4 active/scope, 32 creations/turn, 1h/child.",
             JsonSerializer.SerializeToElement(new
             {
                 type = "object",
@@ -38,7 +40,8 @@ internal static class SubagentTools
                 additionalProperties = false
             })),
         new(StatusName,
-            "List up to 8 children, active/pending first, and consume pending reports. Specify subagent_id to retrieve its retained report. Avoid repeated polling.",
+            "Inspect child progress/results: up to 8, active/pending first; consumes reports. subagent_id reads one " +
+            "retained report. Automatic reports avoid polling.",
             JsonSerializer.SerializeToElement(new
             {
                 type = "object",
@@ -46,7 +49,8 @@ internal static class SubagentTools
                 additionalProperties = false
             })),
         new(CancelName,
-            "Cancel one child in this parent scope. Cancellation requests do not prove cleanup; inspect its report and execution_settled state.",
+            "Cancel obsolete/conflicting child work. No undo; check its report and execution_settled before assuming " +
+            "cleanup.",
             JsonSerializer.SerializeToElement(new
             {
                 type = "object",
@@ -55,7 +59,8 @@ internal static class SubagentTools
                 additionalProperties = false
             })),
         new(WaitName,
-            "End the turn only when children remain and independent work is exhausted. Final tool only; reports resume eligible parent work. If a report has arrived, process it instead of waiting again.",
+            "Yield when unfinished children block progress and no independent work remains. Final tool; reports resume " +
+            "eligible work. Process an arrived report, not another wait.",
             JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }))
     ];
 

@@ -22,7 +22,7 @@ export function SkillModeControl({ mode, disabled, onChange }: {
       <option value="shadow">Shadow — learn without new guidance</option>
       <option value="active">Active — learn and use skills</option>
     </select>
-    <p id={`${id}-help`} className="muted">Applies immediately to all your agents. Active mode does not activate existing shadow skills; review and activate those individually in Learned skills. Previously delivered guidance remains until normal context compaction.</p>
+    <p id={`${id}-help`} className="muted">Applies immediately to all your agents. Active mode does not activate existing shadow skills; review and activate those individually in the Skill Library. Previously delivered guidance remains until normal context compaction.</p>
   </>
 }
 

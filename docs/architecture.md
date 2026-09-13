@@ -56,7 +56,7 @@ These mechanisms have separate purposes:
 | Goal ledger | Persistent current intent and evidence-backed progress, projected through a bounded view. |
 | Compaction | Reduce old model-facing history without treating summaries as complete backups. |
 | Explicit/curated memory | Recall durable facts and accepted memory requests across tasks. |
-| Learned skills | Retrieve reviewed methods that avoid rediscovering a procedure; not stored answers or authorization. |
+| Skill Library | Owner-wide reviewed procedures reusable across agents; originating evidence and consuming context remain scoped. Not stored answers or authorization. |
 
 Core-managed goal/status/skill projections do not become new user messages merely because a provider requires a user-role carrier. Identified skill bodies are excluded before Harness-owned summarization. Ordinary goal changes add no provider-interruption or skill-reconstruction mechanism. Native provider-internal compaction is opaque unless the adapter has verified control.
 

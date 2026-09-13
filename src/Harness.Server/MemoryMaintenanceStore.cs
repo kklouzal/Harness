@@ -20,6 +20,26 @@ internal sealed class MemoryMaintenanceStore
     internal static readonly TimeSpan ConsolidationOverdueInterval = TimeSpan.FromHours(6);
     internal static readonly TimeSpan DreamStageDelay = TimeSpan.FromHours(24);
     internal static readonly TimeSpan IdleTailDelay = TimeSpan.FromHours(168);
+    // Model-facing role is not human authorship. These tables are Core-owned
+    // admission provenance; the transcript content/hash itself stays unchanged.
+    private const string DreamOriginSql = """
+        CASE
+            WHEN message.role='user' AND EXISTS (
+                SELECT 1 FROM subagent_tasks child WHERE child.id=message.run_id
+                  AND child.owner_user_id=message.owner_user_id
+                  AND child.child_conversation_id=message.conversation_id) THEN 'delegated_instruction'
+            WHEN message.role='user' AND EXISTS (
+                SELECT 1 FROM conversation_wakes wake WHERE wake.delivered_run_id=message.run_id
+                  AND wake.delivery_kind='turn') THEN 'internal_continuation'
+            WHEN message.role='user' AND EXISTS (
+                SELECT 1 FROM cron_job_runs scheduled WHERE scheduled.run_id=message.run_id) THEN 'scheduled_request'
+            WHEN message.role='user' THEN 'user_request'
+            WHEN EXISTS (SELECT 1 FROM subagent_tasks child
+                WHERE child.owner_user_id=message.owner_user_id
+                  AND child.child_conversation_id=message.conversation_id) THEN 'delegated_assistant_report'
+            ELSE 'assistant_report'
+        END
+        """;
     private readonly string _connectionString;
 
     internal MemoryMaintenanceStore(IConfiguration configuration)
@@ -299,14 +319,14 @@ internal sealed class MemoryMaintenanceStore
     {
         if (run.Kind != MaintenanceKind.Dream || run.ConversationId is null)
             return new([], false);
-        const string sql = """
+        const string sql = $"""
             SELECT message.id, message.conversation_id, message.role,
                    message.content, message.created_at, message.run_id,
                    CASE WHEN @legacy_stage_one THEN (
                        SELECT receipt.created_at
                        FROM memory_dream_receipts receipt
                        WHERE receipt.source_message_id=message.id AND receipt.stage=1)
-                   ELSE NULL END
+                   ELSE NULL END, {DreamOriginSql}
             FROM messages message
             JOIN conversations conversation
               ON conversation.id = message.conversation_id
@@ -361,7 +381,7 @@ internal sealed class MemoryMaintenanceStore
             messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
                 reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
                 reader.IsDBNull(5) ? null : reader.GetGuid(5),
-                reader.IsDBNull(6) ? null : reader.GetDateTime(6)));
+                reader.IsDBNull(6) ? null : reader.GetDateTime(6)) { Origin = reader.GetString(7) });
         var hasMore = messages.Count > limit;
         if (hasMore) messages.RemoveAt(messages.Count - 1);
         await reader.DisposeAsync();
@@ -619,7 +639,9 @@ internal sealed class MemoryMaintenanceStore
         var evidence = suppliedMessages.GroupBy(message => message.Id)
             .ToDictionary(group => group.Key, group => group.First());
         if (edits.Any(edit => edit.EvidenceMessageIds.Count == 0
-                || edit.EvidenceMessageIds.Any(id => !evidence.ContainsKey(id))))
+                || edit.EvidenceMessageIds.Any(id => !evidence.ContainsKey(id))
+                || edit.Action is MemoryEditAction.Revise or MemoryEditAction.Forget
+                    && !edit.EvidenceMessageIds.Any(id => evidence[id].IsHumanEvidence)))
             return false;
 
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -1435,7 +1457,7 @@ internal sealed class MemoryMaintenanceStore
         await using var command = new NpgsqlCommand(sql, connection);
         AddScopeParameters(command, run);
         command.Parameters.AddWithValue("error",
-            TextBounds.Truncate(error, 1_000));
+            TextBounds.BoundDiagnostic(error, 1_000));
         command.Parameters.AddWithValue("maximum_attempts", MaxAttempts);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
@@ -1724,10 +1746,11 @@ internal sealed class MemoryMaintenanceStore
         CancellationToken cancellationToken)
     {
         var current = new List<DreamMessage>();
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT message.id, message.conversation_id, message.role,
                    message.content, message.created_at, message.run_id,
-                   CASE WHEN @initial_stage=2 THEN stage_one.created_at ELSE NULL END
+                   CASE WHEN @initial_stage=2 THEN stage_one.created_at ELSE NULL END,
+                   {DreamOriginSql}
             FROM messages message
             JOIN conversations conversation
               ON conversation.id=message.conversation_id
@@ -1773,7 +1796,7 @@ internal sealed class MemoryMaintenanceStore
                     reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
                     reader.GetString(3), reader.GetDateTime(4),
                     reader.IsDBNull(5) ? null : reader.GetGuid(5),
-                    reader.IsDBNull(6) ? null : reader.GetDateTime(6)));
+                    reader.IsDBNull(6) ? null : reader.GetDateTime(6)) { Origin = reader.GetString(7) });
         }
         if (current.Count != supplied.Count) return false;
 
@@ -1819,9 +1842,9 @@ internal sealed class MemoryMaintenanceStore
         CancellationToken cancellationToken)
     {
         var messages = new List<DreamMessage>();
-        await using (var command = new NpgsqlCommand("""
+        await using (var command = new NpgsqlCommand($"""
             SELECT message.id, message.conversation_id, message.role,
-                   message.content, message.created_at, message.run_id
+                   message.content, message.created_at, message.run_id, {DreamOriginSql}
             FROM memory_dream_page_messages item
             JOIN messages message ON message.id=item.source_message_id
             WHERE item.page_id=@page
@@ -1833,7 +1856,7 @@ internal sealed class MemoryMaintenanceStore
             while (await reader.ReadAsync(cancellationToken))
                 messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
                     reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
-                    reader.IsDBNull(5) ? null : reader.GetGuid(5)));
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5)) { Origin = reader.GetString(6) });
         }
         if (messages.Count == 0) return messages;
         return await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken);
@@ -2024,7 +2047,11 @@ internal sealed class MemoryMaintenanceStore
     }
     internal sealed record DreamMessage(
         Guid Id, Guid ConversationId, string Role, string Content, DateTime CreatedAt,
-        Guid? RunId = null, DateTime? StageOneCompletedAt = null);
+        Guid? RunId = null, DateTime? StageOneCompletedAt = null)
+    {
+        internal string Origin { get; init; } = Role == "user" ? "user_request" : "assistant_report";
+        internal bool IsHumanEvidence => Role == "user" && Origin == "user_request";
+    }
     internal sealed record DreamEdit(
         MemoryEditAction Action, string Content, IReadOnlyList<Guid> EvidenceMessageIds);
     internal sealed record DreamMessageBatch(

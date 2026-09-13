@@ -236,7 +236,7 @@ internal sealed class SkillLearningWorker(
                         var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, token);
                         var source = ModelInputJson.Serialize(new
                         {
-                            instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidate:null if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply existingSkillId and expectedRevision copied from related skills; for a new method both fields are null. Include all essential operations and verification within an 8 KiB rendered body.",
+                            instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidate:null if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills come from the shared library across agents; they are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply existingSkillId and expectedRevision copied from related skills; for a new method both fields are null. Include all essential operations and verification within an 8 KiB rendered body.",
                             routine,
                             evidence,
                             related = related.Select(item => new

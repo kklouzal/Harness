@@ -20,7 +20,8 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Ranked agent recall, not a complete inventory. No match does not prove absence; memory_get reads returned IDs.",
+        "Recall agent facts, preferences or past decisions; procedures use skill_lookup. Ranked subset, not proof of " +
+        "absence. memory_get reads IDs.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -46,7 +47,8 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
-        "Read a returned memory:<uuid> or receipt. Check status; curated does not guarantee retention.",
+        "Read full content or verify an edit receipt using a returned memory:<uuid>. Check status; curated does not " +
+        "guarantee retention.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -64,7 +66,8 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        "Remember verified durable facts: searchable immediately, not guaranteed ranking. Revise/forget: asynchronous curation; name obsolete fact/ID and correction, check receipt.",
+        "Remember verified facts/preferences for future tasks; searchable immediately, ranking not guaranteed. " +
+        "Revise/forget asynchronously: identify obsolete fact/ID and correction, then check receipt.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -88,7 +91,7 @@ internal static class MemoryTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "List recent agent memories and curation state without model calls; memory_get reads full content.",
+        "Find recent memory IDs/curation state without a query. No model call; memory_get reads full content.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -976,7 +979,18 @@ internal sealed class MemoryStore
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var lease = new NpgsqlCommand("""
+            SELECT source_message_id FROM memory_index_jobs
+            WHERE source_message_id=@source_message_id AND lease_id=@lease_id
+            FOR UPDATE;
+            """, connection, transaction))
+        {
+            lease.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
+            lease.Parameters.AddWithValue("lease_id", job.LeaseId);
+            if (await lease.ExecuteScalarAsync(cancellationToken) is not Guid) return;
+        }
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("memory_id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner_user_id", source.OwnerUserId);
         command.Parameters.AddWithValue("agent_id", source.AgentId);
@@ -993,6 +1007,7 @@ internal sealed class MemoryStore
         command.Parameters.AddWithValue("index_version", IndexVersion);
         command.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, source.CreatedAt);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await transaction.CommitAsync(cancellationToken);
     }
 
     private async Task CompleteIndexJobAsync(IndexJob job, CancellationToken cancellationToken)
@@ -1032,7 +1047,7 @@ internal sealed class MemoryStore
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
         command.Parameters.AddWithValue("lease_id", job.LeaseId);
-        command.Parameters.AddWithValue("error", Bound(error, MaxIndexErrorLength));
+        command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, MaxIndexErrorLength));
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 

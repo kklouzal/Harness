@@ -896,7 +896,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 [new(CuratorPageAction.Delete, page.Path, null, null, page.Id, page.UpdatedAt)],
                 [new(page.Path, page.Id, page.UpdatedAt)],
                 [remembered.Id],
-                [new(remembered.Id)]));
+                [new(remembered.Id, "Current city is Seattle.")]));
 
             Assert.Null(await store.GetAsync(owner.Id, agent, page.Path));
             Assert.Null((await queue.GetReceiptAsync(owner.Id, agent, remembered.Id))!.Content);

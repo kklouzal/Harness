@@ -206,7 +206,8 @@ internal sealed class ConversationContextService(
         var goals = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
         var skills = await SkillContextSession.LoadRetainedAsync(configuration.GetConnectionString("Postgres")!,
             ownerUserId, agentId, scopeId, SkillContextSession.WindowKey(compaction?.Id, provider, reasoningEffort),
-            cancellationToken, connection, transaction);
+            cancellationToken, connection, transaction,
+            providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation));
         var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
         await transaction.CommitAsync(cancellationToken);
         return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,

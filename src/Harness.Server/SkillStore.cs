@@ -28,7 +28,6 @@ internal sealed class SkillStore
             FOREIGN KEY(agent_id,owner_user_id) REFERENCES agents(id,owner_user_id) ON DELETE CASCADE,
             UNIQUE(owner_user_id,agent_id,source_key)
         );
-        CREATE INDEX IF NOT EXISTS skills_owner_agent_idx ON skills(owner_user_id,agent_id,status,id);
         DROP INDEX IF EXISTS skills_activity_idx;
         DROP INDEX IF EXISTS skills_retention_idx;
         CREATE INDEX IF NOT EXISTS skills_activity_retention_idx ON skills((GREATEST(last_used_at,activated_at)),id);
@@ -75,7 +74,39 @@ internal sealed class SkillStore
             PRIMARY KEY(skill_id,revision),
             FOREIGN KEY(agent_id,owner_user_id) REFERENCES agents(id,owner_user_id) ON DELETE CASCADE
         );
-        CREATE INDEX IF NOT EXISTS skill_revision_tombstones_proof_idx ON skill_revision_tombstones(owner_user_id,agent_id,evidence_key,content_hash);
+        -- agent_id is creation provenance, not a library boundary. Learned
+        -- methods and retirement proofs belong to the owner after an agent is
+        -- removed. A separate owner FK retains deletion of the whole identity.
+        DO $global_library$
+        DECLARE table_name text;
+        BEGIN
+            FOREACH table_name IN ARRAY ARRAY['skills','skill_source_tombstones','skill_revision_tombstones'] LOOP
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint
+                    WHERE conrelid=table_name::regclass AND conname=table_name || '_library_owner_fk') THEN
+                    IF table_name='skill_source_tombstones' THEN
+                        ALTER TABLE skill_source_tombstones DROP CONSTRAINT skill_source_tombstones_pkey;
+                        -- Identical evidence tombstones represent one suppression
+                        -- policy. Preserve it across agents; never merge skills,
+                        -- revisions, source records or delivery receipts here.
+                        DELETE FROM skill_source_tombstones later USING skill_source_tombstones earlier
+                        WHERE later.owner_user_id=earlier.owner_user_id AND later.evidence_key=earlier.evidence_key
+                          AND later.ctid>earlier.ctid;
+                        ALTER TABLE skill_source_tombstones ADD PRIMARY KEY(owner_user_id,evidence_key);
+                    END IF;
+                    EXECUTE format('ALTER TABLE %I DROP CONSTRAINT %I',table_name,table_name || '_agent_id_owner_user_id_fkey');
+                    EXECUTE format('ALTER TABLE %I ALTER COLUMN agent_id DROP NOT NULL',table_name);
+                    EXECUTE format('ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY(owner_user_id) REFERENCES users(id) ON DELETE CASCADE',
+                        table_name,table_name || '_library_owner_fk');
+                    EXECUTE format('ALTER TABLE %I ADD CONSTRAINT %I FOREIGN KEY(agent_id,owner_user_id) REFERENCES agents(id,owner_user_id) ON DELETE SET NULL (agent_id)',
+                        table_name,table_name || '_origin_agent_fk');
+                END IF;
+            END LOOP;
+        END $global_library$;
+        DROP INDEX IF EXISTS skills_owner_agent_idx;
+        CREATE INDEX IF NOT EXISTS skills_library_idx ON skills(owner_user_id,id);
+        DROP INDEX IF EXISTS skill_revision_tombstones_proof_idx;
+        CREATE INDEX IF NOT EXISTS skill_revision_tombstones_library_proof_idx ON skill_revision_tombstones(owner_user_id,evidence_key,content_hash);
+
         CREATE INDEX IF NOT EXISTS skill_revisions_content_hash_idx ON skill_revisions(content_hash,skill_id);
         CREATE INDEX IF NOT EXISTS skill_revisions_search_idx ON skill_revisions USING gin(search_vector);
         CREATE TABLE IF NOT EXISTS skill_revision_sources (
@@ -96,7 +127,8 @@ internal sealed class SkillStore
         ALTER TABLE skill_use_receipts ADD COLUMN IF NOT EXISTS created_at timestamptz NOT NULL DEFAULT clock_timestamp();
         ALTER TABLE skill_use_receipts ADD COLUMN IF NOT EXISTS run_id uuid REFERENCES runs(id) ON DELETE CASCADE;
         CREATE INDEX IF NOT EXISTS skill_use_receipts_age_idx ON skill_use_receipts(created_at,skill_id);
-        CREATE OR REPLACE FUNCTION skill_retaining_scopes(p_owner uuid,p_agent uuid,p_skill uuid)
+        DROP FUNCTION IF EXISTS skill_retaining_scopes(uuid,uuid,uuid);
+        CREATE OR REPLACE FUNCTION skill_retaining_scopes(p_owner uuid,p_skill uuid)
         RETURNS TABLE(scope_id uuid) LANGUAGE plpgsql STABLE AS $function$
         BEGIN
             -- Match RunWorker's applied-compaction projection: older lookup bodies
@@ -107,13 +139,13 @@ internal sealed class SkillStore
             SELECT d.scope_id FROM skill_context_deliveries d
             JOIN execution_scopes scope ON scope.id=d.scope_id
             JOIN conversations c ON c.id=scope.conversation_id AND c.owner_user_id=scope.owner_user_id
-            WHERE d.skill_id=p_skill AND c.owner_user_id=p_owner AND c.agent_id=p_agent
+            WHERE d.skill_id=p_skill AND c.owner_user_id=p_owner
             UNION
             SELECT previous.execution_scope_id FROM tool_executions t JOIN runs previous ON previous.id=t.run_id
             JOIN execution_scopes scope ON scope.id=previous.execution_scope_id
             LEFT JOIN conversation_compactions cc ON cc.id=scope.active_compaction_id
                 AND cc.owner_user_id=scope.owner_user_id AND cc.conversation_id=scope.conversation_id AND cc.status='succeeded'
-            WHERE t.owner_user_id=p_owner AND t.agent_id=p_agent AND t.provider_tool_name='skill_lookup'
+            WHERE t.owner_user_id=p_owner AND t.provider_tool_name='skill_lookup'
                 AND t.provider_result_content LIKE '%' || p_skill::text || '%'
                 AND (cc.completed_at IS NULL OR t.completed_at>cc.completed_at);
         END $function$;
@@ -133,24 +165,24 @@ internal sealed class SkillStore
         DECLARE key text; affected_run uuid; cancelled_id uuid; retention boolean := current_setting('harness.skill_cleanup',true)='retention';
         BEGIN
             FOR key IN SELECT OLD.evidence_key UNION SELECT evidence_key FROM skill_revisions WHERE skill_id=OLD.id ORDER BY 1 LOOP
-                PERFORM pg_advisory_xact_lock(hashtextextended(OLD.owner_user_id::text || ':' || OLD.agent_id::text || ':' || key, 0));
+                PERFORM pg_advisory_xact_lock(hashtextextended(OLD.owner_user_id::text || ':' || key, 0));
             END LOOP;
             INSERT INTO skill_source_tombstones(owner_user_id,agent_id,evidence_key)
                 SELECT OLD.owner_user_id,OLD.agent_id,evidence_key FROM (
                     SELECT OLD.evidence_key AS evidence_key UNION SELECT evidence_key FROM skill_revisions WHERE skill_id=OLD.id) evidence
-                WHERE EXISTS(SELECT 1 FROM agents WHERE id=OLD.agent_id AND owner_user_id=OLD.owner_user_id)
+                WHERE EXISTS(SELECT 1 FROM users WHERE id=OLD.owner_user_id)
                 ON CONFLICT DO NOTHING;
             IF TG_OP='DELETE' THEN
                 INSERT INTO skill_revision_tombstones(owner_user_id,agent_id,skill_id,revision,content_hash,evidence_key,reason,retired_at)
                 SELECT OLD.owner_user_id,OLD.agent_id,r.skill_id,r.revision,r.content_hash,r.evidence_key,
                     CASE WHEN retention THEN 'inactivity' ELSE COALESCE(OLD.retirement_reason,'user_delete') END,clock_timestamp()
                 FROM skill_revisions r WHERE r.skill_id=OLD.id
-                    AND EXISTS(SELECT 1 FROM agents WHERE id=OLD.agent_id AND owner_user_id=OLD.owner_user_id)
+                    AND EXISTS(SELECT 1 FROM users WHERE id=OLD.owner_user_id)
                 ON CONFLICT DO NOTHING;
                 IF retention THEN
                     UPDATE tool_executions SET provider_result_content=expire_skill_lookup_revisions(provider_result_content,
                         (SELECT jsonb_agg(jsonb_build_object('id',r.skill_id,'revision',r.revision)) FROM skill_revisions r WHERE r.skill_id=OLD.id))
-                    WHERE owner_user_id=OLD.owner_user_id AND agent_id=OLD.agent_id AND provider_tool_name='skill_lookup'
+                    WHERE owner_user_id=OLD.owner_user_id AND provider_tool_name='skill_lookup'
                         AND provider_result_content LIKE '%' || OLD.id::text || '%';
                     RETURN OLD;
                 END IF;
@@ -161,7 +193,7 @@ internal sealed class SkillStore
             -- reset continuation, and suppress autonomous wakes in the same commit.
             FOR affected_run IN
                 SELECT r.id FROM runs r WHERE r.owner_user_id=OLD.owner_user_id AND r.status IN ('queued','running')
-                  AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.agent_id,OLD.id)) ORDER BY r.id
+                  AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.id)) ORDER BY r.id
             LOOP
                 WITH cancelled AS (
                     UPDATE runs SET status='cancelled',completed_at=GREATEST(clock_timestamp(),COALESCE(started_at,created_at)),error=NULL
@@ -182,9 +214,9 @@ internal sealed class SkillStore
                 END IF;
             END LOOP;
             UPDATE execution_scopes SET provider_continuation_id=NULL,provider_continuation_fingerprint=NULL
-            WHERE id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.agent_id,OLD.id));
+            WHERE id IN (SELECT scope_id FROM skill_retaining_scopes(OLD.owner_user_id,OLD.id));
             UPDATE tool_executions SET provider_result_content='{"status":"unavailable","skills":[],"truncated":false,"note":"Previously supplied guidance was withdrawn."}'
-            WHERE owner_user_id=OLD.owner_user_id AND agent_id=OLD.agent_id AND provider_tool_name='skill_lookup'
+            WHERE owner_user_id=OLD.owner_user_id AND provider_tool_name='skill_lookup'
                 AND provider_result_content LIKE '%' || OLD.id::text || '%';
             IF TG_OP='DELETE' THEN RETURN OLD; END IF;
             RETURN NEW;
@@ -294,18 +326,26 @@ internal sealed class SkillStore
                 'will','would','could','should','please','need','want','using','use','make','create','work','task','help',
                 'file','files','report','output','input','result','results','step','steps','check','ensure','properly')
               ORDER BY term LIMIT 32
-            ), query AS (SELECT string_agg(token::text,' | ')::tsquery AS tokens FROM terms), candidates AS MATERIALIZED (
-              SELECT s.id,r.revision,r.search_vector,r.document,ts_rank_cd(r.search_vector,q.tokens) AS rank
+            ), query AS (SELECT string_agg(token::text,' | ')::tsquery AS tokens FROM terms), ranked AS (
+              SELECT s.id,r.revision,r.search_vector,r.document,ts_rank_cd(r.search_vector,q.tokens) AS rank,
+                row_number() OVER (PARTITION BY CASE WHEN @learning THEN s.id END,r.content_hash,r.body
+                    ORDER BY s.id) AS body_order
               FROM skills s JOIN skill_revisions r ON r.skill_id=s.id
                 AND r.body IS NOT NULL AND r.revision=COALESCE(s.active_revision,(SELECT max(revision) FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL))
               CROSS JOIN query q
-              WHERE s.owner_user_id=@owner AND s.agent_id=@agent
+              WHERE s.owner_user_id=@owner
+                AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
                 AND s.retirement_reason IS DISTINCT FROM 'source_corrected' AND s.retirement_reason IS DISTINCT FROM 'privacy'
                 AND (@learning OR (s.status='active'
                   AND GREATEST(s.last_used_at,s.activated_at)>=clock_timestamp()-interval '120 days'
                   AND EXISTS(SELECT 1 FROM user_skill_settings WHERE owner_user_id=@owner AND mode='active')))
                 AND r.search_vector @@ q.tokens
-              ORDER BY rank DESC,s.id LIMIT 32
+            ), candidates AS MATERIALIZED (
+              -- Legacy per-agent libraries can contain identical current bodies.
+              -- Keep their identities/proofs intact, but let each body occupy one
+              -- retrieval slot. Learning still sees separate comparison records.
+              SELECT id,revision,search_vector,document,rank FROM ranked WHERE body_order=1
+              ORDER BY rank DESC,id LIMIT 32
             ), matched AS (
               SELECT c.id,c.revision,c.rank,overlap.matches,overlap.title_matches
               FROM candidates c CROSS JOIN LATERAL (
@@ -333,7 +373,8 @@ internal sealed class SkillStore
         await using var command = new NpgsqlCommand("""
             SELECT r.skill_id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
             FROM skills s JOIN skill_revisions r ON r.skill_id=s.id
-            WHERE s.owner_user_id=@owner AND s.agent_id=@agent AND s.id=@id AND r.revision=@revision AND r.body IS NOT NULL
+            WHERE s.owner_user_id=@owner AND s.id=@id AND r.revision=@revision
+              AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner) AND r.body IS NOT NULL
               AND s.retirement_reason IS DISTINCT FROM 'source_corrected' AND s.retirement_reason IS DISTINCT FROM 'privacy';
             """, connection);
         Scope(command, owner, agent); command.Parameters.AddWithValue("id", id); command.Parameters.AddWithValue("revision", revision);
@@ -389,7 +430,7 @@ internal sealed class SkillStore
             await using var current = new NpgsqlCommand("""
                 SELECT s.active_revision,r.content_hash FROM skills s JOIN skill_revisions r
                   ON r.skill_id=s.id AND r.revision=s.active_revision
-                WHERE s.id=@id AND s.owner_user_id=@owner AND s.agent_id=@agent AND s.status=@status FOR UPDATE OF s;
+                WHERE s.id=@id AND s.owner_user_id=@owner AND s.status=@status FOR UPDATE OF s;
                 """, connection, transaction);
             Scope(current, owner, agent); current.Parameters.AddWithValue("id", id); current.Parameters.AddWithValue("status", shadow ? "shadow" : "active");
             await using var reader = await current.ExecuteReaderAsync(cancellationToken);
@@ -399,22 +440,27 @@ internal sealed class SkillStore
         // Serialize source-set tombstones with publication, including concurrent operator deletion.
         await using (var fence = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@key,0))", connection, transaction))
         {
-            fence.Parameters.AddWithValue("key", $"{owner:D}:{agent:D}:{evidenceKey}");
+            fence.Parameters.AddWithValue("key", $"{owner:D}:{evidenceKey}");
             await fence.ExecuteNonQueryAsync(cancellationToken);
         }
-        await using (var tombstone = new NpgsqlCommand("SELECT 1 FROM skill_source_tombstones WHERE owner_user_id=@owner AND agent_id=@agent AND evidence_key=@key", connection, transaction))
+        await using (var tombstone = new NpgsqlCommand("SELECT 1 FROM skill_source_tombstones WHERE owner_user_id=@owner AND evidence_key=@key", connection, transaction))
         {
             Scope(tombstone, owner, agent); tombstone.Parameters.AddWithValue("key", evidenceKey);
             if (await tombstone.ExecuteScalarAsync(cancellationToken) is not null) return null;
         }
-        await using (var retired = new NpgsqlCommand("SELECT 1 FROM skill_revision_tombstones WHERE owner_user_id=@owner AND agent_id=@agent AND evidence_key=@key AND content_hash=@hash LIMIT 1", connection, transaction))
+        await using (var retired = new NpgsqlCommand("SELECT 1 FROM skill_revision_tombstones WHERE owner_user_id=@owner AND evidence_key=@key AND content_hash=@hash LIMIT 1", connection, transaction))
         {
             Scope(retired, owner, agent); retired.Parameters.AddWithValue("key", evidenceKey); retired.Parameters.AddWithValue("hash", hash);
             if (await retired.ExecuteScalarAsync(cancellationToken) is not null) return null;
         }
+        await using (var bodyFence = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@key,0))", connection, transaction))
+        {
+            bodyFence.Parameters.AddWithValue("key", $"skill-body:{owner:D}:{hash}");
+            await bodyFence.ExecuteNonQueryAsync(cancellationToken);
+        }
         await using (var duplicate = new NpgsqlCommand("""
             SELECT 1 FROM skill_revisions r JOIN skills s ON s.id=r.skill_id
-            WHERE s.owner_user_id=@owner AND s.agent_id=@agent AND s.status IN ('active','shadow')
+            WHERE s.owner_user_id=@owner AND s.status IN ('active','shadow')
               AND r.revision=s.active_revision AND r.content_hash=@hash AND r.body=@body LIMIT 1;
             """, connection, transaction))
         {
@@ -476,7 +522,8 @@ internal sealed class SkillStore
     {
         if (string.IsNullOrWhiteSpace(receipt) || System.Text.Encoding.UTF8.GetByteCount(receipt) > 300) throw new ArgumentException("Invalid skill use receipt.");
         await using var command = new NpgsqlCommand("""
-            WITH eligible AS (SELECT id FROM skills WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent
+            WITH eligible AS (SELECT id FROM skills WHERE id=@id AND owner_user_id=@owner
+                AND EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner)
                 AND status='active'
                 AND (@run::uuid IS NULL OR EXISTS(SELECT 1 FROM runs r JOIN conversations c ON c.id=r.conversation_id
                     WHERE r.id=@run AND r.owner_user_id=@owner AND c.agent_id=@agent
@@ -495,7 +542,7 @@ internal sealed class SkillStore
         return await command.ExecuteNonQueryAsync(cancellationToken) > 0;
     }
 
-    internal async Task<SkillActivationOutcome> ActivateAsync(Guid owner, Guid agent, Guid skillId, int expectedRevision,
+    internal async Task<SkillActivationOutcome> ActivateAsync(Guid owner, Guid? agent, Guid skillId, int expectedRevision,
         CancellationToken cancellationToken = default)
     {
         if (expectedRevision <= 0) throw new ArgumentOutOfRangeException(nameof(expectedRevision));
@@ -505,11 +552,12 @@ internal sealed class SkillStore
         mode.Parameters.AddWithValue("owner", owner);
         var activeMode = ParseMode(await mode.ExecuteScalarAsync(cancellationToken) as string) == SkillMode.Active;
         await using var activate = new NpgsqlCommand("""
-            UPDATE skills SET status='active',activated_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent
+            UPDATE skills SET status='active',activated_at=clock_timestamp() WHERE id=@id AND owner_user_id=@owner AND (@agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner))
               AND @active AND status='shadow' AND active_revision=@revision AND retirement_reason IS NULL
               AND GREATEST(last_used_at,activated_at)>=clock_timestamp()-interval '120 days';
             """, connection, transaction);
-        Scope(activate, owner, agent);
+        activate.Parameters.AddWithValue("owner", owner);
+        activate.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agent ?? DBNull.Value);
         activate.Parameters.AddWithValue("id", skillId);
         activate.Parameters.AddWithValue("revision", expectedRevision);
         activate.Parameters.AddWithValue("active", activeMode);
@@ -518,8 +566,9 @@ internal sealed class SkillStore
             await transaction.CommitAsync(cancellationToken);
             return SkillActivationOutcome.Activated;
         }
-        await using var exists = new NpgsqlCommand("SELECT 1 FROM skills WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent", connection, transaction);
-        Scope(exists, owner, agent); exists.Parameters.AddWithValue("id", skillId);
+        await using var exists = new NpgsqlCommand("SELECT 1 FROM skills WHERE id=@id AND owner_user_id=@owner AND (@agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner))", connection, transaction);
+        exists.Parameters.AddWithValue("owner", owner);
+        exists.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agent ?? DBNull.Value); exists.Parameters.AddWithValue("id", skillId);
         return await exists.ExecuteScalarAsync(cancellationToken) is null ? SkillActivationOutcome.NotFound : SkillActivationOutcome.Conflict;
     }
 
@@ -582,9 +631,9 @@ internal sealed class SkillStore
             ), redacted AS (
                 UPDATE tool_executions t SET provider_result_content=expire_skill_lookup_revisions(t.provider_result_content,
                     (SELECT jsonb_agg(jsonb_build_object('id',o.skill_id,'revision',o.revision)) FROM obsolete o
-                     WHERE o.owner_user_id=t.owner_user_id AND o.agent_id=t.agent_id))
+                     WHERE o.owner_user_id=t.owner_user_id))
                 WHERE t.provider_tool_name='skill_lookup' AND EXISTS(SELECT 1 FROM obsolete o
-                    WHERE t.owner_user_id=o.owner_user_id AND t.agent_id=o.agent_id
+                    WHERE t.owner_user_id=o.owner_user_id
                       AND t.provider_result_content LIKE '%' || o.skill_id::text || '%')
                 RETURNING t.id
             )

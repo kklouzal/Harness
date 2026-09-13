@@ -93,6 +93,8 @@ Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and require
 
 ## Secrets and safe inspection
 
+Provider/channel text and credential fields must decode to valid Unicode without NUL before normalization. Invalid JSON string escapes or field-name text receive ordinary bounded validation errors without echoing secret values. Valid credential whitespace and literal escape sequences are preserved; the system does not silently trim or repair an opaque token.
+
 Do not put real provider tokens, channel key stores, connection strings, runtime control tokens or private VAPID material in docs, shell history or source control. Some workspace-based tools intentionally keep credentials in the agent’s private home; those backups are credential-bearing. `docker compose config` can expand secrets, so use `--quiet` for structural validation and redact inspected output.
 
 A checked-in deployment describes desired values at its recorded point in history. Check the live service’s effective configuration separately; old incident logs or successful tests do not update a running model process.
@@ -102,3 +104,16 @@ A checked-in deployment describes desired values at its recorded point in histor
 [`compose.yaml`](../compose.yaml); [`RuntimeSettings.cs`](../src/Harness.Server/RuntimeSettings.cs); [`GoalLedger.cs`](../src/Harness.Server/GoalLedger.cs); [`ProviderRegistry.cs`](../src/Harness.Server/ProviderRegistry.cs); [`SkillStore.cs`](../src/Harness.Server/SkillStore.cs); [`Program.cs`](../src/Harness.Server/Program.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)
+
+## Settings refresh and effective goal mode
+
+The nullable `goalLedgerMode` runtime override and the resolved `/api/goal-ledger/status` response are different
+values. A saved null override delegates to deployment/canary configuration; the browser does not infer its
+effective mode from null. After a successful save, the previous deployment-status display is cleared until a
+fresh status response is available. If that read fails, the saved settings remain acknowledged while effective
+status is unavailable rather than fabricated.
+
+A newer runtime-settings load or write supersedes older pending reads. A delayed success or failure cannot
+replace the accepted settings, their revision, or their associated status. In-flight writes also prevent a
+same-tick duplicate save and a competing reload in the same application instance. Server revision checks and
+the actual subsequent-call activation policy remain unchanged.

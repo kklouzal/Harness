@@ -84,9 +84,8 @@ internal static partial class ChannelConfiguration
                         out normalized, out error);
                 continue;
             }
-            if (raw.ValueKind != JsonValueKind.String)
+            if (!ConfigurationJson.TryReadString(raw, out var text))
                 return InvalidCredential(field, out normalized, out error);
-            var text = raw.GetString()!;
             if (string.IsNullOrWhiteSpace(text)
                 || text.Length > (field.MaximumLength ?? 4_096))
                 return InvalidCredential(field, out normalized, out error);
@@ -189,9 +188,14 @@ internal static partial class ChannelConfiguration
         }
         foreach (var property in element.EnumerateObject())
         {
-            if (!supplied.TryAdd(property.Name, property.Value.Clone()))
+            if (!ConfigurationJson.TryReadPropertyName(property, out var name))
             {
-                error = $"{label} repeated field '{property.Name}'.";
+                error = $"Invalid field name in {label.ToLowerInvariant()}.";
+                return false;
+            }
+            if (!supplied.TryAdd(name, property.Value.Clone()))
+            {
+                error = $"{label} repeated field '{name}'.";
                 return false;
             }
         }
@@ -234,16 +238,16 @@ internal static partial class ChannelConfiguration
             switch (field.Type)
             {
                 case ChannelConfigurationFieldType.String:
-                    if (raw.ValueKind != JsonValueKind.String
-                        || string.IsNullOrWhiteSpace(raw.GetString())
-                        || raw.GetString() != raw.GetString()!.Trim()
-                        || raw.GetString()!.Length > (field.MaximumLength ?? 4_096))
+                    if (!ConfigurationJson.TryReadString(raw, out var text)
+                        || string.IsNullOrWhiteSpace(text)
+                        || text != text.Trim()
+                        || text.Length > (field.MaximumLength ?? 4_096))
                         return InvalidField(field, out normalized, out error);
-                    value = raw.GetString()!;
+                    value = text;
                     break;
                 case ChannelConfigurationFieldType.HttpUrl:
-                    if (raw.ValueKind != JsonValueKind.String
-                        || !Uri.TryCreate(raw.GetString(), UriKind.Absolute, out var uri)
+                    if (!ConfigurationJson.TryReadString(raw, out var url)
+                        || !Uri.TryCreate(url, UriKind.Absolute, out var uri)
                         || uri.Scheme != Uri.UriSchemeHttp
                         && uri.Scheme != Uri.UriSchemeHttps
                         || !string.IsNullOrEmpty(uri.UserInfo)

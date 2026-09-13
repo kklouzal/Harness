@@ -34,6 +34,8 @@ Foreground stdout/stderr have separate 65,536-byte inline previews. Exact captur
 
 `file_list` and `file_search` report actual bounded traversal/search progress. Discovery is budgeted before collecting arbitrarily many directory entries; hidden/skipped/failed metadata work does not provide unlimited free scanning. Truncation and permission limitations must not be interpreted as “no file exists.”
 
+Search bounds the read itself by the smaller of the per-file limit and the remaining aggregate allowance; a file growing after its initial length check cannot consume the full per-file budget again. One extra detection byte distinguishes exact-limit EOF from overflow. Invalid UTF-8 and failed/growing reads still consume scan work, and aggregate exhaustion remains an explicit truncated result.
+
 `file_read` supports `utf8`, `hex`, and `base64`. Binary modes use byte offsets and independently decodable chunks, reject line selectors, preserve whole-file hashing, and continue with `next_byte`; encoded data contains no prose truncation marker. Text interpretation must distinguish incomplete UTF-8 boundaries from invalid data.
 
 `file_edit` has its existing hash/provenance controls, including `require_sha256_match: true` for strict revision matching. Do not describe a stale edit as applied. Unique relocation/default behavior and source anchors are separate from strict matching. `file_create` and artifact paths reject escapes/symlinks according to their confined filesystem contracts.
@@ -64,6 +66,8 @@ Cron jobs retain provider/model/thinking, cadence, maximum duration, isolation a
 
 A new job first runs after its configured interval. Changing cadence schedules from that change; unrelated jobs do not shift its schedule. Recurrence advances persisted due times, never overlaps the same job, and collapses missed ticks into bounded pending work. Maximum duration starts at actual execution start. Active jobs cannot be edited/deleted in violation of their current-work guards.
 
+The Cron editor retains an acknowledged saved identity/revision or confirmed removal before refreshing the list. A failed follow-up read is reported separately from the successful change; it is not a reason to create the schedule again. Stale refresh failures cannot overwrite a newer list, and cancelling a one-shot does not create a recurring cadence.
+
 A one-shot admits once and cleans its schedule/private conversation only after its existing run and supported continuations settle. It does not synchronously run a final mining/goal pass just to save possible knowledge. Previously published generalized skills keep their own retention clock; unpublished work can lose unavailable evidence.
 
 When responding to isolated work, the composer uses the originating question or an explicit `resumeRunId`. A `scope_selection_required` or `stale_question` conflict is not an ordinary busy-run condition to retry blindly. Duplicate request handling resolves existing receipts before attempting new work.
@@ -72,7 +76,7 @@ When responding to isolated work, the composer uses the originating question or 
 
 Delegate only self-contained bounded work that can proceed independently. The parent retains orchestration, integration and final verification. A child receives the delegated task plus applicable agent instructions, shares the agent workspace and available work permissions, but does not inherit the parent transcript.
 
-The current limits are **four active children per parent execution scope**, **32 creations per parent run**, and **one hour per child**. Child roles cannot recursively delegate or schedule their own continuations; blockers belong in the report. Avoid overlapping file edits because sharing a workspace is not conflict-free isolation.
+The current limits are **four active children per parent execution scope**, **32 creations per parent run**, and **one hour per child**. Child roles cannot recursively delegate or schedule their own continuations; their advertised catalog excludes `subagent_*` and `yield_until`. `ask_user` is still available with child-specific wording: it ends the child and returns the structured blocker to the parent, rather than promising direct user interaction. Avoid overlapping file edits because sharing a workspace is not conflict-free isolation.
 
 `subagent_status` lists up to eight children, active/pending first, and can retrieve a specific retained report. `subagent_wait` is terminal when no independent work is useful; it releases the parent turn for automatic report resumption rather than busy-polling. Cancellation requests do not prove cleanup. Reports are bounded to 8,000 characters, preserve actual evidence and do not certify their own claims.
 

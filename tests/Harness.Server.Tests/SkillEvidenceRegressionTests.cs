@@ -3,7 +3,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class SkillEvidenceRegressionTests
+public sealed partial class SkillEvidenceRegressionTests
 {
     [PostgreSqlFact]
     public async Task AcknowledgedAppendPreservesEstablishedSkillButAnUnmarkedEditWithdrawsIt()

@@ -4,7 +4,8 @@ internal static class ExecCancelTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Cancel a background job in this conversation or eligible child scope; no undo of effects. Check exec_status for state.",
+        "Cancel an unwanted background job in this conversation/child scope. No undo; check exec_status for " +
+        "settlement.",
         ExecStatusTool.JobIdArgumentsSchema);
 
     internal static bool TryParseArguments(string json, out Guid jobId, out string? error) =>

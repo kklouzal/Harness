@@ -119,7 +119,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             FOR EACH ROW EXECUTE FUNCTION invalidate_skill_learning_source();
         """;
 
-    internal async Task<int> RequestHistoryAsync(Guid owner, Guid agent, CancellationToken token)
+    internal async Task<int> RequestHistoryAsync(Guid owner, Guid? agent, CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var command = new NpgsqlCommand("""
@@ -127,16 +127,16 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             SELECT s.id,'-infinity','-infinity','infinity' FROM execution_scopes s
             JOIN conversations c ON c.id=s.conversation_id AND c.owner_user_id=s.owner_user_id
             JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-            WHERE s.owner_user_id=@owner AND c.agent_id=@agent AND s.kind<>'legacy_unknown'
+            WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent) AND s.kind<>'legacy_unknown'
             ON CONFLICT(scope_id) DO UPDATE SET history_after_at='-infinity'
             WHERE skill_learning_scopes.history_after_at IS NULL;
             """, connection);
         command.Parameters.AddWithValue("owner", owner);
-        command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agent ?? DBNull.Value);
         return await command.ExecuteNonQueryAsync(token);
     }
 
-    internal async Task<int> RetryAsync(Guid owner, Guid agent, CancellationToken token)
+    internal async Task<int> RetryAsync(Guid owner, Guid? agent, CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var command = new NpgsqlCommand("""
@@ -144,7 +144,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 SELECT j.id,settings.mode FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
                 JOIN conversations c ON c.id=s.conversation_id
                 JOIN user_skill_settings settings ON settings.owner_user_id=s.owner_user_id AND settings.mode<>'disabled'
-                WHERE s.owner_user_id=@owner AND c.agent_id=@agent AND j.stage='failed'
+                WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent) AND j.stage='failed'
                   AND j.failure_category IS DISTINCT FROM 'source_changed'
                   AND NOT EXISTS(SELECT 1 FROM skill_learning_jobs p WHERE p.scope_id=j.scope_id AND p.stage IN ('discovery','distill','review','publish'))
                   AND j.id=(SELECT first.id FROM skill_learning_jobs first WHERE first.scope_id=j.scope_id AND first.stage='failed'
@@ -157,17 +157,17 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 available_at=clock_timestamp(),updated_at=clock_timestamp(),failure_category=NULL
             FROM selected WHERE j.id=selected.id AND j.stage='failed';
             """, connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agent ?? DBNull.Value);
         return await command.ExecuteNonQueryAsync(token);
     }
 
-    internal async Task<SkillLearningStatus> GetStatusAsync(Guid owner, Guid agent, CancellationToken token)
+    internal async Task<SkillLearningStatus> GetStatusAsync(Guid owner, Guid? agent, CancellationToken token)
     {
         await using var connection = await OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             WITH jobs AS MATERIALIZED (
                 SELECT j.id,j.stage,j.failure_category,j.updated_at FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
-                JOIN conversations c ON c.id=s.conversation_id WHERE s.owner_user_id=@owner AND c.agent_id=@agent
+                JOIN conversations c ON c.id=s.conversation_id WHERE s.owner_user_id=@owner AND (@agent::uuid IS NULL OR c.agent_id=@agent)
             ), calls AS (
                 SELECT count(*) FILTER(WHERE status<>'deferred') AS calls,COALESCE(sum(prompt_tokens),0) AS prompt,COALESCE(sum(completion_tokens),0) AS completion,
                   count(*) FILTER(WHERE prompt_tokens IS NULL OR completion_tokens IS NULL) AS unknown
@@ -176,7 +176,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 (SELECT count(*) FROM jobs WHERE stage='done'),(SELECT count(*) FROM jobs WHERE stage='failed'),(SELECT count(*) FROM jobs WHERE stage='stale'),
                 calls,prompt,completion,unknown,(SELECT failure_category FROM jobs WHERE stage='failed' ORDER BY updated_at DESC,id DESC LIMIT 1) FROM calls;
             """, connection);
-        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agent ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(token);
         await reader.ReadAsync(token);
         return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),

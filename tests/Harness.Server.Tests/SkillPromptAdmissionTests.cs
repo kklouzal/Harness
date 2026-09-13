@@ -132,6 +132,64 @@ public sealed class SkillPromptAdmissionTests
         Assert.Equal(1000 - MixedMetrics.Cost(prepared.Messages) - 16, prepared.MaxCompletionTokens);
     }
 
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task OptionalProcedureCannotDisplaceAPendingGoalWhenTheirCombinedInputDoesNotFit(
+        bool systemRole, bool retainedSkill)
+    {
+        var user = HarnessMessage.User("Do the authorized work only.");
+        var result = HarnessMessage.ToolResult("actual", "Observed verification result.");
+        var goal = HarnessMessage.GoalGuidance(new string('g', retainedSkill ? 310 : 340), systemRole,
+            Guid.NewGuid(), pending: true);
+        var optional = Guidance(60, true);
+        var retained = retainedSkill ? Guidance(30, false) : null;
+        List<HarnessMessage> messages = [HarnessMessage.Instruction("Policy")];
+        if (retained is not null) messages.Add(retained);
+        messages.AddRange([user, HarnessMessage.Assistant(null, [new("actual", FileTools.ReadName, "{}")]),
+            result, goal, optional]);
+        var expectedBase = retainedSkill ? 630 : 600;
+        var metrics = new MixedMetrics();
+        var counts = 0;
+        var prepared = await RunWorker.PreparePromptAsync(Provider(), messages, HarnessToolChoice.Auto,
+            metrics, new StaticRuntimeSettingsAccessor(16), null, null, TestContext.Current.CancellationToken,
+            maintainContext: (actual, measurement) =>
+            {
+                Assert.DoesNotContain(actual, message => message.OptionalSkill || message.PendingGoalGuidance);
+                Assert.Contains(user, actual);
+                Assert.Contains(result, actual);
+                if (measurement.UsageUnit == "tokens")
+                {
+                    counts++;
+                    Assert.Equal(expectedBase, measurement.PromptUsage);
+                    Assert.Equal(MixedMetrics.Cost(actual), measurement.PromptUsage);
+                }
+                return Task.FromResult<RunWorker.PreparedPrompt?>(null);
+            });
+        Assert.Equal(1, counts);
+        Assert.Contains(goal, prepared.Messages);
+        Assert.DoesNotContain(optional, prepared.Messages);
+        if (retained is not null) Assert.Contains(retained, prepared.Messages);
+        Assert.Contains(user, prepared.Messages);
+        Assert.Contains(result, prepared.Messages);
+        Assert.Equal(44, prepared.MaxCompletionTokens);
+        Assert.Equal(4, metrics.Calls); // full, skill-free, admitted goal, actual pressure base
+    }
+
+    [Fact]
+    public async Task PendingGoalCanStillBeDeferredWhenItCannotFitEvenWithoutOptionalProcedures()
+    {
+        var user = HarnessMessage.User("Keep the required task.");
+        var goal = HarnessMessage.GoalGuidance(new string('g', 410), false, Guid.NewGuid(), pending: true);
+        var optional = Guidance(30, true);
+        var prepared = await RunWorker.PreparePromptAsync(Provider(), [user, goal, optional], HarnessToolChoice.Auto,
+            new MixedMetrics(), new StaticRuntimeSettingsAccessor(16), null, null, TestContext.Current.CancellationToken);
+        Assert.Same(user, Assert.Single(prepared.Messages));
+        Assert.Equal(384, prepared.MaxCompletionTokens);
+    }
+
     private sealed class MixedMetrics : IProviderPromptMetricsCapability
     {
         internal int Calls;

@@ -1,3 +1,5 @@
+using System.Text.Json;
+
 internal static class MemoryWikiValidation
 {
     internal const int MaxQueryLength = 200;
@@ -32,5 +34,35 @@ internal static class MemoryWikiValidation
             return false;
         }
         return true;
+    }
+
+    // Parsed JSON may still contain escaped unpaired UTF-16 until a string/key
+    // is decoded. Reject it and decoded NUL before any curation or Dream write;
+    // never repair model-authored facts into different stored text.
+    internal static void ValidateModelText(JsonElement root)
+    {
+        try { Visit(root); }
+        catch (InvalidOperationException exception) when (exception is not ObjectDisposedException and not ProviderProtocolException)
+        {
+            throw new ProviderProtocolException("Memory decision contained invalid JSON text.", exception);
+        }
+
+        static void Require(string? text)
+        {
+            if (!TextBounds.IsPersistable(text))
+                throw new ProviderProtocolException("Memory decision must contain valid Unicode without NUL.");
+        }
+        static void Visit(JsonElement element)
+        {
+            if (element.ValueKind == JsonValueKind.String) Require(element.GetString());
+            else if (element.ValueKind == JsonValueKind.Object)
+                foreach (var property in element.EnumerateObject())
+                {
+                    Require(property.Name);
+                    Visit(property.Value);
+                }
+            else if (element.ValueKind == JsonValueKind.Array)
+                foreach (var item in element.EnumerateArray()) Visit(item);
+        }
     }
 }

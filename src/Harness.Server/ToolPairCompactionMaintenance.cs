@@ -294,7 +294,7 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, gl.revision, gl.ledger::text, scope.id, c.reasoning_effort
+                   cc.context_usage_unit, gl.revision, gl.ledger::text, scope.id, c.reasoning_effort, c.agent_id
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
@@ -357,6 +357,7 @@ internal sealed class ToolPairCompactionMaintenance(
         var systemPrompt = reader.GetString(0);
         var scopeId = reader.GetGuid(14);
         var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
+        var agentId = reader.GetGuid(16);
         var activeRunId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
         var activeCompaction = ActiveConversationCompaction.Read(reader, 2);
         GoalLedgerProjection? goalLedger = null;
@@ -421,9 +422,12 @@ internal sealed class ToolPairCompactionMaintenance(
         await reader.DisposeAsync();
         var state = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
         var frames = GoalGuidance.Retained(state, contextProvider, effort, systemPrompt, activeCompaction?.Id);
+        var skills = await SkillContextSession.LoadRetainedAsync(_connectionString, ownerUserId, agentId, scopeId,
+            SkillContextSession.WindowKey(activeCompaction?.Id, contextProvider, effort), cancellationToken, connection, transaction,
+            providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false);
+            goalLedger, frames, false, skills);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -564,14 +568,14 @@ internal sealed class ToolPairCompactionMaintenance(
         var result = HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []);
         // A planning-only user anchor keeps the late-system form valid. It is
         // counted conservatively here, not stored or sent to the summarizer.
-        if (loaded.GoalFrames.Count > 0 || loaded.GoalLedger is not null)
+        if (loaded.GoalFrames.Count > 0 || loaded.GoalLedger is not null || loaded.Skills.Count > 0)
         {
             result.Add(HarnessMessage.User("Continue the current task."));
             if (loaded.GoalFrames.Count > 0)
                 result.AddRange(loaded.GoalFrames.Select(frame => GoalGuidance.Message(frame)));
             else result = GoalGuidance.WithSnapshot(result, loaded.GoalLedger, loaded.GoalSystemRole);
         }
-        return result;
+        return SkillContextSession.ReserveRebuild(result, loaded.Skills);
     }
 
     internal static bool ProvidesUsefulSavings(
@@ -598,7 +602,8 @@ internal sealed class ToolPairCompactionMaintenance(
         string SystemPrompt, ActiveConversationCompaction? ActiveCompaction,
         ProviderConfig Provider, Guid? ActiveRunId,
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
-        GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole);
+        GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record LoadedTool(

@@ -105,3 +105,21 @@ Goal consolidation reuses the configured compaction provider as a tool-free plai
 ## Live internal goal input
 
 Goal delivery uses the same model-specific role translation for counting and generation. The late-system probe includes both pre-user and post-tool-group positions; rejection falls back to user-role guidance without inventing assistant speech. Codex's supported active-turn steering carries internal advisory text under the expected turn ID, not a synthetic human request or restart fallback. Exact token measurement is never inferred from another model; the native fallback is an explicit byte safety policy. See [delivery state and cadence](goals-and-skills.md#live-delivery-during-a-long-task).
+
+## Settings request ownership
+
+Provider writes in one open Harness application are serialized independently of React's next render.
+While a write is pending, its draft controls are disabled; closing the form or selecting another provider
+remains possible. A late result belongs to the submitted editor, not a newly opened editor—even when the
+same provider is closed and reopened. A missing edit target must not become an unintended create request.
+
+A successful save is acknowledged before the ancillary registry/status refresh. A failed refresh does not
+undo the save or require creating the provider again. Registry reads started before the write cannot replace
+its newer view afterward. These are client-side presentation guarantees, not replacement database locks or
+proof that an unacknowledged network request committed. Existing server ownership and lifecycle checks remain
+in force across browsers and requests.
+
+Native authentication status is associated with the exact app-server connection that produced it. Delayed
+account/login results and captured logout callbacks from a replaced process must not authenticate, deauthenticate,
+or retire the replacement process. Current-process logout still follows the existing retirement policy;
+process reuse and admission continue to use the server's authentication evidence.

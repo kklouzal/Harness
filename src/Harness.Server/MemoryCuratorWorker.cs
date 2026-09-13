@@ -192,7 +192,7 @@ internal sealed class MemoryCuratorWorker(
             conversationMemories.Select(memory => new ContextMemoryPayload(
                 memory.SuppressionId.ToString("D"), memory.Content)).ToArray()));
         var contextMemories = memories.Select(memory => new MemoryEditQueue.ContextMemory(
-            Guid.Parse(memory.Id))).ToArray();
+            Guid.Parse(memory.Id), memory.Content)).ToArray();
         var source = JsonSerializer.Serialize(new
         {
             editRequests = requests.Select(request => new
@@ -406,6 +406,7 @@ internal sealed class MemoryCuratorWorker(
 
     internal static ParsedCuratorDecision ParseDecision(JsonElement root)
     {
+        MemoryWikiValidation.ValidateModelText(root);
         if (root.ValueKind != JsonValueKind.Object
             || root.EnumerateObject().Count() != 2
             || !root.TryGetProperty("operations", out var operations)

@@ -219,7 +219,11 @@ internal static class GoalGuidance
         var pending = new List<string>();
         void Flush()
         {
-            foreach (var text in pending) output.Add(HarnessMessage.User(text));
+            if (pending.Count == 0) return;
+            var text = string.Join("\n\n", pending);
+            if (output.Count > 0 && output[^1].Kind == HarnessMessageKind.User)
+                output[^1] = output[^1].WithContent(output[^1].Content + "\n\n" + text);
+            else output.Add(HarnessMessage.User(text));
             pending.Clear();
         }
         foreach (var message in messages)
@@ -275,6 +279,7 @@ internal static class GoalGuidance
                 waiting.Clear();
             }
         }
+        GuidancePlacement.OrderAdjacent(result);
         HarnessTranscript.Validate(result);
         return result;
     }
@@ -298,7 +303,7 @@ internal static class GoalGuidance
     }
 
     internal static HarnessMessage Message(GoalGuidanceFrame frame, bool pending = false) =>
-        HarnessMessage.GoalGuidance(frame.Content, frame.SystemRole, frame.Id, pending);
+        HarnessMessage.GoalGuidance(frame.Content, frame.SystemRole, frame.Id, pending, frame.CreatedAt);
 
     internal static List<HarnessMessage> WithSnapshot(IReadOnlyList<HarnessMessage> messages, GoalLedgerProjection? projection,
         bool systemRole = false)

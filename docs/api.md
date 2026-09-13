@@ -2,7 +2,7 @@
 
 ## Scope and errors
 
-The route catalogue below is derived from **all 124 literal public `/api/` route registrations** in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
+The route catalogue below is derived from **all 132 literal public `/api/` route registrations** in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
 
 JSON uses the configured camel-case web contract. The trusted-LAN identity is server-controlled; clients never choose an owner UUID. An absent or foreign owned resource normally returns `404`. Non-2xx API responses use a nonempty bounded `error` field, with specific conflict/status codes where the operation defines them. Model/provider bodies and credentials are not arbitrary diagnostics.
 
@@ -39,7 +39,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L297) |
 | `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L180) |
 | `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L299) |
-| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L304) |
+| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L308) |
 | `GET /api/storage` | — | owner-scoped logical storage counts/bytes, database size, dream backlog, the hard 120-day floor, and currently eligible staged-file/vector housekeeping counts; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
 
 ### Providers and defaults
@@ -114,14 +114,22 @@ Compaction history pages are returned in ascending `(created_at, id)` order. Wit
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
-| `GET /api/agents/{agentId}/skills` | `after?` | Bounded skill catalogue, lifecycle/revision and pagination; viewing does not renew use. | [handler](../src/Harness.Server/SkillEndpoints.cs#L18) |
-| `POST /api/agents/{agentId}/skills/mine` | — | Enroll retained historical source for this agent; durable cursors prevent repeated unchanged enrollment. | [handler](../src/Harness.Server/SkillEndpoints.cs#L46) |
-| `GET /api/agents/{agentId}/skills/mining` | — | Manually refreshable packet, call-accounting, source and failure status. | [handler](../src/Harness.Server/SkillEndpoints.cs#L38) |
-| `POST /api/agents/{agentId}/skills/mining/retry` | — | Retry eligible failed/held learning work; does not revive invalidated source evidence. | [handler](../src/Harness.Server/SkillEndpoints.cs#L42) |
-| `GET /api/agents/{agentId}/skills/{skillId}` | — | Current retained revision, structured procedure, rendered body, review category and lifecycle. | [handler](../src/Harness.Server/SkillEndpoints.cs#L19) |
-| `DELETE /api/agents/{agentId}/skills/{skillId}` | — | Delete/withdraw stored procedure content and affected delivery references under the privacy contract. | [handler](../src/Harness.Server/SkillEndpoints.cs#L35) |
-| `POST /api/agents/{agentId}/skills/{skillId}/activate` | { expectedRevision } | Activate the exact eligible unexpired shadow revision in active mode; stale/ineligible state conflicts. | [handler](../src/Harness.Server/SkillEndpoints.cs#L20) |
-| `POST /api/agents/{agentId}/skills/{skillId}/retire` | — | Stop new retrieval while preserving already delivered history until its normal context boundary. | [handler](../src/Harness.Server/SkillEndpoints.cs#L32) |
+| `GET /api/skills` | `after?` UUID cursor | Shared owner catalog, 50 summaries/page plus `hasMore`/`nextCursor`; includes nullable `originAgentId` and `originAgentName`. No agent selector. | [handler](../src/Harness.Server/SkillEndpoints.cs#L18) |
+| `GET /api/skills/{skillId}` | — | Latest retained owned skill revision/body with validation, lifecycle and nullable creation-agent provenance; shared across agents, not owners. | [handler](../src/Harness.Server/SkillEndpoints.cs#L20) |
+| `POST /api/skills/{skillId}/activate` | `{ expectedRevision }` | Activate the exact current eligible unexpired reviewed shadow revision only in Active mode; no automatic promotion on mode change. | [handler](../src/Harness.Server/SkillEndpoints.cs#L22) |
+| `POST /api/skills/{skillId}/retire` | — | Block future retrieval across all owned agents while retaining already-delivered bytes until the normal replacement boundary. | [handler](../src/Harness.Server/SkillEndpoints.cs#L24) |
+| `DELETE /api/skills/{skillId}` | — | Delete the shared skill, withdraw retained procedures and recorded lookup bodies, and cancel affected active runs across the owner’s agents. | [handler](../src/Harness.Server/SkillEndpoints.cs#L27) |
+| `GET /api/skills/mining` | — | Aggregate eligible mining progress and call/usage diagnostics over the current owner’s source scopes; no model call. | [handler](../src/Harness.Server/SkillEndpoints.cs#L30) |
+| `POST /api/skills/mining/retry` | — | Explicitly retry eligible held failures across the owner’s source scopes using the existing stage budgets and source guards. | [handler](../src/Harness.Server/SkillEndpoints.cs#L32) |
+| `POST /api/skills/mine` | — | Explicitly enroll eligible retained history across all owned agents when Skills is not Disabled; no synchronous generation or automatic migration enrollment. | [handler](../src/Harness.Server/SkillEndpoints.cs#L34) |
+| `GET /api/agents/{agentId}/skills` | `after?` UUID cursor | Compatibility alias to the shared catalog after validating the supplied agent belongs to the owner; not an agent-isolated list. | [handler](../src/Harness.Server/SkillEndpoints.cs#L39) |
+| `POST /api/agents/{agentId}/skills/mine` | — | Explicit retained-history enrollment filtered to this owned source agent; other source agents are unaffected. | [handler](../src/Harness.Server/SkillEndpoints.cs#L56) |
+| `GET /api/agents/{agentId}/skills/mining` | — | Compatibility view filtered to this owned source agent’s learning scopes, not the whole owner’s mining history. | [handler](../src/Harness.Server/SkillEndpoints.cs#L48) |
+| `POST /api/agents/{agentId}/skills/mining/retry` | — | Explicit retry filtered to this owned source agent’s eligible held learning packets. | [handler](../src/Harness.Server/SkillEndpoints.cs#L52) |
+| `GET /api/agents/{agentId}/skills/{skillId}` | — | Owned-agent-checked alias for shared skill detail, including nullable originating-agent fields. | [handler](../src/Harness.Server/SkillEndpoints.cs#L40) |
+| `DELETE /api/agents/{agentId}/skills/{skillId}` | — | Owned-agent-checked shared deletion with cross-agent withdrawal; the URL agent is not the stored skill’s access partition. | [handler](../src/Harness.Server/SkillEndpoints.cs#L45) |
+| `POST /api/agents/{agentId}/skills/{skillId}/activate` | `{ expectedRevision }` | Owned-agent-checked shared activation; exact revision, mode and eligibility requirements match the global route. | [handler](../src/Harness.Server/SkillEndpoints.cs#L41) |
+| `POST /api/agents/{agentId}/skills/{skillId}/retire` | — | Owned-agent-checked retirement from the shared library; affects future selection for every owned agent. | [handler](../src/Harness.Server/SkillEndpoints.cs#L42) |
 | `GET /api/conversations/{conversationId}/goals` | `runId?`, `after?`, `state?`, `limit?` (1–50) | Current persistent nodes in the selected owned scope; cursor remains scope-bound. | [handler](../src/Harness.Server/PersistentGoalEndpoints.cs#L13) |
 | `GET /api/conversations/{conversationId}/goals/{goalId}/history` | `runId?`, `after?`, `limit?` (1–50) | Bounded goal revisions and source references; cursor binds scope and goal. | [handler](../src/Harness.Server/PersistentGoalEndpoints.cs#L14) |
 | `GET /api/goal-ledger/status` | — | Effective runtime rollout/provider availability and observation status; no secret/provider body disclosure. | [handler](../src/Harness.Server/GoalLedgerEndpoints.cs#L5) |

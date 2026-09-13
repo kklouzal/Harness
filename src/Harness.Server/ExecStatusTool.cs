@@ -44,7 +44,8 @@ internal static class ExecStatusTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Read this conversation or scoped child job status and bounded tails. Use wait_seconds, not rapid polling. Terminal reads acknowledge notices, not task success.",
+        "Inspect job status and output tails in this conversation/child scope. Use wait_seconds, not polling. " +
+        "Terminal reads acknowledge notices, not task success.",
         ArgumentsSchema);
 
     internal static bool TryParseArguments(

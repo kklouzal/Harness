@@ -15,7 +15,8 @@ internal static class ExecHistoryTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "List this conversation's jobs and delegated child jobs in the current parent scope, with notice delivery, without acknowledging notices. Use exec_status for output.",
+        "Find background job IDs or prior failures in this conversation and scoped children. Does not consume " +
+        "notices; exec_status reads output.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -26,31 +27,31 @@ internal static class ExecHistoryTool
                     type = "integer",
                     minimum = 1,
                     maximum = MaxLimit,
-                    description = "Maximum jobs to return; defaults to 20."
+                    description = "Maximum jobs; default 20."
                 },
                 since = new
                 {
                     type = "string",
                     format = "date-time",
-                    description = "Optional inclusive RFC 3339 creation-time lower bound."
+                    description = "Inclusive RFC 3339 creation-time lower bound."
                 },
                 status = new
                 {
                     type = "string",
                     @enum = Statuses.Order(StringComparer.Ordinal).ToArray(),
-                    description = "Optional exact lifecycle status."
+                    description = "Exact lifecycle status."
                 },
                 contains = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = MaxContainsLength,
-                    description = "Optional case-sensitive literal command substring."
+                    description = "Case-sensitive literal command substring."
                 },
                 nonzero_exit = new
                 {
                     type = "boolean",
-                    description = "When true, return only completed jobs with a nonzero exit code."
+                    description = "Only completed jobs with nonzero exit codes."
                 }
             },
             additionalProperties = false

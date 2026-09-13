@@ -5,9 +5,16 @@ internal static class AskUserTool
 {
     internal const string Name = "ask_user";
 
+    internal const string ChildDescription =
+        "Report a blocking choice or missing authorization to the parent as one structured question (2..12 " +
+        "choices; free-form optional). Final tool: end this child. The parent receives the blocker; do not " +
+        "assume direct user interaction or new authority.";
+
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Ask the user one structured question with 2 to 12 concise choices and optional free-form response support. This is a terminal tool: make it the final tool call, then stop and wait for the user's next message without restating the question. The channel may render native controls or numbered reply instructions.",
+        "Use for a blocking choice, ambiguity or needed approval: one question, 2..12 choices; enable free-form " +
+        "when needed. Final tool: stop for the reply, do not restate the question. Channels render controls or " +
+        "numbered replies.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -18,7 +25,7 @@ internal static class AskUserTool
                     type = "string",
                     minLength = 1,
                     maxLength = ChannelPresentationContract.MaxQuestionPromptCharacters,
-                    description = "The complete question to show the user."
+                    description = "Complete question."
                 },
                 choices = new
                 {
@@ -51,13 +58,13 @@ internal static class AskUserTool
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Whether the user may select more than one choice."
+                    description = "Allow multiple choices."
                 },
                 allow_custom_response = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Whether the user may answer with free-form text instead of a listed choice."
+                    description = "Allow free-form text instead of a listed choice."
                 }
             },
             required = new[] { "prompt", "choices" },

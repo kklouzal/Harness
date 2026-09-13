@@ -1,0 +1,161 @@
+import { useCallback, useEffect, useRef, useState } from 'react'
+import { api, jsonRequest } from './appApi.ts'
+import { WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { workspaceClasses } from './viewArchitecture.ts'
+import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
+import {
+  canActivateSkill, decodeMiningStatus, decodeSkillDetail, decodeSkillMode, decodeSkillPage, emptySkillPageMessage, libraryListPath,
+  librarySkillPath, SKILL_LIBRARY_PATH, type MiningStatus, type SkillDetail,
+  type SkillLibraryRequest, type SkillSummary,
+} from './skillLibrary.ts'
+
+export function SkillLibraryView({ request: send = api }: { request?: SkillLibraryRequest }) {
+  const [mode, setMode] = useState<SkillMode | null>(null)
+  const [skills, setSkills] = useState<SkillSummary[]>([])
+  const [mining, setMining] = useState<MiningStatus | null>(null)
+  const [nextCursor, setNextCursor] = useState<string | null>(null)
+  const [after, setAfter] = useState<string | null>(null)
+  const [detail, setDetail] = useState<SkillDetail | null>(null)
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  const [refreshNeeded, setRefreshNeeded] = useState(false)
+  const current = useRef<AbortController | null>(null)
+
+  const perform = useCallback(async (action: (signal: AbortSignal) => Promise<void>) => {
+    current.current?.abort()
+    const controller = new AbortController()
+    current.current = controller
+    setBusy(true); setError(null); setNotice(null)
+    try { await action(controller.signal) }
+    catch (failure) {
+      if (!controller.signal.aborted && current.current === controller)
+        setError(failure instanceof Error ? failure.message : 'Could not update the Skill Library.')
+    } finally {
+      if (current.current === controller) setBusy(false)
+    }
+  }, [])
+
+  const load = useCallback(async (signal: AbortSignal, cursor: string | null = null) => {
+    const [settings, response, status] = await Promise.all([
+      send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { signal }),
+      send<unknown>(libraryListPath(cursor), { signal }),
+      send<unknown>(`${SKILL_LIBRARY_PATH}/mining`, { signal }),
+    ])
+    const list = decodeSkillPage(response, cursor)
+    const selectedMode = decodeSkillMode(settings)
+    const miningStatus = decodeMiningStatus(status)
+    if (signal.aborted) return
+    setMode(selectedMode); setMining(miningStatus); setSkills(list.skills)
+    setNextCursor(list.nextCursor); setAfter(cursor); setDetail(null); setRefreshNeeded(false)
+  }, [send])
+
+  // The view mounts only when selected from top navigation. Leaving it aborts
+  // every outstanding read/mutation response, never changes conversation state.
+  useEffect(() => {
+    void perform(load)
+    return () => { current.current?.abort(); current.current = null }
+  }, [load, perform])
+
+  return <WorkspaceFrame labelledBy="skill-library-title" view="skill-library" rail={
+    <WorkspaceRail label="Skill Library controls">
+      <WorkspaceHeader eyebrow="Shared across your agents" title="Skill Library" titleId="skill-library-title" />
+      <WorkspaceBody>
+        <p>Reusable procedures learned from any of your agents are available to all of them. Facts and conversation history remain separately scoped.</p>
+        <SkillModeControl mode={mode} disabled={busy} onChange={nextMode => {
+          void perform(async signal => {
+            const settings = await send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { ...jsonRequest({ mode: nextMode }, 'PUT'), signal })
+            const savedMode = decodeSkillMode(settings)
+            if (!signal.aborted) setMode(savedMode)
+          })
+        }} />
+        <div className={workspaceClasses.toolbar}>
+          <button type="button" disabled={busy || mode === null || mode === 'disabled'} onClick={() => {
+            if (!window.confirm('Enroll eligible past conversations across all your agents for skill mining? This uses the configured learning provider.')) return
+            void perform(async signal => {
+              const enrolled = await send<number>(`${SKILL_LIBRARY_PATH}/mine`, { method: 'POST', signal })
+              if (!signal.aborted) setNotice(enrolled === 0 ? 'No additional conversation scopes were eligible for historical mining.' : `${enrolled.toLocaleString()} conversation scopes queued for mining. Refresh to check progress.`)
+              await load(signal)
+            })
+          }}>Mine past conversations</button>
+          {mining !== null && mining.failed > 0 && <button type="button" disabled={busy || mode === null || mode === 'disabled'} onClick={() => void perform(async signal => {
+            const retried = await send<number>(`${SKILL_LIBRARY_PATH}/mining/retry`, { method: 'POST', signal })
+            if (!signal.aborted) setNotice(`${retried.toLocaleString()} held mining packets queued for another attempt.`)
+            await load(signal)
+          })}>Retry held mining</button>}
+          <button type="button" disabled={busy} onClick={() => void perform(load)}>Refresh</button>
+        </div>
+        <p className="muted">Mining is explicit for old history and uses provider resources. Switching to Active does not automatically activate existing shadow revisions. Retiring a procedure blocks future retrieval; deletion withdraws it across all agents.</p>
+        {mining && <p role="status">
+          Mining: {mining.pending.toLocaleString()} pending · {mining.completed.toLocaleString()} completed · {mining.failed.toLocaleString()} failed · {mining.stale.toLocaleString()} invalidated/superseded.
+          {' '}Learning call attempts: {mining.calls.toLocaleString()}.
+          {mining.promptTokens !== null && <> Input tokens: {mining.promptTokens.toLocaleString()}.</>}
+          {mining.completionTokens !== null && <> Output tokens: {mining.completionTokens.toLocaleString()}.</>}
+          {mining.unknownUsageCalls > 0 && <> Usage unavailable for {mining.unknownUsageCalls.toLocaleString()} calls.</>}
+        </p>}
+        {mining?.lastFailure && <p className="error">Last mining failure: {mining.lastFailure}</p>}
+      </WorkspaceBody>
+    </WorkspaceRail>
+  }>
+    <WorkspaceContent label="Shared procedures">
+      <WorkspaceHeader title="Reusable procedures" eyebrow="Owner-wide library" />
+      <WorkspaceBody>
+        <div aria-busy={busy}>
+          {error && <p className="error" role="alert">{error}</p>}
+          {notice && <p role="status">{notice}</p>}
+          {mode === null && !error && <p>Loading the Skill Library…</p>}
+          {mode !== null && skills.length === 0 && <p>{emptySkillPageMessage(after, refreshNeeded)}</p>}
+          <ul>{skills.map(skill => <li key={skill.id} className={workspaceClasses.surface}>
+            <h3>{skill.title}</h3>
+            <p>Revision {skill.revision} · {skill.status} · Learned by {skill.originAgentName ?? 'a removed agent'}</p>
+            {skill.retirementReason && <p>{skill.retirementReason}</p>}
+            <div className={workspaceClasses.toolbar}>
+              <button type="button" disabled={busy} onClick={() => void perform(async signal => {
+                const value = decodeSkillDetail(await send<unknown>(librarySkillPath(skill.id), { signal }), skill.id)
+                if (!signal.aborted) setDetail(value)
+              })}>Read skill</button>
+              {skill.status !== 'retired' && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
+                await send<void>(librarySkillPath(skill.id, 'retire'), { method: 'POST', signal })
+                if (!signal.aborted) {
+                  setSkills(items => items.map(item => item.id === skill.id ? { ...item, status: 'retired' } : item))
+                  setDetail(null); setNotice('Skill retired from future selection across all your agents.')
+                }
+                await load(signal)
+              })}>Retire</button>}
+              <button type="button" disabled={busy} onClick={() => {
+                if (!window.confirm(`Permanently delete “${skill.title}” from the shared library? Active runs using it will stop across all your agents.`)) return
+                void perform(async signal => {
+                  await send<void>(librarySkillPath(skill.id), { method: 'DELETE', signal })
+                  if (!signal.aborted) {
+                    setRefreshNeeded(true)
+                    setSkills(items => items.filter(item => item.id !== skill.id))
+                    setDetail(null); setNotice('Skill deleted and its guidance withdrawn across all your agents.')
+                  }
+                  await load(signal)
+                })
+              }}>Delete</button>
+            </div>
+            {detail?.id === skill.id && <div>
+              <p>Revision {detail.revision} · validation: {detail.validation}. Review is not a new execution or transfer test.</p>
+              <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{detail.body}</pre>
+              {canActivateSkill(mode, detail) && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
+                await send<void>(librarySkillPath(skill.id, 'activate'), { ...jsonRequest({ expectedRevision: detail.revision }), signal })
+                if (!signal.aborted) {
+                  setSkills(items => items.map(item => item.id === skill.id ? { ...item, status: 'active', revision: detail.revision } : item))
+                  setDetail(null); setNotice('Reviewed skill activated for use across all your agents.')
+                }
+                await load(signal)
+              })}>Activate reviewed skill</button>}
+            </div>}
+          </li>)}</ul>
+          {(after || nextCursor) && <div className={workspaceClasses.toolbar}>
+            <button type="button" disabled={busy || !after} onClick={() => void perform(load)}>First page</button>
+            <button type="button" disabled={busy || !nextCursor} onClick={() => {
+              if (nextCursor) void perform(signal => load(signal, nextCursor))
+            }}>Next page</button>
+          </div>}
+        </div>
+      </WorkspaceBody>
+    </WorkspaceContent>
+  </WorkspaceFrame>
+}

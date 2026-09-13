@@ -86,7 +86,9 @@ internal static class ImageGenerateTool
     internal const string Name = "image_generate";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Generate 1024x1024 via configured defaults, not scripts/direct API calls unless explicitly requested. Auto-attaches; do not attach_file again. Inspect with media_view. Cancellation may leave work running; avoid blind retries.",
+        "Create or transform images with configured defaults, not scripts/direct API calls unless requested. " +
+        "1024x1024; auto-attaches (no attach_file). Inspect with media_view. Cancellation may leave work running; " +
+        "no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -97,7 +99,7 @@ internal static class ImageGenerateTool
                     type = "string",
                     minLength = 1,
                     maxLength = ProviderImageGenerationContract.MaxPromptCharacters,
-                    description = "Visual subject, action, setting, composition, lighting, style. Put exclusions in negative_prompt."
+                    description = "Subject/action, setting, composition, lighting, style; exclusions in negative_prompt."
                 },
                 negative_prompt = new
                 {

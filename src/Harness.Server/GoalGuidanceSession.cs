@@ -119,7 +119,8 @@ internal sealed class GoalGuidanceSession
         if (!GoalGuidance.Eligible(change, state.LastProgressAt, state.RoutineUsed, cost, now, out reason))
         { await SetStatusAsync(reason, token); return output; }
         var frame = new GoalGuidanceFrame(Guid.NewGuid(), anchor, before, change.Content, systemRole,
-            change.Critical, cost, metrics is null ? "utf8_bytes" : "tokens", source.SemanticRevision, now);
+            change.Critical, cost, metrics is null ? "utf8_bytes" : "tokens", source.SemanticRevision,
+            GuidancePlacement.NextTimestamp(messages, state.Frames.Select(frame => (DateTimeOffset?)frame.CreatedAt), now));
         candidate = new(frame, GoalGuidance.AfterDelivery(state.Delivered, source.Ledger, source.TerminalStates))
         {
             ViewGoalIds = source.Ledger.Goals.Where(goal => goal.Id is not null)
@@ -273,6 +274,17 @@ internal sealed class GoalGuidanceSession
                 || message.GoalDeliveryId is { } id && retained.ContainsKey(id))
             .Select(message => message.Kind == HarnessMessageKind.GoalGuidance
                 ? GoalGuidance.Message(retained[message.GoalDeliveryId!.Value]) : message).ToList();
+    }
+
+    // The combined guidance coordinator can reject a skill after the goal audit
+    // was prepared, but before any native write. Do not let an unrelated later
+    // provider response acknowledge that definitely unsent goal fragment.
+    internal async Task AbandonUnsentAsync(CancellationToken token)
+    {
+        potentiallySubmitted = null;
+        candidate = null;
+        if (stopped || state.Pending is null) return;
+        await SaveAsync(state with { Pending = null, Status = "admission_deferred" }, null, token);
     }
 
     internal Task DeferAsync(CancellationToken token)

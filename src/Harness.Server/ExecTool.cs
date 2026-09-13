@@ -29,7 +29,9 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Fresh Bash at workspace root; cwd/variables reset. Native paths share root; HOME=.home (git-ignored), umask 002. Use $TMPDIR; /tmp is a shared volatile 1 GiB tmpfs. CPU/memory: /sys/fs/cgroup/{cpu.max,memory.max}.",
+        "Run builds, tests, workspace-local installs or CLI/network commands in fresh Bash at workspace root. " +
+        "cwd/variables reset; HOME=.home (git-ignored), umask 002. Use $TMPDIR; /tmp is shared volatile 1 GiB " +
+        "tmpfs. cgroups: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -52,13 +54,13 @@ internal static class ExecTool
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Independent foreground execs run with parallel=true siblings in this batch; file/dependency conflicts are uncoordinated."
+                    description = "Independent foreground siblings only; parallel=true runs them concurrently. Shared files/dependencies are uncoordinated."
                 },
                 steer_on_complete = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Background only: request native steering when supported, else delivery at next safe boundary or follow-up."
+                    description = "Background: request native steering, else next safe boundary/follow-up."
                 },
                 timeout_seconds = new
                 {
@@ -72,7 +74,7 @@ internal static class ExecTool
                             maximum = RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds
                         }
                     },
-                    description = "Timeout seconds: foreground 1..86400; background 1..604800 or -1 (disabled)."
+                    description = "Foreground: 1..86400s; background: 1..604800s or -1 (no timeout)."
                 }
             },
             required = new[] { "command" },

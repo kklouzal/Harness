@@ -92,7 +92,8 @@ public sealed class ModelFacingContractTests
     {
         Assert.Equal(30, HarnessToolCatalog.All.Count);
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == GoalProgressSummary.Name || tool.Name.StartsWith("submit_", StringComparison.Ordinal));
-        Assert.Equal(HarnessToolCatalog.All.Count - SubagentTools.ToolDefinitions.Count, HarnessToolCatalog.ChildTools.Count);
+        Assert.Equal(HarnessToolCatalog.All.Count - SubagentTools.ToolDefinitions.Count - 1, HarnessToolCatalog.ChildTools.Count);
+        Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name == YieldUntilTool.Name);
         Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => SubagentTools.IsKnown(tool.Name));
         Assert.Contains(HarnessToolCatalog.ChildTools, tool => tool.Name == SkillLookupTool.Name);
         Assert.Equal(new[] { "detailRefs" }, GoalProgressSummary.Function.Parameters.GetProperty("required").EnumerateArray().Select(value => value.GetString()));

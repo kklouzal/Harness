@@ -15,20 +15,30 @@ internal static class SkillEndpoints
             await store.SetModeAsync(identity.User.Id, SkillStore.ParseMode(request.Mode), ct);
             return Results.Ok(new { mode = request.Mode });
         });
+        app.MapGet("/api/skills", (Guid? after, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
+            ListAsync(null, after, configuration, identity, ct));
+        app.MapGet("/api/skills/{skillId:guid}", (Guid skillId, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
+            DetailAsync(null, skillId, configuration, identity, ct));
+        app.MapPost("/api/skills/{skillId:guid}/activate", (Guid skillId, SkillActivationRequest request,
+            SkillStore store, CurrentIdentity identity, CancellationToken ct) => ActivateAsync(null, skillId, request, store, identity, ct));
+        app.MapPost("/api/skills/{skillId:guid}/retire", (Guid skillId, IConfiguration config, CurrentIdentity identity,
+            RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct) =>
+            ChangeAsync(null, skillId, false, config, identity, cancellations, broadcaster, ct));
+        app.MapDelete("/api/skills/{skillId:guid}", (Guid skillId, IConfiguration config, CurrentIdentity identity,
+            RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct) =>
+            ChangeAsync(null, skillId, true, config, identity, cancellations, broadcaster, ct));
+        app.MapGet("/api/skills/mining", (SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
+            MiningAsync(null, store, identity, ct));
+        app.MapPost("/api/skills/mining/retry", (SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
+            RetryAsync(null, store, identity, ct));
+        app.MapPost("/api/skills/mine", (SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
+            MineAsync(null, store, identity, ct));
+
+        // Compatible URL aliases for existing integrations. The agent must be
+        // owned, but it is not an access partition for published procedures.
         app.MapGet("/api/agents/{agentId:guid}/skills", ListAsync);
         app.MapGet("/api/agents/{agentId:guid}/skills/{skillId:guid}", DetailAsync);
-        app.MapPost("/api/agents/{agentId:guid}/skills/{skillId:guid}/activate", async (Guid agentId, Guid skillId,
-            SkillActivationRequest request, SkillStore store, CurrentIdentity identity, CancellationToken ct) =>
-        {
-            if (request.ExpectedRevision <= 0) return Results.BadRequest(new { error = "Expected revision must be positive." });
-            IResult result = await store.ActivateAsync(identity.User.Id, agentId, skillId, request.ExpectedRevision, ct) switch
-            {
-                SkillActivationOutcome.Activated => Results.NoContent(),
-                SkillActivationOutcome.NotFound => Results.NotFound(),
-                _ => Results.Conflict(new { error = "Activation requires active skills mode and the current unexpired shadow revision." })
-            };
-            return result;
-        });
+        app.MapPost("/api/agents/{agentId:guid}/skills/{skillId:guid}/activate", ActivateAsync);
         app.MapPost("/api/agents/{agentId:guid}/skills/{skillId:guid}/retire",
             (Guid agentId, Guid skillId, IConfiguration config, CurrentIdentity identity, RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct) =>
                 ChangeAsync(agentId, skillId, false, config, identity, cancellations, broadcaster, ct));
@@ -38,16 +48,34 @@ internal static class SkillEndpoints
         app.MapGet("/api/agents/{agentId:guid}/skills/mining", async (Guid agentId,
             SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? Results.Ok(await store.GetStatusAsync(identity.User.Id, agentId, ct)) : Results.NotFound());
+                ? await MiningAsync(agentId, store, identity, ct) : Results.NotFound());
         app.MapPost("/api/agents/{agentId:guid}/skills/mining/retry", async (Guid agentId,
             SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? Results.Ok(await store.RetryAsync(identity.User.Id, agentId, ct)) : Results.NotFound());
+                ? await RetryAsync(agentId, store, identity, ct) : Results.NotFound());
         app.MapPost("/api/agents/{agentId:guid}/skills/mine", async (Guid agentId,
             SkillLearningStore store, IConfiguration configuration, CurrentIdentity identity, CancellationToken ct) =>
             await OwnsAgentAsync(configuration, identity.User.Id, agentId, ct)
-                ? Results.Ok(await store.RequestHistoryAsync(identity.User.Id, agentId, ct)) : Results.NotFound());
+                ? await MineAsync(agentId, store, identity, ct) : Results.NotFound());
     }
+
+    private static async Task<IResult> ActivateAsync(Guid? agentId, Guid skillId, SkillActivationRequest request,
+        SkillStore store, CurrentIdentity identity, CancellationToken ct)
+    {
+        if (request.ExpectedRevision <= 0) return Results.BadRequest(new { error = "Expected revision must be positive." });
+        return await store.ActivateAsync(identity.User.Id, agentId, skillId, request.ExpectedRevision, ct) switch
+        {
+            SkillActivationOutcome.Activated => Results.NoContent(),
+            SkillActivationOutcome.NotFound => Results.NotFound(),
+            _ => Results.Conflict(new { error = "Activation requires active skills mode and the current unexpired shadow revision." })
+        };
+    }
+    private static async Task<IResult> MiningAsync(Guid? sourceAgent, SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
+        Results.Ok(await store.GetStatusAsync(identity.User.Id, sourceAgent, ct));
+    private static async Task<IResult> RetryAsync(Guid? sourceAgent, SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
+        Results.Ok(await store.RetryAsync(identity.User.Id, sourceAgent, ct));
+    private static async Task<IResult> MineAsync(Guid? sourceAgent, SkillLearningStore store, CurrentIdentity identity, CancellationToken ct) =>
+        Results.Ok(await store.RequestHistoryAsync(identity.User.Id, sourceAgent, ct));
 
     private static async Task<bool> OwnsAgentAsync(IConfiguration configuration, Guid owner, Guid agent, CancellationToken ct)
     {
@@ -59,43 +87,46 @@ internal static class SkillEndpoints
         return await command.ExecuteScalarAsync(ct) is not null;
     }
 
-    private static async Task<IResult> ListAsync(Guid agentId, Guid? after, IConfiguration configuration,
+    private static async Task<IResult> ListAsync(Guid? agentId, Guid? after, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken ct)
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(ct);
         await using var command = new NpgsqlCommand("""
-            SELECT EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
-            SELECT s.id,r.document->>'title',s.status,r.revision,s.retirement_reason
+            SELECT @agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);
+            SELECT s.id,r.document->>'title',s.status,r.revision,s.retirement_reason,s.agent_id,origin.name
             FROM skills s JOIN LATERAL (SELECT document,revision FROM skill_revisions
                 WHERE skill_id=s.id AND body IS NOT NULL ORDER BY revision DESC LIMIT 1) r ON true
-            WHERE s.owner_user_id=@owner AND s.agent_id=@agent AND (@after::uuid IS NULL OR s.id>@after)
+            LEFT JOIN agents origin ON origin.id=s.agent_id AND origin.owner_user_id=s.owner_user_id
+            WHERE s.owner_user_id=@owner AND (@after::uuid IS NULL OR s.id>@after)
             ORDER BY s.id LIMIT 51;
             """, connection);
-        command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", agentId);
+        command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agentId ?? DBNull.Value);
         command.Parameters.AddWithValue("after", NpgsqlDbType.Uuid, (object?)after ?? DBNull.Value);
         await using var reader = await command.ExecuteReaderAsync(ct);
         await reader.ReadAsync(ct);
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(ct);
         var skills = new List<SkillSummary>();
-        while (await reader.ReadAsync(ct)) skills.Add(new SkillSummary(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetString(4)));
+        while (await reader.ReadAsync(ct)) skills.Add(new SkillSummary(reader.GetGuid(0), reader.GetString(1), reader.GetString(2), reader.GetInt32(3), reader.IsDBNull(4) ? null : reader.GetString(4), reader.IsDBNull(5) ? null : reader.GetGuid(5), reader.IsDBNull(6) ? null : reader.GetString(6)));
         var hasMore = skills.Count > 50;
         if (hasMore) skills.RemoveAt(50);
         return Results.Ok(new { skills, hasMore, nextCursor = hasMore ? (Guid?)skills[^1].Id : null });
     }
 
-    private static async Task<IResult> DetailAsync(Guid agentId, Guid skillId, IConfiguration configuration,
+    private static async Task<IResult> DetailAsync(Guid? agentId, Guid skillId, IConfiguration configuration,
         CurrentIdentity identity, CancellationToken ct)
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(ct);
         await using var command = new NpgsqlCommand("""
-            SELECT s.id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason
+            SELECT s.id,r.revision,r.content_hash,r.document::text,r.body,r.validation,s.status,s.retirement_reason,s.agent_id,origin.name
             FROM skills s JOIN LATERAL(SELECT * FROM skill_revisions WHERE skill_id=s.id AND body IS NOT NULL ORDER BY revision DESC LIMIT 1) r ON true
-            WHERE s.owner_user_id=@owner AND s.agent_id=@agent AND s.id=@id;
+            LEFT JOIN agents origin ON origin.id=s.agent_id AND origin.owner_user_id=s.owner_user_id
+            WHERE s.owner_user_id=@owner AND s.id=@id
+              AND (@agent::uuid IS NULL OR EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner));
             """, connection);
-        command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", agentId); command.Parameters.AddWithValue("id", skillId);
+        command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", NpgsqlDbType.Uuid, (object?)agentId ?? DBNull.Value); command.Parameters.AddWithValue("id", skillId);
         await using var reader = await command.ExecuteReaderAsync(ct);
         if (!await reader.ReadAsync(ct)) return Results.NotFound();
         return Results.Ok(new
@@ -107,38 +138,46 @@ internal static class SkillEndpoints
             body = reader.GetString(4),
             validation = reader.GetString(5),
             status = reader.GetString(6),
-            retirementReason = reader.IsDBNull(7) ? null : reader.GetString(7)
+            retirementReason = reader.IsDBNull(7) ? null : reader.GetString(7),
+            originAgentId = reader.IsDBNull(8) ? (Guid?)null : reader.GetGuid(8),
+            originAgentName = reader.IsDBNull(9) ? null : reader.GetString(9)
         });
     }
 
-    private static async Task<IResult> ChangeAsync(Guid agentId, Guid skillId, bool delete, IConfiguration configuration,
+    private static async Task<IResult> ChangeAsync(Guid? agentId, Guid skillId, bool delete, IConfiguration configuration,
         CurrentIdentity identity, RunCancellationCoordinator cancellations, AssistantDeltaBroadcaster broadcaster, CancellationToken ct)
     {
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(ct);
         await using var transaction = await connection.BeginTransactionAsync(ct);
+        if (agentId is { } requestingAgent)
+        {
+            await using var owns = new NpgsqlCommand("SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR KEY SHARE", connection, transaction);
+            owns.Parameters.AddWithValue("agent", requestingAgent);
+            owns.Parameters.AddWithValue("owner", identity.User.Id);
+            if (await owns.ExecuteScalarAsync(ct) is null) return Results.NotFound();
+        }
         var cancelled = new List<RunCancellationMutation>();
         if (delete)
         {
             // Lock affected conversations before cancelling their runs, matching execution admission.
             await using (var affected = new NpgsqlCommand("""
-                SELECT c.id FROM conversations c WHERE c.owner_user_id=@owner AND c.agent_id=@agent
+                SELECT c.id FROM conversations c WHERE c.owner_user_id=@owner
                   AND c.id IN (SELECT s.conversation_id FROM execution_scopes s
-                    WHERE s.id IN (SELECT scope_id FROM skill_retaining_scopes(@owner,@agent,@id)))
+                    WHERE s.id IN (SELECT scope_id FROM skill_retaining_scopes(@owner,@id)))
                 ORDER BY c.id FOR UPDATE;
                 """, connection, transaction))
             {
-                affected.Parameters.AddWithValue("owner", identity.User.Id); affected.Parameters.AddWithValue("agent", agentId); affected.Parameters.AddWithValue("id", skillId);
+                affected.Parameters.AddWithValue("owner", identity.User.Id); affected.Parameters.AddWithValue("id", skillId);
                 await using var reader = await affected.ExecuteReaderAsync(ct);
                 while (await reader.ReadAsync(ct)) { }
             }
             // Source correction and the withdrawal trigger take skill before run.
             // Once held, a newly selected lookup cannot publish another reference.
-            await using (var skillLock = new NpgsqlCommand("SELECT id FROM skills WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent FOR UPDATE", connection, transaction))
+            await using (var skillLock = new NpgsqlCommand("SELECT id FROM skills WHERE id=@id AND owner_user_id=@owner FOR UPDATE", connection, transaction))
             {
                 skillLock.Parameters.AddWithValue("id", skillId);
                 skillLock.Parameters.AddWithValue("owner", identity.User.Id);
-                skillLock.Parameters.AddWithValue("agent", agentId);
                 if (await skillLock.ExecuteScalarAsync(ct) is null) return Results.NotFound();
             }
             while (true)
@@ -146,10 +185,10 @@ internal static class SkillEndpoints
                 var runIds = new List<Guid>();
                 await using (var active = new NpgsqlCommand("""
                     SELECT r.id FROM runs r WHERE r.owner_user_id=@owner AND r.status IN ('queued','running')
-                      AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(@owner,@agent,@id)) ORDER BY r.id LIMIT 100;
+                      AND r.execution_scope_id IN (SELECT scope_id FROM skill_retaining_scopes(@owner,@id)) ORDER BY r.id LIMIT 100;
                     """, connection, transaction))
                 {
-                    active.Parameters.AddWithValue("owner", identity.User.Id); active.Parameters.AddWithValue("agent", agentId); active.Parameters.AddWithValue("id", skillId);
+                    active.Parameters.AddWithValue("owner", identity.User.Id); active.Parameters.AddWithValue("id", skillId);
                     await using var reader = await active.ExecuteReaderAsync(ct);
                     while (await reader.ReadAsync(ct)) runIds.Add(reader.GetGuid(0));
                 }
@@ -161,10 +200,10 @@ internal static class SkillEndpoints
                 }
             }
         }
-        var sql = delete ? "DELETE FROM skills WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent"
-            : "UPDATE skills SET active_revision=NULL,status='retired',retirement_reason=COALESCE(retirement_reason,'operator') WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent";
+        var sql = delete ? "DELETE FROM skills WHERE id=@id AND owner_user_id=@owner"
+            : "UPDATE skills SET active_revision=NULL,status='retired',retirement_reason=COALESCE(retirement_reason,'operator') WHERE id=@id AND owner_user_id=@owner";
         await using var command = new NpgsqlCommand(sql, connection, transaction);
-        command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("agent", agentId); command.Parameters.AddWithValue("id", skillId);
+        command.Parameters.AddWithValue("owner", identity.User.Id); command.Parameters.AddWithValue("id", skillId);
         if (await command.ExecuteNonQueryAsync(ct) == 0) return Results.NotFound();
         await transaction.CommitAsync(ct);
         foreach (var mutation in cancelled)
@@ -177,5 +216,5 @@ internal static class SkillEndpoints
     }
     private sealed record SkillModeRequest(string Mode);
     private sealed record SkillActivationRequest(int ExpectedRevision);
-    private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason);
+    private sealed record SkillSummary(Guid Id, string Title, string Status, int Revision, string? RetirementReason, Guid? OriginAgentId, string? OriginAgentName);
 }

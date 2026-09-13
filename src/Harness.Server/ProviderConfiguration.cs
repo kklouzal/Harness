@@ -26,8 +26,10 @@ internal static partial class ProviderConfiguration
                 return Fail("Provider configuration must be a JSON object.", out normalized, out error);
             foreach (var property in configurationValue.EnumerateObject())
             {
-                if (!supplied.TryAdd(property.Name, property.Value.Clone()))
-                    return Fail($"Provider configuration repeated field '{property.Name}'.", out normalized, out error);
+                if (!ConfigurationJson.TryReadPropertyName(property, out var name))
+                    return Fail("Provider configuration contains an invalid field name.", out normalized, out error);
+                if (!supplied.TryAdd(name, property.Value.Clone()))
+                    return Fail($"Provider configuration repeated field '{name}'.", out normalized, out error);
             }
         }
 
@@ -54,10 +56,9 @@ internal static partial class ProviderConfiguration
             {
                 case ProviderConfigurationFieldType.String:
                     {
-                        if (raw.ValueKind != JsonValueKind.String)
+                        if (!ConfigurationJson.TryReadString(raw, out var text))
                             return InvalidField(field, out normalized, out error);
-                        var text = raw.GetString()!;
-                        if (string.IsNullOrWhiteSpace(text) || !TextBounds.IsPersistable(text) || text != text.Trim()
+                        if (string.IsNullOrWhiteSpace(text) || text != text.Trim()
                             || text.Length > (field.MaximumLength ?? 4_096))
                             return InvalidField(field, out normalized, out error);
                         value = text;
@@ -65,8 +66,8 @@ internal static partial class ProviderConfiguration
                     }
                 case ProviderConfigurationFieldType.HttpUrl:
                     {
-                        if (raw.ValueKind != JsonValueKind.String
-                            || !ProviderConfig.TryNormalizeBaseUrl(raw.GetString(), out var uri)
+                        if (!ConfigurationJson.TryReadString(raw, out var text)
+                            || !ProviderConfig.TryNormalizeBaseUrl(text, out var uri)
                             || uri!.AbsoluteUri.Length
                                 > (field.MaximumLength ?? ProviderConfig.MaxBaseUrlLength))
                             return InvalidField(field, out normalized, out error);

@@ -37,7 +37,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
-        "List bounded sorted workspace paths; * or ? glob. Hidden excluded unless requested; symlinks not followed. Truncated/skipped: incomplete.",
+        "Find workspace paths; bounded sorted list, * or ? glob. Set include_hidden for dotfiles; no symlinks. " +
+        "Truncated/skipped is incomplete.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -79,7 +80,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
-        "Search bounded UTF-8 lines, literal/case-sensitive by default; .NET nonbacktracking regex (not rg syntax), * or ? glob. Hidden needs include_hidden unless explicit; no symlinks. Limits do not prove absence.",
+        "Find workspace text/code lines: literal/case-sensitive default, .NET nonbacktracking regex (not rg), * or " +
+        "? glob. Hidden needs include_hidden unless explicit; no symlinks. Bounded, not proof of absence.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -133,7 +135,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition ReadToolDefinition = new(
         ReadName,
-        "Read workspace UTF-8 (default) or hex/base64. Lines: 1-based; binary: byte offsets only. Returns whole-file SHA-256; continue using next_byte as start_byte.",
+        "Inspect UTF-8 text or hex/base64 bytes before edits. Lines 1-based; binary byte offsets only. Returns " +
+        "whole-file SHA-256; continue with start_byte=next_byte.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -174,7 +177,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
-        $"Read/copy whole-file hash first. Replace unique exact old_text in UTF-8, max {MaxMutationFileBytes} bytes. Stale hash allowed unless require_sha256_match=true.",
+        $"Change UTF-8 via unique exact old_text; copy expected_sha256 from file_read. Max {MaxMutationFileBytes} " +
+        $"file bytes. Stale hash allowed unless require_sha256_match=true.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -217,7 +221,8 @@ internal static class FileTools
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
-        $"Atomic UTF-8 create (30,000 chars, target max {MaxMutationFileBytes} bytes). Replacement needs whole-file expected_sha256 from file_read; prefer file_edit for local changes.",
+        $"Atomically create/replace UTF-8 (30,000 chars; max {MaxMutationFileBytes} file bytes). Replacement needs " +
+        $"file_read expected_sha256; file_edit for local changes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -580,7 +585,12 @@ internal static class FileTools
                     var startPosition = stream.Position;
                     try
                     {
-                        text = await ReadSearchTextAsync(stream, cancellationToken);
+                        // File length is only an early admission hint: another
+                        // process can append after it is sampled. Bound the read
+                        // itself by both remaining scan work and per-file policy.
+                        var remainingBytes = checked((int)(MaxSearchAggregateBytes - scannedBytes));
+                        text = await ReadSearchTextAsync(stream,
+                            Math.Min(MaxSearchFileBytes, remainingBytes), cancellationToken);
                     }
                     finally
                     {
@@ -639,6 +649,13 @@ internal static class FileTools
                 catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
                 {
                     skippedFiles++;
+                }
+                // Invalid UTF-8 or a growing file may exhaust the allowance on
+                // an exceptional path. Do not let that bypass scan truncation.
+                if (scannedBytes > MaxSearchAggregateBytes)
+                {
+                    truncated = true;
+                    break;
                 }
             }
             truncated |= state.LimitReached;
@@ -1533,20 +1550,26 @@ internal static class FileTools
     private static string NormalizeRelativePath(string path) =>
         path.Replace(Path.DirectorySeparatorChar, '/');
 
-    private static async Task<string> ReadSearchTextAsync(
-        FileStream stream,
+    internal static async Task<string> ReadSearchTextAsync(
+        Stream stream, int maximumBytes,
         CancellationToken cancellationToken)
     {
-        using var content = new MemoryStream(
-            stream.Length <= MaxSearchFileBytes ? checked((int)stream.Length) : 0);
-        var buffer = new byte[81_920];
+        ArgumentOutOfRangeException.ThrowIfNegative(maximumBytes);
+        ArgumentOutOfRangeException.ThrowIfGreaterThan(maximumBytes, MaxSearchFileBytes);
+        using var content = new MemoryStream(checked((int)Math.Min(stream.Length, maximumBytes)));
+        var buffer = new byte[Math.Min(81_920, maximumBytes + 1)];
         while (true)
         {
-            var read = await stream.ReadAsync(buffer, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            // One extra byte distinguishes EOF at the bound from truncation.
+            // The read cannot overshoot by an arbitrary stream buffer or grow
+            // to the full per-file limit when the aggregate allowance is smaller.
+            var count = (int)Math.Min(buffer.Length, maximumBytes - content.Length + 1);
+            var read = await stream.ReadAsync(buffer.AsMemory(0, count), cancellationToken);
             if (read == 0) break;
-            if (content.Length + read > MaxSearchFileBytes)
+            if (content.Length + read > maximumBytes)
                 throw new FileSizeLimitException(
-                    $"File exceeds the {MaxSearchFileBytes}-byte search limit.");
+                    $"File exceeds the {maximumBytes}-byte remaining search allowance.");
             await content.WriteAsync(buffer.AsMemory(0, read), cancellationToken);
         }
         var bytes = content.ToArray();

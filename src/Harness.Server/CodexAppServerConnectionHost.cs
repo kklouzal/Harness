@@ -20,8 +20,7 @@ internal sealed class CodexAppServerConnectionHost(
     private CodexAppServerProtocol.ClientInfo? _clientInfo;
     private int _activeLeases;
     private bool _retireRequested;
-    private volatile bool _authenticationKnown;
-    private volatile bool _authenticated;
+    private ConnectionAuthentication? _authentication;
     private Task? _disposeTask;
     private bool _disposed;
 
@@ -76,21 +75,22 @@ internal sealed class CodexAppServerConnectionHost(
                     launchOptions, clientInfo, initializeTimeout, linked.Token, Capabilities);
                 _launchOptions = launchOptions;
                 _clientInfo = clientInfo;
-                _authenticationKnown = false;
-                _authenticated = false;
+                var authentication = new ConnectionAuthentication(_connection);
+                authentication.NotificationHandler = notification => OnNotificationReceived(authentication, notification);
+                Volatile.Write(ref _authentication, authentication);
                 _retireRequested = false;
-                _connection.NotificationReceived += OnNotificationReceived;
+                _connection.NotificationReceived += authentication.NotificationHandler;
             }
 
             var lease = new CodexAppServerConnectionLease(this, _connection);
             _activeLeases++;
-            if (requireAuthentication && (!_authenticationKnown || !_authenticated))
+            if (requireAuthentication && Volatile.Read(ref _authentication)?.IsAuthenticated != true)
             {
                 try
                 {
                     var status = await CodexAccountAuthentication.ReadAsync(
                         _connection, linked.Token);
-                    SetAuthenticationState(status.IsAuthenticated());
+                    SetAuthenticationState(_connection, status.IsAuthenticated());
                     if (!status.IsAuthenticated())
                     {
                         lease.Invalidate();
@@ -113,10 +113,13 @@ internal sealed class CodexAppServerConnectionHost(
         }
     }
 
-    internal void SetAuthenticationState(bool authenticated)
+    internal void SetAuthenticationState(CodexAppServerConnection connection, bool authenticated)
     {
-        _authenticationKnown = true;
-        _authenticated = authenticated;
+        // Account reads and login observers can finish after a process exited
+        // and was replaced. Their result belongs only to their own connection.
+        var state = Volatile.Read(ref _authentication);
+        if (state is not null && ReferenceEquals(state.Connection, connection))
+            state.Set(authenticated);
     }
 
     internal async ValueTask ReleaseAsync(
@@ -163,9 +166,10 @@ internal sealed class CodexAppServerConnectionHost(
         }
     }
 
-    private void OnNotificationReceived(CodexAppServerNotification notification)
+    private void OnNotificationReceived(ConnectionAuthentication state, CodexAppServerNotification notification)
     {
-        if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountUpdatedMethod,
+        if (!ReferenceEquals(Volatile.Read(ref _authentication), state)
+            || !string.Equals(notification.Method, CodexAppServerProtocol.AccountUpdatedMethod,
                 StringComparison.Ordinal))
             return;
 
@@ -175,28 +179,26 @@ internal sealed class CodexAppServerConnectionHost(
                 || !notification.Params.TryGetProperty("authMode", out var authMode)
                 || authMode.ValueKind == JsonValueKind.Null)
             {
-                _authenticationKnown = true;
-                _authenticated = false;
-                _ = CloseUnauthenticatedConnectionAsync();
+                state.Set(false);
+                _ = CloseUnauthenticatedConnectionAsync(state);
             }
         }
         catch
         {
-            _authenticationKnown = true;
-            _authenticated = false;
-            _ = CloseUnauthenticatedConnectionAsync();
+            state.Set(false);
+            _ = CloseUnauthenticatedConnectionAsync(state);
         }
     }
 
-    private async Task CloseUnauthenticatedConnectionAsync()
+    private async Task CloseUnauthenticatedConnectionAsync(ConnectionAuthentication state)
     {
         try
         {
             await _connectionGate.WaitAsync(_lifetime.Token);
             try
             {
-                if (_authenticationKnown && !_authenticated)
-                    await CloseConnectionAsync();
+                if (ReferenceEquals(Volatile.Read(ref _authentication), state) && state.IsUnauthenticated)
+                    await CloseConnectionAsync(state.Connection);
             }
             finally { _connectionGate.Release(); }
         }
@@ -209,15 +211,29 @@ internal sealed class CodexAppServerConnectionHost(
         var connection = _connection;
         if (connection is null || expected is not null && !ReferenceEquals(connection, expected))
             return;
-        connection.NotificationReceived -= OnNotificationReceived;
+        var authentication = Volatile.Read(ref _authentication);
+        if (authentication is not null && ReferenceEquals(authentication.Connection, connection))
+            connection.NotificationReceived -= authentication.NotificationHandler;
+        Volatile.Write(ref _authentication, null);
         _connection = null;
         _launchOptions = null;
         _clientInfo = null;
-        _authenticationKnown = false;
-        _authenticated = false;
         _activeLeases = 0;
         _retireRequested = false;
         await connection.DisposeAsync();
+    }
+
+    // Single atomic value: readers never observe a known flag paired with a
+    // prior authentication value. Captured callbacks retain this generation,
+    // not a mutable host-global authentication flag.
+    private sealed class ConnectionAuthentication(CodexAppServerConnection connection)
+    {
+        private int _status; // 0 = unknown, 1 = unauthenticated, 2 = authenticated
+        internal CodexAppServerConnection Connection { get; } = connection;
+        internal Action<CodexAppServerNotification>? NotificationHandler { get; set; }
+        internal bool IsAuthenticated => Volatile.Read(ref _status) == 2;
+        internal bool IsUnauthenticated => Volatile.Read(ref _status) == 1;
+        internal void Set(bool authenticated) => Volatile.Write(ref _status, authenticated ? 2 : 1);
     }
 
     private static bool LaunchOptionsEqual(
@@ -262,7 +278,7 @@ internal sealed class CodexAppServerConnectionLease : IAsyncDisposable
 
     internal void SetAuthenticationState(bool authenticated)
     {
-        _host.SetAuthenticationState(authenticated);
+        _host.SetAuthenticationState(Connection, authenticated);
         if (!authenticated) Invalidate();
     }
 

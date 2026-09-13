@@ -23,6 +23,20 @@ The server targets .NET 10; use Node.js 24 and exact npm lockfiles for supported
 
 Agent workspaces are a different environment from this repository’s host build. Keep commands at the intended project root, prefer bounded scripts with verified inputs, inspect actual toolchain availability, and preserve artifacts under the workspace. Do not repeatedly try system package installation in the read-only exec image. See [Execution](execution.md).
 
+## Model-facing tool discovery
+
+`HarnessToolCatalog` is the single foreground definition source. The normal role receives 30 tools. A bounded child receives 25: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
+
+HTTP generation and exact template/tokenizer requests receive the same effective definitions, descriptions and schemas. Native Codex advertises them as eager `dynamicTools` on thread creation; the existing continuation fingerprint includes tool descriptions and role-specific definitions. Changed descriptions can therefore select a fresh compatible context at normal subsequent admission. This is not an in-flight tool reload or a new restart mechanism.
+
+Descriptions lead with concrete use cases and distinguish neighboring tools: procedures versus remembered facts, interactive versus one-shot execution, visual inspection versus file delivery, and scheduled jobs versus pausing the present conversation. Keep their actionable limits and failure boundaries, but avoid advertising a catalog of warnings without saying what to do. Do not require a tool call for every answer or promote raw call counts as task success. Retain the recurring prompt budgets and the unchanged schema validators when improving wording.
+
+When expected use is missing, inspect the actual request/model/role and latest continuation fingerprint first, then the matching tool receipt. A published definition does not prove a model chose it; a call does not prove successful execution. Disabled/Shadow Skills, an unavailable image/speech default, unsupported visual input, incomplete source evidence and child restrictions are separate causes—not problems to solve by promising capabilities in prose. Automatic skill delivery is not exhaustive; `skill_lookup` remains useful when the operation or obstacle changes.
+
+The five private functions are separate: `submit_goal_delta` and eligible `goal_summarize` belong only to goal observation; `submit_skill_discovery`, `submit_skill_candidate` and `submit_skill_review` belong to their respective learning stages. Other text/JSON completion workflows do not inherit foreground tools. Inspect their private observation/learning audit records rather than assuming absence from foreground tool history means they were not used. Keep the fixed single-function/two-function choice policy and private feedback loop; exposing these tools to the main agent would not improve discovery.
+
+`ToolAdvertisingTests` covers every tool's selection example, real parser entry points, HTTP generation/counting equivalence, native adapter definitions, child restrictions and private-stage isolation. These are transport/contract regressions, not proof of live-model preference. For a deployment, compare representative tasks requiring the missing tool with tasks whose answer is already present, using the actual selected model/template. Check correct selection, arguments and outcomes, not indiscriminately higher usage. See the [review index](../review/README.md) for the source-specific audit and execution limits.
+
 ## Model-facing tool failures
 
 When a received tool call fails, return its failure through the matching tool response with the specific reason and applicable corrective action. Preserve the call identity, sibling responses, and original failure status through persistence, replay, compaction and provider translation. A follow-up user message must not substitute for that receipt. Use `PrivateToolFeedback` for private model workflows; its replay metadata preserves the original call when provider templates require normalized IDs or safe argument placeholders.
@@ -77,6 +91,8 @@ npm --prefix web run test:skills
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
+
+The retained `test:skills` command now tests the top-level Skill Library: lazy mounting, shared routes, origin display, explicit all-agent history enrollment, exact reviewed-revision activation, pagination, navigation cancellation, and cross-agent withdrawal messaging. It is not a test of live model quality or real database migration.
 
 The native Codex code-mode host check has its own script and prerequisites; read its header before execution. Passing generic HTTP tests does not establish that the pinned app-server protocol or authenticated deployment works.
 

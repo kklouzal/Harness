@@ -20,8 +20,8 @@ internal static class ExecInteractiveTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Run-scoped PTY; prefer exec otherwise. start takes command, not session_id; " +
-        "use the returned session_id for interact/close, or omit it only when one session exists.",
+        "Control interactive CLIs/REPLs in a run-scoped PTY; exec is for one-shot commands. start: command, no " +
+        "session_id. interact/close: returned session_id; omit only if one session exists.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -37,13 +37,13 @@ internal static class ExecInteractiveTool
                     type = "string",
                     minLength = 1,
                     maxLength = ExecTool.MaxCommandLength,
-                    description = "Bash command required only for start. TERM defaults to xterm-256color."
+                    description = "start only: Bash command; TERM=xterm-256color."
                 },
                 session_id = new
                 {
                     type = "string",
                     format = "uuid",
-                    description = "ID returned by start; only for interact/close."
+                    description = "interact/close: ID returned by start."
                 },
                 input = new
                 {
@@ -72,7 +72,7 @@ internal static class ExecInteractiveTool
                     minimum = 0,
                     maximum = MaximumWaitSeconds,
                     @default = DefaultWaitSeconds,
-                    description = "Maximum output/state wait; 0 returns immediately."
+                    description = "Output/state wait; 0 returns immediately."
                 },
                 rows = new
                 {

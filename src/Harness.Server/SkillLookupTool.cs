@@ -6,7 +6,9 @@ internal static class SkillLookupTool
     internal const string Name = "skill_lookup";
     internal const int MaximumResponseBytes = 32 * 1024;
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
-        "Find reusable procedures. Query the operation/tool/obstacle; omit query to use the current task. Guidance is advisory, not authorization; check applicability and verify results. Avoid unchanged repeat lookups.",
+        "Find a shared procedure before unfamiliar work or after a changed obstacle; automatic guidance is not " +
+        "exhaustive. Query operation/tool/obstacle, or {} for current task. Reuse matching procedures already in context. " +
+        "Check applicability; guidance is not authorization.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -132,32 +134,25 @@ internal static class SkillLookupTool
     private const string UnavailableReceipt = "{\"status\":\"unavailable\",\"skills\":[],\"note\":\"Historical procedure content unavailable; not execution evidence.\"}";
 }
 
-internal sealed record SkillGuidanceReference(Guid SkillId, int Revision, Guid AnchorMessageId);
+internal sealed record SkillGuidanceReference(Guid SkillId, int Revision, Guid AnchorMessageId,
+    Guid? BoundaryToolId = null, bool AfterAnchor = false, bool SystemRole = false,
+    DateTimeOffset? CreatedAt = null, bool RetentionUnknown = false)
+{
+    internal Guid BoundaryId => BoundaryToolId ?? AnchorMessageId;
+}
+
+internal sealed record SkillRevisionIdentity(Guid Id, int Revision, string ContentHash);
 
 internal static class SkillContextProjection
 {
-    // Carrier fallback changes transport only. Core retains typed provenance up
-    // to this final adapter projection, including token counting.
+    // Summarizer filtering and Core accounting happen before this last transport
+    // projection. Reuse the goal carrier's grouping so mixed skill/goal advice
+    // still becomes exactly one live user input on a resumed native thread.
     internal static IReadOnlyList<HarnessMessage> ForProvider(IReadOnlyList<HarnessMessage> messages)
     {
         if (!messages.Any(message => message.Kind == HarnessMessageKind.SkillGuidance)) return messages;
-        var result = new List<HarnessMessage>();
-        for (var index = 0; index < messages.Count; index++)
-        {
-            var message = messages[index];
-            if (message.Kind != HarnessMessageKind.SkillGuidance) { result.Add(message); continue; }
-            var guidance = new StringBuilder(message.Content);
-            while (index + 1 < messages.Count && messages[index + 1].Kind == HarnessMessageKind.SkillGuidance)
-                guidance.Append("\n\n").Append(messages[++index].Content);
-            // Initial/resumed native input remains exactly one live user message.
-            if (index + 1 < messages.Count && messages[index + 1].Kind == HarnessMessageKind.User)
-            {
-                var user = messages[++index];
-                guidance.Append("\n\n").Append(user.Content);
-                result.Add(user.WithContent(guidance.ToString()));
-            }
-            else result.Add(HarnessMessage.User(guidance.ToString()));
-        }
-        return result;
+        return GoalGuidance.ForProvider(messages.Select(message => message.Kind == HarnessMessageKind.SkillGuidance
+            ? HarnessMessage.GoalGuidance(message.Content!, message.Skill?.SystemRole == true)
+            : message).ToArray());
     }
 }
