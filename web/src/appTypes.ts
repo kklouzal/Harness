@@ -113,6 +113,11 @@ type MemoryMaintenanceRoutine = {
 }
 
 export type MemoryMaintenanceStatus = {
+  curation?: {
+    readyExplicit: number; readyDream: number; delayed: number; processing: number; failed: number;
+    oldestReadyAt: string | null; nextRetryAt: string | null; state: string;
+    completed: number; applied: number; alreadyRepresented: number; notRetained: number;
+  }
   pageCount: number
   dreamBacklog: number
   pendingDreamPages: number

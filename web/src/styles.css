@@ -860,3 +860,17 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 
 .conversation-title-with-timer { display: inline-flex; align-items: baseline; flex-wrap: wrap; gap: 0.65rem; }
 .turn-timer { color: var(--color-muted); font-size: 0.8rem; font-weight: 400; font-variant-numeric: tabular-nums; white-space: nowrap; }
+
+/* Topic navigation uses actual scoped page paths, never model-authored HTML. */
+.wiki-topics { list-style: none; margin: 0; padding: 0 0 0 0.65rem; }
+.wiki-topics > li { margin: 0.3rem 0; }
+.wiki-topics summary { cursor: pointer; overflow-wrap: anywhere; }
+.wiki-topics button { width: 100%; text-align: left; display: grid; gap: 0.2rem; overflow-wrap: anywhere; }
+.wiki-topics button.selected { outline: 2px solid currentColor; }
+.wiki-topics small { opacity: 0.75; }
+.wiki-pagination, .wiki-breadcrumbs { display: flex; gap: 0.5rem; flex-wrap: wrap; margin: 0.6rem 0; }
+.wiki-breadcrumbs button + button::before { content: '/ '; }
+.wiki-internal-link { display: inline; padding: 0; border: 0; background: transparent; color: inherit; text-decoration: underline; cursor: pointer; }
+.wiki-link-inspection { display: grid; gap: 0.5rem; margin-top: 1.2rem; border-top: 1px solid currentColor; padding-top: 0.7rem; }
+.wiki-link-inspection button { text-align: left; }
+.wiki-curation-status { display: grid; gap: 0.3rem; margin: 0.5rem 0; }

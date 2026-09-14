@@ -35,7 +35,8 @@ internal sealed class RunWorker(
     ILogger<RunWorker> logger,
     SkillStore? skills = null,
     SkillProviderActivity? skillActivity = null,
-    SubagentStore? subagents = null) : BackgroundService
+    SubagentStore? subagents = null,
+    WebSearchService? webSearch = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -160,7 +161,7 @@ internal sealed class RunWorker(
                     conversationWakeStore,
                     assistantAttachments,
                     goalLedgerObserver,
-                    contextStatusService, skills, skillActivity, subagents);
+                    contextStatusService, skills, skillActivity, subagents, webSearch);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -463,7 +464,8 @@ internal sealed class RunWorker(
         ContextStatusService? contextStatusService = null,
         SkillStore? skillStore = null,
         SkillProviderActivity? skillActivity = null,
-        SubagentStore? subagents = null)
+        SubagentStore? subagents = null,
+        WebSearchService? webSearch = null)
     {
         if (claim.IsSubagent)
         {
@@ -590,7 +592,7 @@ internal sealed class RunWorker(
                 goalLedgerObserver,
                 ledgerRefresh,
                 contextTools,
-                conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents);
+                conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -919,7 +921,7 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, providerTurnExecutor.SupportsImageToolResults, new MediaViewBudget(), providerTurnExecutor.SupportsVideoToolResults, skillStore, messages, subagents);
+                contextTools, providerTurnExecutor.SupportsImageToolResults, new MediaViewBudget(), providerTurnExecutor.SupportsVideoToolResults, skillStore, messages, subagents, WebSearch: webSearch);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1095,7 +1097,7 @@ internal sealed class RunWorker(
         GoalLedgerRefreshSession? ledgerRefresh,
         ContextToolSession contextTools,
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
-        SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents)
+        SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch)
     {
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
@@ -1195,7 +1197,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults, Skills: skillStore, Subagents: subagents);
+            contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults, Skills: skillStore, Subagents: subagents, WebSearch: webSearch);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -1953,6 +1955,12 @@ internal sealed class RunWorker(
                     TextToSpeech: arguments)
                 : Malformed(error);
         }
+        if (call.Name == WebSearchTool.Name)
+        {
+            return WebSearchTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, WebSearch: arguments)
+                : Malformed(error);
+        }
         if (call.Name == SkillLookupTool.Name)
         {
             return SkillLookupTool.TryParseArguments(call.ArgumentsJson, out var arguments, out var error)
@@ -2083,6 +2091,17 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Subagents cannot invoke subagent controls or create nested subagents.");
             if (context.Claim.IsSubagent && call.YieldUntil is not null)
                 throw new InvalidOperationException("A subagent cannot schedule its own continuation. Finish the assigned work or return a final summary explaining what is blocked.");
+            if (call.WebSearch is not null)
+            {
+                var search = context.WebSearch ?? throw new WebSearchException("not_configured",
+                    "Web Search is unavailable for this run. Configure it in Settings → Web Search.");
+                content = await search.ExecuteAsync(context.Claim.OwnerUserId, call.WebSearch, cancellationToken);
+                EnsureProviderToolResultBound(content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, content, "succeeded", null, cancellationToken);
+                NotifyChanged();
+                return new(content, Success: true);
+            }
             if (call.Subagent is not null)
             {
                 var store = context.Subagents ?? throw new InvalidOperationException("Subagents are unavailable for this run.");
@@ -2706,10 +2725,21 @@ internal sealed class RunWorker(
             await TryPersistCancelledToolAsync(context, call.ExecutionId);
             throw;
         }
+        catch (WebSearchException failure) when (call.Call.Name == WebSearchTool.Name)
+        {
+            var content = failure.ToolResult();
+            EnsureProviderToolResultBound(content);
+            await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                call.ExecutionId, content, "execution_failed", failure.Message, cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
+        }
         catch (Exception exception)
         {
             var publicError = exception.Message;
-            if (call.Call.Name == SkillLookupTool.Name)
+            if (call.Call.Name == WebSearchTool.Name)
+                publicError = "Web Search could not complete or record its result. A remote request may have occurred; no usable result is being claimed.";
+            else if (call.Call.Name == SkillLookupTool.Name)
                 publicError = "Skill retrieval is unavailable; continue the task without procedural guidance.";
             else if (MemoryTools.IsKnown(call.Call.Name))
             {
@@ -4832,7 +4862,8 @@ internal sealed class RunWorker(
         MemoryTools.MemoryListArguments? MemoryList = null,
         string? MediaViewPath = null,
         SkillLookupTool.Arguments? SkillLookup = null,
-        SubagentTools.Arguments? Subagent = null);
+        SubagentTools.Arguments? Subagent = null,
+        WebSearchTool.Arguments? WebSearch = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,
@@ -4869,7 +4900,8 @@ internal sealed class RunWorker(
         SkillStore? Skills = null,
         IReadOnlyList<HarnessMessage>? CurrentPrompt = null,
         SubagentStore? Subagents = null,
-        IReadOnlySet<SkillRevisionIdentity>? KnownSkillRevisions = null);
+        IReadOnlySet<SkillRevisionIdentity>? KnownSkillRevisions = null,
+        WebSearchService? WebSearch = null);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

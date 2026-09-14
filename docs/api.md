@@ -2,7 +2,7 @@
 
 ## Scope and errors
 
-The route catalogue below is derived from **all 132 literal public `/api/` route registrations** in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
+The route catalogue below is derived from **all 137 literal public `/api/` route registrations** in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
 
 JSON uses the configured camel-case web contract. The trusted-LAN identity is server-controlled; clients never choose an owner UUID. An absent or foreign owned resource normally returns `404`. Non-2xx API responses use a nonempty bounded `error` field, with specific conflict/status codes where the operation defines them. Model/provider bodies and credentials are not arbitrary diagnostics.
 
@@ -30,16 +30,16 @@ Each entry links the concrete registration. Request/response descriptions summar
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
-| `GET /api/health/live` | — | Server liveness and runtime identity; no model generation. | [handler](../src/Harness.Server/Program.cs#L179) |
-| `GET /api/health/ready` | — | Database readiness; does not certify provider/execution success. | [handler](../src/Harness.Server/Program.cs#L207) |
+| `GET /api/health/live` | — | Server liveness and runtime identity; no model generation. | [handler](../src/Harness.Server/Program.cs#L183) |
+| `GET /api/health/ready` | — | Database readiness; does not certify provider/execution success. | [handler](../src/Harness.Server/Program.cs#L211) |
 | `GET /api/https` | — | managed HTTPS support, hostname, certificate readiness/validity, renewal time, and public-CA availability | [handler](../src/Harness.Server/HttpsAutomation.cs#L749) |
 | `PUT /api/https` | `{ hostname }` | normalizes one DNS hostname and reconciles the fixed-name cert-manager private CA, 825-day leaf certificate, and ingress route | [handler](../src/Harness.Server/HttpsAutomation.cs#L750) |
 | `DELETE /api/https` | — | removes the managed route and leaf Certificate while retaining the private CA for trust continuity | [handler](../src/Harness.Server/HttpsAutomation.cs#L751) |
 | `GET /api/https/ca-certificate` | — | downloads only the public Harness CA certificate; `409` while issuance is pending | [handler](../src/Harness.Server/HttpsAutomation.cs#L752) |
-| `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L297) |
-| `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L180) |
-| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L299) |
-| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L308) |
+| `GET /api/me` | — | `{ id, displayName }` | [handler](../src/Harness.Server/Program.cs#L301) |
+| `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L184) |
+| `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L303) |
+| `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L312) |
 | `GET /api/storage` | — | owner-scoped logical storage counts/bytes, database size, dream backlog, the hard 120-day floor, and currently eligible staged-file/vector housekeeping counts; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
 
 ### Providers and defaults
@@ -48,11 +48,11 @@ Each entry links the concrete registration. Request/response descriptions summar
 |---|---|---|---|
 | `PUT /api/conversations/{conversationId}/provider-selection` | { providerId, model, reasoningEffort } | Validate and replace the owned idle conversation selection; use actual discovered/allowed values. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L70) |
 | `PUT /api/conversations/{conversationId}/provider/{providerId}` | empty | switches to an enabled owned provider (`204`); missing conversation/provider or not-owned resources return `404`; disabled providers or queued/running conversation work return `409` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L69) |
-| `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L291) |
+| `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L295) |
 | `GET /api/provider-plugins/{providerType}/authentication` | — | capability-driven plugin authentication status; authenticated reads reconcile managed provider records | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L9) |
 | `POST /api/provider-plugins/{providerType}/authentication/login` | — | starts the plugin's interactive authentication flow and returns its bounded browser challenge | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L10) |
 | `GET /api/provider-plugins/{providerType}/authentication/login/{loginId}` | `waitSeconds?` | polls an opaque authentication session for up to 25 seconds | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L11) |
-| `GET /api/provider/status` | — | `{ provider, model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests | [handler](../src/Harness.Server/Program.cs#L237) |
+| `GET /api/provider/status` | — | `{ provider, model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests | [handler](../src/Harness.Server/Program.cs#L241) |
 | `GET /api/providers` | — | ordered owned `[{ id, ownerUserId, name, type, baseUrl, model, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions, configuration, isDefaultChat, isDefaultCompaction, isDefaultMemoryCurator, isDefaultEmbedding, isDefaultSpeechToText, isDefaultTextToSpeech, isDefaultGoalLedger, isDefaultImageGeneration, isDefaultSkillLearning }]`; typed transport fields remain compatibility projections of plugin-defined `configuration` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L43) |
 | `POST /api/providers` | `{ name, type, model, requestTimeoutSeconds, enabled, displayOrder, configuration }` | created provider for an installed plugin; normalizes its descriptor-defined configuration and clamps insertion order; legacy `baseUrl`/`embeddingDimensions` inputs remain accepted; invalid fields return `400` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L44) |
 | `PUT /api/providers/default-chat/{providerId}` | empty | selects an enabled owned chat default; `204`, `404` when absent/not owned, or `409` when disabled | [handler](../src/Harness.Server/FeatureEndpoints.cs#L49) |
@@ -166,10 +166,12 @@ Compaction history pages are returned in ascending `(created_at, id)` order. Wit
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
-| `GET /api/agents/{agentId}/memory-wiki` | Bounded `query?`/paging; see `MemoryWikiEndpoints` | Read-only curated-page index/search; query is at most 200 Unicode scalar values. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L13) |
-| `GET /api/agents/{agentId}/memory-wiki/maintenance` | — | Read-only Dream/consolidation progress, budgets and actual failures; no hidden generation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L14) |
-| `GET /api/agents/{agentId}/memory-wiki/page` | `path` | Read an owned normalized Wiki path; no direct mutation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L16) |
-| `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}` | — | Read an owned Wiki page by stable identity. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L15) |
+| `GET /api/agents/{agentId}/memory-wiki` | `query?`, `limit?`; use `/directory` for cursor paging | Read-only curated-page index/search; query is at most 200 Unicode scalar values. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L13) |
+| `GET /api/agents/{agentId}/memory-wiki/directory` | `query?`, `after?`, `limit?` (default 50; 1–100) | Owned path-ordered metadata with opaque agent/query cursor, `hasMore`, and `nextCursor`; does not infer or mutate knowledge. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L14) |
+| `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}/links` | — | Owned, version-labeled bounded backlinks, missing targets and AST lint; `incomplete` identifies limited coverage. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L15) |
+| `GET /api/agents/{agentId}/memory-wiki/maintenance` | — | Read-only curation readiness/outcomes plus Dream/consolidation progress, budgets and failures; no hidden generation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L16) |
+| `GET /api/agents/{agentId}/memory-wiki/page` | `path` | Read an owned normalized Wiki path; no direct mutation. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L18) |
+| `GET /api/agents/{agentId}/memory-wiki/pages/{pageId}` | — | Read an owned Wiki page by stable identity. | [handler](../src/Harness.Server/MemoryWikiEndpoints.cs#L17) |
 
 ### Channels and voice
 
@@ -192,7 +194,7 @@ Compaction history pages are returned in ascending `(created_at, id)` order. Wit
 | `GET /api/channel-bindings/{bindingId}/voice` | — | no-store sanitized account voice membership and roster state; never returns media credentials | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L32) |
 | `POST /api/channel-bindings/{bindingId}/voice/join` | — | joins that voice binding unmuted and undeafened, leaving a different active voice room on the same account first | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L34) |
 | `POST /api/channel-bindings/{bindingId}/voice/leave` | — | leaves the account's active voice membership; safe when already disconnected | [handler](../src/Harness.Server/ChannelManagementEndpoints.cs#L36) |
-| `GET /api/channel-plugins` | — | installed external-channel plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames }]`; currently includes `cloak`, while Web Chat remains first-party and is not listed | [handler](../src/Harness.Server/Program.cs#L294) |
+| `GET /api/channel-plugins` | — | installed external-channel plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames }]`; currently includes `cloak`, while Web Chat remains first-party and is not listed | [handler](../src/Harness.Server/Program.cs#L298) |
 
 ### Attention and push
 
@@ -226,3 +228,11 @@ Tests belong against the disposable test environment. See [Development](developm
 ## Goal-delivery metadata
 
 The existing conversation-state response can include `goalLedger.delivery` with `status`, `windowId`, nullable `observedRevision` and `deliveredRevision` decimal strings, nullable `deliveredAt`, `retainedBytes`, `routineUsed`, `unit` (`tokens` or `utf8_bytes`) and `retentionUnknown`. These are delivery observations, not completion or new goal mutation APIs. The canonical goal update still has its own scope/revision/status. Pending/submitted state is not acknowledged delivery; uncertainty does not establish erased native history. No new HTTP route is added.
+
+### Web Search settings
+
+| Method and path | Input | Behavior | Source |
+|---|---|---|---|
+| `GET /api/web-search/settings` | — | Owner-scoped defaults, configured-key flag, supported locales and actual last-observed status; never returns the key. | [handler](../src/Harness.Server/WebSearchEndpoints.cs#L8) |
+| `PUT /api/web-search/settings` | `{ expectedRevision, enabled, safeSearch, country, language, keyAction?, apiKey? }` | Atomic saved settings/key replacement; keep, replace and remove are explicit. Stale revisions conflict; no-store responses. | [handler](../src/Harness.Server/WebSearchEndpoints.cs#L10) |
+| `POST /api/web-search/test` | `{ expectedRevision }` | One fixed quota-consuming test of the saved key/defaults, even while agent searches are disabled. No test evidence is cached or published. | [handler](../src/Harness.Server/WebSearchEndpoints.cs#L25) |

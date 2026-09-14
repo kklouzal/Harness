@@ -3,7 +3,7 @@ using System.Text;
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed class MemoryWikiStore
+internal sealed partial class MemoryWikiStore
 {
     private readonly string _connectionString;
 
@@ -35,11 +35,13 @@ internal sealed class MemoryWikiStore
                 LIMIT 32
             ), memories AS (
                 SELECT id, markdown AS content, updated_at,
-                       title || ' ' || path || ' ' || markdown AS searchable
+                       title || ' ' || path || ' ' || markdown AS searchable,
+                       (lower(title)=lower(@query) OR lower(path)=lower(@query)) AS exact_topic,
+                       title || ' ' || path AS topic
                 FROM agent_memory_wiki_pages
                 WHERE owner_user_id = @owner_user_id AND agent_id = @agent_id
                 UNION ALL
-                SELECT stored.id, stored.content, stored.updated_at, stored.content
+                SELECT stored.id, stored.content, stored.updated_at, stored.content, false, ''
                 FROM memory_write_candidates stored
                 WHERE stored.owner_user_id = @owner_user_id AND stored.agent_id = @agent_id
                   AND stored.origin = 'explicit' AND stored.action = 'remember'
@@ -50,18 +52,19 @@ internal sealed class MemoryWikiStore
                         AND suppression.agent_id = stored.agent_id
                         AND suppression.memory_id = stored.id)
             ), scored AS (
-                SELECT id, content, updated_at,
+                SELECT id, content, updated_at, exact_topic,
+                       (SELECT count(*) FROM query_terms WHERE strpos(lower(topic),term)>0) AS topic_terms,
                        (SELECT count(*) FROM query_terms term
                         WHERE lower(searchable) LIKE ('%' || term.term || '%')) AS matched_terms
                 FROM memories
             )
             SELECT id, content
             FROM (
-                SELECT DISTINCT ON (content COLLATE "C") id, content, matched_terms, updated_at
-                FROM scored WHERE matched_terms > 0
-                ORDER BY content COLLATE "C", matched_terms DESC, updated_at DESC, id
+                SELECT DISTINCT ON (content COLLATE "C") id, content, exact_topic, topic_terms, matched_terms, updated_at
+                FROM scored WHERE matched_terms > 0 OR exact_topic
+                ORDER BY content COLLATE "C", exact_topic DESC, topic_terms DESC, matched_terms DESC, updated_at DESC, id
             ) distinct_bodies
-            ORDER BY matched_terms DESC, updated_at DESC, id
+            ORDER BY exact_topic DESC, topic_terms DESC, matched_terms DESC, updated_at DESC, id
             LIMIT @limit;
             """;
         // Every row has the same query-term denominator, so counting matched terms
@@ -106,6 +109,9 @@ internal sealed class MemoryWikiStore
                 LIMIT 32
             ), scored AS (
                 SELECT page.*,
+                       (lower(page.path)=lower(@query) OR lower(page.title)=lower(@query)) AS exact_topic,
+                       (SELECT count(*) FROM query_terms term WHERE lower(page.title || ' ' || page.path)
+                           LIKE ('%' || term.term || '%')) AS topic_terms,
                        COALESCE((
                            SELECT count(*)::double precision
                                   / NULLIF((SELECT count(*) FROM query_terms), 0)
@@ -119,8 +125,8 @@ internal sealed class MemoryWikiStore
             )
             SELECT id, path, title, markdown, created_at, updated_at, revision
             FROM scored
-            WHERE lexical_score > 0
-            ORDER BY lexical_score DESC, updated_at DESC, path, id
+            WHERE lexical_score > 0 OR exact_topic
+            ORDER BY exact_topic DESC, topic_terms DESC, lexical_score DESC, updated_at DESC, path, id
             LIMIT @limit;
             """;
         var results = new List<WikiPage>();
@@ -217,7 +223,9 @@ internal sealed class MemoryWikiStore
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await MemoryWikiEditorial.AcquireAsync(connection, transaction, ownerUserId, agentId, cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("agent_id", agentId);
         command.Parameters.AddWithValue("path", path);
@@ -226,7 +234,10 @@ internal sealed class MemoryWikiStore
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
             throw new InvalidOperationException("Memory Wiki is unavailable for this agent.");
-        return ReadPage(reader);
+        var page = ReadPage(reader);
+        await reader.DisposeAsync();
+        await transaction.CommitAsync(cancellationToken);
+        return page;
     }
 
     private static WikiPage ReadPage(NpgsqlDataReader reader) => new(
@@ -256,12 +267,15 @@ internal sealed class MemoryWikiStore
         DateTime UpdatedAt, long Revision = 0);
 }
 
-internal sealed class MemoryEditQueue
+internal sealed partial class MemoryEditQueue
 {
     private readonly string _connectionString;
 
-    internal MemoryEditQueue(IConfiguration configuration)
+    private readonly MemoryWikiWakeSignal? _wake;
+
+    internal MemoryEditQueue(IConfiguration configuration, MemoryWikiWakeSignal? wake = null)
     {
+        _wake = wake;
         _connectionString = configuration.GetConnectionString("Postgres")
             ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     }
@@ -309,7 +323,12 @@ internal sealed class MemoryEditQueue
         if (!string.Equals(reader.GetString(1), action.ToContractValue(), StringComparison.Ordinal)
             || !string.Equals(reader.GetString(2), content, StringComparison.Ordinal))
             throw new InvalidOperationException("Memory edit identity conflicted.");
-        return new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
+        var receipt = new QueuedMemoryEdit(reader.GetGuid(0), reader.GetString(3));
+        // ExecuteReader may not have consumed the command's completion message.
+        // Publish the hint only after the durable autocommit command is drained.
+        await reader.DisposeAsync();
+        _wake?.Signal();
+        return receipt;
     }
 
     internal async Task<IReadOnlyList<MemoryEditRequest>> ClaimBatchAsync(
@@ -592,10 +611,13 @@ internal sealed class MemoryEditQueue
         IReadOnlyList<ContextPage> suppliedContext,
         IReadOnlyList<Guid> suppressedMemoryIds,
         IReadOnlyList<ContextMemory> suppliedMemories,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<WikiRequestOutcome>? outcomes = null)
     {
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
+        if (outcomes is not null)
+            MemoryWikiEditorial.ValidateOutcomes(requests, new(operations, suppressedMemoryIds) { Outcomes = outcomes }, suppliedContext);
         if (suppliedContext.Select(page => page.Path).Distinct(StringComparer.Ordinal).Count() != suppliedContext.Count
             || suppliedContext.Select(page => page.Id).Distinct().Count() != suppliedContext.Count
             || suppliedMemories.Select(memory => memory.Id).Distinct().Count() != suppliedMemories.Count)
@@ -676,6 +698,10 @@ internal sealed class MemoryEditQueue
             }
         }
         if (remainingMemories.Count != 0) return false;
+
+        await MemoryWikiEditorial.AcquireAsync(connection, transaction, first.OwnerUserId, first.AgentId, cancellationToken);
+        await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, first.OwnerUserId, first.AgentId,
+            operations, requests.Any(request => request.Action == MemoryEditAction.Forget), cancellationToken);
 
         // A new page or a no-op can depend on any supplied existing page, not
         // just the path being mutated. Keep that bounded evidence current until
@@ -819,6 +845,19 @@ internal sealed class MemoryEditQueue
             if (await complete.ExecuteNonQueryAsync(cancellationToken) != requests.Count)
                 throw new InvalidOperationException("Memory curator lease changed before completion.");
         }
+        if (outcomes is not null)
+            foreach (var outcome in outcomes)
+            {
+                await using var receipt = new NpgsqlCommand("""
+                    UPDATE memory_write_candidates SET curation_outcome=@outcome
+                    WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent AND status='curated';
+                    """, connection, transaction);
+                receipt.Parameters.AddWithValue("id", outcome.RequestId);
+                receipt.Parameters.AddWithValue("owner", first.OwnerUserId); receipt.Parameters.AddWithValue("agent", first.AgentId);
+                receipt.Parameters.AddWithValue("outcome", NpgsqlDbType.Jsonb, System.Text.Json.JsonSerializer.Serialize(outcome, MemoryWikiEditorial.Json));
+                if (await receipt.ExecuteNonQueryAsync(cancellationToken) != 1)
+                    throw new InvalidOperationException("Memory curation outcome ownership changed.");
+            }
         await transaction.CommitAsync(cancellationToken);
         return true;
     }

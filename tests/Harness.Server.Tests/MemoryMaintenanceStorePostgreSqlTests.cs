@@ -150,6 +150,8 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
 
             Assert.True(result.Claimed);
             Assert.False(result.GeneratedCandidates);
+            Assert.Equal(1, completionCalls); // a benign race yields, not an internal drain
+            Assert.True((await coordinator.ProcessOneAsync()).Claimed);
             Assert.Equal(2, completionCalls);
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
@@ -1218,6 +1220,16 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
 
             Assert.True(result.Claimed);
             Assert.True(result.GeneratedCandidates);
+            Assert.Equal(1, completionCalls); // one provider operation then yield, not a hidden multi-chunk drain
+            var store = new MemoryMaintenanceStore(connectionString);
+            var statusAfterFirst = await store.GetStatusAsync(owner.Id, conversation.AgentId);
+            Assert.Equal("pending", Assert.Single(statusAfterFirst.Runs.Where(run => run.Kind == "dream")).Status);
+            for (var quantum = 0; quantum < 32; quantum++)
+            {
+                var previousCalls = completionCalls;
+                if (!(await coordinator.ProcessOneAsync()).Claimed) break;
+                Assert.InRange(completionCalls - previousCalls, 0, 1);
+            }
             Assert.True(completionCalls >= 3);
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
@@ -1282,6 +1294,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                         await request.Content!.ReadAsByteArrayAsync());
                     return Completion(new
                     {
+                        updates = Array.Empty<object>(),
                         groups = new[]
                         {
                             new
@@ -2330,6 +2343,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                         "The user now prefers Helix; preserve this correction.");
                 return Completion(new
                 {
+                    updates = Array.Empty<object>(),
                     groups = new[]
                     {
                         new
@@ -2406,6 +2420,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                     completionCalls++;
                     return Completion(new
                     {
+                        updates = Array.Empty<object>(),
                         groups = new[]
                         {
                             new
@@ -2501,7 +2516,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                         chunkCalls++;
                         return Completion(new { covered = true });
                     }
-                    return Completion(new { groups = Array.Empty<object>() });
+                    return Completion(new { groups = Array.Empty<object>(), updates = Array.Empty<object>() });
                 }
                 throw new InvalidOperationException($"Unexpected provider path {path}.");
             });

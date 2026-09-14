@@ -163,7 +163,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                             }
                         },
                         suppressMemoryIds = Array.Empty<string>()
-                    });
+                    }, sourceJson.RootElement);
                 });
                 var worker = CreateWorker(queue, store, owner.Id, handler);
 
@@ -194,8 +194,10 @@ public sealed class MemoryWikiStorePostgreSqlTests
             var queue = new MemoryEditQueue(connectionString);
             var queued = await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "candidate");
             var replacementLease = Guid.NewGuid();
-            var handler = new DelegateHandler(async (_, cancellationToken) =>
+            var handler = new DelegateHandler(async (request, cancellationToken) =>
             {
+                using var requestJson = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                using var sourceJson = JsonDocument.Parse(requestJson.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
                 await ReplaceLease(connectionString, queued.Id, replacementLease, cancellationToken);
                 return CuratorResponse(new
                 {
@@ -209,7 +211,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
-                });
+                }, sourceJson.RootElement);
             });
             var worker = CreateWorker(queue, store, owner.Id, handler);
 
@@ -271,7 +273,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
-                });
+                }, sourceJson.RootElement);
             });
 
             Assert.Equal(1, await CreateWorker(queue, store, owner.Id, handler).ProcessAvailableAsync());
@@ -332,7 +334,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                         }
                     },
                     suppressMemoryIds = Array.Empty<string>()
-                });
+                }, sourceJson.RootElement);
             });
 
             Assert.Equal(1, await CreateWorker(queue, store, owner.Id, handler).ProcessAvailableAsync());
@@ -380,7 +382,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 {
                     operations = Array.Empty<object>(),
                     suppressMemoryIds = Array.Empty<string>()
-                });
+                }, sourceJson.RootElement, new[] { target.Path });
             });
 
             Assert.Equal(1, await CreateWorker(queue, store, owner.Id, handler).ProcessAvailableAsync());
@@ -426,7 +428,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 {
                     operations = Array.Empty<object>(),
                     suppressMemoryIds = new[] { supplied.GetProperty("id").GetString() }
-                });
+                }, sourceJson.RootElement);
             });
 
             Assert.Equal(2, await CreateWorker(
@@ -458,14 +460,16 @@ public sealed class MemoryWikiStorePostgreSqlTests
                 await queue.EnqueueAsync(owner.Id, agentA, MemoryEditAction.Remember, $"candidate-a-{index}");
             await queue.EnqueueAsync(owner.Id, agentB, MemoryEditAction.Remember, "candidate-b");
             var providerCalls = 0;
-            var handler = new DelegateHandler((_, _) =>
+            var handler = new DelegateHandler(async (request, cancellationToken) =>
             {
                 providerCalls++;
-                return Task.FromResult(CuratorResponse(new
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                using var sourceJson = JsonDocument.Parse(body.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+                return CuratorResponse(new
                 {
                     operations = Array.Empty<object>(),
                     suppressMemoryIds = Array.Empty<string>()
-                }));
+                }, sourceJson.RootElement);
             });
             var worker = CreateWorker(queue, new MemoryWikiStore(connectionString), owner.Id, handler);
 
@@ -1219,18 +1223,18 @@ public sealed class MemoryWikiStorePostgreSqlTests
         return ids.ToArray();
     }
 
-    private static MemoryCuratorWorker CreateWorker(
+    internal static MemoryCuratorWorker CreateWorker(
         MemoryEditQueue queue,
         MemoryWikiStore store,
         Guid ownerId,
-        HttpMessageHandler handler)
+        HttpMessageHandler handler, int maxAdmittedRequests = 5)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var factory = new HttpClientFactory(new CuratorAdmissionHandler
         {
-            InnerHandler = handler
+            InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests
         });
         var contextService = new OpenAiCompatibleContextService(factory);
         var statusProbe = new ProviderStatusProbe(factory);
@@ -1250,6 +1254,29 @@ public sealed class MemoryWikiStorePostgreSqlTests
             registry, adapters,
             new DatabaseInitializationReadiness(), maintenance,
             NullLogger<MemoryCuratorWorker>.Instance);
+    }
+
+    private static HttpResponseMessage CuratorResponse(object decision, JsonElement source, string[]? represented = null)
+    {
+        var value = JsonSerializer.SerializeToElement(decision);
+        var destinations = value.GetProperty("operations").EnumerateArray()
+            .Where(op => op.GetProperty("action").GetString() == "upsert").Select(op => op.GetProperty("path").GetString()!).ToArray();
+        var changed = value.GetProperty("operations").GetArrayLength() > 0 || value.GetProperty("suppressMemoryIds").GetArrayLength() > 0;
+        return CuratorResponse(new
+        {
+            operations = value.GetProperty("operations"), suppressMemoryIds = value.GetProperty("suppressMemoryIds"), loadPageIds = Array.Empty<string>(),
+            outcomes = source.GetProperty("editRequests").EnumerateArray().Select(edit => new
+            {
+                requestId = edit.GetProperty("id").GetString(),
+                status = represented is not null ? "already_represented" : edit.GetProperty("action").GetString() == "remember" && destinations.Length == 0
+                    ? "not_retained" : changed ? "applied" : "not_retained",
+                reason = represented is not null ? "The complete supplied page already represents the fixture fact."
+                    : changed && (edit.GetProperty("action").GetString() != "remember" || destinations.Length > 0)
+                        ? "The fixture decision applies the supplied request."
+                        : "The fixture candidate is transient or superseded by the later explicit request.",
+                pagePaths = represented ?? (edit.GetProperty("action").GetString() == "remember" ? destinations : Array.Empty<string>())
+            }).ToArray()
+        });
     }
 
     private static HttpResponseMessage CuratorResponse(object decision)
@@ -1277,17 +1304,22 @@ public sealed class MemoryWikiStorePostgreSqlTests
 
     private sealed class CuratorAdmissionHandler : DelegatingHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(
+        internal int MaxAdmittedRequests { get; init; } = 5;
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
             var path = request.RequestUri!.AbsolutePath;
             if (path == "/v1/models")
-                return Task.FromResult(JsonResponse(
-                    "{\"data\":[{\"id\":\"test-model\",\"max_model_len\":32768}]}"));
+                return JsonResponse("{\"data\":[{\"id\":\"test-model\",\"max_model_len\":32768}]}");
             if (path == "/tokenize")
-                return Task.FromResult(JsonResponse("{\"count\":100}"));
-            return base.SendAsync(request, cancellationToken);
+            {
+                using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                using var context = JsonDocument.Parse(json.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+                return JsonResponse(context.RootElement.GetProperty("editRequests").GetArrayLength() > MaxAdmittedRequests
+                    ? "{\"count\":32768}" : "{\"count\":100}");
+            }
+            return await base.SendAsync(request, cancellationToken);
         }
     }
 

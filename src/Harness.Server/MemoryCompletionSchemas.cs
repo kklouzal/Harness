@@ -56,6 +56,22 @@ internal static class MemoryCompletionSchemas
                         }
                     }
                 },
+                outcomes = new
+                {
+                    type = "array", maxItems = MemoryCuratorWorker.BatchSize,
+                    items = new
+                    {
+                        type = "object", additionalProperties = false,
+                        properties = new
+                        {
+                            requestId = new { type = "string" },
+                            status = new { type = "string", @enum = new[] { "applied", "already_represented", "not_retained", "deferred" } },
+                            reason = new { type = "string" },
+                            pagePaths = new { type = "array", maxItems = MemoryCuratorWorker.MaxOperations, items = new { type = "string" } }
+                        }, required = new[] { "requestId", "status", "reason", "pagePaths" }
+                    }
+                },
+                loadPageIds = new { type = "array", maxItems = 4, items = new { type = "string" } },
                 suppressMemoryIds = new
                 {
                     type = "array",
@@ -63,7 +79,7 @@ internal static class MemoryCompletionSchemas
                     items = new { type = "string" }
                 }
             },
-            required = new[] { "operations", "suppressMemoryIds" }
+            required = new[] { "operations", "suppressMemoryIds", "outcomes", "loadPageIds" }
         }));
 
     internal static readonly HarnessJsonSchema Dream = new(
@@ -111,6 +127,13 @@ internal static class MemoryCompletionSchemas
             additionalProperties = false,
             properties = new
             {
+                updates = new
+                {
+                    type = "array", maxItems = 3,
+                    items = new { type = "object", additionalProperties = false,
+                        properties = new { pageId = new { type = "string" }, title = new { type = "string" }, markdown = new { type = "string" } },
+                        required = new[] { "pageId", "title", "markdown" } }
+                },
                 groups = new
                 {
                     type = "array",
@@ -132,7 +155,7 @@ internal static class MemoryCompletionSchemas
                     }
                 }
             },
-            required = new[] { "groups" }
+            required = new[] { "groups", "updates" }
         }));
 
     internal static readonly HarnessJsonSchema ConsolidationChunk = new(

@@ -11,6 +11,8 @@ internal static class MemoryWikiEndpoints
     internal static void MapMemoryWiki(this WebApplication app)
     {
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki", ListAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/directory", DirectoryAsync);
+        app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}/links", LinksAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/maintenance", GetMaintenanceAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}", GetByIdAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/page", GetByPathAsync);
@@ -19,6 +21,7 @@ internal static class MemoryWikiEndpoints
     private static async Task<IResult> GetMaintenanceAsync(
         Guid agentId,
         MemoryMaintenanceStore maintenanceStore,
+        MemoryEditQueue editQueue,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
@@ -87,8 +90,10 @@ internal static class MemoryWikiEndpoints
                 || consolidation.WikiChangesLastSevenDays
                     > consolidation.PagesReviewedLastSevenDays);
 
+        var curation = await editQueue.GetQueueStatusAsync(currentIdentity.User.Id, agentId, cancellationToken);
         return Results.Ok(new
         {
+            curation,
             status.PageCount,
             status.DreamBacklog,
             status.PendingDreamPages,
@@ -124,6 +129,36 @@ internal static class MemoryWikiEndpoints
             dream = Routine("dream"),
             consolidation = Routine("consolidate")
         });
+    }
+
+    private static async Task<IResult> DirectoryAsync(Guid agentId, string? query, string? after, int? limit,
+        MemoryWikiStore wikiStore, IConfiguration configuration, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var normalized = query?.Trim();
+        if (normalized is not null && (normalized.Length == 0 || !TextBounds.IsPersistable(normalized)
+            || normalized.EnumerateRunes().Count() > MaxQueryLength))
+            return Results.BadRequest(new { error = "Wiki query must contain 1–200 valid Unicode characters." });
+        var size = limit ?? DefaultLimit;
+        if (size is < 1 or > MaxLimit) return Results.BadRequest(new { error = "Wiki page limit must be from 1 to 100." });
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var exists = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner);", connection);
+        exists.Parameters.AddWithValue("agent", agentId); exists.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        if (await exists.ExecuteScalarAsync(cancellationToken) is not true) return Results.NotFound(new { error = "Memory wiki not found." });
+        try
+        {
+            var page = await wikiStore.DirectoryAsync(currentIdentity.User.Id, agentId, normalized, after, size, cancellationToken);
+            return Results.Ok(new { pages = page.Pages.Select(item => new
+                { item.Id,item.Path,item.Title,item.CreatedAt,item.UpdatedAt,item.Bytes,revision=item.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture) }), page.HasMore,page.NextCursor });
+        }
+        catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
+    }
+
+    private static async Task<IResult> LinksAsync(Guid agentId, Guid pageId, MemoryWikiStore wikiStore,
+        CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    {
+        var result = await wikiStore.InspectLinksAsync(currentIdentity.User.Id, agentId, pageId, cancellationToken);
+        return result is null ? Results.NotFound(new { error = "Memory wiki page not found." }) : Results.Ok(result);
     }
 
     private static async Task<IResult> ListAsync(

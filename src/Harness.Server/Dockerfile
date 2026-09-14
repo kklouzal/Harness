@@ -183,9 +183,10 @@ COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
 COPY --from=codex /usr/local/bin/codex-code-mode-host /usr/local/bin/codex-code-mode-host
 COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
-RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/channels/cloak \
+RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/channels/cloak /var/lib/harness/web-search \
+    && touch /var/lib/harness/web-search/.harness-volume \
     && chown -R $APP_UID:$APP_UID /var/lib/harness \
-    && chmod 0700 /var/lib/harness/codex /var/lib/harness/channels/cloak
+    && chmod 0700 /var/lib/harness/codex /var/lib/harness/channels/cloak /var/lib/harness/web-search
 ENV CODEX_HOME=/var/lib/harness/codex
 USER $APP_UID
 EXPOSE 8080

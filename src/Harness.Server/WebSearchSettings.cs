@@ -1,0 +1,181 @@
+using System.Text;
+using System.Text.Json;
+
+internal sealed record WebSearchPreferences(bool Enabled, string SafeSearch, string Country, string Language);
+internal sealed record WebSearchSettingsView(Guid Revision, bool Enabled, bool KeyConfigured,
+    string SafeSearch, string Country, string Language, string[] Countries, string[] Languages);
+internal sealed record WebSearchSettingsUpdate(Guid ExpectedRevision, bool Enabled, string SafeSearch,
+    string Country, string Language, string KeyAction = "keep", string? ApiKey = null)
+{
+    // Exception/log interpolation must not reveal a posted credential.
+    public override string ToString() => "WebSearchSettingsUpdate [credential redacted]";
+}
+
+internal sealed class WebSearchConfiguration(Guid revision, WebSearchPreferences preferences, string? key)
+{
+    internal Guid Revision { get; } = revision;
+    internal WebSearchPreferences Preferences { get; } = preferences;
+    internal string? Key { get; } = key;
+    internal WebSearchSettingsView Public() => new(Revision, Preferences.Enabled, Key is not null,
+        Preferences.SafeSearch, Preferences.Country, Preferences.Language, WebSearchTool.Countries, WebSearchTool.Languages);
+    public override string ToString() => "WebSearchConfiguration [credential redacted]";
+}
+
+// Single-server atomic file storage: key and settings replace together, avoiding
+// a file/DB partial commit. All owners share a short store lock, not a network
+// lock. No copies are put in canonical history, browser storage or workspaces.
+internal sealed class WebSearchSettingsStore
+{
+    private const int MaximumFileBytes = 16 * 1024;
+    private readonly string root;
+    private readonly SemaphoreSlim gate = new(1, 1);
+    internal WebSearchSettingsStore(string rootPath) { root = Path.GetFullPath(rootPath); }
+    public WebSearchSettingsStore(IConfiguration configuration) : this(
+        configuration["WebSearch:StatePath"] ?? "/var/lib/harness/web-search")
+    {
+        var workspaces = Path.GetFullPath(configuration["Workspaces:RootPath"] ?? "/var/lib/harness/workspaces");
+        var control = Path.GetFullPath(Path.GetDirectoryName(configuration["ExecutionRuntime:TokenPath"] ?? "/run/harness-exec/token")!);
+        var comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        foreach (var exposed in new[] { workspaces, control })
+            if (string.Equals(root.TrimEnd(Path.DirectorySeparatorChar), exposed.TrimEnd(Path.DirectorySeparatorChar), comparison)
+                || root.StartsWith(exposed.TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar, comparison))
+                throw new InvalidOperationException("Web Search state must be outside agent workspaces and shared execution-control mounts.");
+    }
+
+    internal Task<WebSearchConfiguration> ReadAsync(Guid owner, CancellationToken token) =>
+        ReadAndUseAsync(owner, static configuration => configuration, token);
+
+    // The short synchronous consumer and an acknowledged settings replacement
+    // are ordered by the same gate. Never hold it across network work or await
+    // another store operation from inside the consumer.
+    internal async Task<T> ReadAndUseAsync<T>(Guid owner, Func<WebSearchConfiguration, T> consume, CancellationToken token)
+    {
+        if (owner == Guid.Empty) throw new ArgumentException("An owner is required.", nameof(owner));
+        ArgumentNullException.ThrowIfNull(consume);
+        await gate.WaitAsync(token);
+        try
+        {
+            WebSearchConfiguration configuration;
+            try { configuration = await ReadCoreAsync(owner, token); }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException)
+            { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be read safely. Check the server-only storage and reload Settings."); }
+            token.ThrowIfCancellationRequested();
+            return consume(configuration);
+        }
+        finally { gate.Release(); }
+    }
+
+    internal async Task<WebSearchSettingsView> UpdateAsync(Guid owner, WebSearchSettingsUpdate update, CancellationToken token, Action? committed = null)
+    {
+        if (owner == Guid.Empty) throw new ArgumentException("An owner is required.", nameof(owner));
+        var country = update.Country?.ToUpperInvariant();
+        var language = update.Language?.ToLowerInvariant();
+        if (update.SafeSearch is not ("off" or "moderate" or "strict")
+            || country is null || !WebSearchTool.Countries.Contains(country, StringComparer.Ordinal)
+            || language is null || !WebSearchTool.Languages.Contains(language, StringComparer.Ordinal)
+            || update.KeyAction is not ("keep" or "replace" or "remove")
+            || update.KeyAction == "replace" && !ValidKey(update.ApiKey)
+            || update.KeyAction != "replace" && update.ApiKey is not null)
+            throw new WebSearchException("invalid_settings", "Choose supported search defaults and a key action. Replacement keys must be nonblank printable ASCII (up to 4,096 characters) without whitespace. Use Remove key to clear a saved key.");
+        await gate.WaitAsync(token);
+        try
+        {
+            var previous = await ReadCoreAsync(owner, token);
+            if (update.ExpectedRevision != previous.Revision)
+                throw new WebSearchException("settings_conflict", "Web Search settings changed. Reload before saving; the existing key was not changed.");
+            var key = update.KeyAction switch { "replace" => update.ApiKey, "remove" => null, _ => previous.Key };
+            if (update.Enabled && key is null)
+                throw new WebSearchException("invalid_settings", "Configure a Brave API key before enabling searches, or disable Web Search while removing the key.");
+            var configuration = new WebSearchConfiguration(Guid.NewGuid(), new(update.Enabled, update.SafeSearch, country, language), key);
+            var bytes = JsonSerializer.SerializeToUtf8Bytes(new
+            { version = 1, revision = configuration.Revision, enabled = update.Enabled, safeSearch = update.SafeSearch, country, language, apiKey = key });
+            if (bytes.Length > MaximumFileBytes) throw new WebSearchException("invalid_settings", "Web Search settings exceed their storage limit.");
+            EnsureRoot();
+            var path = FilePath(owner); CheckRegular(path);
+            var temporary = Path.Combine(root, $".{owner:N}.{Guid.NewGuid():N}.tmp");
+            try
+            {
+                var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
+                    Options = FileOptions.Asynchronous | FileOptions.WriteThrough };
+                if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+                await using (var stream = new FileStream(temporary, options))
+                {
+                    await stream.WriteAsync(bytes, token);
+                    await stream.FlushAsync(token);
+                }
+                token.ThrowIfCancellationRequested();
+                // One atomic replacement is the commit. A lost HTTP response
+                // can mean it committed; expectedRevision makes an old retry fail.
+                File.Move(temporary, path, overwrite: true);
+                // Cache/status invalidation is in the same ordered commit as
+                // replacement. A later save/result cannot be erased by a delayed
+                // continuation of this older update. This callback does no I/O.
+                committed?.Invoke();
+            }
+            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            return configuration.Public();
+        }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
+        { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be stored or verified. Reload to determine the saved state before retrying; no credential is returned."); }
+        finally { gate.Release(); }
+    }
+
+    private async Task<WebSearchConfiguration> ReadCoreAsync(Guid owner, CancellationToken token)
+    {
+        CheckRoot();
+        var path = FilePath(owner);
+        CheckRegular(path);
+        FileStream stream;
+        try { stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read | FileShare.Delete, 4096, FileOptions.Asynchronous); }
+        catch (FileNotFoundException) { return Defaults(); }
+        catch (DirectoryNotFoundException) { return Defaults(); }
+        await using (stream)
+        {
+            if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(path, UnixFileMode.UserRead | UnixFileMode.UserWrite);
+            await using var bounded = new BoundedReadStream(stream, MaximumFileBytes,
+                () => new WebSearchException("configuration_unavailable", "Stored Web Search settings exceed their size limit."), leaveOpen: true);
+            using var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 3 }, token);
+            var value = document.RootElement;
+            var fields = new HashSet<string>(StringComparer.Ordinal);
+            if (value.ValueKind != JsonValueKind.Object) throw new JsonException();
+            foreach (var field in value.EnumerateObject()) if (!fields.Add(field.Name)) throw new JsonException();
+            if (fields.Count != 7 || value.GetProperty("version").GetInt32() != 1) throw new JsonException();
+            var revision = value.GetProperty("revision").GetGuid();
+            var enabled = value.GetProperty("enabled").GetBoolean();
+            var safe = value.GetProperty("safeSearch").GetString()!;
+            var country = value.GetProperty("country").GetString()!;
+            var language = value.GetProperty("language").GetString()!;
+            var key = value.GetProperty("apiKey").ValueKind == JsonValueKind.Null ? null : value.GetProperty("apiKey").GetString();
+            if (revision == Guid.Empty || safe is not ("off" or "moderate" or "strict")
+                || !WebSearchTool.Countries.Contains(country, StringComparer.Ordinal) || !WebSearchTool.Languages.Contains(language, StringComparer.Ordinal)
+                || key is not null && !ValidKey(key) || enabled && key is null) throw new JsonException();
+            return new(revision, new(enabled, safe, country, language), key);
+        }
+    }
+
+    private static WebSearchConfiguration Defaults() => new(Guid.Empty, new(false, "moderate", "US", "en"), null);
+    internal static bool ValidKey(string? key) => key is { Length: > 0 and <= 4096 } && key.All(c => c is >= '!' and <= '~');
+    private string FilePath(Guid owner) => Path.Combine(root, owner.ToString("N") + ".json");
+    private void CheckRoot()
+    {
+        // Ancestors are administrator-controlled mounts; never accept an actual
+        // configured state directory or credential file replaced by a symlink.
+        var info = new DirectoryInfo(root);
+        if (info.LinkTarget is not null || info.Exists && (info.Attributes & FileAttributes.ReparsePoint) != 0)
+            throw new WebSearchException("configuration_unavailable", "Web Search state must use a real server-only directory, not a symbolic link.");
+    }
+    private void EnsureRoot()
+    {
+        CheckRoot();
+        if (!OperatingSystem.IsWindows()) Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        else Directory.CreateDirectory(root);
+        CheckRoot();
+        if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+    }
+    private static void CheckRegular(string path)
+    {
+        var info = new FileInfo(path);
+        if (info.LinkTarget is not null || info.Exists && (info.Attributes & (FileAttributes.ReparsePoint | FileAttributes.Directory)) != 0)
+            throw new WebSearchException("configuration_unavailable", "Web Search state must be a regular protected file.");
+    }
+}

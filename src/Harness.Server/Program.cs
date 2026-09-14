@@ -46,7 +46,8 @@ builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<WorkspaceSettings>(),
     sp.GetRequiredService<TimeProvider>()));
 builder.Services.AddSingleton(sp => new MemoryWikiStore(sp.GetRequiredService<IConfiguration>()));
-builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IConfiguration>()));
+builder.Services.AddSingleton<MemoryWikiWakeSignal>();
+builder.Services.AddSingleton(sp => new MemoryEditQueue(sp.GetRequiredService<IConfiguration>(), sp.GetRequiredService<MemoryWikiWakeSignal>()));
 builder.Services.AddSingleton(sp => new MemoryMaintenanceStore(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<MemoryMaintenanceCoordinator>();
 builder.Services.AddHostedService<MemoryIndexWorker>();
@@ -58,6 +59,9 @@ builder.Services.AddSingleton(services => new SkillStore(services.GetRequiredSer
 builder.Services.AddSingleton<SkillProviderActivity>();
 builder.Services.AddSingleton<SkillLearningStore>();
 builder.Services.AddHostedService<SkillLearningWorker>();
+builder.Services.AddSingleton<WebSearchSettingsStore>();
+builder.Services.AddSingleton(_ => new BraveSearchClient());
+builder.Services.AddSingleton<WebSearchService>();
 builder.Services.AddSingleton<GoalLedgerStore>();
 builder.Services.AddSingleton<GoalProgressSummarizer>();
 builder.Services.AddSingleton<GoalLedgerObserver>();
@@ -407,6 +411,7 @@ app.MapPut("/api/settings", async (
 app.MapHarnessFeatures();
 app.MapGoalLedger();
 app.MapSkills();
+app.MapWebSearch();
 app.MapPersistentGoals();
 app.MapAttachments();
 app.MapCronJobs();

@@ -1,0 +1,118 @@
+import { useEffect, useRef, useState } from 'react'
+import { api, jsonRequest } from './appApi.ts'
+import { readWebSearchSettings, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
+
+/** Owner-wide tool service; independent of model selection and runtime form saves. */
+export function WebSearchSettings({ request = api }: { request?: typeof api }) {
+  const [data, setData] = useState<WebSearchSettingsData | null>(null)
+  const [enabled, setEnabled] = useState(false)
+  const [safeSearch, setSafeSearch] = useState('moderate')
+  const [country, setCountry] = useState('US')
+  const [language, setLanguage] = useState('en')
+  const [apiKey, setApiKey] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [message, setMessage] = useState<string | null>(null)
+  const [error, setError] = useState<string | null>(null)
+  const active = useRef<AbortController | null>(null)
+  const synchronousBusy = useRef(false)
+
+  function adopt(next: WebSearchSettingsData) {
+    setData(next); setEnabled(next.settings.enabled); setSafeSearch(next.settings.safeSearch)
+    setCountry(next.settings.country); setLanguage(next.settings.language)
+  }
+
+  async function perform(action: 'load' | 'save' | 'remove' | 'test') {
+    if (synchronousBusy.current) return
+    if (action !== 'load' && data === null) return
+    if (action === 'remove' && !window.confirm('Remove the saved Brave key and disable Web Search for all your agents? Unsaved defaults will not be applied.')) return
+    const controller = new AbortController()
+    active.current = controller
+    synchronousBusy.current = true
+    setBusy(true); setError(null); setMessage(null)
+    try {
+      const body = action === 'save' || action === 'remove'
+        ? webSearchSaveBody(data!, { enabled, safeSearch, country, language, apiKey }, action === 'remove')
+        : action === 'test' ? { expectedRevision: data!.settings.revision } : undefined
+      // Never repopulate the key field from a response or browser storage.
+      // Clear submitted text even when acknowledgement is subsequently lost.
+      if (action === 'save' || action === 'remove') setApiKey('')
+      const result = readWebSearchSettings(await request<unknown>(action === 'test' ? '/api/web-search/test' : '/api/web-search/settings', {
+        ...(body === undefined ? {} : jsonRequest(body, action === 'test' ? 'POST' : 'PUT')),
+        signal: controller.signal,
+      }))
+      if (controller.signal.aborted || active.current !== controller) return
+      if (action === 'test' && (result.settings.revision !== data!.settings.revision ||
+        result.availability.state !== 'available' || result.availability.checkedAt === null))
+        throw new Error('The test response did not confirm success for this saved configuration. Reload settings to inspect its current status.')
+      adopt(result)
+      setMessage(action === 'save' ? 'Web Search settings saved.' : action === 'remove' ? 'API key removed; Web Search disabled.' :
+        action === 'test' ? 'The saved credential and search configuration completed one test request successfully.' : null)
+    } catch (failure) {
+      if (controller.signal.aborted || active.current !== controller) return
+      const detail = failure instanceof Error ? failure.message : 'Web Search request failed.'
+      if (action === 'test' && data !== null) setData({ ...data, availability: {
+        state: 'test_unconfirmed', checkedAt: null, retryAt: null,
+        detail: 'The latest test did not return a confirmed success. Reload for server-recorded status.',
+      } })
+      setError(detail + (action === 'save' || action === 'remove'
+        ? ' Reload settings to confirm the saved state before retrying a change. Keys are never returned.' : ''))
+    } finally {
+      if (active.current === controller) { synchronousBusy.current = false; setBusy(false); active.current = null }
+    }
+  }
+
+  useEffect(() => {
+    void perform('load')
+    return () => {
+      active.current?.abort(); active.current = null; synchronousBusy.current = false
+    }
+    // A Settings remount starts a new request generation; request is a stable injected client.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [request])
+
+  const dirty = data !== null && (apiKey.length > 0 || enabled !== data.settings.enabled ||
+    safeSearch !== data.settings.safeSearch || country !== data.settings.country || language !== data.settings.language)
+  return <section aria-labelledby="web-search-title" className="settings-group" aria-busy={busy}>
+    <h2 id="web-search-title">Brave Web Search</h2>
+    <p>One search service shared by all your agents. Searches return links and excerpts; they do not automatically browse pages or generate answers.</p>
+    <p className="muted">Queries are sent to Brave. Keep secrets and private records out of queries. Harness retains tool results: confirm that your Brave agreement permits storage and the intended downstream use before enabling searches.</p>
+    {error && <p className="error" role="alert">{error}</p>}
+    {message && <p className="workspace-success" role="status">{message}</p>}
+    {busy && <p role="status">{data ? 'Processing Web Search request…' : 'Loading Web Search settings…'}</p>}
+    {!data && !busy && <button type="button" onClick={() => void perform('load')}>Reload Web Search settings</button>}
+    {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); void perform('save') }}>
+      <fieldset disabled={busy}>
+        <legend>Search access and defaults</legend>
+        <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Enable web_search for all agents</label>
+        <label htmlFor="web-search-key">{data.settings.keyConfigured ? 'Replace Brave API key (optional)' : 'Brave API key'}</label>
+        <input id="web-search-key" type="password" maxLength={4096} value={apiKey} autoComplete="new-password"
+          autoCapitalize="none" spellCheck={false} onChange={event => setApiKey(event.target.value)} aria-describedby="web-search-key-help" />
+        <small id="web-search-key-help">{data.settings.keyConfigured ? 'A key is configured. Leave this blank to retain it.' : 'No key is configured.'} The saved key is never returned to this page or the model.</small>
+        <label htmlFor="web-search-safe">SafeSearch</label>
+        <select id="web-search-safe" value={safeSearch} onChange={event => setSafeSearch(event.target.value)}>
+          <option value="moderate">Moderate</option><option value="strict">Strict</option><option value="off">Off</option>
+        </select>
+        <label htmlFor="web-search-country">Default result country</label>
+        <select id="web-search-country" value={country} onChange={event => setCountry(event.target.value)}>
+          {data.settings.countries.map(code => <option key={code} value={code}>{code}</option>)}
+        </select>
+        <label htmlFor="web-search-language">Default search language</label>
+        <select id="web-search-language" value={language} onChange={event => setLanguage(event.target.value)}>
+          {data.settings.languages.map(code => <option key={code} value={code}>{code}</option>)}
+        </select>
+        <div className="settings-actions">
+          <button type="submit" disabled={!dirty}>Save Web Search settings</button>
+          <button type="button" disabled={!data.settings.keyConfigured || dirty} onClick={() => void perform('test')}>Test saved connection</button>
+          <button type="button" disabled={!data.settings.keyConfigured} onClick={() => void perform('remove')}>Remove key</button>
+          <button type="button" onClick={() => { setApiKey(''); void perform('load') }}>Reload settings</button>
+        </div>
+        <small>Testing makes one fixed search and may consume quota. It uses saved settings and also works while agent search is disabled. Unsaved changes must be saved first.</small>
+      </fieldset>
+      <p className="muted">Last observed request status: <strong>{data.availability.state.replaceAll('_', ' ')}</strong>
+        {data.availability.checkedAt && <> · {new Date(data.availability.checkedAt).toLocaleString()}</>}.</p>
+      {data.availability.detail && <p className="muted">{data.availability.detail}</p>}
+      {data.availability.retryAt && <p className="muted">Reported retry time: {new Date(data.availability.retryAt).toLocaleString()}</p>}
+      <p className="muted">A configured key is not proof of live access. Status applies only to the saved configuration and is reset after changes or a server restart. Previously admitted requests cannot be unsent when you disable or replace a key.</p>
+    </form>}
+  </section>
+}

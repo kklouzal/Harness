@@ -45,6 +45,8 @@ spec:
               chmod 0700 /var/lib/harness/codex
               chown 1654:1654 /var/lib/harness/channels
               chmod 0700 /var/lib/harness/channels
+              chown 1654:1654 /var/lib/harness/web-search
+              chmod 0700 /var/lib/harness/web-search
               chown 0:1654 /run/harness-exec
               chmod 0770 /run/harness-exec
               umask 0027
@@ -83,6 +85,8 @@ spec:
               mountPath: /var/lib/harness/codex
             - name: channel-state
               mountPath: /var/lib/harness/channels
+            - name: web-search-state
+              mountPath: /var/lib/harness/web-search
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -203,6 +207,8 @@ spec:
               value: "2560"
             - name: Embeddings__RequestTimeoutSeconds
               value: "120"
+            - name: WebSearch__StatePath
+              value: /var/lib/harness/web-search
             - name: Workspaces__RootPath
               value: /var/lib/harness/workspaces
             - name: ExecutionRuntime__SocketPath
@@ -268,6 +274,8 @@ spec:
               mountPath: /var/lib/harness/codex
             - name: channel-state
               mountPath: /var/lib/harness/channels
+            - name: web-search-state
+              mountPath: /var/lib/harness/web-search
             - name: temporary-files
               mountPath: /tmp
             - name: exec-control
@@ -363,6 +371,9 @@ spec:
         - name: channel-state
           persistentVolumeClaim:
             claimName: harness-channel-state
+        - name: web-search-state
+          persistentVolumeClaim:
+            claimName: harness-web-search-state
         - name: temporary-files
           emptyDir:
             medium: Memory

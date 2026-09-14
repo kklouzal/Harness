@@ -1,3 +1,6 @@
+import { WikiTopicTree } from './WikiTopicTree.tsx'
+import { decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, type WikiDirectoryPage, type WikiLinks } from './wikiNavigation.ts'
+import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { goalDeliveryContextKey, goalDeliveryLabel } from './goalGuidance.ts'
 import { TurnTimer } from './TurnTimer.tsx'
 import {
@@ -269,7 +272,7 @@ import {
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 type SteerRunResponse = { disposition: 'steered' | 'restart' }
-type SettingsSection = 'connections' | 'channels' | 'runtime' | 'storage'
+type SettingsSection = 'connections' | 'channels' | 'runtime' | 'storage' | 'web-search'
 type SettingsRegistry = 'providers' | 'channels'
 
 const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; description: string }> = {
@@ -284,6 +287,10 @@ const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; de
   runtime: {
     title: 'Runtime',
     description: 'Context allocation and native command limits.',
+  },
+  'web-search': {
+    title: 'Web Search',
+    description: 'Owner-wide Brave search, protected credentials, and access defaults.',
   },
   storage: {
     title: 'Storage',
@@ -313,6 +320,12 @@ export function App() {
   const [activeView, setActiveView] = useState<WorkspaceViewId>('chat')
   const [wikiQueryInput, setWikiQueryInput] = useState('')
   const [wikiQuery, setWikiQuery] = useState('')
+  const [wikiAfter, setWikiAfter] = useState<string | null>(null)
+  const [wikiNext, setWikiNext] = useState<string | null>(null)
+  const wikiCursorHistory = useRef<Array<string | null>>([])
+  const wikiPageNavigationPending = useRef(false)
+  const wikiDirectoryOwner = useRef('')
+  const [wikiLinks, setWikiLinks] = useState<WikiLinks | null>(null)
   const [wikiPages, setWikiPages] = useState<MemoryWikiPageSummary[]>([])
   const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(null)
   const [selectedWikiPage, setSelectedWikiPage] = useState<MemoryWikiPage | null>(null)
@@ -929,6 +942,7 @@ export function App() {
     setWikiPages([])
     setSelectedWikiPageId(null)
     setSelectedWikiPage(null)
+    setWikiLinks(null)
     setWikiLoading(false)
     setWikiPageLoading(false)
     setWikiError(null)
@@ -960,13 +974,24 @@ export function App() {
 
   useEffect(() => {
     if (activeView !== 'memory-wiki' || !selectedAgentId) {
+      wikiPageNavigationPending.current = false
       setWikiLoading(false)
       setWikiPageLoading(false)
       setWikiPages([])
       setSelectedWikiPageId(null)
       setSelectedWikiPage(null)
+      setWikiLinks(null)
       return
     }
+    const ownerKey = `${selectedAgentId}:${wikiQuery}`
+    const changedOwner = wikiDirectoryOwner.current !== ownerKey
+    const after = changedOwner ? null : wikiAfter
+    if (changedOwner) {
+      wikiDirectoryOwner.current = ownerKey
+      wikiCursorHistory.current = []
+      setWikiAfter(null)
+    }
+    wikiPageNavigationPending.current = true
     const agentId = selectedAgentId
     const generation = ++wikiListGenerationRef.current
     // Invalidate an old page immediately, including before React processes the
@@ -977,15 +1002,21 @@ export function App() {
     setWikiPages([])
     setSelectedWikiPageId(null)
     setSelectedWikiPage(null)
+    setWikiLinks(null)
     setWikiPageLoading(false)
     setWikiError(null)
     const params = new URLSearchParams({ limit: '50' })
     if (wikiQuery) params.set('query', wikiQuery)
-    void api<MemoryWikiPageSummary[]>(
-      `/api/agents/${encodeURIComponent(agentId)}/memory-wiki?${params.toString()}`,
+    if (after) params.set('after', after)
+    setWikiNext(null)
+    void api<WikiDirectoryPage>(
+      `/api/agents/${encodeURIComponent(agentId)}/memory-wiki/directory?${params.toString()}`,
       { signal: controller.signal },
-    ).then((pages) => {
+    ).then((value) => {
       if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
+      const page = decodeWikiDirectory(value)
+      const pages = page.pages
+      setWikiNext(page.nextCursor)
       setWikiPages(pages)
       setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(current, pages))
     }).catch((error) => {
@@ -993,26 +1024,32 @@ export function App() {
         setWikiPages([])
         setSelectedWikiPageId(null)
         setSelectedWikiPage(null)
+        setWikiLinks(null)
         setWikiError((error as Error).message)
       }
     }).finally(() => {
-      if (!controller.signal.aborted && wikiListGenerationRef.current === generation) setWikiLoading(false)
+      if (!controller.signal.aborted && wikiListGenerationRef.current === generation) {
+        wikiPageNavigationPending.current = false
+        setWikiLoading(false)
+      }
     })
     return () => controller.abort()
-  }, [activeView, selectedAgentId, wikiQuery, wikiRefresh])
+  }, [activeView, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter])
 
   useEffect(() => {
     const generation = ++wikiPageGenerationRef.current
     if (activeView !== 'memory-wiki' || !selectedAgentId || !selectedWikiPageId) {
       setSelectedWikiPage(null)
+      setWikiLinks(null)
       return
     }
     const controller = new AbortController()
     setWikiPageLoading(true)
     setSelectedWikiPage(null)
+    setWikiLinks(null)
     setWikiError(null)
     void api<MemoryWikiPage>(
-      `/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/pages/${encodeURIComponent(selectedWikiPageId)}`,
+      wikiPageEndpoint(selectedAgentId, selectedWikiPageId),
       { signal: controller.signal },
     ).then((page) => {
       if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) {
@@ -1021,6 +1058,7 @@ export function App() {
     }).catch((error) => {
       if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {
         setSelectedWikiPage(null)
+        setWikiLinks(null)
         setWikiError((error as Error).message)
       }
     }).finally(() => {
@@ -1028,6 +1066,20 @@ export function App() {
     })
     return () => controller.abort()
   }, [activeView, selectedAgentId, selectedWikiPageId])
+
+  useEffect(() => {
+    setWikiLinks(null)
+    if (activeView !== 'memory-wiki' || !selectedAgentId || !selectedWikiPage) return
+    const controller = new AbortController()
+    const page = selectedWikiPage
+    const generation = wikiPageGenerationRef.current
+    void api<WikiLinks>(`/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/pages/${encodeURIComponent(page.id)}/links`,
+      { signal: controller.signal }).then(value => {
+      if (!controller.signal.aborted && wikiPageGenerationRef.current === generation && value.updatedAt === page.updatedAt)
+        setWikiLinks(decodeWikiLinks(value))
+    }).catch(() => { /* The article stays usable; no claim of complete link inspection. */ })
+    return () => controller.abort()
+  }, [activeView, selectedAgentId, selectedWikiPage])
 
   useEffect(() => {
     if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
@@ -3584,12 +3636,18 @@ export function App() {
                   titleId="memory-wiki-title"
                 />
                 {selectedAgent && <section className="wiki-maintenance" aria-label="Memory maintenance status">
-                  <div><strong>Maintenance</strong><span>{wikiMaintenance ? `${wikiMaintenance.pageCount} wiki pages · ${wikiMaintenance.dreamBacklog} transcript reviews pending` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'} <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh</button></span></div>
+                  <div><strong>Maintenance</strong><span>{wikiMaintenance ? `${wikiMaintenance.pageCount} wiki pages · ${wikiMaintenance.dreamBacklog} source messages awaiting final review (including delayed stages)` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'} <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh</button></span></div>
                   {wikiMaintenance && <>
-                    <small>Dreaming · {wikiMaintenance.dream?.status ?? 'not started'}{wikiMaintenance.dream ? ` · ${wikiMaintenance.dream.providerCalls} calls (drains eligible transcript) · last ${wikiMaintenance.dream.lastSucceededAt ? new Date(wikiMaintenance.dream.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.dream.nextDueAt).toLocaleString()}` : ''}</small>
+                    {wikiMaintenance.curation && <div className="wiki-curation-status">
+                      <strong>Curation · {wikiMaintenance.curation.state.replaceAll('_', ' ')}</strong>
+                      <small>{wikiMaintenance.curation.readyExplicit} due explicit edits · {wikiMaintenance.curation.readyDream} due Dream candidates · {wikiMaintenance.curation.processing} processing · {wikiMaintenance.curation.delayed} delayed · {wikiMaintenance.curation.failed} failed</small>
+                      <small>Due work may still be behind an earlier ordered edit. {wikiMaintenance.curation.oldestReadyAt ? `Oldest due: ${new Date(wikiMaintenance.curation.oldestReadyAt).toLocaleString()}. ` : ''}{wikiMaintenance.curation.nextRetryAt ? `Next retry eligibility: ${new Date(wikiMaintenance.curation.nextRetryAt).toLocaleString()}.` : ''}</small>
+                      <small>{wikiMaintenance.curation.applied} applied · {wikiMaintenance.curation.alreadyRepresented} already represented · {wikiMaintenance.curation.notRetained} explicitly not retained. Legacy completed work may lack these dispositions.</small>
+                    </div>}
+                    <small>Dreaming · {wikiMaintenance.dream?.status ?? 'not started'}{wikiMaintenance.dream ? ` · ${wikiMaintenance.dream.providerCalls} calls (one source chunk per quantum) · last ${wikiMaintenance.dream.lastSucceededAt ? new Date(wikiMaintenance.dream.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.dream.nextDueAt).toLocaleString()}` : ''}</small>
                     <small>Consolidation · {wikiMaintenance.consolidation?.status ?? 'not started'}{wikiMaintenance.consolidation ? ` · ${wikiMaintenance.consolidation.providerCalls}/${wikiMaintenance.consolidation.callLimit} calls · ${wikiMaintenance.consolidation.consolidationComplete ? 'snapshot complete' : 'snapshot in progress'} · last ${wikiMaintenance.consolidation.lastSucceededAt ? new Date(wikiMaintenance.consolidation.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.consolidation.nextDueAt).toLocaleString()}` : ''}</small>
                     {wikiMaintenance.consolidationProgress && <small className={wikiMaintenance.consolidationProgress.throughputWarning ? 'error' : undefined}>
-                      Revision {wikiMaintenance.consolidationProgress.lastConsolidatedRevision}/{wikiMaintenance.consolidationProgress.currentRevision} · {wikiMaintenance.consolidationProgress.pendingReviewPages} pages pending · {wikiMaintenance.consolidationProgress.dirtyIndexPages} routing indexes pending · {wikiMaintenance.consolidationProgress.embeddedPages} embedded · conservative catch-up estimate {wikiMaintenance.consolidationProgress.estimatedCatchUpDays} day{wikiMaintenance.consolidationProgress.estimatedCatchUpDays === 1 ? '' : 's'}
+                      Revision {wikiMaintenance.consolidationProgress.lastConsolidatedRevision}/{wikiMaintenance.consolidationProgress.currentRevision} · {wikiMaintenance.consolidationProgress.pendingReviewPages} pages pending · {wikiMaintenance.consolidationProgress.dirtyIndexPages} routing indexes pending · {wikiMaintenance.consolidationProgress.embeddedPages} embedded · minimum budget windows, not an ETA: {wikiMaintenance.consolidationProgress.estimatedCatchUpDays} day{wikiMaintenance.consolidationProgress.estimatedCatchUpDays === 1 ? '' : 's'}
                     </small>}
                     <small>{wikiMaintenance.activeDreamTranscripts} active transcripts · {wikiMaintenance.pendingDreamPages} open pages ({wikiMaintenance.delayedDreamPages} age-gated) · stages {wikiMaintenance.stageOnePages}/{wikiMaintenance.stageTwoPages}/{wikiMaintenance.stageThreePages}</small>
                     <small>Partial tails flush after {wikiMaintenance.idleTailHours} idle hours; later stages wait {wikiMaintenance.stageDelayHours} hours.</small>
@@ -3616,10 +3674,14 @@ export function App() {
                 <div className={workspaceClasses.list} aria-busy={wikiLoading}>
                   {!selectedAgent && <p className="muted">Select an agent to browse its wiki.</p>}
                   {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
-                  {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">No matching wiki pages.</p>}
-                  {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 50 && <p className="muted">Showing up to 50 matching pages. Refine the search to find other pages.</p>}
-                  {wikiPages.map((page) => <button aria-current={page.id === selectedWikiPageId ? 'true' : undefined} className={workspaceClasses.row} key={page.id} onClick={() => setSelectedWikiPageId(page.id)} type="button"><span><strong>{page.title}</strong><small>{page.path}</small></span></button>)}
+                  <WikiTopicTree pages={wikiPages} selected={selectedWikiPage?.id ?? selectedWikiPageId} select={setSelectedWikiPageId} />
+                  {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more matching pages at this cursor.' : 'No matching Wiki pages.'}</p>}
                 </div>
+                <div className="wiki-pagination">
+                  <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => { if (!wikiPageNavigationPending.current && wikiCursorHistory.current.length) { wikiPageNavigationPending.current = true; setWikiLoading(true); setWikiAfter(wikiCursorHistory.current.pop() ?? null) } }}>Previous topics</button>
+                  <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => { if (wikiNext && !wikiPageNavigationPending.current) { wikiPageNavigationPending.current = true; setWikiLoading(true); wikiCursorHistory.current.push(wikiAfter); setWikiAfter(wikiNext); setWikiNext(null) } }}>Next topics</button>
+                </div>
+                {selectedAgent && <small>Showing {wikiPages.length} pages in this directory window. Folders are derived from stored paths; more topics may be on later pages.</small>}
               </WorkspaceRail>
             )}
           >
@@ -3629,7 +3691,17 @@ export function App() {
               {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
               {!wikiPageLoading && selectedWikiPage && <>
                 <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${new Date(selectedWikiPage.updatedAt).toLocaleString()}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
-                <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><MessageBody kind="wiki" content={selectedWikiPage.markdown} /></WorkspaceBody>
+                <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => { const path = parts.slice(0, index + 1).join('/'); setWikiQueryInput(path); setWikiQuery(path); setWikiAfter(null) }}>{segment}</button>)}</nav>
+                  <MessageBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={path => setSelectedWikiPageId(`wiki:${path}`)} />
+                  <aside className="wiki-link-inspection" aria-label="Wiki organization and links">
+                    {!wikiLinks ? <small>Link and structure inspection is pending or unavailable; article content remains usable.</small> : <>
+                      {wikiLinks.lint.map((issue, index) => <p key={index}><strong>{issue.code}</strong>: {issue.message}</p>)}
+                      {wikiLinks.missingTargets.length > 0 && <p>Unresolved references: {wikiLinks.missingTargets.join(', ')}</p>}
+                      <strong>Linked from</strong>{wikiLinks.backlinks.map(link => <button type="button" key={link.id} onClick={() => setSelectedWikiPageId(link.id)}>{link.title} ({link.path})</button>)}
+                      {wikiLinks.backlinks.length === 0 && <small>No links found in the inspected window.</small>}
+                      {wikiLinks.incomplete && <small>Backlink scan reached its bound; this is not an exhaustive list.</small>}
+                    </>}
+                  </aside></WorkspaceBody>
               </>}
               {!wikiPageLoading && !wikiLoading && !selectedWikiPage && !wikiError && <WorkspaceEmptyState description="Choose a page from the list." title="No wiki page selected" />}
             </WorkspaceContent>
@@ -3665,6 +3737,10 @@ export function App() {
                 </button>
                 <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'runtime' ? 'true' : undefined} onClick={() => openSettingsSection('runtime')} type="button">
                   <span><strong>Runtime</strong><small>Context and command limits</small></span>
+                  <span className="row-arrow" aria-hidden="true">›</span>
+                </button>
+                <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'web-search' ? 'true' : undefined} onClick={() => openSettingsSection('web-search')} type="button">
+                  <span><strong>Web Search</strong><small>Brave API key and search defaults</small></span>
                   <span className="row-arrow" aria-hidden="true">›</span>
                 </button>
                 <button aria-current={selectedSettingsProviderId === null && providerFormMode === 'closed' && settingsSection === 'storage' ? 'true' : undefined} onClick={() => openSettingsSection('storage')} type="button">
@@ -3936,6 +4012,7 @@ export function App() {
               </section>
               </>}
               {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'channels' && channelSettings.detail}
+              {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'web-search' && <WebSearchSettings />}
               {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'runtime' && <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
                 <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
               {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">

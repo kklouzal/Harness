@@ -81,3 +81,5 @@ Database-backed tests require the **isolated `harness_test` database**, never th
 `README.md` is the entry point; `docs/` contains current feature and operating guides. Code, configuration, and tests determine the behavior of this source snapshot. A provider’s live configuration and actual deployment must still be checked in that environment.
 
 Prior implementation proposals, incident records, deployment logs, and original documentation snapshots are preserved in the [indexed documentation archive](review/documentation-history/README.md). They are historical evidence, **not** additional active instructions or proof that the present source passed those earlier tests. The [review index](review/README.md) identifies package verification and historical reports; their checksums and test results apply only to the revisions each report names.
+
+Brave-backed [`web_search`](docs/web-search.md) is available to parent and child agents after configuration in **Settings → Web Search**. Search starts disabled; the key stays in server-only state.

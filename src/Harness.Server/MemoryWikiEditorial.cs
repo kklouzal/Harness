@@ -1,0 +1,308 @@
+using Markdig;
+using Markdig.Syntax;
+using Markdig.Syntax.Inlines;
+using Npgsql;
+using System.Text;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+internal sealed record WikiLintIssue(string Code, string Path, string Message, bool Error = false);
+internal sealed record WikiPageStructure(string[] Links, string[] Headings, WikiLintIssue[] Issues);
+internal sealed record WikiRequestOutcome(Guid RequestId, string Status, string Reason, string[] PagePaths);
+internal sealed class MemoryCurationDeferredException(string message) : Exception(message);
+internal sealed class WikiEditorialException(IReadOnlyList<WikiLintIssue> issues)
+    : Exception(string.Join("; ", issues.Take(8).Select(issue => $"{issue.Code} ({issue.Path}): {issue.Message}")))
+{
+    internal IReadOnlyList<WikiLintIssue> Issues { get; } = issues;
+}
+
+// Parse structure, never render untrusted HTML. The one internal-link form is
+// wiki:canonical/path, preferably [label](wiki:canonical/path). CommonMark
+// <wiki:canonical/path> autolinks have the same target. Code spans/fences
+// are literal examples, not references or headings.
+internal static class MemoryWikiEditorial
+{
+    internal const int TargetPageBytes = 24 * 1024;
+    internal const int MaxIssues = 24;
+    internal const int MaxInternalLinks = 64;
+    internal const int MaxLinkScanBytes = 2 * 1024 * 1024;
+    internal static readonly JsonSerializerOptions Json = new(JsonSerializerDefaults.Web);
+    private static readonly MarkdownPipeline Pipeline = new MarkdownPipelineBuilder().UsePipeTables().UseAutoLinks().Build();
+
+    internal static WikiPageStructure Inspect(string path, string title, string markdown)
+    {
+        if (!TextBounds.IsPersistable(markdown) || Encoding.UTF8.GetByteCount(markdown) > MemoryWikiValidation.MaxMarkdownBytes)
+            throw new WikiEditorialException([new("wiki_text_invalid", path, "Supply bounded valid Unicode without NUL.", true)]);
+        var document = Markdown.Parse(markdown, Pipeline);
+        var issues = new List<WikiLintIssue>();
+        var headings = document.Descendants<HeadingBlock>().ToArray();
+        var titles = headings.Select(heading => Plain(heading.Inline)).ToArray();
+        void Warn(string code, string message) { if (issues.Count < MaxIssues) issues.Add(new(code, path, message)); }
+        if (headings.Count(heading => heading.Level == 1) > 1)
+            Warn("wiki_multiple_titles", "Use one topic title; organize subordinate subjects with lower-level headings.");
+        if (titles.Where(value => value.Length > 0).GroupBy(value => value, StringComparer.OrdinalIgnoreCase).Any(group => group.Count() > 1))
+            Warn("wiki_repeated_heading", "Repeated headings obscure the topic; combine related sections without losing caveats.");
+        if (headings.Length > 3 && titles.Count(value => Regex.IsMatch(value, @"\b\d{4}-\d{2}-\d{2}\b", RegexOptions.CultureInvariant,
+                TimeSpan.FromMilliseconds(50))) > headings.Length / 2)
+            Warn("wiki_timeline_shape", "Most headings are dates. Prefer current knowledge by topic; keep history only where it explains decisions or temporal facts.");
+        if (headings.Length == 0 && markdown.Length > 1500)
+            Warn("wiki_reference_shape", "A substantial article lacks topic headings. Organize the current knowledge, restrictions and unresolved questions without inventing a rigid template or dropping history.");
+        var paragraphs = document.Descendants<ParagraphBlock>().Select(block => Plain(block.Inline)).Where(text => text.Length > 100).ToArray();
+        if (paragraphs.GroupBy(value => value, StringComparer.Ordinal).Any(group => group.Count() > 1))
+            Warn("wiki_repeated_paragraph", "Exact paragraphs repeat. Keep one complete statement with its qualifications.");
+        if (Encoding.UTF8.GetByteCount(markdown) > TargetPageBytes)
+            Warn("wiki_large_topic", "This page exceeds the 24 KiB editorial target. Use coherent subtopics only when all preserved content can be seen; do not truncate legacy knowledge.");
+        var links = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var inline in document.Descendants())
+        {
+            // A CommonMark angle-bracket URI is an AutolinkInline, not a
+            // LinkInline. Both render as navigable links in the Wiki, so both
+            // must participate in the same final-state and backlink proof.
+            var url = inline switch
+            {
+                LinkInline link => link.Url,
+                AutolinkInline link => link.Url,
+                _ => null
+            };
+            if (url is null || !url.StartsWith("wiki:", StringComparison.OrdinalIgnoreCase)) continue;
+            var target = url[5..];
+            if (inline is LinkInline { IsImage: true } || !MemoryWikiValidation.TryNormalizePath(target, out var normalized, out _)
+                || target != normalized || target.Contains('#') || target.Contains('?'))
+            {
+                if (issues.Count < MaxIssues) issues.Add(new("wiki_link_invalid", path,
+                    "Internal links must use [label](wiki:lowercase/path), without fragments, queries, or images.", true));
+                continue;
+            }
+            if (links.Contains(target)) continue;
+            if (links.Count == MaxInternalLinks)
+            {
+                issues.Add(new("wiki_link_bound", path, "Keep at most 64 distinct internal links per article; use coherent topic pages rather than a giant hand-maintained index.", true));
+                break;
+            }
+            links.Add(target);
+        }
+        return new(links.Order(StringComparer.Ordinal).ToArray(), titles.Take(64).ToArray(), issues.ToArray());
+    }
+
+    private static string Namespace(string path) => path.LastIndexOf('/') is var slash && slash >= 0 ? path[..slash] : "";
+
+    private static string Plain(ContainerInline? inline) => inline is null ? "" : string.Concat(
+        inline.Descendants().Select(item => item switch
+        {
+            LiteralInline literal => literal.Content.ToString(),
+            CodeInline code => code.Content,
+            AutolinkInline link => link.Url,
+            LineBreakInline => " ",
+            _ => ""
+        })).Trim();
+
+    internal static void ValidateOutcomes(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
+        MemoryCuratorWorker.ParsedCuratorDecision decision, IReadOnlyList<MemoryEditQueue.ContextPage> context)
+    {
+        var outcomes = decision.Outcomes;
+        if (outcomes.Count != requests.Count || outcomes.Select(item => item.RequestId).Distinct().Count() != requests.Count
+            || outcomes.Any(outcome => requests.All(request => request.Id != outcome.RequestId)))
+            throw new WikiEditorialException([new("wiki_request_coverage", "outcomes", "Supply exactly one outcome for every admitted editRequest; no request was applied.", true)]);
+        if (outcomes.Any(outcome => outcome.Status == "deferred"))
+        {
+            if (decision.Operations.Count != 0 || decision.SuppressedMemoryIds.Count != 0
+                || outcomes.Any(outcome => outcome.Status != "deferred" || outcome.PagePaths is null || outcome.PagePaths.Length != 0
+                    || string.IsNullOrWhiteSpace(outcome.Reason) || !TextBounds.IsPersistable(outcome.Reason)
+                    || outcome.Reason.EnumerateRunes().Count() > 256))
+                throw new WikiEditorialException([new("wiki_deferred_batch", "outcomes", "An unfinished ordered batch must defer every request with a reason and no page writes, suppressions or destination paths.", true)]);
+            throw new MemoryCurationDeferredException("No requests or pages were changed: "
+                + string.Join("; ", outcomes.Select(outcome => outcome.RequestId.ToString("D") + ": " + outcome.Reason)));
+        }
+        var known = context.Select(page => page.Path).ToHashSet(StringComparer.Ordinal);
+        var writes = decision.Operations.Where(op => op.Action == CuratorPageAction.Upsert).Select(op => op.Path).ToHashSet(StringComparer.Ordinal);
+        var removed = decision.Operations.Where(op => op.Action == CuratorPageAction.Delete).Select(op => op.Path).ToHashSet(StringComparer.Ordinal);
+        foreach (var outcome in outcomes)
+        {
+            var request = requests.Single(item => item.Id == outcome.RequestId);
+            if (outcome.Status is not ("applied" or "already_represented" or "not_retained" or "deferred")
+                || string.IsNullOrWhiteSpace(outcome.Reason) || !TextBounds.IsPersistable(outcome.Reason)
+                || outcome.Reason.EnumerateRunes().Count() > 256 || outcome.PagePaths is null
+                || outcome.PagePaths.Length > MemoryCuratorWorker.MaxOperations
+                || outcome.PagePaths.Distinct(StringComparer.Ordinal).Count() != outcome.PagePaths.Length
+                || outcome.Status is ("not_retained" or "deferred") && outcome.PagePaths.Length != 0)
+                throw new WikiEditorialException([new("wiki_outcome_shape", "outcomes", "Supply valid distinct page paths and a specific reason; not_retained and deferred have no destination pages.", true)]);
+            if (outcome.PagePaths.Any(path => removed.Contains(path) || !known.Contains(path) && !writes.Contains(path))
+                || outcome.Status == "already_represented" && (outcome.PagePaths.Any(path => !known.Contains(path))
+                    || request.Action == MemoryEditAction.Remember && outcome.PagePaths.Length == 0)
+                || outcome.Status == "applied" && (decision.Operations.Count == 0 && decision.SuppressedMemoryIds.Count == 0
+                    || request.Action == MemoryEditAction.Remember && !outcome.PagePaths.Any(writes.Contains)))
+                throw new WikiEditorialException([new("wiki_outcome_target", outcome.RequestId.ToString(),
+                    "Outcome references must identify actual retained pages; applied remembers need a page written by this batch, and already_represented remembers need a supplied existing page.", true)]);
+        }
+    }
+
+    // Correct an invalid selection against the immutable supplied view before
+    // publication. This does not establish that the model chose the right fact
+    // to withdraw; action authority and exact live source checks remain in the
+    // store's atomic apply path.
+    internal static void ValidateSuppressions(IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
+        IReadOnlyList<Guid> suppressedMemoryIds, IReadOnlyList<MemoryEditQueue.ContextMemory> supplied)
+    {
+        if (suppressedMemoryIds.Count == 0) return;
+        if (!requests.Any(request => request.Action is MemoryEditAction.Revise or MemoryEditAction.Forget))
+            throw new WikiEditorialException([new("wiki_suppression_action", "suppressMemoryIds",
+                "Only an admitted revise or forget request permits suppression. This batch has neither; return an empty suppressMemoryIds array. No operations were applied.", true)]);
+        if (suppressedMemoryIds.Count != suppressedMemoryIds.Distinct().Count())
+            throw new WikiEditorialException([new("wiki_suppression_identity", "suppressMemoryIds",
+                "Copy each selected id from existingMemories at most once. No operations were applied.", true)]);
+        var known = supplied.Select(memory => memory.Id).ToHashSet();
+        if (suppressedMemoryIds.Any(id => !known.Contains(id)))
+            throw new WikiEditorialException([new("wiki_suppression_identity", "suppressMemoryIds",
+                "Suppress only exact ids supplied in existingMemories, not page ids, request ids, or invented ids. "
+                + (known.Count == 0 ? "No existing memories were supplied; return an empty array. "
+                    : "Supplied ids: " + string.Join(", ", supplied.Take(MemoryCuratorWorker.MaxContextMemories).Select(memory => memory.Id.ToString("D"))) + ". ")
+                + "No operations were applied.", true)]);
+    }
+
+    // Model claims about the supplied immutable view are correctable mistakes,
+    // not database races. Check them before publication; the store still rechecks
+    // the actual current records and source proofs under its original locks.
+    internal static void ValidatePageReferences(IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations,
+        IReadOnlyList<MemoryEditQueue.ContextPage> supplied)
+    {
+        var known = supplied.ToDictionary(page => page.Path, StringComparer.Ordinal);
+        foreach (var operation in operations)
+        {
+            known.TryGetValue(operation.Path, out var page);
+            if (operation.ExistingPageId is null && operation.ExistingUpdatedAt is null)
+            {
+                if (operation.Action != CuratorPageAction.Upsert)
+                    throw new WikiEditorialException([new("wiki_page_identity", operation.Path,
+                        "Deletion requires the exact identity and timestamp of a supplied complete existing page.", true)]);
+                if (page is not null)
+                    throw new WikiEditorialException([new("wiki_page_identity", operation.Path,
+                        $"This supplied page already exists. Copy id {page.Id:D} and updatedAt {MemoryCuratorWorker.CanonicalTimestamp(page.UpdatedAt)}; do not create a second identity.", true)]);
+                continue;
+            }
+            if (page is null)
+                throw new WikiEditorialException([new("wiki_page_context", operation.Path,
+                    "The complete existing page is not in existingPages. Load its scoped body using loadPageIds before replacing or deleting it; directory metadata does not authorize an edit.", true)]);
+            if (operation.ExistingPageId != page.Id || operation.ExistingUpdatedAt != page.UpdatedAt)
+                throw new WikiEditorialException([new("wiki_page_identity", operation.Path,
+                    $"Copy the supplied id {page.Id:D} and updatedAt {MemoryCuratorWorker.CanonicalTimestamp(page.UpdatedAt)} exactly. No operations were applied.", true)]);
+        }
+    }
+
+    // Every curated page writer participates in this short lock. Source/lease
+    // locks are acquired first by callers; no network/model work holds the lock.
+    internal static async Task AcquireAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var command = new NpgsqlCommand("SELECT pg_advisory_xact_lock(hashtextextended(@key,0));", connection, transaction);
+        command.Parameters.AddWithValue("key", $"wiki-edit/{owner:D}/{agent:D}");
+        await command.ExecuteNonQueryAsync(token);
+    }
+
+    internal static NpgsqlCommand LinkScanCommand(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid owner, Guid agent, IReadOnlyList<string> excludedPaths)
+    {
+        var command = new NpgsqlCommand("""
+            WITH candidates AS MATERIALIZED (
+                SELECT id,path,title,octet_length(markdown) AS size
+                FROM agent_memory_wiki_pages
+                WHERE owner_user_id=@owner AND agent_id=@agent AND NOT(path=ANY(@excluded))
+                ORDER BY path COLLATE "C" LIMIT 257
+            ), bounded AS (
+                SELECT *,sum(size) OVER(ORDER BY path COLLATE "C") AS bytes,
+                    row_number() OVER(ORDER BY path COLLATE "C") AS ordinal
+                FROM candidates
+            )
+            SELECT bounded.id,bounded.path,bounded.title,
+                CASE WHEN bounded.ordinal<=256 AND bounded.bytes<=@budget THEN page.markdown ELSE NULL END
+            FROM bounded JOIN agent_memory_wiki_pages page ON page.id=bounded.id
+                AND page.owner_user_id=@owner AND page.agent_id=@agent
+            WHERE bounded.bytes-bounded.size<=@budget
+            ORDER BY bounded.path COLLATE "C";
+            """, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("agent", agent);
+        command.Parameters.AddWithValue("excluded", excludedPaths.ToArray());
+        command.Parameters.AddWithValue("budget", MaxLinkScanBytes);
+        return command;
+    }
+
+    internal static async Task ValidateFinalAsync(NpgsqlConnection connection, NpgsqlTransaction? transaction,
+        Guid owner, Guid agent, IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations,
+        bool privacyWithdrawal, CancellationToken token)
+    {
+        var writes = operations.Where(op => op.Action == CuratorPageAction.Upsert).ToDictionary(op => op.Path, StringComparer.Ordinal);
+        var removed = operations.Where(op => op.Action == CuratorPageAction.Delete).Select(op => op.Path).ToHashSet(StringComparer.Ordinal);
+        var issues = new List<WikiLintIssue>();
+        var changedPaths = writes.Keys.Concat(removed).ToArray();
+        var duplicateTopics = writes.Values
+            .GroupBy(op => (Namespace(op.Path), op.Title!.Trim().ToUpperInvariant()))
+            .Where(group => group.Count() > 1 && group.Any(op => op.ExistingPageId is null));
+        foreach (var group in duplicateTopics)
+            issues.Add(new("wiki_topic_collision", group.First().Path, "A new page and another retained write claim the same namespace/title. Choose one canonical subject page or distinct subject titles.", true));
+        foreach (var op in writes.Values)
+        {
+            var structure = Inspect(op.Path, op.Title!, op.Markdown!);
+            issues.AddRange(structure.Issues.Where(issue => issue.Error));
+            // New topic collisions are actionable identity feedback, not a reason
+            // to invent a differently spelled path for the same visible subject.
+            if (op.ExistingPageId is null)
+            {
+                await using var collision = new NpgsqlCommand("""
+                    SELECT id,path FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent
+                      AND lower(btrim(title))=lower(btrim(@title)) AND NOT(path=ANY(@changed))
+                      AND CASE WHEN strpos(path,'/')=0 THEN '' ELSE regexp_replace(path,'/[^/]*$','') END
+                        = CASE WHEN strpos(@path,'/')=0 THEN '' ELSE regexp_replace(@path,'/[^/]*$','') END
+                    ORDER BY path COLLATE "C",id LIMIT 1;
+                    """, connection, transaction);
+                collision.Parameters.AddWithValue("owner", owner); collision.Parameters.AddWithValue("agent", agent);
+                collision.Parameters.AddWithValue("title", op.Title!); collision.Parameters.AddWithValue("path", op.Path);
+                collision.Parameters.AddWithValue("changed", changedPaths);
+                await using var reader = await collision.ExecuteReaderAsync(token);
+                if (await reader.ReadAsync(token))
+                    issues.Add(new("wiki_topic_collision", op.Path, $"Existing topic {reader.GetGuid(0):D} at {reader.GetString(1)} has this title. Load/reuse its full body or choose a genuinely distinct subject/title.", true));
+            }
+            var unresolved = structure.Links.Where(target => !writes.ContainsKey(target)).ToArray();
+            if (unresolved.Length == 0) continue;
+            var existing = new HashSet<string>(StringComparer.Ordinal);
+            await using (var targets = new NpgsqlCommand("SELECT path FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent AND path=ANY(@paths);", connection, transaction))
+            {
+                targets.Parameters.AddWithValue("owner", owner); targets.Parameters.AddWithValue("agent", agent); targets.Parameters.AddWithValue("paths", unresolved);
+                await using var reader = await targets.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) existing.Add(reader.GetString(0));
+            }
+            var missing = unresolved.Where(target => removed.Contains(target) || !existing.Contains(target)).ToArray();
+            if (missing.Length == 0) continue;
+            var oldLinks = Array.Empty<string>();
+            await using (var old = new NpgsqlCommand("SELECT markdown FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent AND path=@path;", connection, transaction))
+            {
+                old.Parameters.AddWithValue("owner", owner); old.Parameters.AddWithValue("agent", agent); old.Parameters.AddWithValue("path", op.Path);
+                if (await old.ExecuteScalarAsync(token) is string prior) oldLinks = Inspect(op.Path, op.Title!, prior).Links;
+            }
+            foreach (var target in missing)
+                // Missing old links do not strand unrelated safe corrections.
+                if (removed.Contains(target) || !oldLinks.Contains(target, StringComparer.Ordinal))
+                    issues.Add(new("wiki_link_missing", op.Path, $"Target {target} is absent from the proposed final Wiki. Create it in this batch, use an existing target, or remove the unsupported link.", true));
+        }
+        // Forgiveness of old lint never authorizes an ordinary merge to leave
+        // dangling references. Explicit privacy withdrawal takes precedence over
+        // navigation; deleted knowledge is not retained solely to preserve a link.
+        if (removed.Count > 0 && !privacyWithdrawal)
+        {
+            await using var inbound = LinkScanCommand(connection, transaction, owner, agent, changedPaths);
+            await using var reader = await inbound.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                if (reader.IsDBNull(3))
+                {
+                    issues.Add(new("wiki_link_scan_bound", "operations", "Inbound-link validation exceeds this bounded edit. Preserve existing page identities; reorganize without deleting them.", true)); break;
+                }
+                var structure = Inspect(reader.GetString(1), reader.GetString(2), reader.GetString(3));
+                if (structure.Issues.Any(issue => issue.Code == "wiki_link_bound"))
+                    issues.Add(new("wiki_link_scan_bound", reader.GetString(1), "An existing page has more links than can be verified here. Preserve the target identity rather than assume no inbound reference.", true));
+                foreach (var target in structure.Links.Where(removed.Contains))
+                    issues.Add(new("wiki_inbound_link", target, $"Retained page {reader.GetString(1)} links here. Load and update that page or retain this identity.", true));
+            }
+        }
+        if (issues.Count > 0) throw new WikiEditorialException(issues.Take(MaxIssues).ToArray());
+    }
+}

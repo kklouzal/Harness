@@ -55,6 +55,7 @@ services:
       Embeddings__Model: ${HARNESS_EMBEDDINGS_MODEL:-embedding-model}
       Embeddings__Dimensions: ${HARNESS_EMBEDDINGS_DIMENSIONS:-768}
       Embeddings__RequestTimeoutSeconds: ${HARNESS_EMBEDDINGS_TIMEOUT_SECONDS:-120}
+      WebSearch__StatePath: /var/lib/harness/web-search
       Workspaces__RootPath: /var/lib/harness/workspaces
       ExecutionRuntime__SocketPath: /run/harness-exec/runtime.sock
       ExecutionRuntime__TokenPath: /run/harness-exec/token
@@ -69,6 +70,7 @@ services:
       - workspace-data:/var/lib/harness/workspaces
       - codex-data:/var/lib/harness/codex
       - channel-data:/var/lib/harness/channels
+      - web-search-data:/var/lib/harness/web-search
       - exec-control:/run/harness-exec
     tmpfs:
       - /tmp:size=1073741824,mode=1777
@@ -195,4 +197,5 @@ volumes:
   workspace-data:
   codex-data:
   channel-data:
+  web-search-data:
   exec-control:

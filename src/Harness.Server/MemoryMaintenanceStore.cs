@@ -4,7 +4,7 @@ using System.Text;
 using Npgsql;
 using NpgsqlTypes;
 
-internal sealed class MemoryMaintenanceStore
+internal sealed partial class MemoryMaintenanceStore
 {
     internal const int BaselineConsolidationProviderCalls = 6;
     internal const int MaxConsolidationProviderCallsPerDay = 24;
@@ -238,6 +238,10 @@ internal sealed class MemoryMaintenanceStore
                         AND queued.available_at <= clock_timestamp())
                     OR (queued.status = 'processing'
                         AND queued.locked_at < clock_timestamp() - interval '30 minutes'))
+                  AND (queued.kind<>'dream' OR (
+                      SELECT count(*) FROM memory_write_candidates pending
+                      WHERE pending.owner_user_id=queued.owner_user_id AND pending.agent_id=queued.agent_id
+                        AND pending.status IN ('pending','processing')) < 100)
                   AND (queued.kind='dream' OR NOT EXISTS (
                       SELECT 1 FROM memory_write_candidates edit
                       WHERE edit.owner_user_id=queued.owner_user_id
@@ -1094,7 +1098,8 @@ internal sealed class MemoryMaintenanceStore
         IReadOnlyList<Guid> reviewedPageIds,
         int ambiguousCount,
         bool providerCallRegistered,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        IReadOnlyList<MemoryMaintenanceCoordinator.WikiConsolidationUpdate>? updates = null)
     {
         if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
             || suppliedPages.Count == 0
@@ -1113,8 +1118,40 @@ internal sealed class MemoryMaintenanceStore
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
         await ValidateConsolidationPagesAsync(
             connection, transaction, run, supplied, cancellationToken);
+        updates ??= [];
+        if (updates.Count > 3 || updates.Count > 0 && !providerCallRegistered
+            || updates.Select(update => update.PageId).Distinct().Count() != updates.Count
+            || updates.Any(update => !supplied.ContainsKey(update.PageId) || deletePageIds.Contains(update.PageId)
+                || string.IsNullOrWhiteSpace(update.Title) || update.Title.EnumerateRunes().Count() > MemoryWikiValidation.MaxTitleLength
+                || !TextBounds.IsPersistable(update.Title) || string.IsNullOrWhiteSpace(update.Markdown)
+                || !TextBounds.IsPersistable(update.Markdown) || Encoding.UTF8.GetByteCount(update.Markdown) > 32_768
+                || Encoding.UTF8.GetByteCount(supplied[update.PageId].Markdown) > 65_536)) return false;
+        var operations = ConsolidationOperations(suppliedPages, deletePageIds, updates);
+        await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, run.OwnerUserId, run.AgentId, operations, false, cancellationToken);
+        foreach (var update in updates.OrderBy(item => supplied[item.PageId].Path, StringComparer.Ordinal))
+        {
+            var original = supplied[update.PageId];
+            await using var write = new NpgsqlCommand("""
+                UPDATE agent_memory_wiki_pages SET title=@title,markdown=@markdown,
+                    updated_at=GREATEST(clock_timestamp(),updated_at+interval '1 microsecond')
+                WHERE id=@id AND owner_user_id=@owner AND agent_id=@agent AND revision=@revision RETURNING revision;
+                """, connection, transaction);
+            write.Parameters.AddWithValue("title", update.Title); write.Parameters.AddWithValue("markdown", update.Markdown);
+            write.Parameters.AddWithValue("id", original.Id); write.Parameters.AddWithValue("owner", run.OwnerUserId);
+            write.Parameters.AddWithValue("agent", run.AgentId); write.Parameters.AddWithValue("revision", original.Revision);
+            if (await write.ExecuteScalarAsync(cancellationToken) is not long revision) throw new ConsolidationProjectionChangedException();
+            await using var reviewed = new NpgsqlCommand("""
+                UPDATE memory_consolidation_page_state SET last_reviewed_revision=@revision,last_reviewed_at=clock_timestamp(),
+                    chunk_offset=0,chunk_keep_page_id=NULL,chunk_keep_revision=NULL,chunk_snapshot_revision=NULL
+                WHERE page_id=@id AND owner_user_id=@owner AND agent_id=@agent;
+                """, connection, transaction);
+            reviewed.Parameters.AddWithValue("revision", revision); reviewed.Parameters.AddWithValue("id", original.Id);
+            reviewed.Parameters.AddWithValue("owner", run.OwnerUserId); reviewed.Parameters.AddWithValue("agent", run.AgentId);
+            await reviewed.ExecuteNonQueryAsync(cancellationToken);
+        }
         foreach (var id in deletePageIds.Order())
         {
             await using var delete = new NpgsqlCommand("""
@@ -1129,8 +1166,8 @@ internal sealed class MemoryMaintenanceStore
             if (await delete.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new ConsolidationProjectionChangedException();
         }
-        var processed = 0;
-        foreach (var id in reviewedPageIds.Except(deletePageIds))
+        var processed = updates.Count;
+        foreach (var id in reviewedPageIds.Except(deletePageIds).Except(updates.Select(update => update.PageId)))
         {
             await using var review = new NpgsqlCommand("""
                 UPDATE memory_consolidation_page_state
@@ -1175,6 +1212,7 @@ internal sealed class MemoryMaintenanceStore
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        await MemoryWikiEditorial.AcquireAsync(connection, transaction, run.OwnerUserId, run.AgentId, cancellationToken);
         await ValidateConsolidationPagesAsync(connection, transaction, run,
             new[] { target.Page, keep.Page }.ToDictionary(page => page.Id), cancellationToken);
 
@@ -1211,6 +1249,8 @@ internal sealed class MemoryMaintenanceStore
         }
         else if (covered)
         {
+            await MemoryWikiEditorial.ValidateFinalAsync(connection, transaction, run.OwnerUserId, run.AgentId,
+                [new(CuratorPageAction.Delete, target.Page.Path, null, null, target.Page.Id, target.Page.UpdatedAt)], false, cancellationToken);
             if (target.ChunkOffset > 0
                 && (target.ChunkKeepPageId != keep.Page.Id
                     || target.ChunkKeepRevision != keep.Page.Revision

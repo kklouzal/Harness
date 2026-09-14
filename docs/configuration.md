@@ -117,3 +117,7 @@ A newer runtime-settings load or write supersedes older pending reads. A delayed
 replace the accepted settings, their revision, or their associated status. In-flight writes also prevent a
 same-tick duplicate save and a competing reload in the same application instance. Server revision checks and
 the actual subsequent-call activation policy remain unchanged.
+
+## Web Search
+
+`WebSearch:StatePath` / `WebSearch__StatePath` selects the server-only credential directory, default `/var/lib/harness/web-search`. The owner saves enablement, key, SafeSearch and locale defaults together through **Settings → Web Search**. This is independent of model-provider and runtime settings and starts disabled. The new persistent volume is not mounted in the execution sidecar. See [Web Search](web-search.md) for storage, deployment, query and quota boundaries.

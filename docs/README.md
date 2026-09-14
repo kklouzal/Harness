@@ -28,3 +28,7 @@ The [documentation archive](../review/documentation-history/README.md) contains 
 Keep future incident logs and work ledgers out of this active guide tree. Update the relevant guide when behavior changes, record operational evidence separately, and link the two only where the historical record explains a current limitation.
 
 [Project README](../README.md)
+
+## Public-web retrieval
+
+[Brave Web Search](web-search.md) covers owner-wide credentials, the agent tool, bounded evidence, caching, failure handling and private deployment state.

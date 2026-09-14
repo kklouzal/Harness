@@ -121,3 +121,13 @@ Before publishing documentation changes, verify relative file/heading links, mat
 [`Harness.Server.csproj`](../src/Harness.Server/Harness.Server.csproj); [`Harness.Server.Tests.csproj`](../tests/Harness.Server.Tests/Harness.Server.Tests.csproj); [`global.json`](../global.json); [`package.json`](../web/package.json); [`with-kubernetes-test-postgres`](../scripts/with-kubernetes-test-postgres); [`test-exec-launcher`](../scripts/test-exec-launcher); [`test-media-previews.mjs`](../scripts/test-media-previews.mjs).
 
 [Documentation index](README.md) · [Project README](../README.md)
+
+## Memory Wiki enhancement checks
+
+The server adds pinned `Markdig` 1.1.3 for CommonMark AST inspection; restore dependencies before building.
+Run `MemoryWikiEditorialTests`, `MemoryWikiEnhancementPostgreSqlTests`, existing curation/consolidation and
+source-correction tests, plus `wikiNavigation.test.ts` and `memoryWikiRequests.test.ts`. Database cases must
+use the isolated test target. Check the actual rendered topic tree, internal/backlinks and queue panel as
+well; helper/effect tests are not a browser test. Measure large scoped link-scan and directory query plans
+before asserting performance improvements. Keep automatic phase-two/three review and retirement proofs
+intact; this release has not replaced those policies with fewer reviews.

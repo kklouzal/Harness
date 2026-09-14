@@ -1,3 +1,4 @@
+import { wikiLinkPath } from './wikiNavigation.ts'
 import { createElement, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
@@ -8,7 +9,9 @@ function safeUrl(url: string): string {
   return defaultUrlTransform(url)
 }
 
-export function MessageBody({ content, kind }: { content: string; kind: MessageBodyKind }): ReactNode {
+export function MessageBody({ content, kind, onWikiNavigate }: {
+  content: string; kind: MessageBodyKind; onWikiNavigate?: (path: string) => void
+}): ReactNode {
   if (kind === 'plain') {
     return createElement('p', { className: 'plain-message-body' }, content)
   }
@@ -18,14 +21,17 @@ export function MessageBody({ content, kind }: { content: string; kind: MessageB
     { className: kind === 'wiki' ? 'assistant-message-body wiki-markdown-body' : 'assistant-message-body' },
     createElement(ReactMarkdown, {
       remarkPlugins: [remarkGfm],
-      urlTransform: safeUrl,
+      urlTransform: (url) => kind === 'wiki' && wikiLinkPath(url) !== null ? url : safeUrl(url),
       components: {
-        a: ({ children, href, node: _node, ...props }) => createElement('a', {
-          ...props,
-          ...(href ? { href } : {}),
-          target: '_blank',
-          rel: 'noopener noreferrer',
-        }, children),
+        a: ({ children, href, node: _node, ...props }) => {
+          const path = kind === 'wiki' ? wikiLinkPath(href) : null
+          if (path !== null) return createElement('button', {
+            type: 'button', className: 'wiki-internal-link', disabled: !onWikiNavigate,
+            onClick: () => onWikiNavigate?.(path), title: path,
+          }, children)
+          return createElement('a', { ...props, ...(href ? { href } : {}),
+            target: '_blank', rel: 'noopener noreferrer' }, children)
+        },
         img: ({ alt }) => alt || 'Image',
         table: ({ children, node: _node, ...props }) => createElement(
           'div',
