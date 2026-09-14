@@ -357,6 +357,30 @@ public sealed class GoalGuidanceStoreTests
     }
 
     [PostgreSqlFact]
+    public async Task CompactedToolArgumentsRestoreDeferredGoalAdmissionDespiteLongerResultText()
+    {
+        await using var f = await Fixture.Create();
+        var session = await f.Session();
+        var larger = f.Messages.Concat(new[]
+        {
+            HarnessMessage.Assistant(null, [new HarnessToolCall("historical", "file_write",
+                JsonSerializer.Serialize(new { content = new string('x', 4096) }))]),
+            HarnessMessage.ToolResult("historical", "")
+        }).ToList();
+        Assert.Single(await session.PrepareAsync(larger, false, false, true, f.Token), message => message.PendingGoalGuidance);
+        await session.SubmitAsync(larger, f.Token);
+        Assert.DoesNotContain(await session.PrepareAsync(larger, false, false, true, f.Token), message => message.PendingGoalGuidance);
+        var smaller = f.Messages.Concat(new[]
+        {
+            HarnessMessage.Assistant(null, [new HarnessToolCall("historical", "file_write", HarnessTranscript.SummaryDerivedArguments())]),
+            HarnessMessage.ToolResult("historical", HarnessTranscript.SummaryResultContent("Wrote a historical file."))
+        }).ToList();
+        Assert.True(HarnessTranscript.MeasureUtf8(smaller) < HarnessTranscript.MeasureUtf8(larger));
+        Assert.Single(await session.PrepareAsync(smaller, false, false, true, f.Token), message => message.PendingGoalGuidance);
+        Assert.Null((await f.Stored())!.DeliveredRevision);
+    }
+
+    [PostgreSqlFact]
     public async Task AShorterInputCanRetryAdmissionButGrowingHistoryDoesNotRepeatTheAttempt()
     {
         await using var f = await Fixture.Create();

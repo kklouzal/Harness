@@ -13,7 +13,7 @@ internal static class AttachFileTool
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Deliver a workspace file as an attachment on the next assistant message; a path alone is not a download. " +
-        "media_type for ambiguous names. No inline bytes.",
+        "Snapshots bytes; media_type for ambiguous names. No inline bytes.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

@@ -385,7 +385,8 @@ internal sealed partial class MemoryMaintenanceStore
             messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
                 reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
                 reader.IsDBNull(5) ? null : reader.GetGuid(5),
-                reader.IsDBNull(6) ? null : reader.GetDateTime(6)) { Origin = reader.GetString(7) });
+                reader.IsDBNull(6) ? null : reader.GetDateTime(6))
+            { Origin = reader.GetString(7) });
         var hasMore = messages.Count > limit;
         if (hasMore) messages.RemoveAt(messages.Count - 1);
         await reader.DisposeAsync();
@@ -1836,7 +1837,8 @@ internal sealed partial class MemoryMaintenanceStore
                     reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2),
                     reader.GetString(3), reader.GetDateTime(4),
                     reader.IsDBNull(5) ? null : reader.GetGuid(5),
-                    reader.IsDBNull(6) ? null : reader.GetDateTime(6)) { Origin = reader.GetString(7) });
+                    reader.IsDBNull(6) ? null : reader.GetDateTime(6))
+                { Origin = reader.GetString(7) });
         }
         if (current.Count != supplied.Count) return false;
 
@@ -1896,7 +1898,8 @@ internal sealed partial class MemoryMaintenanceStore
             while (await reader.ReadAsync(cancellationToken))
                 messages.Add(new DreamMessage(reader.GetGuid(0), reader.GetGuid(1),
                     reader.GetString(2), reader.GetString(3), reader.GetDateTime(4),
-                    reader.IsDBNull(5) ? null : reader.GetGuid(5)) { Origin = reader.GetString(6) });
+                    reader.IsDBNull(5) ? null : reader.GetGuid(5))
+                { Origin = reader.GetString(6) });
         }
         if (messages.Count == 0) return messages;
         return await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken);

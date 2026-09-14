@@ -90,7 +90,7 @@ public sealed class ModelFacingContractTests
     [Fact]
     public void PrivateFunctionsAreNotIntroducedIntoTheForegroundOrChildCatalog()
     {
-        Assert.Equal(30, HarnessToolCatalog.All.Count);
+        Assert.Equal(31, HarnessToolCatalog.All.Count);
         Assert.DoesNotContain(HarnessToolCatalog.All, tool => tool.Name == GoalProgressSummary.Name || tool.Name.StartsWith("submit_", StringComparison.Ordinal));
         Assert.Equal(HarnessToolCatalog.All.Count - SubagentTools.ToolDefinitions.Count - 1, HarnessToolCatalog.ChildTools.Count);
         Assert.DoesNotContain(HarnessToolCatalog.ChildTools, tool => tool.Name == YieldUntilTool.Name);
@@ -104,9 +104,9 @@ public sealed class ModelFacingContractTests
     {
         var prompt = MemoryCuratorWorker.SystemPrompt;
         Assert.DoesNotContain("Never change a path absent from existingPages", prompt);
-        Assert.Contains("only an existing page supplied in existingPages", prompt);
-        Assert.Contains("both existing fields null", prompt);
-        Assert.Contains("retain unaffected valid knowledge", prompt);
+        Assert.Contains("Copy exact identity/timestamp from an existingPages body", prompt);
+        Assert.Contains("both identity fields are null only when creating a genuinely new topic", prompt);
+        Assert.Contains("preserving unaffected valid knowledge", prompt);
         var decision = MemoryCuratorWorker.ParseDecision("{\"operations\":[{\"action\":\"upsert\",\"path\":\"new/topic\",\"title\":\"Topic\",\"markdown\":\"Verified knowledge.\",\"existingPageId\":null,\"existingUpdatedAt\":null}],\"suppressMemoryIds\":[]}");
         var operation = Assert.Single(decision.Operations);
         Assert.Equal(CuratorPageAction.Upsert, operation.Action);
@@ -172,8 +172,8 @@ public sealed class ModelFacingContractTests
         Assert.Null(error);
         Assert.False(question!.AllowMultiple);
         Assert.False(question.AllowCustomResponse);
-        Assert.Contains("terminal tool", AskUserTool.ToolDefinition.Description);
-        Assert.Contains("final tool", ContextTools.CompactToolDefinition.Description);
+        Assert.Contains("Final tool", AskUserTool.ToolDefinition.Description);
+        Assert.Contains("Final tool", ContextTools.CompactToolDefinition.Description);
     }
 
     [Fact]
@@ -184,7 +184,7 @@ public sealed class ModelFacingContractTests
         Assert.Contains(CronSchedule.MinimumRunDurationSeconds.ToString(CultureInfo.InvariantCulture), description);
         Assert.Contains(CronSchedule.MaximumRunDurationSeconds.ToString(CultureInfo.InvariantCulture), description);
         Assert.Contains("expected_revision from cron_list", CronTools.EditToolDefinition.Description);
-        Assert.Contains("never guess", CronTools.EditToolDefinition.Description);
+        Assert.Contains("copy job_id + expected_revision", CronTools.EditToolDefinition.Description);
         Assert.False(CronTools.TryParseEditArguments("{\"action\":\"edit\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"prompt\":\"Updated task\"}", out var arguments, out var error));
         Assert.Null(arguments);
         Assert.Contains("expected_revision", error);
@@ -194,11 +194,11 @@ public sealed class ModelFacingContractTests
     public void FileAndMemoryDescriptionsDoNotTurnPartialViewsIntoCompletenessClaims()
     {
         Assert.Contains("incomplete", FileTools.ListToolDefinition.Description);
-        Assert.Contains("do not prove absence", FileTools.SearchToolDefinition.Description);
-        Assert.Contains("whole-file hash", FileTools.EditToolDefinition.Description);
+        Assert.Contains("not proof of absence", FileTools.SearchToolDefinition.Description);
+        Assert.Contains("copy expected_sha256 from file_read", FileTools.EditToolDefinition.Description);
         Assert.Contains("require_sha256_match=true", FileTools.EditToolDefinition.Description);
-        Assert.Contains("not a complete inventory", MemoryTools.SearchToolDefinition.Description);
-        Assert.Contains("not guaranteed ranking", MemoryTools.EditToolDefinition.Description);
+        Assert.Contains("Ranked subset, not proof of absence", MemoryTools.SearchToolDefinition.Description);
+        Assert.Contains("ranking not guaranteed", MemoryTools.EditToolDefinition.Description);
         Assert.Contains("curated does not guarantee retention", MemoryTools.GetToolDefinition.Description);
     }
 
@@ -217,10 +217,10 @@ public sealed class ModelFacingContractTests
     public void ToolDescriptionsPreserveIndependentWorkAndVisualEvidenceBoundaries()
     {
         Assert.Contains("Independent foreground", ExecTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty("parallel").GetProperty("description").GetString());
-        Assert.Contains("no undo of effects", ExecCancelTool.ToolDefinition.Description);
+        Assert.Contains("No undo", ExecCancelTool.ToolDefinition.Description);
         Assert.Contains("not task success", ExecStatusTool.ToolDefinition.Description);
         Assert.Contains("Inspect with media_view", ImageGenerateTool.ToolDefinition.Description);
-        Assert.Contains("avoid blind retries", ImageGenerateTool.ToolDefinition.Description);
-        Assert.Contains("Zero-based tab index", PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty("index").GetProperty("description").GetString());
+        Assert.Contains("no blind retry", ImageGenerateTool.ToolDefinition.Description);
+        Assert.Contains("tab: 0-based", PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties").GetProperty("index").GetProperty("description").GetString());
     }
 }

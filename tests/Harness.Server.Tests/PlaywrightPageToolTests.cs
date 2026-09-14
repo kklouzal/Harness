@@ -98,8 +98,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         }).Length, 1, 5_000);
         Assert.Contains("untrusted", PlaywrightPageTool.ToolDefinition.Description,
             StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("30 minutes", PlaywrightPageTool.ToolDefinition.Description,
-            StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(30, schema.GetProperty("properties").GetProperty("idle_minutes").GetProperty("default").GetInt32());
     }
 
     [Theory]

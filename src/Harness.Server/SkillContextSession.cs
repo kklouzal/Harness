@@ -295,7 +295,8 @@ internal sealed partial class SkillContextSession
             JOIN messages anchor ON anchor.id=d.anchor_message_id AND anchor.execution_scope_id=scope.id
                 AND anchor.owner_user_id=scope.owner_user_id AND anchor.conversation_id=scope.conversation_id
                 AND anchor.role IN ('user','assistant')
-            LEFT JOIN tool_executions boundary ON boundary.id=d.boundary_tool_id AND boundary.execution_scope_id=scope.id
+            LEFT JOIN tool_executions boundary ON boundary.id=d.boundary_tool_id
+                AND EXISTS(SELECT 1 FROM runs boundary_run WHERE boundary_run.id=boundary.run_id AND boundary_run.execution_scope_id=scope.id)
                 AND boundary.owner_user_id=scope.owner_user_id AND boundary.conversation_id=scope.conversation_id
             WHERE d.scope_id=@scope AND scope.owner_user_id=@owner
                 AND (d.window_key=@window OR @native AND d.native_thread_id IS NOT NULL
@@ -446,7 +447,8 @@ internal sealed partial class SkillContextSession
                     AND s.retirement_reason IS DISTINCT FROM 'source_corrected'
                     AND s.retirement_reason IS DISTINCT FROM 'privacy'
                     AND (requested.boundary_tool_id IS NULL OR EXISTS(SELECT 1 FROM tool_executions boundary
-                        WHERE boundary.id=requested.boundary_tool_id AND boundary.execution_scope_id=@scope
+                        WHERE boundary.id=requested.boundary_tool_id
+                            AND EXISTS(SELECT 1 FROM runs boundary_run WHERE boundary_run.id=boundary.run_id AND boundary_run.execution_scope_id=@scope)
                             AND boundary.owner_user_id=@owner AND boundary.conversation_id=@conversation AND boundary.completed_at IS NOT NULL)
                         OR EXISTS(SELECT 1 FROM skill_context_deliveries prior WHERE prior.scope_id=@scope
                             AND prior.window_key=@window AND prior.skill_id=s.id AND prior.revision=requested.revision AND prior.native_thread_id IS NOT NULL))

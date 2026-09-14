@@ -95,8 +95,13 @@ internal sealed class WebSearchSettingsStore
             var temporary = Path.Combine(root, $".{owner:N}.{Guid.NewGuid():N}.tmp");
             try
             {
-                var options = new FileStreamOptions { Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
-                    Options = FileOptions.Asynchronous | FileOptions.WriteThrough };
+                var options = new FileStreamOptions
+                {
+                    Mode = FileMode.CreateNew,
+                    Access = FileAccess.Write,
+                    Share = FileShare.None,
+                    Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+                };
                 if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
                 await using (var stream = new FileStream(temporary, options))
                 {

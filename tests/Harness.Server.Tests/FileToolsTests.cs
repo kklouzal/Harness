@@ -287,7 +287,7 @@ public sealed class FileToolsTests : IDisposable
         Assert.Empty(extraHyphen.Matches);
         Assert.Contains(".NET nonbacktracking regex", FileTools.SearchToolDefinition.Description,
             StringComparison.Ordinal);
-        Assert.Contains("not rg syntax", FileTools.SearchToolDefinition.Description,
+        Assert.Contains("not rg", FileTools.SearchToolDefinition.Description,
             StringComparison.Ordinal);
 
         var bounded = await FileTools.SearchAsync(

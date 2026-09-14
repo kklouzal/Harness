@@ -164,6 +164,12 @@ internal sealed class SkillStore
         CREATE OR REPLACE FUNCTION withdraw_skill_contexts() RETURNS trigger LANGUAGE plpgsql AS $function$
         DECLARE key text; affected_run uuid; cancelled_id uuid; retention boolean := current_setting('harness.skill_cleanup',true)='retention';
         BEGIN
+            -- An owner deletion already cascades every scoped run and receipt.
+            -- Cancelling those doomed runs here would enqueue notifications for
+            -- the owner row that the outer DELETE has already removed.
+            IF NOT EXISTS(SELECT 1 FROM users WHERE id=OLD.owner_user_id) THEN
+                IF TG_OP='DELETE' THEN RETURN OLD; ELSE RETURN NEW; END IF;
+            END IF;
             FOR key IN SELECT OLD.evidence_key UNION SELECT evidence_key FROM skill_revisions WHERE skill_id=OLD.id ORDER BY 1 LOOP
                 PERFORM pg_advisory_xact_lock(hashtextextended(OLD.owner_user_id::text || ':' || key, 0));
             END LOOP;

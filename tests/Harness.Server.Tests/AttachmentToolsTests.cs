@@ -33,7 +33,7 @@ public sealed class AttachmentToolsTests
         Assert.Equal("attach_file", definition.Name);
         Assert.Contains("next assistant message", definition.Description,
             StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("Snapshot", definition.Description,
+        Assert.Contains("Snapshots bytes", definition.Description,
             StringComparison.OrdinalIgnoreCase);
         Assert.False(definition.InputSchema.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal(["path"], definition.InputSchema.GetProperty("required")
@@ -73,9 +73,9 @@ public sealed class AttachmentToolsTests
     {
         var definition = TextToSpeechTool.ToolDefinition;
         Assert.Equal("tts", definition.Name);
-        Assert.Contains("explicitly asked", definition.Description,
+        Assert.Contains("When asked for spoken output", definition.Description,
             StringComparison.OrdinalIgnoreCase);
-        Assert.Contains("configured TTS/default voice", definition.Description,
+        Assert.Contains("configured voice", definition.Description,
             StringComparison.OrdinalIgnoreCase);
         var properties = definition.InputSchema.GetProperty("properties");
         Assert.Equal(["text"], properties.EnumerateObject()

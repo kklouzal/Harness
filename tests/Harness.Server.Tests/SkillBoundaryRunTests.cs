@@ -108,6 +108,7 @@ public sealed partial class SkillEvidenceRegressionTests
                     ? ProviderCapabilities.Chat | ProviderCapabilities.InlineToolExecution | ProviderCapabilities.NativeContinuation
                     : ProviderCapabilities.Chat | ProviderCapabilities.DeferredToolExecution,
                 cancellationToken: f.Token, providerNativeContinuation: native ? executor : null,
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(16),
                 runtimeContextStatusService: scenario == "system" ? new RuntimeContextStatusService() : null,
                 providerRuntimeSystemMessage: scenario == "system" ? executor : null,
                 skillStore: f.Store);

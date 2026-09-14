@@ -14,7 +14,7 @@ public sealed class ContextToolsTests
         Assert.True(ContextTools.IsKnown(ContextTools.CompactName));
         Assert.False(ContextTools.IsKnown("context_reset"));
         Assert.Contains("not a deadline", ContextTools.StatusToolDefinition.Description);
-        Assert.Contains("deferred", ContextTools.CompactToolDefinition.Description);
+        Assert.Contains("Deferred", ContextTools.CompactToolDefinition.Description);
     }
 
     [Fact]

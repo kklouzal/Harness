@@ -82,13 +82,19 @@ public sealed class WebSearchServiceTests
     }
 
     [Theory]
-    [InlineData(401, "credentials_rejected")] [InlineData(403, "credentials_rejected")]
-    [InlineData(429, "rate_limited")] [InlineData(500, "provider_unavailable")]
-    [InlineData(302, "redirect_rejected")] [InlineData(422, "request_rejected")]
+    [InlineData(401, "credentials_rejected")]
+    [InlineData(403, "credentials_rejected")]
+    [InlineData(429, "rate_limited")]
+    [InlineData(500, "provider_unavailable")]
+    [InlineData(302, "redirect_rejected")]
+    [InlineData(422, "request_rejected")]
     public async Task FailureReturnsNoRawProviderBodyAndDoesNotBecomeCachedEmptySuccess(int status, string code)
     {
-        using var f = new Fixture { Response = (_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)
-            { Content = new StringContent(Fixture.Key + " PRIVATE_RESPONSE") }) };
+        using var f = new Fixture
+        {
+            Response = (_, _) => Task.FromResult(new HttpResponseMessage((HttpStatusCode)status)
+            { Content = new StringContent(Fixture.Key + " PRIVATE_RESPONSE") })
+        };
         await f.Configure();
         var failure = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.ExecuteAsync(f.Owner, new("q"), f.Token));
         Assert.Equal(code, failure.Code); Assert.DoesNotContain(Fixture.Key, failure.ToString()); Assert.DoesNotContain("PRIVATE_RESPONSE", failure.ToolResult());
@@ -274,14 +280,21 @@ public sealed class WebSearchServiceTests
                 LastQuery = Uri.UnescapeDataString(request.RequestUri.Query.TrimStart('?').Split('&').Single(pair => pair.StartsWith("q=", StringComparison.Ordinal))[2..]);
                 LastNoCache = request.Headers.CacheControl?.NoCache == true;
                 return await Response(LastQuery, token);
-            })) { Timeout = Timeout.InfiniteTimeSpan };
+            }))
+            { Timeout = Timeout.InfiniteTimeSpan };
             transport = new(client); Service = new(Store, transport, Clock);
         }
         internal Task<WebSearchSettingsResponse> Configure(bool enabled = true) => Service.UpdateAsync(Owner,
             new(Guid.Empty, enabled, "moderate", "US", "en", "replace", Key), Token);
         internal static HttpResponseMessage Success(string query) => new(HttpStatusCode.OK)
-        { Content = new StringContent(JsonSerializer.Serialize(new { type = "search", query = new { original = query, more_results_available = false },
-            web = new { results = new[] { new { title = "Reference", url = "https://example.org/reference", description = "A useful result; check its qualifications." } } } }), Encoding.UTF8, "application/json") };
+        {
+            Content = new StringContent(JsonSerializer.Serialize(new
+            {
+                type = "search",
+                query = new { original = query, more_results_available = false },
+                web = new { results = new[] { new { title = "Reference", url = "https://example.org/reference", description = "A useful result; check its qualifications." } } }
+            }), Encoding.UTF8, "application/json")
+        };
         public void Dispose() { transport.Dispose(); client.Dispose(); if (Directory.Exists(Root)) Directory.Delete(Root, true); }
     }
     private sealed class Handler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> action) : HttpMessageHandler

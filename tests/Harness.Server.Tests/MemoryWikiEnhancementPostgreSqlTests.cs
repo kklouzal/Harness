@@ -209,14 +209,21 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
     public async Task ReorganizationKeepsPageIdentityAndMarksItsProducedRevisionReviewed()
     {
         await using var f = await Fixture.Create();
+        // This single-agent scheduler scenario has no cross-agent lookup work.
+        await f.Sql("DELETE FROM agents WHERE id=@other AND owner_user_id=@owner;");
         var page = await f.Wiki.UpsertAsync(f.Owner, f.Agent, "systems/database", "Database", "We selected PostgreSQL. We created a migration. Production verification is pending.", f.Token);
         var store = new MemoryMaintenanceStore(f.ConnectionString);
         await store.EnsureDueRunsAsync(f.Token);
         var run = (await store.ClaimAsync(f.Token))!;
         Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Consolidate, run.Kind);
+        Assert.Equal(f.Owner, run.OwnerUserId);
+        Assert.Equal(f.Agent, run.AgentId);
         Assert.True(await store.RefreshConsolidationIndexAsync(run, f.Token) > 0);
         run = (await store.ClaimAsync(f.Token))!;
         run = (await store.RegisterProviderCallAsync(run, f.Token))!;
+        Assert.Equal(f.Owner, run.OwnerUserId);
+        Assert.Equal(f.Agent, run.AgentId);
+        Assert.True(page.Revision > 0 && page.Revision <= run.TargetRevision);
         var replacement = "# Database\n## Current state\nPostgreSQL is selected. The migration exists; production verification remains pending.";
         Assert.True(await store.ApplyConsolidationReviewAsync(run, [page], [], [page.Id], 0, true, f.Token,
             [new(page.Id, page.Title, replacement)]));
@@ -248,7 +255,9 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             calls++;
             return Task.FromResult<object>(new
             {
-                operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+                operations = Array.Empty<object>(),
+                suppressMemoryIds = Array.Empty<string>(),
+                loadPageIds = Array.Empty<string>(),
                 outcomes = source.GetProperty("editRequests").EnumerateArray().Select(request => new
                 { requestId = request.GetProperty("id").GetString(), status = "deferred", reason = "Required complete topic does not fit the current bounded context.", pagePaths = Array.Empty<string>() }).ToArray()
             });
@@ -266,13 +275,16 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
     public async Task DreamBackpressureDoesNotProduceAheadOfAnUncuratedAgentBacklog()
     {
         await using var f = await Fixture.Create();
+        // This single-agent scheduler scenario has no cross-agent lookup work.
+        await f.Sql("DELETE FROM agents WHERE id=@other AND owner_user_id=@owner;");
         var conversation = Guid.NewGuid();
         await f.Sql("""
             INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Old source');
             INSERT INTO messages(id,owner_user_id,conversation_id,role,content,created_at)
                 VALUES(gen_random_uuid(),@owner,@conversation,'user','Established source fact.',clock_timestamp()-interval '8 days');
-            INSERT INTO memory_write_candidates(id,owner_user_id,agent_id,action,content)
-                SELECT gen_random_uuid(),@owner,@agent,'remember','Queued fact '||n FROM generate_series(1,100) n;
+            INSERT INTO memory_write_candidates(id,owner_user_id,agent_id,action,content,content_hash)
+                SELECT gen_random_uuid(),@owner,@agent,'remember','Queued fact '||n,
+                    sha256(convert_to('Queued fact '||n,'UTF8')) FROM generate_series(1,100) n;
             """, ("conversation", conversation));
         var store = new MemoryMaintenanceStore(f.ConnectionString);
         await store.EnsureDueRunsAsync(f.Token);
@@ -283,6 +295,7 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
         await f.Sql("UPDATE memory_write_candidates SET status='curated' WHERE id=(SELECT id FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent ORDER BY created_at,id LIMIT 1);");
         var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync(f.Token));
         Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Dream, run.Kind);
+        Assert.Equal(f.Agent, run.AgentId);
         Assert.Equal(conversation, run.ConversationId);
         Assert.True(await store.ReleaseAsync(run, f.Token));
     }
@@ -356,8 +369,13 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
                 using var feedback = JsonDocument.Parse(messages[3].GetProperty("content").GetString()!);
                 Assert.Contains("wiki_page_context", feedback.RootElement.GetProperty("error").GetString());
                 Assert.Contains(existing.Id.ToString("D"), feedback.RootElement.GetProperty("error").GetString());
-                return new { operations = Array.Empty<object>(), suppressMemoryIds = Array.Empty<string>(),
-                    outcomes = Array.Empty<object>(), loadPageIds = new[] { existing.Id.ToString("D") } };
+                return new
+                {
+                    operations = Array.Empty<object>(),
+                    suppressMemoryIds = Array.Empty<string>(),
+                    outcomes = Array.Empty<object>(),
+                    loadPageIds = new[] { existing.Id.ToString("D") }
+                };
             }
             Assert.Equal(3, calls);
             Assert.Equal(4, messages.GetArrayLength());
@@ -553,8 +571,10 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             var result = JsonSerializer.SerializeToElement(Decision(source, [New("systems/database", "Database", "PostgreSQL is selected; deployment remains pending.")]));
             return new
             {
-                operations = result.GetProperty("operations"), outcomes = result.GetProperty("outcomes"),
-                loadPageIds = Array.Empty<string>(), suppressMemoryIds = new[] { (calls == 1 ? Guid.NewGuid() : old.Id).ToString("D") }
+                operations = result.GetProperty("operations"),
+                outcomes = result.GetProperty("outcomes"),
+                loadPageIds = Array.Empty<string>(),
+                suppressMemoryIds = new[] { (calls == 1 ? Guid.NewGuid() : old.Id).ToString("D") }
             };
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
@@ -582,8 +602,10 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             var result = JsonSerializer.SerializeToElement(Decision(source, [New("systems/maintenance", "Maintenance", "The office has a weekly maintenance window.")]));
             return Task.FromResult<object>(new
             {
-                operations = result.GetProperty("operations"), outcomes = result.GetProperty("outcomes"),
-                loadPageIds = Array.Empty<string>(), suppressMemoryIds = calls == 1 ? new[] { request.Id.ToString("D") } : Array.Empty<string>()
+                operations = result.GetProperty("operations"),
+                outcomes = result.GetProperty("outcomes"),
+                loadPageIds = Array.Empty<string>(),
+                suppressMemoryIds = calls == 1 ? new[] { request.Id.ToString("D") } : Array.Empty<string>()
             });
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
@@ -604,8 +626,10 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             var result = JsonSerializer.SerializeToElement(Decision(source, [New("systems/database", "Database", "A proposed new constraint.")]));
             return Task.FromResult<object>(new
             {
-                operations = result.GetProperty("operations"), outcomes = result.GetProperty("outcomes"),
-                loadPageIds = Array.Empty<string>(), suppressMemoryIds = new[] { request.Id.ToString("D") }
+                operations = result.GetProperty("operations"),
+                outcomes = result.GetProperty("outcomes"),
+                loadPageIds = Array.Empty<string>(),
+                suppressMemoryIds = new[] { request.Id.ToString("D") }
             });
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
@@ -634,8 +658,10 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             var result = JsonSerializer.SerializeToElement(Decision(source, [New("systems/database", "Database", "This stale rewrite must not commit.")]));
             return new
             {
-                operations = result.GetProperty("operations"), outcomes = result.GetProperty("outcomes"),
-                loadPageIds = Array.Empty<string>(), suppressMemoryIds = new[] { old.Id.ToString("D") }
+                operations = result.GetProperty("operations"),
+                outcomes = result.GetProperty("outcomes"),
+                loadPageIds = Array.Empty<string>(),
+                suppressMemoryIds = new[] { old.Id.ToString("D") }
             };
         });
         Assert.Equal(1, await worker.ProcessAvailableAsync(f.Token));
@@ -714,13 +740,23 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
     private static object Decision(JsonElement source, IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations) => new
     {
         operations = operations.Select(op => op.Action == CuratorPageAction.Upsert
-            ? (object)new { action = "upsert", path = op.Path, title = op.Title, markdown = op.Markdown,
-                existingPageId = op.ExistingPageId?.ToString("D"), existingUpdatedAt = op.ExistingUpdatedAt is { } at ? MemoryCuratorWorker.CanonicalTimestamp(at) : null }
+            ? (object)new
+            {
+                action = "upsert",
+                path = op.Path,
+                title = op.Title,
+                markdown = op.Markdown,
+                existingPageId = op.ExistingPageId?.ToString("D"),
+                existingUpdatedAt = op.ExistingUpdatedAt is { } at ? MemoryCuratorWorker.CanonicalTimestamp(at) : null
+            }
             : new { action = "delete", path = op.Path, existingPageId = op.ExistingPageId?.ToString("D"), existingUpdatedAt = MemoryCuratorWorker.CanonicalTimestamp(op.ExistingUpdatedAt!.Value) }).ToArray(),
-        suppressMemoryIds = Array.Empty<string>(), loadPageIds = Array.Empty<string>(),
+        suppressMemoryIds = Array.Empty<string>(),
+        loadPageIds = Array.Empty<string>(),
         outcomes = source.GetProperty("editRequests").EnumerateArray().Select((request, index) => new
         {
-            requestId = request.GetProperty("id").GetString(), status = "applied", reason = "Supported knowledge was applied without weakening qualifications.",
+            requestId = request.GetProperty("id").GetString(),
+            status = "applied",
+            reason = "Supported knowledge was applied without weakening qualifications.",
             pagePaths = operations.Where(op => op.Action == CuratorPageAction.Upsert).Select(op => op.Path).Take(5).ToArray()
         }).ToArray()
     };
@@ -775,9 +811,12 @@ public sealed class MemoryWikiEnhancementPostgreSqlTests
             Assert.Equal(MemoryCompletionSchemas.Curator.Name, body.RootElement.GetProperty("response_format").GetProperty("json_schema").GetProperty("name").GetString());
             using var source = JsonDocument.Parse(messages[1].GetProperty("content").GetString()!);
             var content = JsonSerializer.Serialize(await response(messages, source.RootElement));
-            return new(HttpStatusCode.OK) { Content = new StringContent(JsonSerializer.Serialize(new
+            return new(HttpStatusCode.OK)
+            {
+                Content = new StringContent(JsonSerializer.Serialize(new
                 { choices = new[] { new { index = 0, finish_reason = "stop", message = new { role = "assistant", content } } } }))
-                { Headers = { ContentType = new MediaTypeHeaderValue("application/json") } } };
+                { Headers = { ContentType = new MediaTypeHeaderValue("application/json") } }
+            };
         }
     }
 }

@@ -148,8 +148,13 @@ internal static class MemoryWikiEndpoints
         try
         {
             var page = await wikiStore.DirectoryAsync(currentIdentity.User.Id, agentId, normalized, after, size, cancellationToken);
-            return Results.Ok(new { pages = page.Pages.Select(item => new
-                { item.Id,item.Path,item.Title,item.CreatedAt,item.UpdatedAt,item.Bytes,revision=item.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture) }), page.HasMore,page.NextCursor });
+            return Results.Ok(new
+            {
+                pages = page.Pages.Select(item => new
+                { item.Id, item.Path, item.Title, item.CreatedAt, item.UpdatedAt, item.Bytes, revision = item.Revision.ToString(System.Globalization.CultureInfo.InvariantCulture) }),
+                page.HasMore,
+                page.NextCursor
+            });
         }
         catch (ArgumentException exception) { return Results.BadRequest(new { error = exception.Message }); }
     }

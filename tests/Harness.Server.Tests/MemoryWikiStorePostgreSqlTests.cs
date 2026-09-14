@@ -281,7 +281,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
             Assert.Equal(oversized.Id, unchanged!.Id);
             Assert.Equal(oversizedMarkdown, unchanged.Markdown);
             await AssertCandidateState(connectionString,
-                await CandidateIds(connectionString, owner.Id, agent), "pending", 1, "edit_conflict");
+                await CandidateIds(connectionString, owner.Id, agent), "pending", 1,
+                "wiki_validation_failed: wiki_page_context (oversized): The complete existing page is not in existingPages. Load its scoped body using loadPageIds before replacing or deleting it; directory metadata does not authorize an edit.");
         }
         finally
         {
@@ -1234,7 +1235,8 @@ public sealed class MemoryWikiStorePostgreSqlTests
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var factory = new HttpClientFactory(new CuratorAdmissionHandler
         {
-            InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests
+            InnerHandler = handler,
+            MaxAdmittedRequests = maxAdmittedRequests
         });
         var contextService = new OpenAiCompatibleContextService(factory);
         var statusProbe = new ProviderStatusProbe(factory);
@@ -1264,7 +1266,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var changed = value.GetProperty("operations").GetArrayLength() > 0 || value.GetProperty("suppressMemoryIds").GetArrayLength() > 0;
         return CuratorResponse(new
         {
-            operations = value.GetProperty("operations"), suppressMemoryIds = value.GetProperty("suppressMemoryIds"), loadPageIds = Array.Empty<string>(),
+            operations = value.GetProperty("operations"),
+            suppressMemoryIds = value.GetProperty("suppressMemoryIds"),
+            loadPageIds = Array.Empty<string>(),
             outcomes = source.GetProperty("editRequests").EnumerateArray().Select(edit => new
             {
                 requestId = edit.GetProperty("id").GetString(),

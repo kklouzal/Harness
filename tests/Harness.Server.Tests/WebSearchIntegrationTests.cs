@@ -33,7 +33,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             await search.Service.UpdateAsync(fixture.UserId, new(Guid.Empty, true, "moderate", "US", "en", "replace", WebSearchServiceTests.Fixture.Key), TestContext.Current.CancellationToken);
             if (transportCancellation) search.Response = (_, _) => throw new TaskCanceledException("PRIVATE_PROVIDER_ERROR");
             else if (fail) search.Response = (_, _) => Task.FromResult(new HttpResponseMessage(HttpStatusCode.Forbidden)
-                { Content = new StringContent(WebSearchServiceTests.Fixture.Key + " PRIVATE_PROVIDER_ERROR") });
+            { Content = new StringContent(WebSearchServiceTests.Fixture.Key + " PRIVATE_PROVIDER_ERROR") });
             var failureCode = transportCancellation ? "transport_unavailable" : "credentials_rejected";
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
             var turns = 0;
@@ -48,7 +48,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     if (!inline) return new(null, null, null, null,
                         [new("search-call", WebSearchTool.Name, "{\"query\":\"q\",\"spellcheck\":false}")], new(null, null, null), HarnessFinishReason.ToolCalls);
                     Assert.NotNull(request.ToolCallback);
-                    var result = await request.ToolCallback(new(new("search-call", WebSearchTool.Name, "{\"query\":\"q\",\"spellcheck\":false}"), []), token);
+                    var result = await request.ToolCallback(new("search-call", WebSearchTool.Name, "{\"query\":\"q\",\"spellcheck\":false}"), token);
                     Assert.Equal(!fail, result.Success);
                     AssertWebPayload(result.Content, fail, failureCode);
                 }
@@ -132,18 +132,42 @@ public sealed class WebSearchEndpointTests
             using var client = app.CreateClient();
             using var first = await client.GetAsync("/api/web-search/settings");
             first.EnsureSuccessStatusCode(); Assert.True(first.Headers.CacheControl!.NoStore);
-            using var unknown = await client.PutAsJsonAsync("/api/web-search/settings", new { owner = Guid.NewGuid(), expectedRevision = Guid.Empty,
-                enabled = false, safeSearch = "moderate", country = "US", language = "en", apiKey = "PRIVATE_REJECTED", keyAction = "replace" });
+            using var unknown = await client.PutAsJsonAsync("/api/web-search/settings", new
+            {
+                owner = Guid.NewGuid(),
+                expectedRevision = Guid.Empty,
+                enabled = false,
+                safeSearch = "moderate",
+                country = "US",
+                language = "en",
+                apiKey = "PRIVATE_REJECTED",
+                keyAction = "replace"
+            });
             Assert.Equal(HttpStatusCode.BadRequest, unknown.StatusCode); Assert.DoesNotContain("PRIVATE_REJECTED", await unknown.Content.ReadAsStringAsync());
-            using var saved = await client.PutAsJsonAsync("/api/web-search/settings", new { expectedRevision = Guid.Empty, enabled = false,
-                safeSearch = "moderate", country = "US", language = "en", apiKey = WebSearchServiceTests.Fixture.Key, keyAction = "replace" });
+            using var saved = await client.PutAsJsonAsync("/api/web-search/settings", new
+            {
+                expectedRevision = Guid.Empty,
+                enabled = false,
+                safeSearch = "moderate",
+                country = "US",
+                language = "en",
+                apiKey = WebSearchServiceTests.Fixture.Key,
+                keyAction = "replace"
+            });
             saved.EnsureSuccessStatusCode(); var body = await saved.Content.ReadAsStringAsync(); Assert.DoesNotContain(WebSearchServiceTests.Fixture.Key, body);
             using var savedDocument = JsonDocument.Parse(body);
             var revision = savedDocument.RootElement.GetProperty("settings").GetProperty("revision").GetGuid();
             using var tested = await client.PostAsJsonAsync("/api/web-search/test", new { expectedRevision = revision });
             tested.EnsureSuccessStatusCode(); Assert.Equal(1, fixture.Calls);
-            using var stale = await client.PutAsJsonAsync("/api/web-search/settings", new { expectedRevision = Guid.Empty, enabled = false,
-                safeSearch = "strict", country = "GB", language = "en", keyAction = "remove" });
+            using var stale = await client.PutAsJsonAsync("/api/web-search/settings", new
+            {
+                expectedRevision = Guid.Empty,
+                enabled = false,
+                safeSearch = "strict",
+                country = "GB",
+                language = "en",
+                keyAction = "remove"
+            });
             Assert.Equal(HttpStatusCode.Conflict, stale.StatusCode);
             Assert.Equal(WebSearchServiceTests.Fixture.Key, (await fixture.Store.ReadAsync(owner.Id, TestContext.Current.CancellationToken)).Key);
             Assert.Null((await fixture.Store.ReadAsync(Guid.NewGuid(), TestContext.Current.CancellationToken)).Key);

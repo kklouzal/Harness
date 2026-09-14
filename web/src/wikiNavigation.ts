@@ -23,11 +23,13 @@ export function wikiPageEndpoint(agent: string, selection: string): string {
   if (path !== null) return `/api/agents/${encodeURIComponent(agent)}/memory-wiki/page?${new URLSearchParams({ path })}`
   return `/api/agents/${encodeURIComponent(agent)}/memory-wiki/pages/${encodeURIComponent(selection)}`
 }
-export function decodeWikiDirectory(value: unknown): WikiDirectoryPage {
+export function decodeWikiDirectory(value: unknown, after: string | null = null): WikiDirectoryPage {
   if (!isRecord(value) || !Array.isArray(value.pages) || value.pages.length > 100 || typeof value.hasMore !== 'boolean' ||
     (value.nextCursor !== null && (typeof value.nextCursor !== 'string' || !value.nextCursor || value.nextCursor.length > 4096)) ||
     value.hasMore !== (value.nextCursor !== null) || value.hasMore && value.pages.length === 0)
     throw new Error('Invalid Wiki directory response; refresh the page.')
+  if (after !== null && value.nextCursor === after)
+    throw new Error('Wiki directory pagination did not advance; refresh the page.')
   const ids = new Set<string>(); let previous = ''
   for (const page of value.pages as unknown[]) {
     if (!isRecord(page) || typeof page.id !== 'string' || !uuid.test(page.id) || ids.has(page.id.toLowerCase()) ||

@@ -257,7 +257,7 @@ public sealed class MemoryToolsTests
             Assert.DoesNotContain("queue", agentContract, StringComparison.Ordinal);
         });
         Assert.Contains("searchable immediately", MemoryTools.EditToolDefinition.Description, StringComparison.Ordinal);
-        Assert.Contains("asynchronous curation", MemoryTools.EditToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("Revise/forget asynchronously", MemoryTools.EditToolDefinition.Description, StringComparison.Ordinal);
         Assert.Contains("curation state", MemoryTools.ListToolDefinition.Description, StringComparison.Ordinal);
     }
 

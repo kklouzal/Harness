@@ -218,8 +218,16 @@ internal sealed class WebSearchService
     internal static string CacheKey(Guid owner, WebSearchConfiguration config, WebSearchTool.Arguments args) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
         {
-            version = 1, owner, config.Revision, args.Query, args.Count, args.Page, args.Freshness, args.Spellcheck,
-            country = args.Country ?? config.Preferences.Country, language = args.Language ?? config.Preferences.Language,
+            version = 1,
+            owner,
+            config.Revision,
+            args.Query,
+            args.Count,
+            args.Page,
+            args.Freshness,
+            args.Spellcheck,
+            country = args.Country ?? config.Preferences.Country,
+            language = args.Language ?? config.Preferences.Language,
             config.Preferences.SafeSearch
         })));
     private WebSearchResult? CachedResult(string key)

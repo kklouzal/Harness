@@ -225,16 +225,27 @@ internal sealed class MemoryCuratorWorker(
             {
                 editRequests = requests.Select(request => new
                 {
-                    id = request.Id, action = request.Action.ToContractValue(), content = request.Content,
+                    id = request.Id,
+                    action = request.Action.ToContractValue(),
+                    content = request.Content,
                     origin = request.Origin == MemoryEditOrigin.Explicit ? "explicit" : "dream",
-                    effectiveAt = CanonicalTimestamp(request.EffectiveAt), evidenceMessageIds = request.EvidenceMessageIds
+                    effectiveAt = CanonicalTimestamp(request.EffectiveAt),
+                    evidenceMessageIds = request.EvidenceMessageIds
                 }),
-                pageDirectory = directory.Select(page => new { page.Id, page.Path, page.Title, page.Bytes,
-                    updatedAt = CanonicalTimestamp(page.UpdatedAt), bodySupplied = context.Any(item => item.PageId == page.Id) }),
+                pageDirectory = directory.Select(page => new
+                {
+                    page.Id,
+                    page.Path,
+                    page.Title,
+                    page.Bytes,
+                    updatedAt = CanonicalTimestamp(page.UpdatedAt),
+                    bodySupplied = context.Any(item => item.PageId == page.Id)
+                }),
                 directoryIsPartial = true,
                 remainingContextRequests = expanded ? 0 : 1,
                 remainingRepairs = repaired ? 0 : 1,
-                existingPages = context.Select(page => page.Payload), existingMemories = memories,
+                existingPages = context.Select(page => page.Payload),
+                existingMemories = memories,
                 existingLint = context.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Payload.Title, page.Payload.Markdown).Issues).Take(24)
             }, MemoryWikiEditorial.Json);
             var content = await CompleteAsync(providerAdapters, provider, source, token, history,
@@ -284,7 +295,8 @@ internal sealed class MemoryCuratorWorker(
                 history.Add(HarnessMessage.Assistant(content));
                 history.Add(HarnessMessage.User(JsonSerializer.Serialize(new
                 {
-                    origin = "harness_curator_validation", applied = false,
+                    origin = "harness_curator_validation",
+                    applied = false,
                     error = TextBounds.BoundDiagnostic(exception.Message, 3500),
                     instruction = "Return the complete corrected intended final batch. No operation or outcome from the rejected batch was applied; preserve unaffected valid knowledge."
                 })));

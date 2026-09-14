@@ -140,6 +140,52 @@ public sealed partial class CodexAppServerClientTests
         Assert.True(process.Disposed);
     }
 
+    [Fact]
+    public async Task LogoutDuringAccountReadCannotBeOverwrittenByItsStaleSuccess()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(15));
+        var readStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var returnRead = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var account = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+            readStarted.TrySetResult();
+            await returnRead.Task.WaitAsync(deadline.Token);
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "stale@example.test", planType = "plus" },
+                requiresOpenaiAuth = true
+            });
+            await process.ServerLifetime;
+        });
+        await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        await using var initial = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            cancellationToken: deadline.Token);
+        var process = factory.Process!;
+        var authentication = host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            requireAuthentication: true, cancellationToken: deadline.Token);
+        await readStarted.Task.WaitAsync(deadline.Token);
+        using var payload = JsonDocument.Parse("{\"authMode\":null}");
+        CaptureAuthenticationNotification(initial.Connection)(new(CodexAppServerProtocol.AccountUpdatedMethod, payload.RootElement));
+        // A late login observer is subject to the same revocation fence.
+        initial.SetAuthenticationState(true);
+        returnRead.TrySetResult();
+        await Assert.ThrowsAsync<CodexAuthenticationRequiredException>(async () =>
+        {
+            await using var unexpected = await authentication;
+        });
+        await using var replacement = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            cancellationToken: deadline.Token);
+        Assert.NotSame(initial.Connection, replacement.Connection);
+        Assert.True(process.Disposed);
+        replacement.SetAuthenticationState(true);
+        await using var authenticatedReplacement = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            requireAuthentication: true, cancellationToken: deadline.Token);
+        Assert.Same(replacement.Connection, authenticatedReplacement.Connection);
+    }
+
     private static Action<CodexAppServerNotification> CaptureAuthenticationNotification(CodexAppServerConnection connection) =>
         Assert.IsType<Action<CodexAppServerNotification>>(
             typeof(CodexAppServerConnection).GetField("NotificationReceived", BindingFlags.Instance | BindingFlags.NonPublic)!

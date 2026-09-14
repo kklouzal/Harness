@@ -58,17 +58,20 @@ internal static class MemoryCompletionSchemas
                 },
                 outcomes = new
                 {
-                    type = "array", maxItems = MemoryCuratorWorker.BatchSize,
+                    type = "array",
+                    maxItems = MemoryCuratorWorker.BatchSize,
                     items = new
                     {
-                        type = "object", additionalProperties = false,
+                        type = "object",
+                        additionalProperties = false,
                         properties = new
                         {
                             requestId = new { type = "string" },
                             status = new { type = "string", @enum = new[] { "applied", "already_represented", "not_retained", "deferred" } },
                             reason = new { type = "string" },
                             pagePaths = new { type = "array", maxItems = MemoryCuratorWorker.MaxOperations, items = new { type = "string" } }
-                        }, required = new[] { "requestId", "status", "reason", "pagePaths" }
+                        },
+                        required = new[] { "requestId", "status", "reason", "pagePaths" }
                     }
                 },
                 loadPageIds = new { type = "array", maxItems = 4, items = new { type = "string" } },
@@ -129,10 +132,15 @@ internal static class MemoryCompletionSchemas
             {
                 updates = new
                 {
-                    type = "array", maxItems = 3,
-                    items = new { type = "object", additionalProperties = false,
+                    type = "array",
+                    maxItems = 3,
+                    items = new
+                    {
+                        type = "object",
+                        additionalProperties = false,
                         properties = new { pageId = new { type = "string" }, title = new { type = "string" }, markdown = new { type = "string" } },
-                        required = new[] { "pageId", "title", "markdown" } }
+                        required = new[] { "pageId", "title", "markdown" }
+                    }
                 },
                 groups = new
                 {

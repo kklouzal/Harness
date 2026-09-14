@@ -28,14 +28,14 @@ public sealed class ImageGenerationToolTests
         Assert.Equal("image_generate", ImageGenerateTool.Name);
         Assert.Equal(ImageGenerateTool.Name, ImageGenerateTool.ToolDefinition.Name);
         Assert.Contains("not scripts/direct API calls", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
-        Assert.Contains("unless explicitly requested", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
+        Assert.Contains("unless requested", ImageGenerateTool.ToolDefinition.Description, StringComparison.Ordinal);
         var schema = ImageGenerateTool.ToolDefinition.InputSchema;
         Assert.Equal(new[] { "prompt", "negative_prompt" }, schema.GetProperty("required").EnumerateArray().Select(value => value.GetString()));
         Assert.Equal(new[] { "prompt", "negative_prompt", "mode", "source_image" }, schema.GetProperty("properties").EnumerateObject().Select(value => value.Name));
         Assert.Equal(new[] { "txt2img", "img2img" }, schema.GetProperty("properties").GetProperty("mode").GetProperty("enum").EnumerateArray().Select(value => value.GetString()));
         Assert.DoesNotContain("base64", schema.GetRawText(), StringComparison.Ordinal);
         Assert.Contains("negative_prompt", schema.GetRawText(), StringComparison.Ordinal);
-        Assert.Contains("Put exclusions in negative_prompt", schema.GetRawText(), StringComparison.Ordinal);
+        Assert.Contains("exclusions in negative_prompt", schema.GetRawText(), StringComparison.Ordinal);
         Assert.Contains("Avoid negations", schema.GetRawText(), StringComparison.Ordinal);
         Assert.DoesNotContain("\"width\"", schema.GetRawText(), StringComparison.Ordinal);
         Assert.DoesNotContain("\"seed\"", schema.GetRawText(), StringComparison.Ordinal);

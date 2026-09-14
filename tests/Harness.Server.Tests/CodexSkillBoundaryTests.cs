@@ -28,7 +28,8 @@ public sealed partial class CodexAppServerClientTests
             await ready.Task.WaitAsync(TimeSpan.FromSeconds(5));
             await process.WriteServerMessageAsync(new
             {
-                id = "tool", method = "item/tool/call",
+                id = "tool",
+                method = "item/tool/call",
                 @params = new { threadId = "skills-thread", turnId = "skills-turn", callId = "read", tool = FileTools.ReadName, arguments = new { path = "note.txt" } }
             });
             using var reply = await process.ReadClientMessageAsync();

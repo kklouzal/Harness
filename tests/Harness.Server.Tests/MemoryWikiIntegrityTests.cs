@@ -45,7 +45,7 @@ public sealed class MemoryWikiIntegrityTests
         var first = await f.Edit(MemoryEditAction.Remember, "First fact.");
         var second = await f.Edit(MemoryEditAction.Revise, "Later explicit correction.");
         var claims = await Task.WhenAll(f.Queue.ClaimBatchAsync(1, f.Token), f.Queue.ClaimBatchAsync(1, f.Token));
-        var active = Assert.Single(claims.Where(batch => batch.Count != 0));
+        var active = Assert.Single(claims, batch => batch.Count != 0);
         Assert.Equal(first, Assert.Single(active).Id);
         Assert.Equal("pending", await f.Value("SELECT status FROM memory_write_candidates WHERE id=@id", ("id", second)));
         Assert.Empty(await f.Queue.ClaimBatchAsync(1, f.Token));
@@ -260,8 +260,8 @@ public sealed class MemoryWikiIntegrityTests
                 VALUES(@maintenance,@owner,@agent,@c,'dream',clock_timestamp(),'processing',clock_timestamp(),@lease,true);
                 """, ("r", run), ("maintenance", maintenance), ("lease", lease), ("c", conversation));
             var cutoff = Assert.IsType<DateTime>(await f.Value("SELECT cutoff_at FROM memory_maintenance_runs WHERE id=@id", ("id", maintenance)));
-            var work = new MemoryMaintenanceStore.MaintenanceRun(maintenance,f.Owner,f.Agent,conversation,true,
-                MemoryMaintenanceStore.MaintenanceKind.Dream,cutoff,null,0,0,0,0,lease);
+            var work = new MemoryMaintenanceStore.MaintenanceRun(maintenance, f.Owner, f.Agent, conversation, true,
+                MemoryMaintenanceStore.MaintenanceKind.Dream, cutoff, null, 0, 0, 0, 0, lease);
             var batch = await store.LoadDreamMessageBatchAsync(work, 10, cancellationToken: f.Token);
             var initial = Assert.Single(batch.Messages, item => item.Id == message);
             Assert.Equal(origin, initial.Origin);

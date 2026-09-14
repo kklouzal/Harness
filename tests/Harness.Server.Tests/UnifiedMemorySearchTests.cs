@@ -12,7 +12,7 @@ public sealed class UnifiedMemorySearchTests
             var wiki = new MemoryWikiStore(connectionString);
             var queue = new MemoryEditQueue(connectionString);
             for (var index = 0; index < MemoryTools.MaxLimit; index++)
-                await wiki.UpsertAsync(owner, agent, $"page-{index}", "Alpha", "older alpha only");
+                await wiki.UpsertAsync(owner, agent, $"page-{index}", "Older reference", $"older alpha only entry {index}");
             var fresh = await queue.EnqueueAsync(owner, agent, MemoryEditAction.Remember, "alpha beta gamma");
             var results = await wiki.SearchRecallAsync(owner, agent, "ALPHA beta gamma gamma", MemoryTools.MaxLimit);
             Assert.Equal(MemoryTools.MaxLimit, results.Count);
@@ -78,8 +78,8 @@ public sealed class UnifiedMemorySearchTests
         {
             var wiki = new MemoryWikiStore(connectionString);
             var queue = new MemoryEditQueue(connectionString);
-            var page = await wiki.UpsertAsync(owner, agent, "tie", "Tie", "tie content");
-            var remembered = await queue.EnqueueAsync(owner, agent, MemoryEditAction.Remember, "tie content");
+            var page = await wiki.UpsertAsync(owner, agent, "reference", "Reference", "tie wiki content");
+            var remembered = await queue.EnqueueAsync(owner, agent, MemoryEditAction.Remember, "tie remembered content");
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
             await using var command = new NpgsqlCommand("""

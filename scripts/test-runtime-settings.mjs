@@ -88,7 +88,7 @@ try {
   assert.equal(await mode.inputValue(), 'disabled'); assert.equal(await goalThinking.isChecked(), false); assert.equal(await compactionThinking.isChecked(), true)
   checks.push('Service failure preserves unsaved controls and never reports saved')
   saveFailure = 0; failStatus = true; await compactionThinking.uncheck(); await save.click()
-  await page.getByRole('status').filter({ hasText: 'Settings saved. Live provider status could not be refreshed' }).waitFor()
+  await page.getByRole('status').filter({ hasText: 'Settings saved. Live provider or goal-ledger status could not be refreshed' }).waitFor()
   assert.equal(settings.goalLedgerMode, 'disabled'); assert.equal(settings.goalLedgerEnableThinking, false); assert.equal(settings.compactionEnableThinking, false)
   assert.equal(await page.getByRole('alert').count(), 0)
   checks.push('Successful persistence followed by status failure remains saved with accurate refresh notice')

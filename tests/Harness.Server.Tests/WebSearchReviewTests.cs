@@ -85,7 +85,8 @@ public sealed class WebSearchReviewTests
     {
         using var body = JsonDocument.Parse(JsonSerializer.Serialize(new
         {
-            type = "search", query = new { original = providerOriginal },
+            type = "search",
+            query = new { original = providerOriginal },
             web = new { results = new[] { new { title = "PRIVATE_SOURCE", url = "https://example.org/", description = "wrong subject" } } }
         }));
         var failure = Assert.Throws<WebSearchException>(() => Parse(body));
@@ -147,7 +148,8 @@ public sealed class WebSearchReviewTests
     {
         var rows = Enumerable.Range(0, 10).Select(index => new
         {
-            title = new string('文', 256), url = "https://example.org/" + index + "?q=" + new string('x', 3000),
+            title = new string('文', 256),
+            url = "https://example.org/" + index + "?q=" + new string('x', 3000),
             description = string.Concat(Enumerable.Repeat("😀 source qualification ", 90))
         });
         using var body = JsonDocument.Parse(JsonSerializer.Serialize(new { type = "search", query = new { original = "q" }, web = new { results = rows } }));

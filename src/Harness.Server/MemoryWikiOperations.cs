@@ -71,8 +71,8 @@ internal sealed partial class MemoryEditQueue
         await using var reader = await command.ExecuteReaderAsync(token);
         await reader.ReadAsync(token);
         return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),
-            reader.GetInt64(4), reader.IsDBNull(5)?null:reader.GetDateTime(5), reader.IsDBNull(6)?null:reader.GetDateTime(6),
-            reader.IsDBNull(7)?"idle":reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11));
+            reader.GetInt64(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6),
+            reader.IsDBNull(7) ? "idle" : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11));
     }
 
     internal sealed record MemoryQueueStatus(long ReadyExplicit, long ReadyDream, long Delayed,
@@ -180,8 +180,8 @@ internal sealed partial class MemoryWikiStore
         return result;
     }
 
-    private static DirectoryEntry ReadDirectory(NpgsqlDataReader reader) => new(reader.GetGuid(0),reader.GetString(1),
-        reader.GetString(2),reader.GetDateTime(3),reader.GetInt64(4),reader.GetInt32(5),reader.GetDateTime(6));
+    private static DirectoryEntry ReadDirectory(NpgsqlDataReader reader) => new(reader.GetGuid(0), reader.GetString(1),
+        reader.GetString(2), reader.GetDateTime(3), reader.GetInt64(4), reader.GetInt32(5), reader.GetDateTime(6));
 
     internal async Task ValidateProposalAsync(Guid owner, Guid agent,
         IReadOnlyList<MemoryEditQueue.CuratorPageOperation> operations, bool forgetting, CancellationToken token)

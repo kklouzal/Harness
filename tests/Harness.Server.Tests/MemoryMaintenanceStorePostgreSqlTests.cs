@@ -935,9 +935,19 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             });
 
             Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+            Assert.Single(prompts);
+            // Finish the previous frozen run in its next bounded quantum before
+            // advancing persisted age and scheduling the next review stage.
+            Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+            Assert.Single(prompts);
             await MakeNextDreamStageDueAsync(connectionString, owner.Id,
                 conversation.AgentId, expectedStage: 2);
             Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+            Assert.Equal(2, prompts.Count);
+            // Finish the previous frozen run in its next bounded quantum before
+            // advancing persisted age and scheduling the next review stage.
+            Assert.True((await coordinator.ProcessOneAsync()).Claimed);
+            Assert.Equal(2, prompts.Count);
             await MakeNextDreamStageDueAsync(connectionString, owner.Id,
                 conversation.AgentId, expectedStage: 3);
             Assert.True((await coordinator.ProcessOneAsync()).Claimed);
@@ -1223,7 +1233,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(1, completionCalls); // one provider operation then yield, not a hidden multi-chunk drain
             var store = new MemoryMaintenanceStore(connectionString);
             var statusAfterFirst = await store.GetStatusAsync(owner.Id, conversation.AgentId);
-            Assert.Equal("pending", Assert.Single(statusAfterFirst.Runs.Where(run => run.Kind == "dream")).Status);
+            Assert.Equal("pending", Assert.Single(statusAfterFirst.Runs, run => run.Kind == "dream").Status);
             for (var quantum = 0; quantum < 32; quantum++)
             {
                 var previousCalls = completionCalls;
@@ -2704,6 +2714,9 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
         command.Parameters.AddWithValue("agent", agentId);
         command.Parameters.AddWithValue("stage", expectedStage);
         await command.ExecuteNonQueryAsync();
+        // This fixture advances persisted time without waiting for the coordinator's
+        // one-minute scheduling cadence; explicitly perform that next schedule scan.
+        await new MemoryMaintenanceStore(connectionString).EnsureDueRunsAsync();
     }
 
     private sealed class TestProviderRegistry(

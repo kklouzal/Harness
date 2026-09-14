@@ -358,13 +358,13 @@ public sealed class ExecToolTests : IDisposable
         var property = ExecTool.ToolDefinition.InputSchema
             .GetProperty("properties").GetProperty("steer_on_complete");
         Assert.False(property.GetProperty("default").GetBoolean());
-        Assert.Contains("when supported", property.GetProperty("description").GetString(),
+        Assert.Contains("request native steering", property.GetProperty("description").GetString(),
             StringComparison.OrdinalIgnoreCase);
         Assert.Contains("safe boundary", property.GetProperty("description").GetString(),
             StringComparison.OrdinalIgnoreCase);
         Assert.Contains("$TMPDIR", ExecTool.ToolDefinition.Description,
             StringComparison.Ordinal);
-        Assert.Contains("/tmp is a shared volatile 1 GiB tmpfs", ExecTool.ToolDefinition.Description,
+        Assert.Contains("/tmp is shared volatile 1 GiB tmpfs", ExecTool.ToolDefinition.Description,
             StringComparison.Ordinal);
         Assert.Contains("/sys/fs/cgroup", ExecTool.ToolDefinition.Description,
             StringComparison.Ordinal);

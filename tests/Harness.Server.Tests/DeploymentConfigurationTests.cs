@@ -196,7 +196,7 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
-        Assert.Equal(6, resources.Length);
+        Assert.Equal(8, resources.Length);
         var versions = resources.Select(resource => Regex.Match(
             resource, "app\\.kubernetes\\.io/version: \\\"(?<value>[0-9a-f]{7})\\\""));
         var commits = resources.Select(resource => Regex.Match(

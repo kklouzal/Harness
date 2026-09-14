@@ -380,9 +380,9 @@ public sealed class ExecInteractiveToolTests
     public void DefinitionAdvertisesOneStrictActionBasedToolWithBoundedResources()
     {
         var schema = ExecInteractiveTool.ToolDefinition.InputSchema;
-        Assert.Contains("start takes command, not session_id", ExecInteractiveTool.ToolDefinition.Description,
+        Assert.Contains("start: command, no session_id", ExecInteractiveTool.ToolDefinition.Description,
             StringComparison.Ordinal);
-        Assert.Contains("only for interact/close", schema.GetProperty("properties")
+        Assert.Contains("interact/close: ID returned by start", schema.GetProperty("properties")
             .GetProperty("session_id").GetProperty("description").GetString(), StringComparison.Ordinal);
         Assert.Equal("object", schema.GetProperty("type").GetString());
         Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
@@ -415,10 +415,10 @@ public sealed class ExecInteractiveToolTests
             StringComparison.Ordinal);
         Assert.False(schema.GetProperty("properties").GetProperty("raw")
             .GetProperty("default").GetBoolean());
-        Assert.Contains("TERM defaults to xterm-256color", schema.GetProperty("properties")
+        Assert.Contains("TERM=xterm-256color", schema.GetProperty("properties")
             .GetProperty("command").GetProperty("description").GetString(),
             StringComparison.Ordinal);
-        Assert.Contains("prefer exec", ExecInteractiveTool.ToolDefinition.Description,
+        Assert.Contains("exec is for one-shot commands", ExecInteractiveTool.ToolDefinition.Description,
             StringComparison.Ordinal);
     }
 

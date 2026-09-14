@@ -332,7 +332,7 @@ public sealed class MemoryStorePostgreSqlTests
             var claim = await queue.ClaimBatchAsync(10);
 
             Assert.True(await queue.ApplyAndCompleteAsync(
-                claim, [], [], [memoryId], [new(memoryId)]));
+                claim, [], [], [sourceId], [new(sourceId, "obsolete Seattle residence")]));
 
             Assert.Null(await store.GetAsync(
                 fixture.OwnerA, fixture.AgentA, memoryId, CancellationToken.None));
@@ -368,7 +368,7 @@ public sealed class MemoryStorePostgreSqlTests
                 "Forget that Tucson is the current residence.");
             var claim = await queue.ClaimBatchAsync(10);
             Assert.True(await queue.ApplyAndCompleteAsync(
-                claim, [], [], [sourceId], [new(sourceId)]));
+                claim, [], [], [sourceId], [new(sourceId, source.Content)]));
             Assert.Empty(await store.SearchLexicalAsync(
                 fixture.OwnerA, fixture.AgentA, "Tucson residence", 10, CancellationToken.None));
 
@@ -500,7 +500,8 @@ public sealed class MemoryStorePostgreSqlTests
         await using var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken);
         Assert.True(await reader.ReadAsync(TestContext.Current.CancellationToken));
         Assert.True(TextBounds.IsPersistable(reader.GetString(0)));
-        Assert.Contains("provider failed", reader.GetString(0));
+        Assert.Equal("llama.cpp embeddings are unavailable.", reader.GetString(0));
+        Assert.DoesNotContain("provider failed", reader.GetString(0));
         Assert.True(reader.IsDBNull(1));
         Assert.True(reader.IsDBNull(2));
         Assert.Equal(1, reader.GetInt32(3));

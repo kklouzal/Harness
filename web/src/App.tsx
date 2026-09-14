@@ -1014,7 +1014,7 @@ export function App() {
       { signal: controller.signal },
     ).then((value) => {
       if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
-      const page = decodeWikiDirectory(value)
+      const page = decodeWikiDirectory(value, after)
       const pages = page.pages
       setWikiNext(page.nextCursor)
       setWikiPages(pages)
@@ -3691,7 +3691,7 @@ export function App() {
               {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
               {!wikiPageLoading && selectedWikiPage && <>
                 <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${new Date(selectedWikiPage.updatedAt).toLocaleString()}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
-                <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => { const path = parts.slice(0, index + 1).join('/'); setWikiQueryInput(path); setWikiQuery(path); setWikiAfter(null) }}>{segment}</button>)}</nav>
+                <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => { const path = parts.slice(0, index + 1).join('/'); wikiCursorHistory.current = []; setWikiQueryInput(path); setWikiQuery(path); setWikiAfter(null) }}>{segment}</button>)}</nav>
                   <MessageBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={path => setSelectedWikiPageId(`wiki:${path}`)} />
                   <aside className="wiki-link-inspection" aria-label="Wiki organization and links">
                     {!wikiLinks ? <small>Link and structure inspection is pending or unavailable; article content remains usable.</small> : <>

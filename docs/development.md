@@ -25,7 +25,7 @@ Agent workspaces are a different environment from this repository’s host build
 
 ## Model-facing tool discovery
 
-`HarnessToolCatalog` is the single foreground definition source. The normal role receives 30 tools. A bounded child receives 25: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
+`HarnessToolCatalog` is the single foreground definition source. The normal role receives 31 tools. A bounded child receives 26: the four `subagent_*` controls and `yield_until` are omitted because a child cannot create its own continuation. A child's `ask_user` has the same input schema but describes the actual result: a terminal blocker returned to the parent, not direct new user authorization. Runtime guards remain authoritative even if a model emits a name absent from its current catalog.
 
 HTTP generation and exact template/tokenizer requests receive the same effective definitions, descriptions and schemas. Native Codex advertises them as eager `dynamicTools` on thread creation; the existing continuation fingerprint includes tool descriptions and role-specific definitions. Changed descriptions can therefore select a fresh compatible context at normal subsequent admission. This is not an in-flight tool reload or a new restart mechanism.
 
@@ -88,6 +88,7 @@ With existing Chromium/FFmpeg and installed browser-runtime dependencies:
 ```bash
 npm --prefix web run test:media
 npm --prefix web run test:skills
+npm --prefix web run test:wiki-search
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
@@ -128,6 +129,6 @@ The server adds pinned `Markdig` 1.1.3 for CommonMark AST inspection; restore de
 Run `MemoryWikiEditorialTests`, `MemoryWikiEnhancementPostgreSqlTests`, existing curation/consolidation and
 source-correction tests, plus `wikiNavigation.test.ts` and `memoryWikiRequests.test.ts`. Database cases must
 use the isolated test target. Check the actual rendered topic tree, internal/backlinks and queue panel as
-well; helper/effect tests are not a browser test. Measure large scoped link-scan and directory query plans
+well; `npm --prefix web run test:wiki-search` exercises actual-App pagination, links and Web Search settings in Chromium. Measure large scoped link-scan and directory query plans
 before asserting performance improvements. Keep automatic phase-two/three review and retirement proofs
 intact; this release has not replaced those policies with fewer reviews.

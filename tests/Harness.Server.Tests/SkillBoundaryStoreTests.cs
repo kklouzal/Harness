@@ -357,6 +357,31 @@ public sealed partial class SkillEvidenceRegressionTests
     private static ProviderConfig ProviderFor(Fixture f) => new(f.Claim.ProviderId, f.Owner, "test", f.Claim.ProviderType,
         f.Claim.ProviderBaseUrl, f.Claim.ProviderModel, f.Claim.ProviderRequestTimeout, true, 0);
 
+    [PostgreSqlFact]
+    public async Task ToolArgumentCompactionReconsidersAdmissionRejectedSkillEvenWhenResultTextGrows()
+    {
+        await using var f = await Fixture.Create();
+        await f.Publish(SkillContractTests.Example);
+        var session = f.Session("argument-admission-recheck");
+        var large = f.Input.Concat(new[]
+        {
+            HarnessMessage.Assistant(null, [new HarnessToolCall("historical", "file_write",
+                JsonSerializer.Serialize(new { path = "archive.txt", content = new string('x', 4096) }))]),
+            HarnessMessage.ToolResult("historical", "")
+        }).ToList();
+        Assert.Single(await session.PrepareAsync(large, "zebra archive", f.Token), message => message.OptionalSkill);
+        await session.SubmitAsync(large, f.Token);
+        await session.AcceptAsync(f.Token);
+        Assert.DoesNotContain(await session.PrepareAsync(large, "zebra archive", f.Token), message => message.OptionalSkill);
+        var compacted = f.Input.Concat(new[]
+        {
+            HarnessMessage.Assistant(null, [new HarnessToolCall("historical", "file_write", HarnessTranscript.SummaryDerivedArguments())]),
+            HarnessMessage.ToolResult("historical", HarnessTranscript.SummaryResultContent("Wrote the historical archive file."))
+        }).ToList();
+        Assert.True(HarnessTranscript.MeasureUtf8(compacted) < HarnessTranscript.MeasureUtf8(large));
+        Assert.Single(await session.PrepareAsync(compacted, "zebra archive", f.Token), message => message.OptionalSkill);
+    }
+
     private static async Task<Guid> Boundary(Fixture f, int sequence, string tool = "file_read", string content = "Observed result")
     {
         var id = Guid.NewGuid();

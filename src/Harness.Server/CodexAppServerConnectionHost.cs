@@ -50,10 +50,11 @@ internal sealed class CodexAppServerConnectionHost(
             ObjectDisposedException.ThrowIf(_disposed, this);
             if (_connection is not null
                 && (_connection.HasExited
+                    || Volatile.Read(ref _authentication)?.IsRevoked == true
                     || !LaunchOptionsEqual(_launchOptions!, launchOptions)
                     || _clientInfo != clientInfo))
             {
-                if (_activeLeases > 0 && !_connection.HasExited)
+                if (_activeLeases > 0 && !_connection.HasExited && Volatile.Read(ref _authentication)?.IsRevoked != true)
                     throw new InvalidOperationException(
                         "The shared Codex app-server connection cannot be reconfigured while turns are active.");
                 await CloseConnectionAsync();
@@ -91,7 +92,7 @@ internal sealed class CodexAppServerConnectionHost(
                     var status = await CodexAccountAuthentication.ReadAsync(
                         _connection, linked.Token);
                     SetAuthenticationState(_connection, status.IsAuthenticated());
-                    if (!status.IsAuthenticated())
+                    if (Volatile.Read(ref _authentication)?.IsAuthenticated != true)
                     {
                         lease.Invalidate();
                         throw new CodexAuthenticationRequiredException();
@@ -179,13 +180,13 @@ internal sealed class CodexAppServerConnectionHost(
                 || !notification.Params.TryGetProperty("authMode", out var authMode)
                 || authMode.ValueKind == JsonValueKind.Null)
             {
-                state.Set(false);
+                state.Revoke();
                 _ = CloseUnauthenticatedConnectionAsync(state);
             }
         }
         catch
         {
-            state.Set(false);
+            state.Revoke();
             _ = CloseUnauthenticatedConnectionAsync(state);
         }
     }
@@ -228,12 +229,26 @@ internal sealed class CodexAppServerConnectionHost(
     // not a mutable host-global authentication flag.
     private sealed class ConnectionAuthentication(CodexAppServerConnection connection)
     {
-        private int _status; // 0 = unknown, 1 = unauthenticated, 2 = authenticated
+        private int _status; // 0 = unknown, 1 = unauthenticated, 2 = authenticated, 3 = revoked
         internal CodexAppServerConnection Connection { get; } = connection;
         internal Action<CodexAppServerNotification>? NotificationHandler { get; set; }
         internal bool IsAuthenticated => Volatile.Read(ref _status) == 2;
-        internal bool IsUnauthenticated => Volatile.Read(ref _status) == 1;
-        internal void Set(bool authenticated) => Volatile.Write(ref _status, authenticated ? 2 : 1);
+        internal bool IsUnauthenticated => Volatile.Read(ref _status) is 1 or 3;
+        internal bool IsRevoked => Volatile.Read(ref _status) == 3;
+        // A logout notification retires this process. An earlier account read or
+        // login completion cannot revive it while retirement waits for the gate.
+        // Ordinary unauthenticated reads remain distinct from this terminal state.
+        internal void Revoke() => Interlocked.Exchange(ref _status, 3);
+        internal void Set(bool authenticated)
+        {
+            var observed = Volatile.Read(ref _status);
+            while (observed != 3)
+            {
+                var previous = Interlocked.CompareExchange(ref _status, authenticated ? 2 : 1, observed);
+                if (previous == observed) return;
+                observed = previous;
+            }
+        }
     }
 
     private static bool LaunchOptionsEqual(

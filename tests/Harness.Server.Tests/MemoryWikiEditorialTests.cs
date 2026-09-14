@@ -24,7 +24,7 @@ public sealed class MemoryWikiEditorialTests
     [InlineData("![x](wiki:systems/other)")]
     public void UnsupportedInternalLinkShapesProduceActionableErrors(string body)
     {
-        var error = Assert.Single(MemoryWikiEditorial.Inspect("systems/a", "A", body).Issues.Where(issue => issue.Error));
+        var error = Assert.Single(MemoryWikiEditorial.Inspect("systems/a", "A", body).Issues, issue => issue.Error);
         Assert.Equal("wiki_link_invalid", error.Code);
         Assert.Equal("systems/a", error.Path);
     }
@@ -138,10 +138,10 @@ public sealed class MemoryWikiEditorialTests
         var a = Request(); var b = Request();
         var decision = new MemoryCuratorWorker.ParsedCuratorDecision([], [])
         { Outcomes = [new(a.Id, "deferred", "Complete target unavailable.", []), new(b.Id, "deferred", "Ordered batch remains unfinished.", [])] };
-        Assert.Throws<MemoryCurationDeferredException>(() => MemoryWikiEditorial.ValidateOutcomes([a,b], decision, []));
-        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes([a,b], decision with
+        Assert.Throws<MemoryCurationDeferredException>(() => MemoryWikiEditorial.ValidateOutcomes([a, b], decision, []));
+        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes([a, b], decision with
         { Outcomes = [decision.Outcomes[0], new(b.Id, "not_retained", "Must not partly complete the batch.", [])] }, []));
-        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes([a,b], decision with
+        Assert.Throws<WikiEditorialException>(() => MemoryWikiEditorial.ValidateOutcomes([a, b], decision with
         { Operations = [new(CuratorPageAction.Upsert, "facts/value", "Value", "Would be partially written.", null, null)] }, []));
     }
 

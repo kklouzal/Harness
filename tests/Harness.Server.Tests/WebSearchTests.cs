@@ -18,13 +18,19 @@ public sealed class WebSearchTests
     }
 
     [Theory]
-    [InlineData("{}")] [InlineData("[]")] [InlineData("null")]
-    [InlineData("{\"query\":\"\"}")] [InlineData("{\"query\":\" \"}")]
+    [InlineData("{}")]
+    [InlineData("[]")]
+    [InlineData("null")]
+    [InlineData("{\"query\":\"\"}")]
+    [InlineData("{\"query\":\" \"}")]
     [InlineData("{\"query\":\"x\",\"query\":\"y\"}")]
     [InlineData("{\"query\":\"x\",\"api_key\":\"DO_NOT_ECHO\"}")]
-    [InlineData("{\"query\":\"x\",\"count\":11}")] [InlineData("{\"query\":\"x\",\"count\":0}")]
-    [InlineData("{\"query\":\"x\",\"page\":10}")] [InlineData("{\"query\":\"x\",\"spellcheck\":1}")]
-    [InlineData("{\"query\":\"x\",\"refresh\":null}")] [InlineData("{\"query\":\"\\u0000\"}")]
+    [InlineData("{\"query\":\"x\",\"count\":11}")]
+    [InlineData("{\"query\":\"x\",\"count\":0}")]
+    [InlineData("{\"query\":\"x\",\"page\":10}")]
+    [InlineData("{\"query\":\"x\",\"spellcheck\":1}")]
+    [InlineData("{\"query\":\"x\",\"refresh\":null}")]
+    [InlineData("{\"query\":\"\\u0000\"}")]
     [InlineData("{\"query\":\"\\uD800\"}")]
     [InlineData("{\"query\":\"x\",\"freshness\":\"2026-02-29to2026-03-01\"}")]
     [InlineData("{\"query\":\"x\",\"freshness\":\"2026-04-01to2026-03-01\"}")]
@@ -47,8 +53,11 @@ public sealed class WebSearchTests
     }
 
     [Theory]
-    [InlineData("day", "pd")] [InlineData("week", "pw")] [InlineData("month", "pm")]
-    [InlineData("year", "py")] [InlineData("2024-02-29to2024-03-01", "2024-02-29to2024-03-01")]
+    [InlineData("day", "pd")]
+    [InlineData("week", "pw")]
+    [InlineData("month", "pm")]
+    [InlineData("year", "py")]
+    [InlineData("2024-02-29to2024-03-01", "2024-02-29to2024-03-01")]
     public void FreshnessAndPagingHaveOneWireMeaning(string freshness, string expected)
     {
         Assert.True(WebSearchTool.TryParseArguments(JsonSerializer.Serialize(new
@@ -96,7 +105,8 @@ public sealed class WebSearchTests
     }
 
     [Theory]
-    [InlineData("{}")] [InlineData("{\"type\":\"search\"}")]
+    [InlineData("{}")]
+    [InlineData("{\"type\":\"search\"}")]
     [InlineData("{\"type\":\"error\",\"query\":{\"original\":\"q\"}}")]
     [InlineData("{\"type\":\"search\",\"query\":{\"original\":\"q\"},\"web\":{}}")]
     [InlineData("{\"type\":\"search\",\"query\":{\"original\":\"q\"},\"web\":{\"results\":[{\"title\":\"bad\",\"url\":\"javascript:PRIVATE\"}]}}")]
@@ -110,10 +120,13 @@ public sealed class WebSearchTests
     [Fact]
     public void MaximumResultsFitTheSerializedByteBudgetWithoutBrokenUrlsOrUnicode()
     {
-        var rows = Enumerable.Range(0, 20).Select(i => new { title = new string('文', 400),
+        var rows = Enumerable.Range(0, 20).Select(i => new
+        {
+            title = new string('文', 400),
             url = "https://example.org/" + i + "?query=" + new string('a', 1600),
             description = string.Concat(Enumerable.Repeat("😀漢字", 600)),
-            extra_snippets = new[] { new string('中', 1500), new string('文', 1500), "Further limitation." } }).ToArray();
+            extra_snippets = new[] { new string('中', 1500), new string('文', 1500), "Further limitation." }
+        }).ToArray();
         using var json = JsonDocument.Parse(JsonSerializer.Serialize(new { type = "search", query = new { original = "q", more_results_available = true }, web = new { results = rows } }));
         var result = BraveSearchResults.Parse(json.RootElement, new("q", Count: 10, Page: 9), new(true, "moderate", "US", "en"), DateTimeOffset.UtcNow, TestContext.Current.CancellationToken);
         var output = BraveSearchResults.Serialize(result);

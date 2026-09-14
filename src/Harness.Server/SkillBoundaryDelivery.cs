@@ -22,10 +22,11 @@ internal sealed partial class SkillContextSession
     {
         internal static InputSize Measure(IReadOnlyList<HarnessMessage> input)
         {
-            long text = 0, visual = 0;
-            foreach (var message in input.Where(message => !message.OptionalSkill))
+            var required = input.Where(message => !message.OptionalSkill).ToArray();
+            var text = HarnessTranscript.MeasureUtf8(required);
+            long visual = 0;
+            foreach (var message in required)
             {
-                text += Encoding.UTF8.GetByteCount(message.Content ?? "");
                 if (message.Image is { } image) visual += Encoding.UTF8.GetByteCount(image.DataUrl);
                 if (message.Video is { } video) visual += Encoding.UTF8.GetByteCount(video.DataUrl);
             }

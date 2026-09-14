@@ -298,11 +298,12 @@ internal sealed class GoalGuidanceSession
     {
         internal static InputFootprint Measure(IReadOnlyList<HarnessMessage> messages)
         {
-            long text = 0, visual = 0;
-            foreach (var message in messages)
+            var required = messages.Where(message => !message.PendingGoalGuidance
+                && message.Kind != HarnessMessageKind.RuntimeInstruction).ToArray();
+            var text = HarnessTranscript.MeasureUtf8(required);
+            long visual = 0;
+            foreach (var message in required)
             {
-                if (message.PendingGoalGuidance || message.Kind == HarnessMessageKind.RuntimeInstruction) continue;
-                text += Encoding.UTF8.GetByteCount(message.Content ?? "");
                 if (message.Image is { } image) visual += Encoding.UTF8.GetByteCount(image.DataUrl);
                 if (message.Video is { } video) visual += Encoding.UTF8.GetByteCount(video.DataUrl);
             }
@@ -312,12 +313,15 @@ internal sealed class GoalGuidanceSession
             TextBytes < previous.TextBytes || VisualBytes < previous.VisualBytes;
     }
 
-    private static GoalGuidanceState IncludePending(GoalGuidanceState current, GoalGuidancePending pending) => current with
+    private GoalGuidanceState IncludePending(GoalGuidanceState current, GoalGuidancePending pending) => current with
     {
         Frames = current.Frames.Append(pending.Frame).ToArray(),
         Pending = null,
         RoutineUsed = pending.Frame.Critical ? current.RoutineUsed : checked(current.RoutineUsed + pending.Frame.Cost),
-        LastProgressAt = pending.Frame.Critical ? current.LastProgressAt : pending.Frame.CreatedAt
+        // CreatedAt is a monotonic insertion-order stamp and can be slightly in
+        // the future. Cooldown measures elapsed time, not ordering allocation.
+        LastProgressAt = pending.Frame.Critical ? current.LastProgressAt
+            : pending.Frame.CreatedAt < time.GetUtcNow() ? pending.Frame.CreatedAt : time.GetUtcNow()
     };
 
     private async Task SetStatusAsync(string status, CancellationToken token)

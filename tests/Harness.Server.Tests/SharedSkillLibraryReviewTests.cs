@@ -6,6 +6,23 @@ namespace Harness.Server.Tests;
 public sealed partial class SkillEvidenceRegressionTests
 {
     [PostgreSqlFact]
+    public async Task DeletingOwnerWithRetainedSharedGuidanceDoesNotNotifyTheDeletedIdentity()
+    {
+        await using var f = await Fixture.Create();
+        var origin = await LibraryOrigin(f);
+        Assert.NotNull(await PublishOrigin(f, origin));
+        var session = f.Session("delete-owner-with-shared-guidance");
+        var prepared = await session.PrepareAsync(f.Input, "zebra archive", f.Token);
+        Assert.Single(prepared, message => message.OptionalSkill);
+        await session.SubmitAsync(prepared, f.Token);
+        await session.AcceptAsync(f.Token);
+        Assert.Equal(1L, await f.Scalar("SELECT count(*) FROM skill_context_deliveries WHERE scope_id=@scope", ("scope", f.Scope)));
+        await f.Execute("DELETE FROM users WHERE id=@owner");
+        Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM skills WHERE owner_user_id=@owner"));
+        Assert.Equal(0L, await f.Scalar("SELECT count(*) FROM user_notification_events WHERE owner_user_id=@owner"));
+    }
+
+    [PostgreSqlFact]
     public async Task SharedRefinementCommittedOutOfSequenceInvalidatesPreparedSelection()
     {
         await using var f = await Fixture.Create();

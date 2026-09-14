@@ -38,9 +38,9 @@ public sealed class CronToolsTests
     [Fact]
     public void EditDefinitionStatesFirstRunAndExactCadence()
     {
-        Assert.Contains("schedules the first run one interval from now",
+        Assert.Contains("first run after one interval",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
-        Assert.Contains("advance by exactly interval_seconds",
+        Assert.Contains("repeats at that cadence",
             CronTools.EditToolDefinition.Description, StringComparison.Ordinal);
     }
 

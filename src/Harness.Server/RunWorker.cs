@@ -1492,8 +1492,11 @@ internal sealed class RunWorker(
                             Success: false);
                     }
                     var toolResult = await ExecuteAcceptedToolAsync(
-                        toolContext with { CurrentPrompt = skillSession?.KnownInput(messages) ?? messages,
-                            KnownSkillRevisions = skillSession?.KnownRevisions }, parsedCall, callbackCancellationToken);
+                        toolContext with
+                        {
+                            CurrentPrompt = skillSession?.KnownInput(messages) ?? messages,
+                            KnownSkillRevisions = skillSession?.KnownRevisions
+                        }, parsedCall, callbackCancellationToken);
                     if (parsedCall.SkillLookup is not null && toolResult.Success)
                         skillSession?.ObserveLookup(toolResult.Content, parsedCall.ExecutionId);
                     if (toolResult.TerminalContent is not null)

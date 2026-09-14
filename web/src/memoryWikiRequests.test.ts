@@ -262,3 +262,36 @@ test('failed or malformed link inspection does not remove a usable article', asy
     cleanup!()
   }
 })
+
+test('revisiting the current topic from a later directory page clears obsolete Previous cursors', () => {
+  const f = fixture()
+  f.environment.wikiCursorHistory = { current: [null] }
+  f.state.wikiAfter = 'later-page'
+  const marker = source.indexOf('className="wiki-breadcrumbs"')
+  const start = source.indexOf('onClick={() => {', marker)
+  const end = source.indexOf('}}>{segment}', start)
+  assert.ok(marker >= 0 && start > marker && end > start)
+  const body = source.slice(start + 'onClick={() => {'.length, end)
+  const onClick = new Function('environment', `const {parts, index, wikiCursorHistory, setWikiQueryInput, setWikiQuery, setWikiAfter, setWikiNext} = environment; ${body}`)
+  onClick({ ...f.environment, parts: ['systems', 'database'], index: 0,
+    setWikiQueryInput() {}, setWikiQuery() {} })
+  assert.equal(f.state.wikiAfter, null)
+  assert.deepEqual((f.environment.wikiCursorHistory as {current: unknown[]}).current, [])
+  // An obsolete null cursor previously set loading without changing wikiAfter,
+  // leaving no dependency change to start a request and release the spinner.
+  navigation('Previous topics')(f.environment)
+  assert.equal(f.state.wikiLoading, false)
+})
+
+test('a repeated directory cursor is rejected before Next can enter a requestless loading state', async () => {
+  const f = fixture()
+  f.environment.wikiAfter = 'current-cursor'
+  f.environment.wikiDirectoryOwner = { current: 'agent-a:' }
+  const cleanup = effect('list')(f.environment)
+  f.pending[0].resolve({ pages: [validPage], hasMore: true, nextCursor: 'current-cursor' })
+  await flush()
+  assert.match(f.state.wikiError as string, /pagination did not advance/)
+  assert.equal(f.state.wikiNext, null)
+  assert.equal(f.state.wikiLoading, false)
+  cleanup!()
+})

@@ -208,6 +208,7 @@ public sealed class SkillContextTests
                 await seedNext.ExecuteNonQueryAsync(token);
             }
             var nextClaim = claim with { Id = nextRun };
+            claim = nextClaim; // Subsequent dispatch and outage checks belong to the live run.
             var carried = new SkillContextSession(cs, store, nextClaim, agent, scope, "test", "unrelated astronomy telescope");
             await carried.SubmitAsync(await carried.PrepareAsync(source, null, token), token);
             await carried.AcceptAsync(token);
@@ -242,7 +243,8 @@ public sealed class SkillContextTests
                     Assert.Equal(outgoing[0].Content, preserved.Content);
                     var replayOutage = new SkillContextSession(constrained, store, claim, agent, scope, "test", "zebra archive");
                     var replayFailure = await Record.ExceptionAsync(() => replayOutage.PrepareAsync(source, null, token));
-                    Assert.True(replayFailure is NpgsqlException or TimeoutException);
+                    var unavailable = Assert.IsType<ProviderContextUnavailableException>(replayFailure);
+                    Assert.True(unavailable.InnerException is NpgsqlException or TimeoutException);
                 }
                 finally { NpgsqlConnection.ClearPool(occupied); }
             }
@@ -279,8 +281,10 @@ public sealed class SkillContextTests
                 Assert.NotNull(secondSkill);
                 await transaction.CommitAsync(token);
             }
-            replayed = await replay.SubmitAsync([replayed[0],
-                HarnessMessage.SkillGuidance(SkillContextSession.Render(secondSkill), new(secondSkill.Id, 1, anchor), true), source[0]], token);
+            // Publication changes the catalog version; prepare a fresh selection
+            // rather than submitting a proposal captured before that change.
+            replay = Session();
+            replayed = await replay.SubmitAsync(await replay.PrepareAsync(source, null, token), token);
             await using (var reorderTime = new NpgsqlCommand("""
                 UPDATE skill_context_deliveries SET created_at=CASE WHEN skill_id=@first
                     THEN clock_timestamp() ELSE clock_timestamp()-interval '1 day' END WHERE scope_id=@scope;

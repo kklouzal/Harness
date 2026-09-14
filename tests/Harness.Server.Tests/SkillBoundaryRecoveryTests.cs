@@ -192,7 +192,7 @@ public sealed partial class SkillEvidenceRegressionTests
                     var item = Assert.Single(lookup.RootElement.GetProperty("skills").EnumerateArray());
                     Assert.Equal(fresh.Id, item.GetProperty("id").GetGuid());
                     Assert.Equal("already_available", item.GetProperty("delivery").GetString());
-                    Assert.False(item.TryGetProperty("body", out _));
+                    Assert.False(item.TryGetProperty("body", out var unusedBody));
                 }
                 Assert.Null(await request.GoalGuidance.Prepare(token));
                 return Final(true);

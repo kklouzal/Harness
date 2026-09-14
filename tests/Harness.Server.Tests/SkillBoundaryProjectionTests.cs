@@ -84,7 +84,10 @@ public sealed class SkillBoundaryProjectionTests
         var inputs = new[] { HarnessMessage.Instruction("policy"),
             HarnessMessage.SkillGuidance(SkillContextSession.Render(skill), new(skill.Id, 1, source)),
             HarnessMessage.GoalGuidance("Current goal state"), user };
-        var native = CodexMessageTranslator.Translate(inputs, resumedThread: true);
+        var initial = CodexMessageTranslator.Translate(inputs, resumedThread: false);
+        Assert.Equal("policy", initial.DeveloperInstructions);
+        var native = CodexMessageTranslator.Translate(inputs.Skip(1).ToArray(), resumedThread: true);
+        Assert.Equal(initial.UserText, native.UserText);
         Assert.Empty(native.HistoryItems);
         Assert.Contains(skill.Body, native.UserText);
         Assert.Contains("Current goal state", native.UserText);
@@ -154,7 +157,7 @@ public sealed class SkillBoundaryProjectionTests
         var ledger = new GoalLedger("Validate migration", [
             new("old unrelated outcome", "satisfied", []) { Id = Guid.NewGuid() },
             new("migrate PostgreSQL schema", "active", [new("progress", new string('x', 5000))]) { Id = selected }])
-            { Version = 3, PrimaryGoalId = selected };
+        { Version = 3, PrimaryGoalId = selected };
         var query = SkillContextSession.FocusQuery(ledger, "file_read schema.sql");
         Assert.StartsWith("migrate PostgreSQL schema", query);
         Assert.Contains("file_read schema.sql", query);
