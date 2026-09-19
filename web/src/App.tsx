@@ -2453,7 +2453,7 @@ export function App() {
       setChannelError('mutation', null)
       return
     }
-    if (!selectedConversationId || manualCompacting || uploadingAttachments
+    if (!selectedConversationId || manualCompacting || pendingCompaction || uploadingAttachments
         || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
     if (executionScopes?.conversationId === conversationId && executionScopes.selectionRequired && !resumeRuns[conversationId]) {
@@ -4916,7 +4916,7 @@ export function App() {
                   title="Summarize older conversation history using the current provider settings."
                   type="button"
                 >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
-                <button className="message-submit" disabled={manualCompacting || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+                <button className="message-submit" disabled={manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
                   {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
                 </button>
               </div>

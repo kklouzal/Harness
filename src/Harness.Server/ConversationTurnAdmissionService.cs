@@ -11,6 +11,7 @@ internal enum ConversationTurnAdmissionStatus
     ProviderDisabled,
     ProviderUnsupported,
     Busy,
+    CompactionPending,
     WakePending,
     RequestConflict,
     SourceRemoved,
@@ -122,6 +123,7 @@ internal sealed class ConversationTurnAdmissionService(
               AND r.request_id = @request_id;
             """;
         const string activeSql = "SELECT EXISTS (SELECT 1 FROM runs WHERE conversation_id = @conversation_id AND status IN ('queued', 'running'))";
+        const string compactionSql = "SELECT EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND status = 'pending')";
         var dueWakeSql = $"SELECT EXISTS (SELECT 1 FROM conversation_wakes wake WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id AND delivered_at IS NULL AND wake_at <= clock_timestamp() AND {ConversationWakeStore.AutonomousWakeSql})";
         const string runSql = """
             INSERT INTO runs (id, owner_user_id, conversation_id, request_id, request_content_sha256, request_answer_to_question_id, request_resume_run_id, execution_scope_id, status)
@@ -232,6 +234,17 @@ internal sealed class ConversationTurnAdmissionService(
             active.Parameters.AddWithValue("conversation_id", conversationId);
             if ((bool)(await active.ExecuteScalarAsync(cancellationToken))!)
                 return new(ConversationTurnAdmissionStatus.Busy);
+        }
+        // Manual compaction is intentionally durable and asynchronous. Do not
+        // admit a new turn against the old projection while it is still pending;
+        // otherwise the first provider preflight can fail before the replacement
+        // summary becomes active.
+        await using (var compaction = new NpgsqlCommand(compactionSql, connection, transaction))
+        {
+            compaction.Parameters.AddWithValue("conversation_id", conversationId);
+            compaction.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            if ((bool)(await compaction.ExecuteScalarAsync(cancellationToken))!)
+                return new(ConversationTurnAdmissionStatus.CompactionPending);
         }
         // Due internal wakes have priority over user/channel queues, but remain
         // invisible to those queue surfaces. The shared conversation row lock

@@ -1771,6 +1771,12 @@ internal static class FeatureEndpoints
                     error = "This conversation already has a queued or running run.",
                     code = "conversation_busy"
                 });
+            case ConversationTurnAdmissionStatus.CompactionPending:
+                return Results.Conflict(new
+                {
+                    error = "Conversation compaction is still in progress. Wait for it to finish before sending a turn.",
+                    code = "conversation_compaction_pending"
+                });
             case ConversationTurnAdmissionStatus.WakePending:
                 return Results.Conflict(new
                 {

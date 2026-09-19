@@ -492,6 +492,10 @@ internal sealed class ChannelInboxWorker(
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
                     "waiting_for_active_run", cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.CompactionPending:
+                await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5),
+                    "waiting_for_conversation_compaction", cancellationToken);
+                break;
             case ConversationTurnAdmissionStatus.ScopeSelectionRequired:
                 await FailWithResponseAsync(receipt, "scope_selection_required",
                     "Choose the scheduled occurrence to continue in Harness, or reply to its pending question.",

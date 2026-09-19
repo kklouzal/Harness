@@ -640,7 +640,7 @@ internal sealed class RunWorker(
         async Task<PreparedPrompt?> MaintainRequestAsync(
             IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
         {
-            if (conversationCompactionMaintenance is null || toolSequence == 0
+            if (conversationCompactionMaintenance is null
                 || lastAutomaticAttemptSequence == toolSequence) return null;
             if (!conversationCompactionMaintenance.IsUnderPressure(measurement.PromptUsage,
                     measurement.MaximumUsage, measurement.ReservedResponseTokens ?? 0)) return null;
