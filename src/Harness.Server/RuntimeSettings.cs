@@ -12,7 +12,34 @@ internal sealed record RuntimeSettings(
     int GoalLedgerMaxTokens = RuntimeSettingsDefaults.DefaultGoalLedgerMaxTokens,
     string? GoalLedgerMode = null,
     bool GoalLedgerEnableThinking = false,
-    bool CompactionEnableThinking = false);
+    bool CompactionEnableThinking = false,
+    bool GoalLedgerPromptCaching = false,
+    bool CompactionPromptCaching = false,
+    bool MemoryPromptCaching = false,
+    bool SkillLearningPromptCaching = false);
+
+internal enum HarnessBackgroundPromptWorkload
+{
+    GoalLedger,
+    Compaction,
+    Memory,
+    SkillLearning
+}
+
+internal static class RuntimePromptCaching
+{
+    internal static HarnessPromptCaching For(RuntimeSettings settings, HarnessBackgroundPromptWorkload workload) =>
+        (workload switch
+        {
+            HarnessBackgroundPromptWorkload.GoalLedger => settings.GoalLedgerPromptCaching,
+            HarnessBackgroundPromptWorkload.Compaction => settings.CompactionPromptCaching,
+            HarnessBackgroundPromptWorkload.Memory => settings.MemoryPromptCaching,
+            HarnessBackgroundPromptWorkload.SkillLearning => settings.SkillLearningPromptCaching,
+            _ => throw new ArgumentOutOfRangeException(nameof(workload))
+        })
+            ? HarnessPromptCaching.PreferReuse
+            : HarnessPromptCaching.NoReuse;
+}
 
 internal sealed record RuntimeSettingsDefaults(
     int ReservedCompletionTokens,
@@ -128,7 +155,11 @@ internal interface IRuntimeSettingsStore : IRuntimeSettingsAccessor
         CancellationToken cancellationToken = default,
         string? goalLedgerMode = null,
         bool? goalLedgerEnableThinking = null,
-        bool? compactionEnableThinking = null);
+        bool? compactionEnableThinking = null,
+        bool? goalLedgerPromptCaching = null,
+        bool? compactionPromptCaching = null,
+        bool? memoryPromptCaching = null,
+        bool? skillLearningPromptCaching = null);
 }
 
 internal sealed class RuntimeSettingsStore(IConfiguration configuration, RuntimeSettingsDefaults defaults) : IRuntimeSettingsStore
@@ -155,7 +186,9 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                    background_exec_timeout_seconds, interactive_session_limit,
                    archive_summary_target_characters,
                    recent_summary_target_characters, revision, goal_ledger_max_tokens,
-                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking
+                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking,
+                   goal_ledger_prompt_caching, compaction_prompt_caching,
+                   memory_prompt_caching, skill_learning_prompt_caching
             FROM runtime_settings
             WHERE singleton = TRUE;
             """;
@@ -189,7 +222,11 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         CancellationToken cancellationToken = default,
         string? goalLedgerMode = null,
         bool? goalLedgerEnableThinking = null,
-        bool? compactionEnableThinking = null)
+        bool? compactionEnableThinking = null,
+        bool? goalLedgerPromptCaching = null,
+        bool? compactionPromptCaching = null,
+        bool? memoryPromptCaching = null,
+        bool? skillLearningPromptCaching = null)
     {
         if (goalLedgerMode is not null && !GoalLedgerSettings.IsValidWireMode(goalLedgerMode))
             throw new ArgumentOutOfRangeException(nameof(goalLedgerMode));
@@ -214,6 +251,10 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                 goal_ledger_mode = COALESCE(@goal_ledger_mode, goal_ledger_mode),
                 goal_ledger_enable_thinking = COALESCE(@goal_ledger_enable_thinking, goal_ledger_enable_thinking),
                 compaction_enable_thinking = COALESCE(@compaction_enable_thinking, compaction_enable_thinking),
+                goal_ledger_prompt_caching = COALESCE(@goal_ledger_prompt_caching, goal_ledger_prompt_caching),
+                compaction_prompt_caching = COALESCE(@compaction_prompt_caching, compaction_prompt_caching),
+                memory_prompt_caching = COALESCE(@memory_prompt_caching, memory_prompt_caching),
+                skill_learning_prompt_caching = COALESCE(@skill_learning_prompt_caching, skill_learning_prompt_caching),
                 revision = revision + 1,
                 updated_at = clock_timestamp()
             WHERE singleton = TRUE AND revision = @expected_revision
@@ -221,7 +262,9 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
                       background_exec_timeout_seconds, interactive_session_limit,
                       archive_summary_target_characters,
                       recent_summary_target_characters, revision, goal_ledger_max_tokens,
-                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking;
+                   goal_ledger_mode, goal_ledger_enable_thinking, compaction_enable_thinking,
+                   goal_ledger_prompt_caching, compaction_prompt_caching,
+                   memory_prompt_caching, skill_learning_prompt_caching;
             """;
 
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -238,6 +281,10 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
         command.Parameters.Add("goal_ledger_mode", NpgsqlTypes.NpgsqlDbType.Text).Value = (object?)goalLedgerMode ?? DBNull.Value;
         command.Parameters.Add("goal_ledger_enable_thinking", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)goalLedgerEnableThinking ?? DBNull.Value;
         command.Parameters.Add("compaction_enable_thinking", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)compactionEnableThinking ?? DBNull.Value;
+        command.Parameters.Add("goal_ledger_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)goalLedgerPromptCaching ?? DBNull.Value;
+        command.Parameters.Add("compaction_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)compactionPromptCaching ?? DBNull.Value;
+        command.Parameters.Add("memory_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)memoryPromptCaching ?? DBNull.Value;
+        command.Parameters.Add("skill_learning_prompt_caching", NpgsqlTypes.NpgsqlDbType.Boolean).Value = (object?)skillLearningPromptCaching ?? DBNull.Value;
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? Read(reader)
@@ -285,5 +332,6 @@ internal sealed class RuntimeSettingsStore(IConfiguration configuration, Runtime
     private static RuntimeSettings Read(NpgsqlDataReader reader) => new(
         reader.GetInt32(0), reader.GetInt32(1), reader.GetInt32(2),
         reader.GetInt32(3), reader.GetInt32(4), reader.GetInt32(5), reader.GetInt64(6), reader.GetInt32(7),
-        reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetBoolean(9), reader.GetBoolean(10));
+        reader.IsDBNull(8) ? null : reader.GetString(8), reader.GetBoolean(9), reader.GetBoolean(10),
+        reader.GetBoolean(11), reader.GetBoolean(12), reader.GetBoolean(13), reader.GetBoolean(14));
 }

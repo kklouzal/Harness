@@ -37,10 +37,12 @@ const keys = [
   'settingsForegroundExecSeconds', 'settingsBackgroundExecSeconds', 'settingsInteractiveSessionLimit',
   'settingsArchiveSummaryCharacters', 'settingsRecentSummaryCharacters', 'settingsGoalLedgerMaxTokens',
   'settingsGoalLedgerMode', 'settingsGoalLedgerEnableThinking', 'settingsCompactionEnableThinking',
+  'settingsGoalLedgerPromptCaching', 'settingsCompactionPromptCaching', 'settingsMemoryPromptCaching', 'settingsSkillLearningPromptCaching',
   'setSettingsSaving', 'setSettingsError', 'setSettingsStatus', 'setRuntimeSettings', 'setSettingsTokens',
   'setSettingsForegroundExecSeconds', 'setSettingsBackgroundExecSeconds', 'setSettingsInteractiveSessionLimit',
   'setSettingsArchiveSummaryCharacters', 'setSettingsRecentSummaryCharacters', 'setSettingsGoalLedgerMaxTokens',
   'setSettingsGoalLedgerMode', 'setSettingsGoalLedgerEnableThinking', 'setSettingsCompactionEnableThinking',
+  'setSettingsGoalLedgerPromptCaching', 'setSettingsCompactionPromptCaching', 'setSettingsMemoryPromptCaching', 'setSettingsSkillLearningPromptCaching',
 ]
 const create = new Function(stripTypeScriptTypes(`function create({${keys.join(',')}}) {
 ${methods}
@@ -89,6 +91,8 @@ function fixture(editing: string | null = idA) {
     settingsForegroundExecSeconds: '900', settingsBackgroundExecSeconds: '3600', settingsInteractiveSessionLimit: '3',
     settingsArchiveSummaryCharacters: '4096', settingsRecentSummaryCharacters: '8192', settingsGoalLedgerMaxTokens: '16384',
     settingsGoalLedgerMode: null, settingsGoalLedgerEnableThinking: false, settingsCompactionEnableThinking: false,
+    settingsGoalLedgerPromptCaching: false, settingsCompactionPromptCaching: false,
+    settingsMemoryPromptCaching: false, settingsSkillLearningPromptCaching: false,
     runtimeSettings: { revision: 1 },
   }
   if (editing === null) state.providerForm = { ...state.providerForm, name: 'New provider', model: 'test-model' }
@@ -243,7 +247,9 @@ test('provider draft controls cannot be edited while an admitted mutation is pen
 const savedRuntime = (mode: string | null) => ({ revision: 2, reservedCompletionTokens: 4096,
   foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
   archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, goalLedgerMaxTokens: 16384,
-  goalLedgerMode: mode, goalLedgerEnableThinking: false, compactionEnableThinking: false })
+  goalLedgerMode: mode, goalLedgerEnableThinking: false, compactionEnableThinking: false,
+  goalLedgerPromptCaching: false, compactionPromptCaching: false,
+  memoryPromptCaching: false, skillLearningPromptCaching: false })
 for (const mode of [null, 'disabled', 'shadow', 'active-canary', 'active']) {
   test(`saved goal override ${String(mode)} does not fabricate effective deployment status on read failure`, async () => {
     const f = fixture()

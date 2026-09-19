@@ -25,6 +25,10 @@ export type RuntimeSettings = {
   goalLedgerMode: GoalLedgerDeploymentStatus['mode']
   goalLedgerEnableThinking: boolean
   compactionEnableThinking: boolean
+  goalLedgerPromptCaching: boolean
+  compactionPromptCaching: boolean
+  memoryPromptCaching: boolean
+  skillLearningPromptCaching: boolean
   recentSummaryTargetCharacters: number
   revision: number
 }

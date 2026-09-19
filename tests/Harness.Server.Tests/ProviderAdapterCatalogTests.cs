@@ -270,11 +270,15 @@ public sealed class ProviderAdapterCatalogTests
     }
 
     [Theory]
-    [InlineData(false, true)]
-    [InlineData(true, false)]
+    [InlineData(false, "reuse", true, true)]
+    [InlineData(true, "reuse", false, false)]
+    [InlineData(false, "no-reuse", true, false)]
+    [InlineData(true, "no-reuse", false, false)]
     public async Task NonStreamingCompletionTranslatesNeutralCacheIntentWithoutCrossProviderFields(
         bool useVllm,
-        bool expectLlamaCachePrompt)
+        string cacheIntent,
+        bool expectCachePromptField,
+        bool expectedCachePrompt)
     {
         string? observedBody = null;
         var factory = new RecordingHttpClientFactory(async request =>
@@ -303,14 +307,14 @@ public sealed class ProviderAdapterCatalogTests
             128,
             0,
             4096,
-            HarnessPromptCaching.PreferReuse,
+            cacheIntent == "reuse" ? HarnessPromptCaching.PreferReuse : HarnessPromptCaching.NoReuse,
             CancellationToken.None);
 
         Assert.Equal("summary", completion.Content);
         using var payload = JsonDocument.Parse(observedBody!);
-        Assert.Equal(expectLlamaCachePrompt,
+        Assert.Equal(expectCachePromptField,
             payload.RootElement.TryGetProperty("cache_prompt", out var cachePrompt));
-        if (expectLlamaCachePrompt) Assert.True(cachePrompt.GetBoolean());
+        if (expectCachePromptField) Assert.Equal(expectedCachePrompt, cachePrompt.GetBoolean());
     }
 
     [Fact]

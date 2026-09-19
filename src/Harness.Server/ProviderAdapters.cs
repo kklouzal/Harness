@@ -349,6 +349,7 @@ internal sealed class LlamaCppProviderAdapter(
         HarnessPromptCaching promptCaching) => promptCaching switch
         {
             HarnessPromptCaching.PreferReuse => new(CachePrompt: true),
+            HarnessPromptCaching.NoReuse => new(CachePrompt: false),
             _ => throw new ArgumentOutOfRangeException(nameof(promptCaching))
         };
 }
@@ -374,6 +375,7 @@ internal sealed class VllmProviderAdapter(
             // vLLM's automatic prefix cache is an engine setting and has no enable/disable
             // field in its OpenAI-compatible request. Do not send llama.cpp extensions.
             HarnessPromptCaching.PreferReuse => new(),
+            HarnessPromptCaching.NoReuse => new(),
             _ => throw new ArgumentOutOfRangeException(nameof(promptCaching))
         };
 }

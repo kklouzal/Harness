@@ -10,7 +10,8 @@ internal sealed class SkillLearningWorker(
     DatabaseInitializationReadiness databaseReadiness,
     RuntimeRecoveryReadiness runtimeReadiness,
     SkillProviderActivity activity,
-    ILogger<SkillLearningWorker> logger) : BackgroundService
+    ILogger<SkillLearningWorker> logger,
+    IRuntimeSettingsAccessor? runtimeSettings = null) : BackgroundService
 {
     internal static readonly HarnessFunctionDefinition DistillationFunction = SkillLearningContract.Function("submit_skill_candidate",
         "Submit one complete reusable procedure grounded in the supplied evidence, or candidate:null when unsupported or already covered. For a supported refinement, copy existingSkillId and expectedRevision from related skills; for a new skill both are null. Harness validates, renders and versions the candidate before publication.", $$"""
@@ -447,7 +448,10 @@ internal sealed class SkillLearningWorker(
             usage = null;
             var result = await completion.CompleteNonStreamingAsync(provider, messages,
                 SkillLearningContract.CompletionTokens, 0, SkillLearningContract.MaxResponseBytes,
-                HarnessPromptCaching.PreferReuse, options, deadline);
+                runtimeSettings is null
+                    ? HarnessPromptCaching.NoReuse
+                    : RuntimePromptCaching.For(await runtimeSettings.GetAsync(deadline), HarnessBackgroundPromptWorkload.SkillLearning),
+                options, deadline);
             // Preserve actual usage even when the returned content or finish reason is invalid.
             if (result?.Usage is { } reported && (reported.PromptTokens < 0 || reported.CompletionTokens < 0
                 || (long)reported.PromptTokens + reported.CompletionTokens != reported.TotalTokens))

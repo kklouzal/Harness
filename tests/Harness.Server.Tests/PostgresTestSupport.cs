@@ -138,6 +138,17 @@ internal sealed class PostgreSqlFactAttribute : FactAttribute
     }
 }
 
+internal sealed class PostgreSqlTheoryAttribute : TheoryAttribute
+{
+    public PostgreSqlTheoryAttribute(
+        [CallerFilePath] string sourceFilePath = "",
+        [CallerLineNumber] int sourceLineNumber = 0)
+    {
+        if (string.IsNullOrWhiteSpace(PostgreSqlFactAttribute.ConnectionString))
+            Skip = "Set HARNESS_TEST_POSTGRES to run this PostgreSQL-backed integration test.";
+    }
+}
+
 internal sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
 internal sealed record ConversationResponse(Guid Id, Guid OwnerUserId, Guid AgentId, string Title);
 internal sealed record AttachmentResponse(

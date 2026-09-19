@@ -20,6 +20,20 @@ public sealed class PersistentGoalLedgerTests
         PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { decision = "apply", operations = ops }), state, Evidence);
 
     [Fact]
+    public void EmptySubmissionIsRejectedByBothTheProviderSchemaAndCoreReceipt()
+    {
+        var schema = PersistentGoalLedgerContract.SubmissionFunction.Parameters;
+        Assert.False(schema.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(new[] { "decision" }, schema.GetProperty("required").EnumerateArray().Select(item => item.GetString()));
+        Assert.Equal(new[] { "apply", "need_context", "capacity_exceeded" }, schema.GetProperty("properties")
+            .GetProperty("decision").GetProperty("enum").EnumerateArray().Select(item => item.GetString()));
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() =>
+            PersistentGoalLedgerContract.Apply("{}", Empty, Evidence));
+        Assert.True(error.ProposalRejected);
+        Assert.Equal("Missing required 'decision'. Add this property using the tool schema.", error.Message);
+    }
+
+    [Fact]
     public void EvidenceFeedbackCoversWholeBatchWithinCorrectionBudgetWithoutPrivateValues()
     {
         var ops = Enumerable.Range(0, 64).Select(i => Add("g" + i, "Outcome")).ToArray();
@@ -202,7 +216,12 @@ public sealed class PersistentGoalLedgerTests
     [InlineData("capacity_exceeded", "reason")]
     public void DecisionSchemaRequiresOnlyItsOwnPayload(string decision, string payload)
     {
-        var variants = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("anyOf");
+        var root = PersistentGoalLedgerContract.SubmissionFunction.Parameters;
+        Assert.False(root.GetProperty("additionalProperties").GetBoolean());
+        Assert.Equal(new[] { "decision" }, root.GetProperty("required").EnumerateArray().Select(x => x.GetString()));
+        Assert.Equal(new[] { "apply", "need_context", "capacity_exceeded" }, root.GetProperty("properties")
+            .GetProperty("decision").GetProperty("enum").EnumerateArray().Select(x => x.GetString()));
+        var variants = root.GetProperty("anyOf");
         var branch = Assert.Single(variants.EnumerateArray(), branch =>
             branch.GetProperty("properties").GetProperty("decision").GetProperty("const").GetString() == decision);
         Assert.False(branch.GetProperty("additionalProperties").GetBoolean());

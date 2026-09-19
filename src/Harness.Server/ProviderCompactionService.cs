@@ -35,6 +35,11 @@ internal sealed class ProviderCompactionService
                 : null);
     }
 
+    private async Task<HarnessPromptCaching> GetPromptCachingAsync(CancellationToken token) =>
+        _runtimeSettings is null
+            ? HarnessPromptCaching.NoReuse
+            : RuntimePromptCaching.For(await _runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Compaction);
+
     internal const int MaxProviderResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     internal const int MaxSourceTranscriptBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
     internal const int MaxSummaryContentBytes = 32_768;
@@ -208,7 +213,7 @@ internal sealed class ProviderCompactionService
                 var response = ProviderResultContract.ValidateTextCompletion(
                     await ResolveTextCompletion(provider).CompleteNonStreamingAsync(
                         provider, prepared.Messages, prepared.RequestedCompletionTokens, null,
-                        MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
+                        MaxProviderResponseBytes, await GetPromptCachingAsync(cancellationToken),
                         prepared.Options ?? new(EnableThinking: false), cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseConversationCompletion(
@@ -293,7 +298,7 @@ internal sealed class ProviderCompactionService
                 var response = ProviderResultContract.ValidateTextCompletion(
                     await completionAdapter.CompleteNonStreamingAsync(
                         provider, messages, requestedCompletionTokens, null,
-                        MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
+                        MaxProviderResponseBytes, await GetPromptCachingAsync(cancellationToken),
                         options, cancellationToken),
                     MaxProviderResponseBytes);
                 return ParseToolPairCompletion(

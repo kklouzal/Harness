@@ -52,7 +52,8 @@ public sealed class GoalProposalCorrectionTests
         Assert.Equal(HarnessMessageKind.ToolResult, second[^1].Kind);
         Assert.Equal(Rejected, Assert.Single(second[^2].ToolCalls).ArgumentsJson);
         Assert.Equal(second[^2].ToolCalls[0].CallId, second[^1].ToolCallId);
-        Assert.NotEqual(first[^1].ToolCallId, second[^1].ToolCallId);
+        Assert.Equal("call_0", first[^1].ToolCallId);
+        Assert.Equal("call_0", second[^1].ToolCallId);
         using var error = ParseCorrection(second[^1]);
         Assert.Equal("error", error.RootElement.GetProperty("status").GetString());
         Assert.Equal("Still invalid", error.RootElement.GetProperty("validationError").GetString());

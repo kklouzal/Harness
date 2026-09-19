@@ -714,11 +714,13 @@ internal static class PersistentGoalLedgerContract
         return JsonSerializer.SerializeToElement(new
         {
             type = "object",
-            // XML tool parsers inspect root properties to recover JSON argument types.
-            // Keep only type hints here; the disjoint branches own all constraints.
+            // Keep decisive root constraints explicit. Some provider grammars do
+            // not enforce required fields nested solely in a union branch.
+            additionalProperties = false,
+            required = new[] { "decision" },
             properties = new
             {
-                decision = new { type = "string" },
+                decision = new { type = "string", @enum = new[] { "apply", "need_context", "capacity_exceeded" } },
                 operations = new { type = "array" },
                 requests = new { type = "object" },
                 reason = new { type = "string" }

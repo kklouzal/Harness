@@ -243,6 +243,10 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal("activeCanary", current.GoalLedgerMode);
         Assert.False(current.GoalLedgerEnableThinking);
         Assert.False(current.CompactionEnableThinking);
+        Assert.False(current.GoalLedgerPromptCaching);
+        Assert.False(current.CompactionPromptCaching);
+        Assert.False(current.MemoryPromptCaching);
+        Assert.False(current.SkillLearningPromptCaching);
         foreach (var mode in new[] { "active", "shadow", "disabled", "activeCanary" })
         {
             using var response = await client.PutAsJsonAsync("/api/settings", new
@@ -256,13 +260,21 @@ public sealed class RuntimeSettingsEndpointTests
                 expectedRevision = current.Revision,
                 goalLedgerMode = mode,
                 goalLedgerEnableThinking = true,
-                compactionEnableThinking = true
+                compactionEnableThinking = true,
+                goalLedgerPromptCaching = true,
+                compactionPromptCaching = true,
+                memoryPromptCaching = true,
+                skillLearningPromptCaching = true
             });
             Assert.Equal(HttpStatusCode.OK, response.StatusCode);
             current = (await response.Content.ReadFromJsonAsync<RuntimeSettings>())!;
             Assert.Equal(mode, current.GoalLedgerMode);
             Assert.True(current.GoalLedgerEnableThinking);
             Assert.True(current.CompactionEnableThinking);
+            Assert.True(current.GoalLedgerPromptCaching);
+            Assert.True(current.CompactionPromptCaching);
+            Assert.True(current.MemoryPromptCaching);
+            Assert.True(current.SkillLearningPromptCaching);
             var status = await client.GetFromJsonAsync<System.Text.Json.JsonElement>("/api/goal-ledger/status");
             Assert.Equal(mode, status.GetProperty("mode").GetString());
             Assert.Equal(mode != "disabled", status.GetProperty("observes").GetBoolean());
@@ -412,7 +424,11 @@ public sealed class RuntimeSettingsEndpointTests
             CancellationToken cancellationToken = default,
             string? goalLedgerMode = null,
             bool? goalLedgerEnableThinking = null,
-            bool? compactionEnableThinking = null)
+            bool? compactionEnableThinking = null,
+            bool? goalLedgerPromptCaching = null,
+            bool? compactionPromptCaching = null,
+            bool? memoryPromptCaching = null,
+            bool? skillLearningPromptCaching = null)
         {
             if (_value.Revision != expectedRevision) return Task.FromResult<RuntimeSettings?>(null);
             _value = new RuntimeSettings(
@@ -425,7 +441,11 @@ public sealed class RuntimeSettingsEndpointTests
                 expectedRevision + 1,
                 goalLedgerMaxTokens, goalLedgerMode ?? _value.GoalLedgerMode,
                 goalLedgerEnableThinking ?? _value.GoalLedgerEnableThinking,
-                compactionEnableThinking ?? _value.CompactionEnableThinking);
+                compactionEnableThinking ?? _value.CompactionEnableThinking,
+                goalLedgerPromptCaching ?? _value.GoalLedgerPromptCaching,
+                compactionPromptCaching ?? _value.CompactionPromptCaching,
+                memoryPromptCaching ?? _value.MemoryPromptCaching,
+                skillLearningPromptCaching ?? _value.SkillLearningPromptCaching);
             return Task.FromResult<RuntimeSettings?>(_value);
         }
     }

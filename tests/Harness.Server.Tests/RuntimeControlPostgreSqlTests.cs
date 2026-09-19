@@ -33,6 +33,10 @@ public sealed class RuntimeControlPostgreSqlTests
         Assert.Null(migrated.GoalLedgerMode);
         Assert.False(migrated.GoalLedgerEnableThinking);
         Assert.False(migrated.CompactionEnableThinking);
+        Assert.False(migrated.GoalLedgerPromptCaching);
+        Assert.False(migrated.CompactionPromptCaching);
+        Assert.False(migrated.MemoryPromptCaching);
+        Assert.False(migrated.SkillLearningPromptCaching);
         var deployment = new GoalLedgerSettings(GoalLedgerRolloutMode.Shadow, new HashSet<Guid>(), new HashSet<Guid>());
         Assert.Equal("shadow", deployment.Resolve(migrated).WireMode);
         Assert.Equal("active", (deployment with { Mode = GoalLedgerRolloutMode.Active }).Resolve(migrated).WireMode);

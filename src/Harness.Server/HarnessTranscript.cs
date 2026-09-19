@@ -23,7 +23,8 @@ internal enum HarnessToolChoice
 
 internal enum HarnessPromptCaching
 {
-    PreferReuse
+    PreferReuse,
+    NoReuse
 }
 
 internal enum HarnessFinishReason

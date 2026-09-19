@@ -12,7 +12,8 @@ internal sealed class MemoryCuratorWorker(
     DatabaseInitializationReadiness readiness,
     MemoryMaintenanceCoordinator maintenance,
     ILogger<MemoryCuratorWorker> logger,
-    MemoryWikiWakeSignal? wakeSignal = null) : BackgroundService
+    MemoryWikiWakeSignal? wakeSignal = null,
+    IRuntimeSettingsAccessor? runtimeSettings = null) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -249,7 +250,10 @@ internal sealed class MemoryCuratorWorker(
                 existingLint = context.SelectMany(page => MemoryWikiEditorial.Inspect(page.Path, page.Payload.Title, page.Payload.Markdown).Issues).Take(24)
             }, MemoryWikiEditorial.Json);
             var content = await CompleteAsync(providerAdapters, provider, source, token, history,
-                allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context));
+                allowAdmissionShrink: !expanded && !repaired, completionTokens: CompletionReserve(requests, context),
+                promptCaching: runtimeSettings is null
+                    ? HarnessPromptCaching.NoReuse
+                    : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Memory));
             try
             {
                 var parsed = ParseDecision(content);
@@ -388,7 +392,8 @@ internal sealed class MemoryCuratorWorker(
         CancellationToken cancellationToken,
         IReadOnlyList<HarnessMessage>? feedback = null,
         bool allowAdmissionShrink = true,
-        int completionTokens = MaxCompletionTokens)
+        int completionTokens = MaxCompletionTokens,
+        HarnessPromptCaching promptCaching = HarnessPromptCaching.NoReuse)
     {
         if (completionTokens is < 4096 or > MaxCompletionTokens) throw new ArgumentOutOfRangeException(nameof(completionTokens));
         HarnessMessage[] messages = [HarnessMessage.Instruction(SystemPrompt), HarnessMessage.User(source), .. (feedback ?? [])];
@@ -422,7 +427,7 @@ internal sealed class MemoryCuratorWorker(
         var completion = ProviderResultContract.ValidateTextCompletion(
             await completionAdapter.CompleteNonStreamingAsync(
                 provider, messages, completionTokens, 0, MaxResponseBytes,
-                HarnessPromptCaching.PreferReuse,
+                promptCaching,
                 options,
                 cancellationToken),
             MaxResponseBytes);

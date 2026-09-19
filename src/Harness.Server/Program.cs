@@ -402,7 +402,9 @@ app.MapPut("/api/settings", async (
         request.GoalLedgerMaxTokens ?? (await store.GetAsync(cancellationToken)).GoalLedgerMaxTokens,
         request.ExpectedRevision,
         cancellationToken,
-        request.GoalLedgerMode, request.GoalLedgerEnableThinking, request.CompactionEnableThinking);
+        request.GoalLedgerMode, request.GoalLedgerEnableThinking, request.CompactionEnableThinking,
+        request.GoalLedgerPromptCaching, request.CompactionPromptCaching,
+        request.MemoryPromptCaching, request.SkillLearningPromptCaching);
     return updated is null
         ? Results.Conflict(new { error = "Settings changed since they were loaded. Refresh and try again." })
         : Results.Ok(updated with { GoalLedgerMode = goalLedgerSettings.Resolve(updated).WireMode });
@@ -435,4 +437,8 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int? GoalLedgerMaxTokens = null,
     string? GoalLedgerMode = null,
     bool? GoalLedgerEnableThinking = null,
-    bool? CompactionEnableThinking = null);
+    bool? CompactionEnableThinking = null,
+    bool? GoalLedgerPromptCaching = null,
+    bool? CompactionPromptCaching = null,
+    bool? MemoryPromptCaching = null,
+    bool? SkillLearningPromptCaching = null);

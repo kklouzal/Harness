@@ -222,16 +222,16 @@ public sealed class GoalProgressSummaryTests
     }
 
     [Fact]
-    public void FeedbackPairsAreUniqueAndMalformedArgumentsRemainInErrorData()
+    public void FeedbackPairsPreserveProviderIdsAndMalformedArgumentsRemainInErrorData()
     {
-        var attempt = Guid.NewGuid();
         var call = new HarnessToolCall("call_0", GoalProgressSummary.Name, "{\"detailRefs\":[\"d2\"]}");
-        var first = GoalLedgerObserver.CreateSummaryFeedback(attempt, 1, call, "{\"status\":\"summarized\"}");
-        var second = GoalLedgerObserver.CreateSummaryFeedback(attempt, 2, call, "{\"cached\":true}");
-        Assert.NotEqual(first[0].ToolCalls[0].CallId, second[0].ToolCalls[0].CallId);
+        var first = GoalLedgerObserver.CreateSummaryFeedback(call, "{\"status\":\"summarized\"}");
+        var second = GoalLedgerObserver.CreateSummaryFeedback(call, "{\"cached\":true}");
+        Assert.Equal("call_0", first[0].ToolCalls[0].CallId);
+        Assert.Equal("call_0", second[0].ToolCalls[0].CallId);
         Assert.Equal(first[0].ToolCalls[0].CallId, first[1].ToolCallId);
         HarnessTranscript.Validate([HarnessMessage.User("task"), .. first, .. second]);
-        var large = GoalLedgerObserver.CreateSummaryFeedback(attempt, 2, call with { ArgumentsJson = new string('x', 4097) }, "invalid");
+        var large = GoalLedgerObserver.CreateSummaryFeedback(call with { ArgumentsJson = new string('x', 4097) }, "invalid");
         Assert.Equal("{}", large[0].ToolCalls[0].ArgumentsJson);
         using var raw = JsonDocument.Parse(large[1].Content!);
         Assert.Equal(new string('x', 4097), raw.RootElement.GetProperty("harnessReplay").GetProperty("receivedArguments").GetString());
@@ -289,7 +289,7 @@ public sealed class GoalProgressSummaryTests
     public void InvalidHelperArgumentsCannotPoisonTheNextTemplatesToolHistory(string arguments)
     {
         const string failure = "{\"status\":\"invalid_request\",\"ledgerChanged\":false}";
-        var feedback = GoalLedgerObserver.CreateSummaryFeedback(Guid.NewGuid(), 1,
+        var feedback = GoalLedgerObserver.CreateSummaryFeedback(
             new("call_0", GoalProgressSummary.Name, arguments), failure);
         var call = Assert.Single(feedback[0].ToolCalls);
         // Tokenizer templates may decode this string as JSON before they can
@@ -306,7 +306,7 @@ public sealed class GoalProgressSummaryTests
     [Fact]
     public void ValidSummaryFeedbackRetainsTheSelectionAndNormalizesOnlyItsRepresentation()
     {
-        var feedback = GoalLedgerObserver.CreateSummaryFeedback(Guid.NewGuid(), 1,
+        var feedback = GoalLedgerObserver.CreateSummaryFeedback(
             new("call_0", GoalProgressSummary.Name, " { \"detailRefs\" : [\"d3\",\"d2\"] } "), "result");
         Assert.Equal(new[] { "d2", "d3" }, GoalProgressSummary.Parse(feedback[0].ToolCalls[0].ArgumentsJson));
         using var result = JsonDocument.Parse(feedback[1].Content!);

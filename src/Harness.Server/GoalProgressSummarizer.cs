@@ -50,7 +50,7 @@ internal sealed class GoalProgressSummarizer(
                 return Unavailable("Selected details and required context do not fit the summarizer. Choose a smaller group; nothing was changed.");
             var response = await completion.CompleteNonStreamingAsync(provider, messages,
                 completionAllowance, 0, GoalProgressSummary.MaximumProviderResponseBytes,
-                HarnessPromptCaching.PreferReuse, options, deadline.Token);
+                await ResolvePromptCachingAsync(deadline.Token), options, deadline.Token);
             // Rejected content can still carry a valid provider usage receipt.
             // Capture only internally consistent counts before envelope validation
             // so discarded output does not silently erase an observed model bill.
@@ -86,6 +86,11 @@ internal sealed class GoalProgressSummarizer(
         GoalSummaryGeneration Unavailable(string note) => new(
             GoalSummaryResult.Unavailable("unavailable", selection.Details.Select(GoalProgressSummary.DetailRef).ToArray(), note), usage);
     }
+
+    private async Task<HarnessPromptCaching> ResolvePromptCachingAsync(CancellationToken token) =>
+        runtimeSettings is null
+            ? HarnessPromptCaching.NoReuse
+            : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Compaction);
 
     private static HarnessTextUsage? KnownUsage(HarnessTextUsage? value) =>
         value is { PromptTokens: >= 0, CompletionTokens: >= 0 } known

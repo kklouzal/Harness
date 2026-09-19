@@ -8,7 +8,8 @@ internal sealed class MemoryMaintenanceCoordinator(
     MemoryMaintenanceStore store,
     IProviderRegistryReader providerRegistry,
     ProviderAdapterCatalog providerAdapters,
-    ILogger<MemoryMaintenanceCoordinator> logger)
+    ILogger<MemoryMaintenanceCoordinator> logger,
+    IRuntimeSettingsAccessor? runtimeSettings = null)
 {
     private long nextScheduleScanTicks;
     private long scheduleGeneration;
@@ -893,7 +894,9 @@ internal sealed class MemoryMaintenanceCoordinator(
         var completion = ProviderResultContract.ValidateTextCompletion(
             await completionAdapter.CompleteNonStreamingAsync(
                 provider, messages, maxCompletionTokens, 0,
-                MaxResponseBytes, HarnessPromptCaching.PreferReuse, options,
+                MaxResponseBytes, runtimeSettings is null
+                    ? HarnessPromptCaching.NoReuse
+                    : RuntimePromptCaching.For(await runtimeSettings.GetAsync(cancellationToken), HarnessBackgroundPromptWorkload.Memory), options,
                 cancellationToken),
             MaxResponseBytes);
         return new VerifiedCompletion(

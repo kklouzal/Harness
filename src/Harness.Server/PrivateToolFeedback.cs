@@ -1,4 +1,3 @@
-using System.Globalization;
 using System.Text.Json;
 using System.Text.Json.Nodes;
 
@@ -17,30 +16,26 @@ internal static class PrivateToolFeedback
         IReadOnlyList<HarnessToolCall> receivedCalls, string resultContent)
     {
         if (receivedCalls.Count == 0) return messages;
-        if (receivedCalls.Count > MaximumCalls) throw new ArgumentException("Private feedback exceeds its call bound.");
-        var existing = messages.SelectMany(message => message.ToolCalls).Select(call => call.CallId)
-            .ToHashSet(StringComparer.Ordinal);
-        var ordinal = messages.Count;
-        string prefix;
-        do { prefix = "private_feedback_" + (ordinal++).ToString(CultureInfo.InvariantCulture); }
-        while (Enumerable.Range(0, receivedCalls.Count).Any(index => existing.Contains(prefix + "_" + index.ToString(CultureInfo.InvariantCulture))));
-        return messages.Concat(Create(receivedCalls, resultContent, prefix)).ToArray();
+        return messages.Concat(Create(receivedCalls, resultContent)).ToArray();
     }
 
-    // The caller owns a unique observation-local prefix (for example attempt ID
-    // plus continuation ordinal). All original identities remain in the results.
+    // A private result is a direct response to the provider's actual tool call.
+    // Replacing its ID makes the model see a fictitious assistant action and
+    // differs from foreground tool-error handling.
     internal static IReadOnlyList<HarnessMessage> Create(IReadOnlyList<HarnessToolCall> receivedCalls,
-        string resultContent, string callIdPrefix)
+        string resultContent)
     {
         if (receivedCalls.Count == 0) return [];
-        if (receivedCalls.Count > MaximumCalls || string.IsNullOrEmpty(callIdPrefix) || callIdPrefix.Length > 180
-            || callIdPrefix.Any(c => !(char.IsAsciiLetterOrDigit(c) || c is '_' or '-')))
-            throw new ArgumentException("Private feedback requires a bounded call group and valid unique prefix.");
+        if (receivedCalls.Count > MaximumCalls)
+            throw new ArgumentException("Private feedback exceeds its call bound.");
         var characters = (long)resultContent.Length * receivedCalls.Count;
+        var identities = new HashSet<string>(StringComparer.Ordinal);
         foreach (var call in receivedCalls)
         {
             if (!HasValidIdentity(call) || call.ArgumentsJson is null || !TextBounds.IsPersistable(call.ArgumentsJson))
                 throw new ArgumentException("Private feedback requires complete persistable received calls.");
+            if (!identities.Add(call.CallId))
+                throw new ArgumentException("Private feedback cannot directly acknowledge duplicate provider tool-call IDs.");
             characters += call.ArgumentsJson.Length + call.CallId.Length + call.Name.Length;
         }
         if (characters > HarnessProviderLimits.MaxProviderResponseBytes || !TextBounds.IsPersistable(resultContent))
@@ -50,9 +45,8 @@ internal static class PrivateToolFeedback
         for (var index = 0; index < receivedCalls.Count; index++)
         {
             var received = receivedCalls[index];
-            var id = callIdPrefix + "_" + index.ToString(CultureInfo.InvariantCulture);
             var replayable = IsObject(received.ArgumentsJson);
-            calls[index] = new(id, received.Name, replayable ? received.ArgumentsJson : "{}");
+            calls[index] = new(received.CallId, received.Name, replayable ? received.ArgumentsJson : "{}");
             JsonObject payload;
             try { payload = JsonNode.Parse(resultContent, documentOptions: new() { MaxDepth = 32 }) as JsonObject ?? new() { ["result"] = resultContent }; }
             catch (JsonException) { payload = new() { ["result"] = resultContent }; }
@@ -60,11 +54,10 @@ internal static class PrivateToolFeedback
             if (payload.ContainsKey("harnessReplay")) throw new ArgumentException("Private result reserves harnessReplay for transport provenance.");
             payload["harnessReplay"] = new JsonObject
             {
-                ["receivedCallId"] = received.CallId,
                 ["argumentsReplacedForReplay"] = !replayable
             };
             if (!replayable) payload["harnessReplay"]!["receivedArguments"] = received.ArgumentsJson;
-            results[index + 1] = HarnessMessage.ToolResult(id, payload.ToJsonString());
+            results[index + 1] = HarnessMessage.ToolResult(received.CallId, payload.ToJsonString());
         }
         results[0] = HarnessMessage.Assistant(null, calls);
         if (HarnessTranscript.MeasureUtf8(results) > HarnessProviderLimits.MaxProviderResponseBytes)

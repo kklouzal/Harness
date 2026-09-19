@@ -363,6 +363,10 @@ export function App() {
   const [settingsGoalLedgerMode, setSettingsGoalLedgerMode] = useState<GoalLedgerDeploymentStatus['mode']>('disabled')
   const [settingsGoalLedgerEnableThinking, setSettingsGoalLedgerEnableThinking] = useState(false)
   const [settingsCompactionEnableThinking, setSettingsCompactionEnableThinking] = useState(false)
+  const [settingsGoalLedgerPromptCaching, setSettingsGoalLedgerPromptCaching] = useState(false)
+  const [settingsCompactionPromptCaching, setSettingsCompactionPromptCaching] = useState(false)
+  const [settingsMemoryPromptCaching, setSettingsMemoryPromptCaching] = useState(false)
+  const [settingsSkillLearningPromptCaching, setSettingsSkillLearningPromptCaching] = useState(false)
   const [settingsLoading, setSettingsLoading] = useState(false)
   const [settingsSaving, setSettingsSaving] = useState(false)
   const settingsRequestGenerationRef = useRef(0)
@@ -2897,6 +2901,10 @@ export function App() {
       setSettingsGoalLedgerMode(loaded.goalLedgerMode)
       setSettingsGoalLedgerEnableThinking(loaded.goalLedgerEnableThinking)
       setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
+      setSettingsGoalLedgerPromptCaching(loaded.goalLedgerPromptCaching)
+      setSettingsCompactionPromptCaching(loaded.compactionPromptCaching)
+      setSettingsMemoryPromptCaching(loaded.memoryPromptCaching)
+      setSettingsSkillLearningPromptCaching(loaded.skillLearningPromptCaching)
       const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
       setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
     } catch (error) {
@@ -3043,6 +3051,10 @@ export function App() {
         goalLedgerMode: settingsGoalLedgerMode,
         goalLedgerEnableThinking: settingsGoalLedgerEnableThinking,
         compactionEnableThinking: settingsCompactionEnableThinking,
+        goalLedgerPromptCaching: settingsGoalLedgerPromptCaching,
+        compactionPromptCaching: settingsCompactionPromptCaching,
+        memoryPromptCaching: settingsMemoryPromptCaching,
+        skillLearningPromptCaching: settingsSkillLearningPromptCaching,
         expectedRevision: runtimeSettings.revision,
       }, 'PUT'))
       setRuntimeSettings(saved)
@@ -3056,6 +3068,10 @@ export function App() {
       setSettingsGoalLedgerMode(saved.goalLedgerMode)
       setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
       setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
+      setSettingsGoalLedgerPromptCaching(saved.goalLedgerPromptCaching)
+      setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
+      setSettingsMemoryPromptCaching(saved.memoryPromptCaching)
+      setSettingsSkillLearningPromptCaching(saved.skillLearningPromptCaching)
       setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
       // The saved override may be null (deployment fallback). Only the status
       // endpoint resolves the effective mode, canary policy and provider state.
@@ -4219,6 +4235,18 @@ export function App() {
                   <div className="settings-input-suffix"><input aria-describedby={settingsGoalLedgerError ? 'settings-goal-ledger-max-tokens-help settings-goal-ledger-max-tokens-error' : 'settings-goal-ledger-max-tokens-help'} aria-invalid={Boolean(settingsGoalLedgerError)} id="settings-goal-ledger-max-tokens" min="1" max="131072" step="1" type="number" value={settingsGoalLedgerMaxTokens} onChange={(event) => { setSettingsGoalLedgerMaxTokens(event.target.value); setSettingsError(null); setSettingsStatus(null) }} /><span>tokens</span></div>
                   <small id="settings-goal-ledger-max-tokens-help">Target for the rendered ledger, with 25% spillover. Supported main providers count the actual guidance carrier; native providers without exact counting use the same numeric bound as explicitly labeled UTF-8 safety bytes. Corrections preserve evidence if they fail. Delivery and retained context have separate limits.</small>
                   {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
+                </fieldset>
+                <fieldset className="settings-timeouts">
+                  <legend>Background provider prompt caching</legend>
+                  <p className="muted">Main conversation requests always request prompt reuse. These controls are off by default. On llama.cpp, disabling reuse does not isolate a one-slot server: a background generation still occupies that slot. Preserve the active chat cache with a separate slot/process or idle-slot checkpoints. Providers with engine-wide automatic prefix caching, such as vLLM, may not support a per-request opt-out.</p>
+                  <label><input checked={settingsCompactionPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache summarization and compaction requests</label>
+                  <small>Includes conversation, tool-pair, and goal-progress summaries.</small>
+                  <label><input checked={settingsGoalLedgerPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsGoalLedgerPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache goal-ledger requests</label>
+                  <small>Enable only when the provider has capacity isolated from the active conversation lane.</small>
+                  <label><input checked={settingsMemoryPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsMemoryPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache Memory Wiki requests</label>
+                  <small>Includes curation, durable-memory extraction, and wiki maintenance.</small>
+                  <label><input checked={settingsSkillLearningPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsSkillLearningPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache skill-learning requests</label>
+                  <small>Enable when repeated skill-learning work has a dedicated cache lane.</small>
                 </fieldset>
                 <SkillModeSettings />
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}

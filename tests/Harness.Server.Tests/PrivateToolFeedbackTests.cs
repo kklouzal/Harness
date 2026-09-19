@@ -10,24 +10,23 @@ public sealed class PrivateToolFeedbackTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void RejectedCallsPreserveFullGroupAndNormalizeDuplicateProviderIds(bool multiple)
+    public void RejectedCallsPreserveFullGroupAndOriginalProviderIds(bool multiple)
     {
-        var calls = multiple ? new[] { Call("call_0", "wrong_tool", "{}"), Call("call_0", "submit_goal_delta", "{}") }
+        var calls = multiple ? new[] { Call("call_0", "wrong_tool", "{}"), Call("call_1", "submit_goal_delta", "{}") }
             : new[] { Call("call_0", "wrong_tool", "{}") };
         var error = Reject(calls);
         Assert.Equal(multiple ? "multiple_calls" : "unexpected_call", error.FailureCategory);
         Assert.Equal(calls.Length, error.ReceivedCalls.Count);
         Assert.DoesNotContain("wrong_tool", error.Message);
-        var feedback = PrivateToolFeedback.Create(error.ReceivedCalls, "{\"error\":\"No operations applied.\"}", "attempt_1");
+        var feedback = PrivateToolFeedback.Create(error.ReceivedCalls, "{\"error\":\"No operations applied.\"}");
         HarnessTranscript.Validate(feedback);
         Assert.Equal(calls.Length + 1, feedback.Count);
-        Assert.Equal(calls.Length, feedback[0].ToolCalls.Select(call => call.CallId).Distinct().Count());
         for (var index = 0; index < calls.Length; index++)
         {
+            Assert.Equal(error.ReceivedCalls[index].CallId, feedback[0].ToolCalls[index].CallId);
             Assert.Equal(feedback[0].ToolCalls[index].CallId, feedback[index + 1].ToolCallId);
             using var result = JsonDocument.Parse(feedback[index + 1].Content!);
             Assert.Equal("No operations applied.", result.RootElement.GetProperty("error").GetString());
-            Assert.Equal("call_0", result.RootElement.GetProperty("harnessReplay").GetProperty("receivedCallId").GetString());
         }
     }
 
@@ -41,7 +40,8 @@ public sealed class PrivateToolFeedbackTests
     public void InvalidArgumentDocumentsUseExplicitPlaceholderWithoutLosingReceivedText(string arguments)
     {
         var error = Reject([Call("id", "wrong_tool", arguments)]);
-        var feedback = PrivateToolFeedback.Create(error.ReceivedCalls, "{\"error\":\"Rejected\"}", "attempt_1");
+        var feedback = PrivateToolFeedback.Create(error.ReceivedCalls, "{\"error\":\"Rejected\"}");
+        Assert.Equal("id", feedback[0].ToolCalls[0].CallId);
         Assert.Equal("{}", feedback[0].ToolCalls[0].ArgumentsJson);
         using var result = JsonDocument.Parse(feedback[1].Content!);
         var replay = result.RootElement.GetProperty("harnessReplay");
@@ -55,7 +55,7 @@ public sealed class PrivateToolFeedbackTests
     }
 
     [Fact]
-    public void ValidArgumentsRemainExactAndAppendedGroupsNeverReuseTranscriptIds()
+    public void ValidArgumentsRemainExactAndAppendedGroupsKeepProviderIds()
     {
         const string arguments = "{ \"operations\" : [], \"decision\": \"apply\" }";
         IReadOnlyList<HarnessMessage> messages = [HarnessMessage.User("Observe")];
@@ -65,7 +65,7 @@ public sealed class PrivateToolFeedbackTests
         HarnessTranscript.Validate(messages);
         var calls = messages.SelectMany(message => message.ToolCalls).ToArray();
         Assert.Equal(2, calls.Length);
-        Assert.NotEqual(calls[0].CallId, calls[1].CallId);
+        Assert.All(calls, call => Assert.Equal("call_0", call.CallId));
         Assert.All(calls, call => Assert.Equal(arguments, call.ArgumentsJson));
     }
 
@@ -75,7 +75,7 @@ public sealed class PrivateToolFeedbackTests
         var missing = Reject([]);
         Assert.Equal("missing_call", missing.FailureCategory);
         Assert.Empty(missing.ReceivedCalls);
-        Assert.Empty(PrivateToolFeedback.Create(missing.ReceivedCalls, "No call received", "attempt_1"));
+        Assert.Empty(PrivateToolFeedback.Create(missing.ReceivedCalls, "No call received"));
         var malformedSibling = new { id = "", type = "function", function = new { name = "submit_goal_delta", arguments = "{}" } };
         var error = Reject([Call("good", "submit_goal_delta", "{}"), malformedSibling]);
         Assert.Empty(error.ReceivedCalls);
@@ -95,18 +95,20 @@ public sealed class PrivateToolFeedbackTests
         Assert.Equal("invalid_call", error.FailureCategory);
         Assert.Equal("id", Assert.Single(error.ReceivedCalls).CallId);
         Assert.NotNull(GoalLedgerObserver.SubmissionCorrection(error.FailureCategory, error.ReceivedCalls.Count > 0));
-        HarnessTranscript.Validate(PrivateToolFeedback.Create(error.ReceivedCalls, "Invalid response fields; no operations applied.", "attempt_1"));
+        HarnessTranscript.Validate(PrivateToolFeedback.Create(error.ReceivedCalls, "Invalid response fields; no operations applied."));
     }
 
     [Fact]
     public void ResourceAndIdentityFailuresRejectWholeFeedbackBeforeReplay()
     {
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
-            [new("id", "invalid tool name", "{}")], "error", "attempt_1"));
+            [new("id", "invalid tool name", "{}")], "error"));
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
-            Enumerable.Repeat(new HarnessToolCall("id", "submit_goal_delta", "{}"), PrivateToolFeedback.MaximumCalls + 1).ToArray(), "error", "attempt_1"));
+            Enumerable.Repeat(new HarnessToolCall("id", "submit_goal_delta", "{}"), PrivateToolFeedback.MaximumCalls + 1).ToArray(), "error"));
         Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
-            [new("id", "submit_goal_delta", new string('x', HarnessProviderLimits.MaxProviderResponseBytes))], "error", "attempt_1"));
+            [new("id", "submit_goal_delta", new string('x', HarnessProviderLimits.MaxProviderResponseBytes))], "error"));
+        Assert.Throws<ArgumentException>(() => PrivateToolFeedback.Create(
+            [new("id", "submit_goal_delta", "{}"), new("id", "other", "{}")], "error"));
     }
 
     private static object Call(string id, string name, string arguments) => new

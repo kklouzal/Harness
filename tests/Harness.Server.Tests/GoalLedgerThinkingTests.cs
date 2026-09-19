@@ -110,7 +110,7 @@ public sealed class GoalLedgerThinkingTests
         var options = new HarnessTextCompletionOptions(false, Function: PersistentGoalLedgerContract.SubmissionFunction,
             AdditionalFunction: GoalProgressSummary.Function);
         IReadOnlyList<HarnessMessage> messages = [HarnessMessage.Instruction("private observation"), HarnessMessage.User("current task"),
-            .. GoalLedgerObserver.CreateSummaryFeedback(Guid.NewGuid(), 1,
+            .. GoalLedgerObserver.CreateSummaryFeedback(
                 new("call_0", GoalProgressSummary.Name, "{\"detailRefs\":[\"d2\"]}"), "{\"summary\":\"Validated; deployment pending.\"}")];
         await adapters.ResolveCapability<IProviderPromptMetricsCapability>(type).CountPlainPromptTokensAsync(provider, messages, options, TestContext.Current.CancellationToken);
         var result = await adapters.ResolveCapability<IProviderTextCompletionCapability>(type).CompleteNonStreamingAsync(provider,

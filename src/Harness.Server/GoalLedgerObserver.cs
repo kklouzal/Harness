@@ -251,7 +251,8 @@ internal sealed class GoalLedgerObserver(
                         {
                             result = await completion.CompleteNonStreamingAsync(
                                 provider, input, allowance, 0,
-                                GoalLedgerSettings.MaxProviderResponseBytes, HarnessPromptCaching.PreferReuse,
+                                GoalLedgerSettings.MaxProviderResponseBytes, RuntimePromptCaching.For(
+                                    await runtimeSettings.GetAsync(timeout.Token), HarnessBackgroundPromptWorkload.GoalLedger),
                                 options, timeout.Token);
                         }
                         catch (ProviderFunctionSubmissionException exception)
@@ -337,8 +338,7 @@ internal sealed class GoalLedgerObserver(
                                 var reply = await summaries.ExecuteAsync(source, ownerUserId, conversationId,
                                     summaryCall.ArgumentsJson, helperTime, timeout.Token);
                                 source = reply.Source;
-                                contextFeedback.AddRange(CreateSummaryFeedback(source.AttemptId,
-                                    summaries.RequestsUsed, summaryCall, reply.Content));
+                                contextFeedback.AddRange(CreateSummaryFeedback(summaryCall, reply.Content));
                                 options = summaries.OptionsFor(source.PersistentState);
                                 messages = WithContextFeedback(CreatePrompt(source.PreviousLedger, source.Events,
                                     source.EarlierEventsOmitted, source.PersistentState, source.ContextEvidence, budget), contextFeedback);
@@ -415,8 +415,7 @@ internal sealed class GoalLedgerObserver(
                             (expansions == 2 ? "No lookups remain: submit apply or capacity_exceeded. " : "Narrow a request if necessary. ");
                         var contextResult = JsonSerializer.Serialize(new { instructions = contextInstructions, status = lookupFailed ? "error" : "ok", request = new { refs = request.Refs, query = request.Query, origin = request.CoreRequested ? "core_duplicate_goal" : "model" }, outcome, remainingLookups = 2 - expansions });
                         if (result.FunctionCall is { } contextCall)
-                            contextFeedback.AddRange(PrivateToolFeedback.Create([contextCall], contextResult,
-                                "goal_context_" + source.AttemptId.ToString("N") + "_" + expansions));
+                            contextFeedback.AddRange(PrivateToolFeedback.Create([contextCall], contextResult));
                         else
                             contextFeedback.Add(HarnessMessage.User(contextResult));
                         inputBytes = GoalLedgerStore.DefaultInputBudget(source.PreviousLedger, source.PersistentState, source.ContextEvidence);
@@ -532,7 +531,7 @@ internal sealed class GoalLedgerObserver(
             rejectedProposal = receivedCalls is { Count: > 0 } ? null : proposal
         }, PayloadOptions);
         if (receivedCalls is { Count: > 0 })
-            messages.AddRange(PrivateToolFeedback.Create(receivedCalls, feedback, "goal_correction_" + original.Count));
+            messages.AddRange(PrivateToolFeedback.Create(receivedCalls, feedback));
         else
             messages.Add(HarnessMessage.User(feedback));
         if (FeedbackBytes(messages) > GoalLedgerSettings.MaxObserverInputBytes)
@@ -551,11 +550,9 @@ internal sealed class GoalLedgerObserver(
         return combined;
     }
 
-    internal static IReadOnlyList<HarnessMessage> CreateSummaryFeedback(Guid attemptId, int ordinal,
-        HarnessToolCall received, string result)
+    internal static IReadOnlyList<HarnessMessage> CreateSummaryFeedback(HarnessToolCall received, string result)
     {
-        var id = "goal_summary_" + attemptId.ToString("N") + "_" + ordinal.ToString(System.Globalization.CultureInfo.InvariantCulture);
-        return PrivateToolFeedback.Create([received], result, id);
+        return PrivateToolFeedback.Create([received], result);
     }
 
     internal static long FeedbackBytes(IReadOnlyList<HarnessMessage> messages) => messages.Sum(message =>
