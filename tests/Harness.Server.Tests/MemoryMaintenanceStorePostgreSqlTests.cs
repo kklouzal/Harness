@@ -2049,7 +2049,9 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                         embedding_provider=provider.id::text,
                         embedding_model=provider.model,
                         embedding_dimensions=provider.embedding_dimensions,
-                        embedding_revision=@revision
+                        embedding_revision=@revision,
+                        last_reviewed_revision=@revision,
+                        last_reviewed_at=clock_timestamp()
                     FROM provider_defaults defaults
                     JOIN providers provider
                       ON provider.id=defaults.default_embedding_provider_id

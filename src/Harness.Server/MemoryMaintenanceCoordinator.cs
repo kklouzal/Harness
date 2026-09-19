@@ -299,54 +299,10 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (await store.RefreshConsolidationIndexAsync(run, cancellationToken) > 0)
             return false;
 
-        var neighborhood = await store.LoadConsolidationNeighborhoodAsync(
-            run, cancellationToken);
-        if (neighborhood is null)
-        {
-            await RequireTransitionAsync(store.CompleteAsync(run, cancellationToken), run.Id);
-            return false;
-        }
-
-        var target = neighborhood.Target;
-        if (target.ChunkOffset > 0
-            && (target.ChunkSnapshotRevision != run.TargetRevision
-                || target.ChunkKeepPageId is null
-                || neighborhood.Candidates.Count == 0
-                || neighborhood.Candidates[0].Page.Id != target.ChunkKeepPageId
-                || neighborhood.Candidates[0].Page.Revision
-                    != target.ChunkKeepRevision))
-        {
-            await RequireTransitionAsync(
-                store.ResetStaleConsolidationChunkAsync(
-                    run, target.Page.Id, cancellationToken), run.Id);
-            return false;
-        }
-
-        var neighborhoodPages = new[] { target.Page }
-            .Concat(neighborhood.Candidates.Select(candidate => candidate.Page))
-            .ToArray();
-        var exactPages = neighborhoodPages
-            .Where(page => page.Id == target.Page.Id
-                || neighborhood.Candidates.Any(candidate => candidate.Page.Id == page.Id
-                    && CryptographicOperations.FixedTimeEquals(
-                        candidate.NormalizedHash, target.NormalizedHash)))
-            .ToArray();
-        if (exactPages.Length > 1)
-        {
-            exactPages = exactPages.Take(
-                MemoryMaintenanceStore.MaxConsolidationDatabasePagesPerDay
-                    - run.DatabasePages).ToArray();
-            var exactDeletes = ExactDuplicateDeletes(exactPages);
-            await ApplyConsolidationReviewSafelyAsync(
-                run, exactPages, exactDeletes, exactPages.Select(page => page.Id).ToArray(),
-                ambiguousCount: 0, providerCallRegistered: false,
-                cancellationToken);
-            return false;
-        }
-
-        // Exact hashes are already a complete proof and active oversized proofs
-        // already pin one candidate. Do not spend embedding calls on either path.
-        var embeddingProvider = target.ChunkOffset > 0 || run.EmbeddingUnavailable
+        // Refresh the selected embedding profile before looking for a review
+        // target. A previously reviewed page has no neighborhood work, but its
+        // vector is still stale after a provider, model, or dimension change.
+        var embeddingProvider = run.EmbeddingUnavailable
             ? null
             : await ResolveEmbeddingProviderAsync(run.OwnerUserId, cancellationToken);
         if (embeddingProvider is not null)
@@ -404,6 +360,51 @@ internal sealed class MemoryMaintenanceCoordinator(
                 }
                 return false;
             }
+        }
+
+        var neighborhood = await store.LoadConsolidationNeighborhoodAsync(
+            run, cancellationToken);
+        if (neighborhood is null)
+        {
+            await RequireTransitionAsync(store.CompleteAsync(run, cancellationToken), run.Id);
+            return false;
+        }
+
+        var target = neighborhood.Target;
+        if (target.ChunkOffset > 0
+            && (target.ChunkSnapshotRevision != run.TargetRevision
+                || target.ChunkKeepPageId is null
+                || neighborhood.Candidates.Count == 0
+                || neighborhood.Candidates[0].Page.Id != target.ChunkKeepPageId
+                || neighborhood.Candidates[0].Page.Revision
+                    != target.ChunkKeepRevision))
+        {
+            await RequireTransitionAsync(
+                store.ResetStaleConsolidationChunkAsync(
+                    run, target.Page.Id, cancellationToken), run.Id);
+            return false;
+        }
+
+        var neighborhoodPages = new[] { target.Page }
+            .Concat(neighborhood.Candidates.Select(candidate => candidate.Page))
+            .ToArray();
+        var exactPages = neighborhoodPages
+            .Where(page => page.Id == target.Page.Id
+                || neighborhood.Candidates.Any(candidate => candidate.Page.Id == page.Id
+                    && CryptographicOperations.FixedTimeEquals(
+                        candidate.NormalizedHash, target.NormalizedHash)))
+            .ToArray();
+        if (exactPages.Length > 1)
+        {
+            exactPages = exactPages.Take(
+                MemoryMaintenanceStore.MaxConsolidationDatabasePagesPerDay
+                    - run.DatabasePages).ToArray();
+            var exactDeletes = ExactDuplicateDeletes(exactPages);
+            await ApplyConsolidationReviewSafelyAsync(
+                run, exactPages, exactDeletes, exactPages.Select(page => page.Id).ToArray(),
+                ambiguousCount: 0, providerCallRegistered: false,
+                cancellationToken);
+            return false;
         }
 
         var needsEditorialReview = MemoryWikiEditorial.Inspect(target.Page.Path, target.Page.Title, target.Page.Markdown).Issues.Length > 0
