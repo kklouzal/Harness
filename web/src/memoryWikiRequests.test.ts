@@ -26,6 +26,7 @@ function effect(kind: Kind) {
     'decodeWikiLinks', 'setWikiLinks',
     'wikiAfter', 'wikiDirectoryOwner', 'wikiCursorHistory', 'wikiPageNavigationPending', 'decodeWikiDirectory', 'wikiPageEndpoint', 'setWikiAfter', 'setWikiNext',
     'wikiListGenerationRef', 'wikiPageGenerationRef', 'api', 'reconcileMemoryWikiSelection',
+    'initialWorkspaceNavigationRef',
     'setWikiMaintenance', 'setWikiMaintenanceUnavailable', 'setWikiLoading', 'setWikiPageLoading',
     'setWikiPages', 'setSelectedWikiPageId', 'setSelectedWikiPage', 'setWikiError',
   ]
@@ -51,6 +52,7 @@ function fixture() {
     wikiQuery: '', wikiRefresh: 0, wikiAfter: null, wikiDirectoryOwner: { current: '' }, wikiCursorHistory: { current: [] }, wikiPageNavigationPending: { current: false },
     decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, selectedWikiPage: state.selectedWikiPage,
     wikiListGenerationRef: { current: 0 }, wikiPageGenerationRef: { current: 0 },
+    initialWorkspaceNavigationRef: { current: null },
     reconcileMemoryWikiSelection,
     api: (path: string, init: { signal: AbortSignal }) => new Promise((resolve, reject) => {
       pending.push({ path, signal: init.signal, resolve, reject })

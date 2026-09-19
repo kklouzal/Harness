@@ -1,0 +1,44 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  WORKSPACE_NAVIGATION_KEY,
+  readWorkspaceNavigation,
+  writeWorkspaceNavigation,
+  type WorkspaceNavigation,
+} from './workspaceNavigation.ts'
+
+function storageWith(value: string | null) {
+  let stored = value
+  return {
+    getItem(key: string) { return key === WORKSPACE_NAVIGATION_KEY ? stored : null },
+    setItem(key: string, next: string) { if (key === WORKSPACE_NAVIGATION_KEY) stored = next },
+    value() { return stored },
+  }
+}
+
+const navigation: WorkspaceNavigation = {
+  view: 'memory-wiki',
+  agentId: 'agent-1',
+  conversationId: 'conversation-1',
+  settingsSection: 'runtime',
+  settingsRegistry: 'providers',
+  wikiPageId: 'wiki:summary',
+}
+
+test('round-trips a validated workspace navigation snapshot', () => {
+  const storage = storageWith(null)
+  writeWorkspaceNavigation(storage, navigation)
+  assert.deepEqual(readWorkspaceNavigation(storage), navigation)
+})
+
+test('rejects malformed or unsupported workspace navigation snapshots', () => {
+  assert.equal(readWorkspaceNavigation(storageWith('{')), null)
+  assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, view: 'unknown' }))), null)
+  assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, settingsSection: 'unknown' }))), null)
+  assert.equal(readWorkspaceNavigation(storageWith(JSON.stringify({ ...navigation, settingsRegistry: 'unknown' }))), null)
+})
+
+test('normalizes empty persisted identifiers to no selection', () => {
+  const storage = storageWith(JSON.stringify({ ...navigation, agentId: '', conversationId: 42, wikiPageId: null }))
+  assert.deepEqual(readWorkspaceNavigation(storage), { ...navigation, agentId: null, conversationId: null, wikiPageId: null })
+})

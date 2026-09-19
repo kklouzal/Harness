@@ -194,6 +194,13 @@ import {
   type WorkspaceViewId,
 } from './viewArchitecture.ts'
 import {
+  readWorkspaceNavigation,
+  writeWorkspaceNavigation,
+  type SettingsRegistryId,
+  type SettingsSectionId,
+  type WorkspaceNavigation,
+} from './workspaceNavigation.ts'
+import {
   ApiError,
   api,
   jsonRequest,
@@ -272,8 +279,8 @@ import {
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 type SteerRunResponse = { disposition: 'steered' | 'restart' }
-type SettingsSection = 'connections' | 'channels' | 'runtime' | 'storage' | 'web-search'
-type SettingsRegistry = 'providers' | 'channels'
+type SettingsSection = SettingsSectionId
+type SettingsRegistry = SettingsRegistryId
 
 const SETTINGS_SECTION_PRESENTATION: Record<SettingsSection, { title: string; description: string }> = {
   connections: {
@@ -305,6 +312,10 @@ export function App() {
     const conversationId = query.get('conversation')
     return agentId && conversationId ? { agentId, conversationId } : null
   })())
+  const initialWorkspaceNavigationRef = useRef<WorkspaceNavigation | null>((() => {
+    try { return readWorkspaceNavigation(sessionStorage) } catch { return null }
+  })())
+  const [workspaceNavigationReady, setWorkspaceNavigationReady] = useState(false)
   const [composerRecovery] = useState(() => {
     try {
       return { failed: false, session: recoverComposerSession(sessionStorage) }
@@ -317,7 +328,8 @@ export function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveView] = useState<WorkspaceViewId>('chat')
+  const [activeView, setActiveView] = useState<WorkspaceViewId>(() =>
+    initialNotificationRouteRef.current ? 'chat' : initialWorkspaceNavigationRef.current?.view ?? 'chat')
   const [wikiQueryInput, setWikiQueryInput] = useState('')
   const [wikiQuery, setWikiQuery] = useState('')
   const [wikiAfter, setWikiAfter] = useState<string | null>(null)
@@ -327,7 +339,8 @@ export function App() {
   const wikiDirectoryOwner = useRef('')
   const [wikiLinks, setWikiLinks] = useState<WikiLinks | null>(null)
   const [wikiPages, setWikiPages] = useState<MemoryWikiPageSummary[]>([])
-  const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(null)
+  const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(() =>
+    initialWorkspaceNavigationRef.current?.wikiPageId ?? null)
   const [selectedWikiPage, setSelectedWikiPage] = useState<MemoryWikiPage | null>(null)
   const [wikiLoading, setWikiLoading] = useState(false)
   const [wikiPageLoading, setWikiPageLoading] = useState(false)
@@ -406,8 +419,10 @@ export function App() {
   const [providerModelCatalogLoading, setProviderModelCatalogLoading] = useState(false)
   const [providerDiscoveryConnectionStatus, setProviderDiscoveryConnectionStatus] = useState<string | null>(null)
   const providerFormReturnFocusRef = useRef<HTMLElement | null>(null)
-  const [settingsSection, setSettingsSection] = useState<SettingsSection>('connections')
-  const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>('providers')
+  const [settingsSection, setSettingsSection] = useState<SettingsSection>(() =>
+    initialWorkspaceNavigationRef.current?.settingsSection ?? 'connections')
+  const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>(() =>
+    initialWorkspaceNavigationRef.current?.settingsRegistry ?? 'providers')
   const [selectedSettingsProviderId, setSelectedSettingsProviderId] = useState<string | null>(null)
   const [registryProviderStatus, setRegistryProviderStatus] = useState<RegistryProviderStatus | null>(null)
   const [registryStatusLoading, setRegistryStatusLoading] = useState(false)
@@ -850,6 +865,30 @@ export function App() {
   }, [composerSessionFingerprint])
 
   useEffect(() => {
+    if (!workspaceNavigationReady) return
+    try {
+      writeWorkspaceNavigation(sessionStorage, {
+        view: activeView,
+        agentId: selectedAgentId,
+        conversationId: selectedConversationId,
+        settingsSection,
+        settingsRegistry,
+        wikiPageId: selectedWikiPageId,
+      })
+    } catch {
+      // Navigation recovery is optional; a blocked storage area must not affect the workspace.
+    }
+  }, [
+    activeView,
+    selectedAgentId,
+    selectedConversationId,
+    selectedWikiPageId,
+    settingsRegistry,
+    settingsSection,
+    workspaceNavigationReady,
+  ])
+
+  useEffect(() => {
     if (!editingQueuedTurn) return
     const current = queuedTurnsByConversation[editingQueuedTurn.conversationId]
       ?.find((turn) => turn.id === editingQueuedTurn.original.id)
@@ -1023,9 +1062,12 @@ export function App() {
       if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
       const page = decodeWikiDirectory(value, after)
       const pages = page.pages
+      const restored = initialWorkspaceNavigationRef.current
+      const restoredWikiPageId = restored?.agentId === agentId ? restored.wikiPageId : null
+      if (restoredWikiPageId && restored) restored.wikiPageId = null
       setWikiNext(page.nextCursor)
       setWikiPages(pages)
-      setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(current, pages))
+      setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(restoredWikiPageId ?? current, pages))
     }).catch((error) => {
       if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {
         setWikiPages([])
@@ -1258,8 +1300,17 @@ export function App() {
           initialNotificationRouteRef.current = null
           window.history.replaceState(null, '', window.location.pathname)
         }
-        const firstAgent = requestedMatch ?? items[0]
+        const restored = initialWorkspaceNavigationRef.current
+        if (requestedMatch) initialWorkspaceNavigationRef.current = null
+        const restoredMatch = items.find((agent) => agent.id === restored?.agentId)
+        if (restored?.agentId && !restoredMatch) {
+          restored.agentId = null
+          restored.conversationId = null
+          restored.wikiPageId = null
+        }
+        const firstAgent = requestedMatch ?? restoredMatch ?? items[0]
         if (firstAgent) setSelectedAgentId(firstAgent.id)
+        setWorkspaceNavigationReady(true)
       })
       .catch((reason: Error) => !controller.signal.aborted &&
         setChannelError('bootstrap', reason.message))
@@ -1579,12 +1630,23 @@ export function App() {
         const initialTarget = initialRoute?.agentId === selectedAgentId
           ? items.find((conversation) => conversation.id === initialRoute.conversationId)
           : null
+        const restored = initialWorkspaceNavigationRef.current
+        const restoredConversationId = restored?.agentId === selectedAgentId ? restored.conversationId : null
+        if (restored?.agentId === selectedAgentId) restored.conversationId = null
+        const restoredTarget = restoredConversationId
+          ? items.find((conversation) => conversation.id === restoredConversationId) ?? null
+          : null
         if (initialTarget) {
           initialNotificationRouteRef.current = null
           window.history.replaceState(null, '', window.location.pathname)
           setSelectedConversationId(initialTarget.id)
         } else if (target) setSelectedConversationId(target.conversationId)
-        else if (!matchingPendingLoad) {
+        else if (restoredTarget) {
+          setSelectedConversationId(restoredTarget.id)
+        } else if (restored?.agentId === selectedAgentId) {
+          const firstConversation = items[0]
+          if (firstConversation) setSelectedConversationId(firstConversation.id)
+        } else if (!matchingPendingLoad) {
           const firstConversation = items[0]
           if (firstConversation) setSelectedConversationId(firstConversation.id)
         }
