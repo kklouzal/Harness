@@ -700,36 +700,25 @@ internal static class PersistentGoalLedgerContract
             if (key != "query") properties[key] = RequestList(key, 1);
             return new { type = "object", additionalProperties = false, required = new[] { key }, properties };
         }).ToArray();
-        object Decision(string decision, string field, object schema) => new
-        {
-            type = "object",
-            additionalProperties = false,
-            required = new[] { "decision", field },
-            properties = new Dictionary<string, object>
-            {
-                ["decision"] = new { type = "string", @const = decision },
-                [field] = schema
-            }
-        };
+        // llama.cpp's grammar compiler does not reliably compose a root object with
+        // a discriminated anyOf: it has accepted an empty argument object even though
+        // the root requires decision. Keep the provider-facing root shallow and
+        // unconditional. Apply remains the authoritative decision-specific validator,
+        // including required payloads, shapes, bounds, aliases, and evidence.
         return JsonSerializer.SerializeToElement(new
         {
             type = "object",
-            // Keep decisive root constraints explicit. Some provider grammars do
-            // not enforce required fields nested solely in a union branch.
             additionalProperties = false,
             required = new[] { "decision" },
             properties = new
             {
                 decision = new { type = "string", @enum = new[] { "apply", "need_context", "capacity_exceeded" } },
-                operations = new { type = "array" },
-                requests = new { type = "object" },
-                reason = new { type = "string" }
-            },
-            anyOf = new[]
-            {
-                Decision("apply", "operations", new { type = "array", minItems = 0, maxItems = MaximumOperations, items = new { anyOf = variants }, description = "An atomic batch of justified changes; empty when no change is justified." }),
-                Decision("need_context", "requests", new { type = "object", anyOf = requestVariants }),
-                Decision("capacity_exceeded", "reason", TextSchema(500))
+                operations = new { type = "array", minItems = 0, maxItems = MaximumOperations,
+                    items = new { anyOf = variants }, description = "Required when decision is apply. An atomic batch of justified changes; empty when no change is justified." },
+                requests = new { type = "object", anyOf = requestVariants,
+                    description = "Required when decision is need_context." },
+                reason = new { type = "string", minLength = 1, maxLength = 500,
+                    description = "Required when decision is capacity_exceeded." }
             }
         });
     }

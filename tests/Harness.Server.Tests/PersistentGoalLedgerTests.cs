@@ -150,7 +150,7 @@ public sealed class PersistentGoalLedgerTests
     public void SubmissionSchemaUsesDetailLimitWithoutExpandingOtherTextFields()
     {
         using var schema = JsonDocument.Parse(PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetRawText());
-        var variants = schema.RootElement.GetProperty("anyOf")[0].GetProperty("properties")
+        var variants = schema.RootElement.GetProperty("properties")
             .GetProperty("operations").GetProperty("items").GetProperty("anyOf");
         foreach (var variant in variants.EnumerateArray())
         {
@@ -214,29 +214,23 @@ public sealed class PersistentGoalLedgerTests
     [InlineData("apply", "operations")]
     [InlineData("need_context", "requests")]
     [InlineData("capacity_exceeded", "reason")]
-    public void DecisionSchemaRequiresOnlyItsOwnPayload(string decision, string payload)
+    public void ProviderSchemaKeepsTheDecisionDiscriminatorShallow(string decision, string payload)
     {
         var root = PersistentGoalLedgerContract.SubmissionFunction.Parameters;
         Assert.False(root.GetProperty("additionalProperties").GetBoolean());
         Assert.Equal(new[] { "decision" }, root.GetProperty("required").EnumerateArray().Select(x => x.GetString()));
         Assert.Equal(new[] { "apply", "need_context", "capacity_exceeded" }, root.GetProperty("properties")
             .GetProperty("decision").GetProperty("enum").EnumerateArray().Select(x => x.GetString()));
-        var variants = root.GetProperty("anyOf");
-        var branch = Assert.Single(variants.EnumerateArray(), branch =>
-            branch.GetProperty("properties").GetProperty("decision").GetProperty("const").GetString() == decision);
-        Assert.False(branch.GetProperty("additionalProperties").GetBoolean());
-        Assert.Equal(new[] { "decision", payload }, branch.GetProperty("required").EnumerateArray().Select(x => x.GetString()));
-        Assert.Equal(new[] { "decision", payload }, branch.GetProperty("properties").EnumerateObject().Select(x => x.Name));
-        var hints = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("properties");
-        foreach (var field in branch.GetProperty("properties").EnumerateObject())
-            Assert.Equal(field.Value.GetProperty("type").GetString(), hints.GetProperty(field.Name).GetProperty("type").GetString());
+        Assert.False(root.TryGetProperty("anyOf", out _));
+        Assert.True(root.GetProperty("properties").TryGetProperty(payload, out var field));
+        Assert.Contains(decision, field.GetProperty("description").GetString(), StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
     public void ContextRequestAlternativesRequireEvidenceOrBoundedQueryGuidance()
     {
-        var alternatives = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("anyOf")[1]
-            .GetProperty("properties").GetProperty("requests").GetProperty("anyOf");
+        var alternatives = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("properties")
+            .GetProperty("requests").GetProperty("anyOf");
         Assert.Equal(4, alternatives.GetArrayLength());
         foreach (var branch in alternatives.EnumerateArray())
         {
@@ -711,7 +705,7 @@ public sealed class PersistentGoalLedgerTests
         var function = PersistentGoalLedgerContract.SubmissionFunction;
         Assert.Equal("submit_goal_delta", function.Name);
         Assert.Equal("object", function.Parameters.GetProperty("type").GetString());
-        var operations = function.Parameters.GetProperty("anyOf")[0].GetProperty("properties")
+        var operations = function.Parameters.GetProperty("properties")
             .GetProperty("operations").GetProperty("items").GetProperty("anyOf");
         foreach (var operation in operations.EnumerateArray())
         {
@@ -775,7 +769,7 @@ public sealed class PersistentGoalLedgerTests
     [InlineData("detailRefs", "d99", "g99")]
     public void ContextFunctionParametersExposeExistingTypedAliases(string field, string valid, string wrongKind)
     {
-        var item = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("anyOf")[1].GetProperty("properties")
+        var item = PersistentGoalLedgerContract.SubmissionFunction.Parameters.GetProperty("properties")
             .GetProperty("requests").GetProperty("anyOf")[0].GetProperty("properties").GetProperty(field).GetProperty("items");
         var pattern = item.GetProperty("pattern").GetString()!;
         Assert.Matches(pattern, valid);
