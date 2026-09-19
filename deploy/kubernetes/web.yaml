@@ -9,7 +9,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "33a56da"
   annotations:
-    harness.openclaw.dev/source-commit: 1bb031540d621ecff3bf5d8aa9b2a1a31d6d86c8
+    harness.openclaw.dev/source-commit: 664d0624e366746e343ca9f799f28a3da7171a93
 spec:
   replicas: 1
   selector:
@@ -24,13 +24,13 @@ spec:
         app.kubernetes.io/part-of: harness
         app.kubernetes.io/version: "33a56da"
       annotations:
-        harness.openclaw.dev/source-commit: 1bb031540d621ecff3bf5d8aa9b2a1a31d6d86c8
+        harness.openclaw.dev/source-commit: 664d0624e366746e343ca9f799f28a3da7171a93
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:1bb0315
+          image: harness-web:664d062
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -99,7 +99,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "33a56da"
   annotations:
-    harness.openclaw.dev/source-commit: 1bb031540d621ecff3bf5d8aa9b2a1a31d6d86c8
+    harness.openclaw.dev/source-commit: 664d0624e366746e343ca9f799f28a3da7171a93
 spec:
   type: ClusterIP
   selector:
@@ -122,7 +122,7 @@ metadata:
     app.kubernetes.io/part-of: harness
     app.kubernetes.io/version: "33a56da"
   annotations:
-    harness.openclaw.dev/source-commit: 1bb031540d621ecff3bf5d8aa9b2a1a31d6d86c8
+    harness.openclaw.dev/source-commit: 664d0624e366746e343ca9f799f28a3da7171a93
     io.cilium/lb-ipam-ips: 172.16.8.18
 spec:
   type: LoadBalancer
