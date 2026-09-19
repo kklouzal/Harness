@@ -29,7 +29,7 @@ public sealed class CompactionLiveTests(ITestOutputHelper output)
             ? tool with { ArgumentsJson = HarnessTranscript.SummaryDerivedArguments() } : tool).ToArray());
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, timeout.Token);
         var prepared = await service.TryPrepareRecentConversationAsync(provider,
-            new(null, null, messages), admission, 8192, timeout.Token);
+            new(messages), admission, 8192, timeout.Token);
         Assert.NotNull(prepared);
         output.WriteLine("source_sha256={0}; context_maximum={1}; prompt_tokens={2}; requested_completion_tokens={3}; target_characters={4}",
             Convert.ToHexStringLower(SHA256.HashData(bytes)), admission.ContextMaximum,

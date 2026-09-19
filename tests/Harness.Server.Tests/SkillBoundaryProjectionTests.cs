@@ -119,7 +119,7 @@ public sealed class SkillBoundaryProjectionTests
             HarnessMessage.Assistant(null, [new("lookup", SkillLookupTool.Name, "{\"query\":\"archive\"}")]),
             HarnessMessage.ToolResult("lookup", SkillLookupTool.Result("matched", [skill])),
             HarnessMessage.Assistant("Observed checks passed, but deployment remains pending.") };
-        var prompt = ProviderCompactionService.BuildRecentConversationMessages(new RecentConversationSummarySource("", "", input), 8192);
+        var prompt = ProviderCompactionService.BuildRecentConversationMessages(new RecentConversationSummarySource(input), 8192);
         var text = string.Join("\n", prompt.Select(message => message.Content));
         Assert.DoesNotContain(skill.Body, text);
         Assert.DoesNotContain("PRIVATE_GOAL_GUIDANCE", text);

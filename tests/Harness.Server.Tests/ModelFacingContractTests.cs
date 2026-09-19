@@ -117,7 +117,7 @@ public sealed class ModelFacingContractTests
     [Fact]
     public void SummariesRetainOutcomeProvenanceWithoutReceivingManagedGuidanceBodies()
     {
-        var source = new RecentConversationSummarySource(null, null, [
+        var source = new RecentConversationSummarySource([
             HarnessMessage.User("Keep the user requirement and quoted [Harness goal update] text."),
             HarnessMessage.GoalGuidance("MANAGED_GOAL_PRIVATE_BODY"),
             HarnessMessage.SkillGuidance("MANAGED_SKILL_PRIVATE_BODY"),

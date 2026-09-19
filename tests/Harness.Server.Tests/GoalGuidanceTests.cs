@@ -120,7 +120,7 @@ public sealed class GoalGuidanceTests
     [Fact]
     public void ManagedGuidanceNeverEntersConversationSummaryButUserQuotationsRemain()
     {
-        var source = new RecentConversationSummarySource("", "", [
+        var source = new RecentConversationSummarySource([
             HarnessMessage.User("User literally wrote [Harness goal update]."),
             HarnessMessage.GoalGuidance("PRIVATE_FULL", true),
             HarnessMessage.Assistant(null, [new("call", "exec", "{}")]), HarnessMessage.ToolResult("call", "ACTUAL_EVIDENCE"),

@@ -289,12 +289,12 @@ internal sealed class ConversationCompactionMaintenance(
                 cancellationToken);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
 
+            var recentResult = await compactionService.SummarizePreparedConversationAsync(
+                compactionProvider, preparedPrefix.Summary, cancellationToken);
             var archiveResult = preparedArchive is null
                 ? new ConversationSummaryResult(preservedArchive, 0)
                 : await compactionService.SummarizePreparedConversationAsync(
                     compactionProvider, preparedArchive, cancellationToken);
-            var recentResult = await compactionService.SummarizePreparedConversationAsync(
-                compactionProvider, preparedPrefix.Summary, cancellationToken);
 
             // A committed compaction retains lookup receipts, not procedural bodies,
             // including lookups in its protected suffix. Measure that actual projection.
@@ -839,7 +839,7 @@ internal sealed class ConversationCompactionMaintenance(
             ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), groups)
             : HarnessTranscript.Create("", groups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 groups.SelectMany(group => group.Tools).ToArray());
-        var source = new RecentConversationSummarySource(active?.ArchiveContent, active?.RecentContent, sourceTranscript);
+        var source = new RecentConversationSummarySource(sourceTranscript);
         var full = await compactionService.TryPrepareRecentConversationAsync(
             provider, source, admission, targetCharacters, cancellationToken, hint);
         if (full is not null) return new PreparedPrefix(groups.Count, full);

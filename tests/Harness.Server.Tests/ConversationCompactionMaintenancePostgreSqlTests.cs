@@ -20,7 +20,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var service = new ProviderCompactionService(new CompactionPolicySettings(30, 10, 16),
             new ChunkRegistry(provider), new CurrentIdentity(owner), new ProviderAdapterCatalog([plugin]));
         var evidence = string.Concat(Enumerable.Repeat("material fact 😀 ", 2000));
-        var source = new RecentConversationSummarySource("reference identity", null, [HarnessMessage.User(evidence)]);
+        var source = new RecentConversationSummarySource([HarnessMessage.User(evidence)]);
         var admission = await service.GetConversationSummaryAdmissionAsync(provider, CancellationToken.None);
         var prepared = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission, 4096,
             CancellationToken.None, "Preserve identifiers");
@@ -32,7 +32,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         {
             Assert.True(chunk.PromptTokens + chunk.RequestedCompletionTokens <= admission.ContextMaximum);
             var text = chunk.Messages.Last().Content!;
-            Assert.Contains("reference identity", text);
+            Assert.DoesNotContain("reference identity", text, StringComparison.Ordinal);
             Assert.Contains("Preserve identifiers", text);
             var start = text.IndexOf("FRAGMENT OFFSET", StringComparison.Ordinal);
             start = text.IndexOf('\n', start) + 1;
@@ -50,22 +50,22 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         else
         {
             var result = await service.SummarizePreparedConversationAsync(provider, prepared, cancellation.Token);
-            Assert.Equal(ExactCompactionPlugin.Summary, result.Content);
+            Assert.Equal(string.Join("\n\n", Enumerable.Repeat(
+                ExactCompactionPlugin.Summary, prepared.Chunks.Count)), result.Content);
             Assert.Equal(plugin.CompletionSources.Count * 6, result.CompletionTokens);
-            Assert.Contains("CHRONOLOGICAL PART", plugin.LastCompletionSource);
-            var before = plugin.CompletionSources.Count;
-            await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-                service.SummarizePreparedConversationAsync(provider, prepared with { ReductionDepth = 8 }, CancellationToken.None));
-            Assert.Equal(before, plugin.CompletionSources.Count);
+            Assert.Equal(prepared.Chunks.Count, plugin.CompletionSources.Count);
 
-            // A provider that expands every fragment must fail explicitly, not
-            // recursively spend calls on an equally large or larger merge tree.
+            // Every fragment is retained, bounded at its allocated slot share,
+            // and no recursive consolidation pass can discard one.
             plugin.SummaryContent = new string('x', 2_000);
             var expanding = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission,
                 4096, CancellationToken.None);
             Assert.NotNull(expanding);
-            await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
-                service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
+            var expandingChunks = Assert.IsAssignableFrom<IReadOnlyList<PreparedConversationSummary>>(expanding.Chunks);
+            var expanded = await service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None);
+            Assert.Equal(string.Join("\n\n", Enumerable.Repeat(
+                new string('x', ProviderCompactionService.SpillCeilingCharacters(
+                    expandingChunks[0].TargetCharacters)), expandingChunks.Count)), expanded.Content);
         }
         var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
             new ConversationSummaryAdmission(20), 512, CancellationToken.None);
@@ -492,7 +492,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.InRange(afterUsage, 0, beforeUsage - 1);
             Assert.Contains(plugin.CompletionSources, source => source.Contains("answer one", StringComparison.Ordinal));
             Assert.Contains(plugin.CompletionSources, source => source.Contains("answer two", StringComparison.Ordinal));
-            Assert.Contains("CHRONOLOGICAL PART", plugin.LastCompletionSource, StringComparison.Ordinal);
+            Assert.DoesNotContain("CHRONOLOGICAL PART", plugin.LastCompletionSource, StringComparison.Ordinal);
             if (measurementOverflow)
             {
                 await reader.DisposeAsync();
@@ -606,12 +606,11 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.False(await reader.ReadAsync());
 
             Assert.Equal(3, plugin.CompletionSources.Count);
-            Assert.Contains("NEWER COMPACTED SUMMARY", plugin.CompletionSources[1],
+            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[1],
                 StringComparison.Ordinal);
-            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[2],
+            Assert.Contains("NEWER COMPACTED SUMMARY", plugin.CompletionSources[2],
                 StringComparison.Ordinal);
-            Assert.Contains("REFERENCE ONLY — EXISTING RECENT SUMMARY", plugin.CompletionSources[2],
-                StringComparison.Ordinal);
+            Assert.DoesNotContain("REFERENCE ONLY", plugin.CompletionSources[1], StringComparison.Ordinal);
             Assert.All(plugin.CompletionSources, source => Assert.DoesNotContain(
                 HarnessTranscript.CompactionBoundaryPrefix, source, StringComparison.Ordinal));
         }
