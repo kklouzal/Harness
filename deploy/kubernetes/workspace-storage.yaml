@@ -6,9 +6,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   capacity:
     storage: 10Gi
@@ -38,9 +38,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   accessModes:
     - ReadWriteOnce
@@ -60,9 +60,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   capacity:
     storage: 1Gi
@@ -92,9 +92,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   accessModes:
     - ReadWriteOnce
@@ -113,9 +113,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   capacity:
     storage: 1Gi
@@ -145,9 +145,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   accessModes:
     - ReadWriteOnce
@@ -168,9 +168,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   capacity:
     storage: 1Gi
@@ -200,9 +200,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1617367"
+    app.kubernetes.io/version: "39a414c"
   annotations:
-    harness.openclaw.dev/source-commit: 16173679255a4da06d2a1d325258354ec2d3b0f9
+    harness.openclaw.dev/source-commit: 39a414cb88a92cbfab3bdde35285fbe31ce4523a
 spec:
   accessModes:
     - ReadWriteOnce
