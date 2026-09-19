@@ -116,6 +116,37 @@ public sealed class CompactionSettingsTests
     };
 }
 
+public sealed class ConversationCompactionAdmissionTests
+{
+    [Fact]
+    public void TemporaryThresholdCrossingDoesNotCompactDurableHistoryEarly()
+    {
+        var boundary = new ContextRequestMeasurement(
+            1, DateTimeOffset.UtcNow, 183_501, 262_144, "tokens", 4_096, true);
+
+        Assert.False(ConversationCompactionMaintenance.ShouldAutomaticallyMaintain(
+            173_434, 262_144, 70, boundary));
+    }
+
+    [Fact]
+    public void AdmissionExhaustionCanCompactBelowTheDurableThreshold()
+    {
+        var boundary = new ContextRequestMeasurement(
+            1, DateTimeOffset.UtcNow, 258_048, 262_144, "tokens", 4_096, true);
+
+        Assert.True(ConversationCompactionMaintenance.ShouldAutomaticallyMaintain(
+            173_434, 262_144, 70, boundary));
+    }
+
+    [Fact]
+    public void ResponseHeadroomCheckDoesNotOverflowAtLongMaximum()
+    {
+        Assert.False(ConversationCompactionMaintenance.HasResponseHeadroom(
+            long.MaxValue, 1, int.MaxValue));
+        Assert.True(ConversationCompactionMaintenance.HasResponseHeadroom(0, long.MaxValue, 0));
+    }
+}
+
 public sealed class ConversationCompactionPlannerTests
 {
     [Fact]

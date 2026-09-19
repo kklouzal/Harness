@@ -45,7 +45,34 @@ internal sealed class ConversationCompactionMaintenance(
     internal bool IsUnderPressure(long usage, long maximum, int reserved = 0) =>
         usage >= (maximum / 100 * settings.TriggerPercentage
             + (maximum % 100 * settings.TriggerPercentage + 99) / 100)
-        || maximum - usage - reserved < 1;
+        || !HasResponseHeadroom(usage, maximum, reserved);
+
+    // Keep this subtraction ordered so an untrusted/provider-reported usage value
+    // cannot overflow while deciding whether a request still has one response token.
+    internal static bool HasResponseHeadroom(long usage, long maximum, int reserved)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(usage);
+        ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maximum);
+        ArgumentOutOfRangeException.ThrowIfNegative(reserved);
+        return usage < maximum && reserved < maximum - usage;
+    }
+
+    internal static bool ShouldAutomaticallyMaintain(
+        long durableUsage, int contextMaximum, int triggerPercentage,
+        ContextRequestMeasurement? boundaryMeasurement)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(durableUsage);
+        var durableAtThreshold = durableUsage >= ConversationCompactionPlanner.TriggerTokens(
+            contextMaximum, triggerPercentage);
+        // A draft, attachment, or other transient request addition can cross the
+        // nominal threshold even though there is ample response room. Compaction
+        // cannot remove that addition, so do not compact durable history early for
+        // it. At actual admission exhaustion, attempt to free durable room.
+        var admissionExhausted = boundaryMeasurement is { } boundary
+            && !HasResponseHeadroom(boundary.PromptUsage, boundary.MaximumUsage,
+                boundary.ReservedResponseTokens ?? 0);
+        return durableAtThreshold || admissionExhausted;
+    }
 
     internal Task<ConversationCompactionOutcome> MaintainAtBoundaryAsync(
         Guid ownerUserId, Guid conversationId, Guid triggerRunId,
@@ -163,8 +190,8 @@ internal sealed class ConversationCompactionMaintenance(
                     : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
                         projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills));
             }
-            if (!manual && !pressureRequested && currentUsage < ConversationCompactionPlanner.TriggerTokens(
-                    contextMaximum, settings.TriggerPercentage))
+            if (!manual && !ShouldAutomaticallyMaintain(currentUsage, contextMaximum,
+                    settings.TriggerPercentage, boundaryMeasurement))
                 return new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: currentUsage, UsageUnit: usageUnit);
 
             var baseline = hasExactMetrics
