@@ -402,6 +402,9 @@ export function App() {
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
   const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft(undefined, []))
   const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
+  const [providerModelCatalog, setProviderModelCatalog] = useState<ProviderModelCatalog | null>(null)
+  const [providerModelCatalogLoading, setProviderModelCatalogLoading] = useState(false)
+  const [providerDiscoveryConnectionStatus, setProviderDiscoveryConnectionStatus] = useState<string | null>(null)
   const providerFormReturnFocusRef = useRef<HTMLElement | null>(null)
   const [settingsSection, setSettingsSection] = useState<SettingsSection>('connections')
   const [settingsRegistry, setSettingsRegistry] = useState<SettingsRegistry>('providers')
@@ -445,6 +448,7 @@ export function App() {
   const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
   const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
   const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
+  const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
   const [queuedTurnsByConversation, setQueuedTurnsByConversation] = useState<Record<string, QueuedTurn[]>>(
     () => composerRecovery.session.queues,
   )
@@ -520,6 +524,7 @@ export function App() {
   const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
   const [contextEstimateStatus, setContextEstimateStatus] = useState<'pending' | 'loading' | 'unavailable'>('pending')
   const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
+  const [manualCompacting, setManualCompacting] = useState(false)
   const contextEstimateSequenceRef = useRef(0)
   const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
   const [loadingAgents, setLoadingAgents] = useState(true)
@@ -578,6 +583,7 @@ export function App() {
   const authenticationPlugin = authenticationPlugins.find((plugin) =>
     plugin.type === authenticationPluginType) ?? authenticationPlugins[0]
   const providerFormPlugin = providerPlugins.find((plugin) => plugin.type === providerForm.type)
+  const selectedProviderFormModel = providerModelCatalog?.models.find((model) => model.id === providerForm.model) ?? null
   const visibleProviderFormErrors = Object.keys(providerFormErrors).length > 0
     ? validateProviderDraft(providerForm, providerPlugins)
     : providerFormErrors
@@ -639,7 +645,8 @@ export function App() {
   const latestRun = runs.at(-1) ?? null
   const timerRun = activeRun ?? latestRun
   const latestFailedCompaction = latestCompaction?.status === 'failed'
-    && latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id)
+    && (latestCompaction.triggerRunId === null
+      || latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id))
     ? latestCompaction
     : null
   const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
@@ -2384,7 +2391,7 @@ export function App() {
       setChannelError('mutation', null)
       return
     }
-    if (!selectedConversationId || uploadingAttachments
+    if (!selectedConversationId || manualCompacting || uploadingAttachments
         || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
     if (executionScopes?.conversationId === conversationId && executionScopes.selectionRequired && !resumeRuns[conversationId]) {
@@ -2398,6 +2405,26 @@ export function App() {
     )
     setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
     setStagedAttachments([])
+  }
+
+  function compactConversation() {
+    const conversationId = selectedConversationId
+    if (!conversationId || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
+    setManualCompacting(true)
+    setChannelError('mutation', null)
+    void api<{ status: string; reason: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/compactions`,
+      { method: 'POST' },
+    ).then((outcome) => {
+      if (selectedConversationIdRef.current !== conversationId) return
+      if (outcome.status === 'failed') setChannelError('mutation', outcome.reason)
+      setConversationReload((revision) => revision + 1)
+    }).catch((reason: unknown) => {
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not compact conversation context.')
+    }).finally(() => {
+      setManualCompacting(false)
+    })
   }
 
   useEffect(() => {
@@ -3018,6 +3045,9 @@ export function App() {
     setEditingProviderId(provider?.id ?? null)
     setProviderForm(providerDraft(provider, providerPlugins))
     setProviderFormErrors({})
+    setProviderModelCatalog(null)
+    setProviderModelCatalogLoading(false)
+    setProviderDiscoveryConnectionStatus(null)
     setProviderError(null)
     setProviderNotice(null)
     setProviderFormMode(provider ? 'edit' : 'add')
@@ -3035,6 +3065,9 @@ export function App() {
     setProviderFormMode('closed')
     setEditingProviderId(null)
     setProviderFormErrors({})
+    setProviderModelCatalog(null)
+    setProviderModelCatalogLoading(false)
+    setProviderDiscoveryConnectionStatus(null)
     window.requestAnimationFrame(() => {
       if (returnFocus?.isConnected) returnFocus.focus()
     })
@@ -3100,6 +3133,36 @@ export function App() {
       providerMutationPendingRef.current = false
       setProviderMutation(null)
     }
+  }
+
+  function discoverProviderModels() {
+    if (providerMutation !== null || providerModelCatalogLoading || providerForm.type === 'automatic1111') return
+    const draft = { ...providerForm, model: 'model-discovery' }
+    const validation = validateProviderDraft(draft, providerPlugins)
+    delete validation.model
+    setProviderFormErrors(validation)
+    if (Object.keys(validation).length > 0) return
+    setProviderModelCatalogLoading(true)
+    setProviderDiscoveryConnectionStatus(null)
+    setProviderError(null)
+    void api<unknown>('/api/providers/model-catalog', jsonRequest(providerRequest(draft, 0, providerPlugins)))
+      .then((value) => {
+        const catalog = decodeProviderModelCatalog(value)
+        if (catalog.providerType !== providerForm.type) throw new Error('Provider model catalog returned for an unexpected plugin.')
+        setProviderModelCatalog(catalog)
+        const status = value && typeof value === 'object'
+          ? (value as { connectionStatus?: unknown }).connectionStatus : null
+        setProviderDiscoveryConnectionStatus(status === 'reachable' || status === 'unavailable' ? status : null)
+        const model = catalog.models.find((item) => item.isDefault === true) ?? catalog.models[0]
+        if (model) setProviderForm((current) => ({ ...current, model: model.id }))
+        else setProviderError(catalog.error ?? 'Provider returned no selectable models.')
+      })
+      .catch((error: unknown) => {
+        setProviderModelCatalog(null)
+        setProviderDiscoveryConnectionStatus(null)
+        setProviderError(error instanceof Error ? error.message : 'Provider model catalog could not be loaded.')
+      })
+      .finally(() => setProviderModelCatalogLoading(false))
   }
 
   async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string) {
@@ -3875,14 +3938,16 @@ export function App() {
                           .filter((field) => field.kind === 'boolean')
                           .map((field) => [field.key, false])),
                       })
+                      setProviderModelCatalog(null)
+                      setProviderDiscoveryConnectionStatus(null)
                     }}>{providerPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select>{providerFormMode === 'edit' && <small id="provider-type-help">Create a new provider to use a different plugin type.</small>}</label>
                     {providerFormPlugin?.configurationFields.map((field) => field.kind === 'boolean'
-                      ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } })} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
-                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } })} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
+                      ? <label className="provider-checkbox" key={field.key}><input disabled={providerMutation !== null} aria-describedby={field.helpText ? `provider-configuration-${field.key}-help` : undefined} aria-label={field.label} checked={providerForm.configuration[field.key] === true} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.checked } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} type="checkbox" /> {field.label}{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}</label>
+                      : <label className={field.projectionName === 'baseUrl' ? 'provider-wide-field' : undefined} key={field.key}>{field.label}<input disabled={providerMutation !== null} aria-describedby={[field.helpText ? `provider-configuration-${field.key}-help` : null, visibleProviderFormErrors.configuration?.[field.key] ? `provider-configuration-${field.key}-error` : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.configuration?.[field.key])} aria-label={field.label} id={`provider-configuration-${field.key}`} inputMode={field.kind === 'httpUrl' ? 'url' : undefined} max={field.kind === 'integer' ? field.maximum ?? undefined : undefined} maxLength={field.kind === 'integer' ? undefined : field.maximumLength ?? undefined} min={field.kind === 'integer' ? field.minimum ?? undefined : undefined} required={field.required} type={field.kind === 'integer' ? 'number' : 'text'} value={typeof providerForm.configuration[field.key] === 'string' ? providerForm.configuration[field.key] as string : ''} onChange={(event) => { setProviderForm({ ...providerForm, configuration: { ...providerForm.configuration, [field.key]: event.target.value } }); setProviderModelCatalog(null); setProviderDiscoveryConnectionStatus(null) }} />{field.helpText && <small id={`provider-configuration-${field.key}-help`}>{field.helpText}</small>}{visibleProviderFormErrors.configuration?.[field.key] && <small className="field-error" id={`provider-configuration-${field.key}-error`}>{visibleProviderFormErrors.configuration[field.key]}</small>}</label>)}
                     {providerFormPlugin && providerFormPlugin.configurationFields.length === 0 && <div className="provider-wide-field"><strong>Provider-managed configuration</strong><small>This plugin does not require additional configuration.</small></div>}
                     {providerForm.type === 'automatic1111'
                       ? <div className="provider-wide-field"><strong>Settings from A1111</strong><small>Reuses the last completed replayable text-to-image generation, including its checkpoint. Agents supply both prompts; Harness fixes output to one 1024×1024 image with a random seed.</small></div>
-                      : <label>Model<input disabled={providerMutation !== null} aria-describedby={[providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') ? 'provider-model-help' : null, visibleProviderFormErrors.model ? 'provider-model-error' : null].filter(Boolean).join(' ') || undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />{providerFormPlugin && providerSupports(providerFormPlugin, 'interactiveAuthentication') && <small id="provider-model-help">Connecting {providerFormPlugin.displayName} creates a provider from its live model catalog automatically. Manual entries are advanced overrides.</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
+                      : <label>Model<div className="provider-model-control">{providerModelCatalog?.availability === 'available' && providerModelCatalog.models.length > 0 ? <select aria-label="Model" disabled={providerMutation !== null} id="provider-model" required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })}>{providerModelCatalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select> : <input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.model ? 'provider-model-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.model)} aria-label="Model" id="provider-model" maxLength={500} required value={providerForm.model} onChange={(event) => setProviderForm({ ...providerForm, model: event.target.value })} />}<button className="secondary-button" disabled={providerMutation !== null || providerModelCatalogLoading} onClick={discoverProviderModels} type="button">{providerModelCatalogLoading ? 'Discovering…' : 'Discover models'}</button></div><small id="provider-model-help">Discover models from this provider after entering its connection settings. Manual entry remains available when discovery is unavailable.</small>{providerDiscoveryConnectionStatus && <small className={providerDiscoveryConnectionStatus === 'reachable' ? 'provider-discovery-success' : 'field-error'}>{providerDiscoveryConnectionStatus === 'reachable' ? 'Connection verified.' : 'Model catalog loaded, but the provider health check was unavailable.'}</small>}{selectedProviderFormModel && <small className="provider-model-metadata">{selectedProviderFormModel.contextMaximum ? `Context window: ${selectedProviderFormModel.contextMaximum.toLocaleString()} tokens.` : 'Context window was not advertised.'}{selectedProviderFormModel.supportedReasoningEfforts?.length ? ` Reasoning: ${selectedProviderFormModel.supportedReasoningEfforts.join(', ')}.` : ''}</small>}{visibleProviderFormErrors.model && <small className="field-error" id="provider-model-error">{visibleProviderFormErrors.model}</small>}</label>}
                     <label>Timeout (seconds)<input disabled={providerMutation !== null} aria-describedby={visibleProviderFormErrors.requestTimeoutSeconds ? 'provider-timeout-error' : undefined} aria-invalid={Boolean(visibleProviderFormErrors.requestTimeoutSeconds)} id="provider-timeout" min="1" max="600" required type="number" value={providerForm.requestTimeoutSeconds} onChange={(event) => setProviderForm({ ...providerForm, requestTimeoutSeconds: event.target.value })} />{visibleProviderFormErrors.requestTimeoutSeconds && <small className="field-error" id="provider-timeout-error">{visibleProviderFormErrors.requestTimeoutSeconds}</small>}</label>
                   </div>
                   <label className="provider-checkbox"><input disabled={providerMutation !== null} checked={providerForm.enabled} onChange={(event) => setProviderForm({ ...providerForm, enabled: event.target.checked })} type="checkbox" /> Enabled</label>
@@ -4533,7 +4598,7 @@ export function App() {
                 ),
                 (reasoning) => (
                   <article className="reasoning-bubble">
-                    <details>
+                    <details open={expandReasoningBlocks ? true : undefined}>
                       <summary>Reasoning</summary>
                       <MessageBody content={reasoning.content} kind="plain" />
                     </details>
@@ -4561,7 +4626,7 @@ export function App() {
               )}
               {hasVisiblePartialReasoning && visiblePartialReasoning && (
                 <article className="reasoning-bubble partial-reasoning" aria-label="Reasoning in progress">
-                  <details>
+                  <details open={expandReasoningBlocks ? true : undefined}>
                     <summary>Reasoning <span>thinking…</span></summary>
                     <MessageBody content={visiblePartialReasoning.content} kind="plain" />
                   </details>
@@ -4765,9 +4830,26 @@ export function App() {
                   ))}
                 </ol>
               )}
-              <button className="message-submit" disabled={uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
-                {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
-              </button>
+              <div className="composer-actions">
+                <label className="reasoning-expand-toggle">
+                  <input
+                    checked={expandReasoningBlocks}
+                    onChange={(event) => setExpandReasoningBlocks(event.target.checked)}
+                    type="checkbox"
+                  />
+                  Expand Reasoning Blocks
+                </label>
+                <button
+                  className="manual-compaction"
+                  disabled={manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+                  onClick={compactConversation}
+                  title="Summarize older conversation history using the current provider settings."
+                  type="button"
+                >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
+                <button className="message-submit" disabled={manualCompacting || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+                  {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
+                </button>
+              </div>
             </form>
           )}
         </WorkspaceContent>

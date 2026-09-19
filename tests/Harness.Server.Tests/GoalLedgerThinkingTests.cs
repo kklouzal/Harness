@@ -35,6 +35,10 @@ public sealed class GoalLedgerThinkingTests
             if (path.EndsWith("/tokenize", StringComparison.Ordinal)) return Json("{\"tokens\":[1]}");
             Assert.EndsWith("/v1/chat/completions", path, StringComparison.Ordinal);
             Assert.Equal(thinking, payload.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+            if (type == ProviderTypes.Vllm)
+                Assert.Equal(321, payload.RootElement.GetProperty("thinking_token_budget").GetInt32());
+            else
+                Assert.Equal(321, payload.RootElement.GetProperty("thinking_budget_tokens").GetInt32());
             Assert.Equal("submit_goal_delta", payload.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("name").GetString());
             Assert.False(payload.RootElement.TryGetProperty("response_format", out _));
             foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
@@ -53,7 +57,8 @@ public sealed class GoalLedgerThinkingTests
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Ledger", type,
             new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
-        var options = new HarnessTextCompletionOptions(thinking, Function: PersistentGoalLedgerContract.SubmissionFunction);
+        var options = new HarnessTextCompletionOptions(thinking, Function: PersistentGoalLedgerContract.SubmissionFunction,
+            ThinkingTokenBudget: 321);
         HarnessMessage[] messages = [HarnessMessage.Instruction("Maintain goals"), HarnessMessage.User("Continue")];
         await catalog.ResolveCapability<IProviderPromptMetricsCapability>(type)
             .CountPlainPromptTokensAsync(provider, messages, options, CancellationToken.None);
@@ -119,6 +124,22 @@ public sealed class GoalLedgerThinkingTests
         using var json = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             "model", [HarnessMessage.User("Hello")], 100));
         Assert.False(json.RootElement.TryGetProperty("chat_template_kwargs", out _));
+    }
+
+    [Fact]
+    public void ThinkingTokenBudgetIsEmittedAsAnIndependentVllmRequestField()
+    {
+        using var json = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("Hello")], 4096,
+            enableThinking: true, thinkingTokenBudget: 2048));
+        Assert.Equal(2048, json.RootElement.GetProperty("thinking_token_budget").GetInt32());
+    }
+
+    [Fact]
+    public void ThinkingTokenBudgetRejectsValuesBelowUnlimitedSentinel()
+    {
+        Assert.Throws<ArgumentOutOfRangeException>(() => OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("Hello")], 100, thinkingTokenBudget: -2));
     }
 
     private static HttpResponseMessage Json(string content) => new(HttpStatusCode.OK)

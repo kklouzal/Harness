@@ -23,8 +23,17 @@ internal sealed class ProviderCompactionService
         _runtimeSettings = runtimeSettings;
     }
 
-    private async Task<HarnessTextCompletionOptions> GetCompletionOptionsAsync(CancellationToken token) =>
-        new(EnableThinking: _runtimeSettings is not null && (await _runtimeSettings.GetAsync(token)).CompactionEnableThinking);
+    private async Task<HarnessTextCompletionOptions> GetCompletionOptionsAsync(
+        int contextMaximum, CancellationToken token)
+    {
+        var thinking = _runtimeSettings is not null
+            && (await _runtimeSettings.GetAsync(token)).CompactionEnableThinking;
+        return new(
+            EnableThinking: thinking,
+            ThinkingTokenBudget: thinking
+                ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.Compaction, contextMaximum)
+                : null);
+    }
 
     internal const int MaxProviderResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     internal const int MaxSourceTranscriptBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
@@ -87,7 +96,8 @@ internal sealed class ProviderCompactionService
             throw Unavailable("Configured compaction provider was unavailable.");
 
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
-        return new ConversationSummaryAdmission(contextMaximum, await GetCompletionOptionsAsync(cancellationToken));
+        return new ConversationSummaryAdmission(contextMaximum,
+            await GetCompletionOptionsAsync(contextMaximum, cancellationToken));
     }
 
     internal Task<PreparedConversationSummary?> TryPrepareRecentConversationAsync(
@@ -131,7 +141,7 @@ internal sealed class ProviderCompactionService
         IReadOnlyList<HarnessMessage> messages;
         try { messages = buildMessages(); }
         catch (CompactionSourceTooLargeException) { return null; }
-        var options = admission.Options ?? await GetCompletionOptionsAsync(cancellationToken);
+        var options = admission.Options ?? await GetCompletionOptionsAsync(admission.ContextMaximum, cancellationToken);
         var promptMetrics = ResolvePromptMetrics(provider);
         int promptTokens;
         try
@@ -150,7 +160,8 @@ internal sealed class ProviderCompactionService
         {
             throw Unavailable("Compaction exact prompt counting was unavailable.", exception);
         }
-        var requestedCompletionTokens = ConversationCompletionTokens(targetCharacters);
+        var requestedCompletionTokens = ReasoningBudgetPolicy.CompletionAllowance(
+            ConversationCompletionTokens(targetCharacters), options.ThinkingTokenBudget);
         if (admission.ContextMaximum - (long)promptTokens < requestedCompletionTokens)
             return null;
         return new PreparedConversationSummary(
@@ -258,7 +269,7 @@ internal sealed class ProviderCompactionService
         var provider = await ResolveProviderAsync(cancellationToken);
         var messages = BuildMessages(source);
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
-        var options = await GetCompletionOptionsAsync(cancellationToken);
+        var options = await GetCompletionOptionsAsync(contextMaximum, cancellationToken);
         var promptMetrics = ResolvePromptMetrics(provider);
         var completionAdapter = ResolveTextCompletion(provider);
         int promptTokens;
@@ -272,9 +283,9 @@ internal sealed class ProviderCompactionService
         {
             throw Unavailable("Compaction exact prompt counting was unavailable.", exception);
         }
-        var requestedCompletionTokens = Math.Min(
+        var requestedCompletionTokens = ReasoningBudgetPolicy.CompletionAllowance(Math.Min(
             _settings.ReservedCompletionTokens,
-            MaxSummaryCompletionTokens);
+            MaxSummaryCompletionTokens), options.ThinkingTokenBudget);
         if (contextMaximum - (long)promptTokens < requestedCompletionTokens)
         {
             throw new CompactionProviderUnavailableException(
@@ -467,7 +478,10 @@ internal sealed class ProviderCompactionService
     {
         const int maxChunks = 64;
         if (admission.Options is null)
-            admission = admission with { Options = await GetCompletionOptionsAsync(cancellationToken) };
+            admission = admission with
+            {
+                Options = await GetCompletionOptionsAsync(admission.ContextMaximum, cancellationToken)
+            };
         var chunks = new List<PreparedConversationSummary>();
         async Task<bool> VisitAsync(int offset, int length, int depth)
         {

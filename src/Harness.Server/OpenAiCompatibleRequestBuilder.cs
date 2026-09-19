@@ -28,7 +28,9 @@ internal static class OpenAiCompatibleRequestBuilder
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         bool includePromptProgress = false,
         OpenAiCompatibleCacheOptions cacheOptions = default,
-        ThinkingControl? thinkingControl = null)
+        ThinkingControl? thinkingControl = null,
+        int? thinkingTokenBudget = null,
+        string thinkingTokenBudgetFieldName = "thinking_token_budget")
     {
         var payload = new Dictionary<string, object?>
         {
@@ -41,6 +43,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["tool_choice"] = ValidateToolChoice(toolChoice)
         };
         thinkingControl?.Apply(payload, true);
+        AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (includePromptProgress) payload["return_progress"] = true;
         if (cacheOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
@@ -98,7 +101,9 @@ internal static class OpenAiCompatibleRequestBuilder
         HarnessJsonSchema? jsonSchema = null,
         HarnessFunctionDefinition? function = null,
         ThinkingControl? thinkingControl = null,
-        HarnessFunctionDefinition? additionalFunction = null)
+        HarnessFunctionDefinition? additionalFunction = null,
+        int? thinkingTokenBudget = null,
+        string thinkingTokenBudgetFieldName = "thinking_token_budget")
     {
         if (jsonSchema is not null && (function is not null || additionalFunction is not null))
             throw new ArgumentException("A completion cannot combine JSON output and function submission.");
@@ -113,6 +118,7 @@ internal static class OpenAiCompatibleRequestBuilder
         if (cacheOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
         (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
+        AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (jsonSchema is not null)
         {
             if (string.IsNullOrWhiteSpace(jsonSchema.Name)
@@ -133,6 +139,16 @@ internal static class OpenAiCompatibleRequestBuilder
         }
         AddPrivateFunction(payload, function, additionalFunction);
         return SerializeAndBound(payload);
+    }
+
+    private static void AddThinkingTokenBudget(
+        Dictionary<string, object?> payload, int? budget, string fieldName)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(fieldName);
+        if (budget is < -1)
+            throw new ArgumentOutOfRangeException(nameof(budget), "Thinking token budget must be -1 or non-negative.");
+        if (budget is not null)
+            payload[fieldName] = budget.Value;
     }
 
     // Shared by generation and exact prompt measurement so the model sees the same contract.

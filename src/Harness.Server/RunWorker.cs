@@ -739,6 +739,7 @@ internal sealed class RunWorker(
                             return ValueTask.CompletedTask;
                         },
                         MaxCompletionTokens: maxCompletionTokens,
+                        ThinkingTokenBudget: -1,
                         ToolChoice: toolChoice,
                         ToolCallStartedCallback: call =>
                         {
@@ -1570,6 +1571,7 @@ internal sealed class RunWorker(
                             return ValueTask.CompletedTask;
                         },
                             MaxCompletionTokens: maxCompletionTokens,
+                            ThinkingTokenBudget: -1,
                             WorkingDirectory: workspace,
                             ToolCallStartedCallback: call =>
                             {

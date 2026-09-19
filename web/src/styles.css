@@ -487,6 +487,11 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .settings-group { display: grid; gap: var(--space-3); }
 .provider-form-grid, .provider-detail-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 var(--space-4); }
 .provider-wide-field { grid-column: 1 / -1; }
+.provider-model-control { display: flex; gap: var(--space-2); }
+.provider-model-control input, .provider-model-control select { min-width: 0; flex: 1; }
+.provider-model-control button { flex: none; white-space: nowrap; }
+.provider-discovery-success { display: block; margin-top: 0.25rem; color: #86efac; font-weight: 600; }
+.provider-model-metadata { display: block; margin-top: 0.25rem; color: var(--color-muted); }
 .field-error { display: block; margin-top: 0.25rem; color: #fda4af; font-weight: 600; }
 .provider-checkbox { display: flex; align-items: center; gap: 0.5rem; }
 .provider-checkbox input { width: 1rem; min-height: 1rem; margin: 0; }
@@ -705,7 +710,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .assistant-message-table-scroll th, .assistant-message-table-scroll td { min-width: 8rem; padding: 0.45rem 0.55rem; border: 1px solid var(--color-border-strong); text-align: left; vertical-align: top; }
 .assistant-message-table-scroll th { color: var(--color-accent-soft); background: var(--color-canvas-deep); font-weight: 800; }
 .assistant-message-table-scroll tbody tr:nth-child(even) { background: rgba(255, 255, 255, 0.025); }
-.message-form { display: grid; grid-template-columns: minmax(0, 1fr) 5.5rem; gap: var(--space-2) var(--space-3); align-items: end; }
+.message-form { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: var(--space-2) var(--space-3); align-items: end; }
 .message-form label { grid-column: 1 / -1; margin-bottom: -0.2rem; }
 .message-form textarea { grid-column: 1 / -1; min-height: 3.5rem; max-height: 11rem; margin: 0; }
 .queue-edit-banner { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: var(--space-3); padding: 0.45rem 0.6rem; border: 1px solid #a16207; border-radius: 0.35rem; color: #fde68a; background: #422006; font-size: 0.78rem; }
@@ -742,7 +747,10 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .queued-turn-actions button { padding: 0.25rem var(--space-2); }
 .message-form .queue-steer { color: #99f6e4; border-color: #0f766e; background: #123c35; }
 .message-form .queue-edit { color: #fde68a; border-color: #a16207; background: #422006; }
-.message-submit { width: 5.5rem; white-space: nowrap; }
+.composer-actions { position: relative; display: flex; gap: var(--space-2); }
+.message-form .reasoning-expand-toggle { position: absolute; right: 0; bottom: calc(100% + 0.35rem); display: flex; grid-column: auto; align-items: center; gap: 0.35rem; margin: 0; color: var(--color-muted); font-size: 0.72rem; font-weight: 500; white-space: nowrap; }
+.reasoning-expand-toggle input { width: auto; min-height: 0; margin: 0; }
+.manual-compaction, .message-submit { width: 5.5rem; white-space: nowrap; }
 
 @media (max-width: 900px) {
   [data-view="chat"]:has(> .jobs-inspector), [data-view="chat"]:has(> .jobs-inspector.open) {

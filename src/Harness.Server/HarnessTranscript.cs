@@ -171,6 +171,7 @@ internal sealed record HarnessTurnRequest(
     HarnessToolChoice ToolChoice = HarnessToolChoice.Auto,
     Action<int>? ResponseProgress = null,
     string? ReasoningEffort = null,
+    int? ThinkingTokenBudget = null,
     Func<HarnessToolInvocation, CancellationToken, Task<HarnessToolResult>>? OrderedToolCallback = null,
     Func<HarnessToolCallStart, ValueTask>? ToolCallStartedCallback = null,
     Func<HarnessProviderProgress, ValueTask>? ProviderProgressCallback = null,

@@ -19,7 +19,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
         CancellationToken cancellationToken,
         OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard,
         Func<HarnessProviderProgress, ValueTask>? onProviderProgress = null,
-        OpenAiCompatibleCacheOptions cacheOptions = default)
+        OpenAiCompatibleCacheOptions cacheOptions = default,
+        int? thinkingTokenBudget = null,
+        string thinkingTokenBudgetFieldName = "thinking_token_budget")
     {
         var maxStreamBytes = RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
@@ -31,7 +33,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
             tools,
             includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp,
             cacheOptions: cacheOptions,
-            thinkingControl: await thinkingDiscovery.ResolveAsync(provider, cancellationToken));
+            thinkingControl: await thinkingDiscovery.ResolveAsync(provider, cancellationToken),
+            thinkingTokenBudget: thinkingTokenBudget,
+            thinkingTokenBudgetFieldName: thinkingTokenBudgetFieldName);
 
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(
             provider, "v1/chat/completions", requestBytes);
@@ -106,14 +110,18 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
         bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null,
         HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null)
+        HarnessFunctionDefinition? additionalFunction = null,
+        int? thinkingTokenBudget = null,
+        string thinkingTokenBudgetFieldName = "thinking_token_budget")
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxResponseBytes);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             provider.Model, messages, maxCompletionTokens, temperature, cacheOptions,
             enableThinking, jsonSchema, function,
             enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking),
-            additionalFunction);
+            additionalFunction,
+            thinkingTokenBudget,
+            thinkingTokenBudgetFieldName);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(provider.RequestTimeout);
         using var request = OpenAiCompatibleRequestBuilder.JsonPost(

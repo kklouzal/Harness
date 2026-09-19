@@ -88,10 +88,15 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         => VerifyManualCompactionAsync(changeSource: true);
 
     [PostgreSqlFact]
+    public Task ManualCompactionRunsWithoutAnActiveTurnInTheOrdinaryScope()
+        => VerifyManualCompactionAsync(changeSource: false, ordinaryScope: true);
+
+    [PostgreSqlFact]
     public Task ManualCompactionCancellationFailsPendingAttemptAndRetainsProjection()
         => VerifyManualCompactionAsync(changeSource: false, cancelDuringSummary: true);
 
-    private static async Task VerifyManualCompactionAsync(bool changeSource, bool cancelDuringSummary = false)
+    private static async Task VerifyManualCompactionAsync(bool changeSource, bool cancelDuringSummary = false,
+        bool ordinaryScope = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
@@ -114,6 +119,15 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Empty(plugin.CompletionSources);
             await Assert.ThrowsAsync<ArgumentException>(() => maintenance.CompactAsync(
                 owner.Id, conversationId, runId, provider, new string('x', 1025), CancellationToken.None));
+            if (ordinaryScope)
+            {
+                await using var ordinaryConnection = new NpgsqlConnection(connectionString);
+                await ordinaryConnection.OpenAsync();
+                await using var completeRun = new NpgsqlCommand(
+                    "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", ordinaryConnection);
+                completeRun.Parameters.AddWithValue("run", runId);
+                Assert.Equal(1, await completeRun.ExecuteNonQueryAsync());
+            }
             if (changeSource)
             {
                 plugin.BeforeCompletion = async () =>
@@ -132,8 +146,10 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                     cancellation.Cancel();
                     return Task.FromCanceled(cancellation.Token);
                 };
-            var operation = maintenance.CompactAsync(owner.Id, conversationId, runId, provider,
-                "Preserve the older requirement.", cancellation.Token);
+            var operation = ordinaryScope
+                ? maintenance.CompactOrdinaryAsync(owner.Id, conversationId, provider, cancellation.Token)
+                : maintenance.CompactAsync(owner.Id, conversationId, runId, provider,
+                    "Preserve the older requirement.", cancellation.Token);
             ConversationCompactionOutcome? result = null;
             if (cancelDuringSummary) await Assert.ThrowsAnyAsync<OperationCanceledException>(() => operation);
             else
@@ -142,7 +158,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal(changeSource ? "failed" : "compacted", result.Status);
                 Assert.NotNull(result.CompactionId);
             }
-            Assert.Contains("Preserve the older requirement.", Assert.Single(plugin.CompletionSources), StringComparison.Ordinal);
+            if (!ordinaryScope)
+                Assert.Contains("Preserve the older requirement.", Assert.Single(plugin.CompletionSources), StringComparison.Ordinal);
             if (!changeSource && !cancelDuringSummary)
             {
                 Assert.NotNull(result);
@@ -166,6 +183,13 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal("failed", await failed.ExecuteScalarAsync());
             }
             else Assert.Equal(result!.CompactionId, active);
+            if (ordinaryScope)
+            {
+                await using var trigger = new NpgsqlCommand(
+                    "SELECT trigger_run_id FROM conversation_compactions WHERE id=@id", verifyConnection);
+                trigger.Parameters.AddWithValue("id", result!.CompactionId!.Value);
+                Assert.Equal(DBNull.Value, await trigger.ExecuteScalarAsync());
+            }
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

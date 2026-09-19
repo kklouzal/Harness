@@ -169,8 +169,7 @@ internal sealed class GoalLedgerObserver(
                 provider.Type);
             var completion = providerAdapters.ResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type);
-            var summaries = new GoalSummarySession(store, progressSummarizer, runtime.GoalLedgerEnableThinking);
-            var options = summaries.OptionsFor(source.PersistentState);
+            GoalSummarySession summaries;
             var mainProvider = await store.ReadMainProviderAsync(ownerUserId, conversationId, runId, cancellationToken);
             IProviderPromptMetricsCapability? mainMetrics = null;
             if (mainProvider is not null)
@@ -191,7 +190,13 @@ internal sealed class GoalLedgerObserver(
                 if (metadata.Capability.ContextMaximum is not int contextMaximum)
                     throw new GoalLedgerUnavailableException(
                         "Goal-ledger provider context metadata is unavailable.");
-                var headroom = runtime.ReservedCompletionTokens;
+                var thinkingTokenBudget = runtime.GoalLedgerEnableThinking
+                    ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.GoalLedger, contextMaximum)
+                    : (int?)null;
+                summaries = new GoalSummarySession(store, progressSummarizer,
+                    runtime.GoalLedgerEnableThinking, thinkingTokenBudget);
+                var options = summaries.OptionsFor(source.PersistentState);
+                var headroom = checked(runtime.ReservedCompletionTokens + (thinkingTokenBudget ?? 0));
                 var inputBytes = GoalLedgerStore.DefaultInputBudget(source.PreviousLedger, source.PersistentState, source.ContextEvidence);
                 var expansions = 0;
                 var contextFeedback = new List<HarnessMessage>();
@@ -434,7 +439,8 @@ internal sealed class GoalLedgerObserver(
                     expansions = 0;
                     contextFeedback.Clear();
                     contextRequests.Clear();
-                    summaries = new GoalSummarySession(store, progressSummarizer, runtime.GoalLedgerEnableThinking);
+                    summaries = new GoalSummarySession(store, progressSummarizer,
+                        runtime.GoalLedgerEnableThinking, thinkingTokenBudget);
                     options = summaries.OptionsFor(source.PersistentState);
                     failedUsage = null;
                     deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);

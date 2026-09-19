@@ -52,6 +52,9 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         if (request.ReasoningEffort is not null)
             throw new InvalidOperationException(
                 $"{ProviderType} does not advertise reasoning-effort selection.");
+        if (request.ThinkingTokenBudget is < -1)
+            throw new InvalidOperationException(
+                $"{ProviderType} requires a thinking token budget of -1 or greater.");
         if (request.MaxCompletionTokens is not > 0)
             throw new InvalidOperationException(
                 $"{ProviderType} requires caller-supplied positive completion-token admission.");
@@ -114,6 +117,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public abstract ProviderPluginDescriptor Descriptor { get; }
     public string ProviderType => Descriptor.Type;
     protected abstract bool IsVllm { get; }
+    private string ThinkingTokenBudgetFieldName => IsVllm
+        ? "thinking_token_budget"
+        : "thinking_budget_tokens";
     protected abstract OpenAiCompatibleCacheOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching);
     public IProviderTurnExecutor TurnExecutor =>
@@ -264,7 +270,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
             maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
             enableThinking: options.EnableThinking,
-            jsonSchema: options.JsonSchema, function: options.Function, additionalFunction: options.AdditionalFunction),
+            jsonSchema: options.JsonSchema, function: options.Function, additionalFunction: options.AdditionalFunction,
+            thinkingTokenBudget: options.ThinkingTokenBudget,
+            thinkingTokenBudgetFieldName: ThinkingTokenBudgetFieldName),
             $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
     }
 
@@ -302,7 +310,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                     cancellationToken,
                     IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
                     request.ProviderProgressCallback,
-                    CacheOptionsFor(request.PromptCaching)),
+                    CacheOptionsFor(request.PromptCaching),
+                    request.ThinkingTokenBudget,
+                    ThinkingTokenBudgetFieldName),
                 $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
         }
         finally

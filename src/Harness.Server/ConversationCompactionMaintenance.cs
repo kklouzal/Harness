@@ -64,10 +64,21 @@ internal sealed class ConversationCompactionMaintenance(
         => MaintainAsync(ownerUserId, conversationId, triggerRunId,
             contextProvider, hint, true, cancellationToken);
 
+    // A user can compact an idle ordinary conversation after selecting a provider
+    // with a smaller context window. There is deliberately no synthetic run: the
+    // null trigger is the durable representation of the ordinary scope.
+    internal Task<ConversationCompactionOutcome> CompactOrdinaryAsync(
+        Guid ownerUserId,
+        Guid conversationId,
+        ProviderConfig contextProvider,
+        CancellationToken cancellationToken) =>
+        MaintainAsync(ownerUserId, conversationId, null, contextProvider,
+            null, true, cancellationToken);
+
     private async Task<ConversationCompactionOutcome> MaintainAsync(
         Guid ownerUserId,
         Guid conversationId,
-        Guid triggerRunId,
+        Guid? triggerRunId,
         ProviderConfig contextProvider,
         string? hint,
         bool manual,
@@ -86,7 +97,9 @@ internal sealed class ConversationCompactionMaintenance(
         try
         {
             var loaded = await LoadAsync(ownerUserId, conversationId, triggerRunId, cancellationToken, contextProvider: contextProvider);
-            if (loaded is null) return new("deferred", "The conversation no longer has this active run.");
+            if (loaded is null) return new("deferred", triggerRunId.HasValue
+                ? "The conversation no longer has this active run."
+                : "The conversation no longer exists or has no ordinary execution scope.");
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
@@ -411,11 +424,21 @@ internal sealed class ConversationCompactionMaintenance(
     private async Task<LoadedConversation?> LoadAsync(
         Guid ownerUserId,
         Guid conversationId,
-        Guid triggerRunId,
+        Guid? triggerRunId,
         CancellationToken cancellationToken,
         NpgsqlConnection? existingConnection = null,
         NpgsqlTransaction? transaction = null, ProviderConfig? contextProvider = null)
     {
+        var scopeSelection = triggerRunId.HasValue
+            ? ExecutionScopes.ContextSelectionSql
+            : "(SELECT id FROM execution_scopes WHERE owner_user_id=@owner_user_id "
+              + "AND conversation_id=@conversation_id AND kind='ordinary')";
+        var runJoin = triggerRunId.HasValue
+            ? "INNER JOIN runs r ON r.id = @run_id AND r.conversation_id = c.id "
+              + "AND r.owner_user_id = c.owner_user_id AND r.status = 'running'"
+            : "LEFT JOIN LATERAL (SELECT provider_reasoning_effort FROM runs "
+              + "WHERE execution_scope_id=scope.id AND owner_user_id=c.owner_user_id "
+              + "ORDER BY created_at DESC, id DESC LIMIT 1) r ON TRUE";
         var sql = $"""
             SELECT a.system_prompt,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
@@ -425,14 +448,13 @@ internal sealed class ConversationCompactionMaintenance(
                    gl.revision, gl.ledger::text, cc.completed_at,
                    EXISTS (SELECT 1 FROM subagent_tasks task
                        WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
-                   scope.id, r.provider_reasoning_effort, c.agent_id
+                   scope.id, COALESCE(r.provider_reasoning_effort, c.reasoning_effort), c.agent_id
             FROM conversations c
             INNER JOIN execution_scopes scope
-                ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
+                ON scope.id={scopeSelection} AND scope.kind<>'legacy_unknown'
                AND scope.owner_user_id=c.owner_user_id AND scope.conversation_id=c.id
             INNER JOIN agents a ON a.id = c.agent_id AND a.owner_user_id = c.owner_user_id
-            INNER JOIN runs r ON r.id = @run_id AND r.conversation_id = c.id
-                             AND r.owner_user_id = c.owner_user_id AND r.status = 'running'
+            {runJoin}
             LEFT JOIN conversation_compactions cc
                 ON cc.id = scope.active_compaction_id
                AND cc.owner_user_id = c.owner_user_id
@@ -457,7 +479,7 @@ internal sealed class ConversationCompactionMaintenance(
                    m.created_at
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
-              AND m.execution_scope_id={ExecutionScopes.ContextSelectionSql}
+              AND m.execution_scope_id={scopeSelection}
             ORDER BY m.created_at, m.id;
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
@@ -465,7 +487,7 @@ internal sealed class ConversationCompactionMaintenance(
                    provider_turn_id, assistant_message_id, requested_at, completed_at
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
-                  AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
+                  AND source_run.execution_scope_id={scopeSelection})
               AND conversation_id = @conversation_id AND owner_user_id = @owner_user_id
               AND status NOT IN ('pending', 'running')
               AND provider_tool_name IS NOT NULL
@@ -481,7 +503,7 @@ internal sealed class ConversationCompactionMaintenance(
             ? await connection.BeginTransactionAsync(System.Data.IsolationLevel.RepeatableRead, cancellationToken) : null;
         var snapshot = transaction ?? ownedTransaction;
         await using var command = new NpgsqlCommand(sql, connection, snapshot);
-        command.Parameters.AddWithValue("run_id", triggerRunId);
+        command.Parameters.Add("run_id", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
@@ -607,7 +629,7 @@ internal sealed class ConversationCompactionMaintenance(
         Guid ownerUserId,
         Guid conversationId,
         Guid? parentId,
-        Guid triggerRunId,
+        Guid? triggerRunId,
         ConversationHistoryGroup cutoff,
         int sourceUnitCount,
         int sourceUsage,
@@ -624,8 +646,9 @@ internal sealed class ConversationCompactionMaintenance(
             SET status = 'failed', completed_at = clock_timestamp(),
                 error = 'Conversation compaction was interrupted before it completed.'
             WHERE owner_user_id = @owner AND conversation_id = @conversation
-              AND trigger_run_id IN (SELECT id FROM runs WHERE execution_scope_id=
-                  (SELECT execution_scope_id FROM runs WHERE id=@run))
+              AND ((@run IS NULL AND trigger_run_id IS NULL) OR trigger_run_id IN
+                  (SELECT id FROM runs WHERE execution_scope_id=
+                      (SELECT execution_scope_id FROM runs WHERE id=@run)))
               AND status = 'pending';
 
             INSERT INTO conversation_compactions (
@@ -653,7 +676,7 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("owner", ownerUserId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("parent", (object?)parentId ?? DBNull.Value);
-        command.Parameters.AddWithValue("run", triggerRunId);
+        command.Parameters.Add("run", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         command.Parameters.AddWithValue("cutoff_kind", cutoff.Kind);
         command.Parameters.AddWithValue("cutoff_source_id", cutoff.SourceId);
         command.Parameters.AddWithValue("cutoff_created_at", cutoff.CreatedAt);
@@ -688,7 +711,7 @@ internal sealed class ConversationCompactionMaintenance(
         string recentSummary,
         int outputUsage,
         int contextUsageAfter,
-        Guid triggerRunId,
+        Guid? triggerRunId,
         int sourceGroupCount,
         string expectedSourceDigest,
         CancellationToken cancellationToken)
@@ -708,7 +731,10 @@ internal sealed class ConversationCompactionMaintenance(
                 provider_continuation_id = NULL,
                 provider_continuation_fingerprint = NULL
             WHERE conversation_id = @conversation AND owner_user_id = @owner
-              AND id=(SELECT execution_scope_id FROM runs WHERE id=@run)
+              AND id=COALESCE(
+                  (SELECT execution_scope_id FROM runs WHERE id=@run),
+                  (SELECT id FROM execution_scopes WHERE owner_user_id=@owner
+                     AND conversation_id=@conversation AND kind='ordinary'))
               AND active_compaction_id IS NOT DISTINCT FROM @parent;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -742,7 +768,7 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("recent_summary", recentSummary);
         command.Parameters.AddWithValue("output_tokens", outputUsage);
         command.Parameters.AddWithValue("context_usage_after", contextUsageAfter);
-        command.Parameters.AddWithValue("run", triggerRunId);
+        command.Parameters.Add("run", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
         if (await command.ExecuteNonQueryAsync(cancellationToken) != 2)
             throw new InvalidOperationException(
                 "Conversation compaction was no longer current when it completed.");

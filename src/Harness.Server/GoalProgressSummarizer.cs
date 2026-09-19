@@ -26,20 +26,30 @@ internal sealed class GoalProgressSummarizer(
         deadline.CancelAfter(availableTime < provider.RequestTimeout ? availableTime : provider.RequestTimeout);
         try
         {
-            var options = runtimeSettings is not null && (await runtimeSettings.GetAsync(deadline.Token)).CompactionEnableThinking
-                ? Options with { EnableThinking = true } : Options;
+            var enableThinking = runtimeSettings is not null
+                && (await runtimeSettings.GetAsync(deadline.Token)).CompactionEnableThinking;
             var messages = GoalProgressSummary.CreatePrompt(selection);
             var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
             var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
             var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, deadline.Token));
             if (metadata.Capability.ContextMaximum is not int maximum)
                 return Unavailable("Compaction-provider context capacity is unavailable; selected details were preserved.");
+            var options = enableThinking
+                ? Options with
+                {
+                    EnableThinking = true,
+                    ThinkingTokenBudget = ReasoningBudgetPolicy.For(
+                        HarnessReasoningWorkload.GoalLedger, maximum)
+                }
+                : Options;
             var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await metrics.CountPlainPromptTokensAsync(provider, messages, options, deadline.Token));
-            if ((long)promptTokens + GoalProgressSummary.CompletionTokens > maximum)
+            var completionAllowance = ReasoningBudgetPolicy.CompletionAllowance(
+                GoalProgressSummary.CompletionTokens, options.ThinkingTokenBudget);
+            if ((long)promptTokens + completionAllowance > maximum)
                 return Unavailable("Selected details and required context do not fit the summarizer. Choose a smaller group; nothing was changed.");
             var response = await completion.CompleteNonStreamingAsync(provider, messages,
-                GoalProgressSummary.CompletionTokens, 0, GoalProgressSummary.MaximumProviderResponseBytes,
+                completionAllowance, 0, GoalProgressSummary.MaximumProviderResponseBytes,
                 HarnessPromptCaching.PreferReuse, options, deadline.Token);
             // Rejected content can still carry a valid provider usage receipt.
             // Capture only internally consistent counts before envelope validation
@@ -49,7 +59,7 @@ internal sealed class GoalProgressSummarizer(
             if (response.FinishReason != HarnessFinishReason.Completed || response.FunctionCall is not null)
                 return Unavailable("The summarizer did not return complete plain text. No partial result was used; selected details remain unchanged.");
             if (usage is null || usage.PromptTokens != promptTokens
-                || usage.CompletionTokens > GoalProgressSummary.CompletionTokens)
+                || usage.CompletionTokens > completionAllowance)
                 return Unavailable("The summarizer returned inconsistent or unavailable usage metadata; selected details remain unchanged.");
             return new(GoalProgressSummary.Success(selection, response.Content), usage);
         }

@@ -472,7 +472,10 @@ internal sealed record HarnessTextCompletionOptions(
     HarnessFunctionDefinition? Function = null,
     // Private goal observation can select one nonterminal helper or its terminal
     // submission. Other hidden workflows retain their single forced function.
-    HarnessFunctionDefinition? AdditionalFunction = null);
+    HarnessFunctionDefinition? AdditionalFunction = null,
+    // -1 means provider-defined unlimited reasoning for interactive turns;
+    // non-negative values are hard reasoning-token budgets for bounded work.
+    int? ThinkingTokenBudget = null);
 
 internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
 

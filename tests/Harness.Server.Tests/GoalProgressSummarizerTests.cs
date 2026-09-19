@@ -166,6 +166,10 @@ public sealed class GoalProgressSummarizerTests
         {
             countedOptions = options;
             Assert.Equal(ExpectedThinking, options.EnableThinking); Assert.Null(options.Function); Assert.Null(options.AdditionalFunction); Assert.Null(options.JsonSchema);
+            if (ExpectedThinking)
+                Assert.Equal(ReasoningBudgetPolicy.For(HarnessReasoningWorkload.GoalLedger, MaximumContext), options.ThinkingTokenBudget);
+            else
+                Assert.Null(options.ThinkingTokenBudget);
             Assert.Equal(2, messages.Count);
             counted = messages;
             return Task.FromResult(100);
@@ -177,7 +181,8 @@ public sealed class GoalProgressSummarizerTests
         {
             Calls++;
             Assert.Same(counted, messages); Assert.Same(countedOptions, options);
-            Assert.Equal(GoalProgressSummary.CompletionTokens, maximum);
+            Assert.Equal(ReasoningBudgetPolicy.CompletionAllowance(
+                GoalProgressSummary.CompletionTokens, options.ThinkingTokenBudget), maximum);
             Assert.Equal(GoalProgressSummary.MaximumProviderResponseBytes, bytes);
             if (Scenario == "wait") await Task.Delay(Timeout.InfiniteTimeSpan, token);
             if (Scenario == "network") throw new ProviderUnavailableException("PRIVATE diagnostic");

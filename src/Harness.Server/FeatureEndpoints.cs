@@ -23,6 +23,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
         app.MapExecutionScopeEndpoints();
@@ -64,6 +65,7 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/providers/default-image-generation", ClearDefaultImageGenerationProviderAsync);
         app.MapGet("/api/providers/{providerId:guid}/status", GetProviderStatusAsync);
         app.MapGet("/api/providers/{providerId:guid}/models", GetProviderModelsAsync);
+        app.MapPost("/api/providers/model-catalog", DiscoverProviderModelsAsync);
         app.MapGet("/api/providers/{providerId:guid}/authentication", GetProviderAuthenticationAsync);
         app.MapGet("/api/providers/{providerId:guid}/capabilities", GetProviderCapabilitiesAsync);
         app.MapPut("/api/conversations/{conversationId:guid}/provider/{providerId:guid}", SwitchConversationProviderAsync);
@@ -475,6 +477,51 @@ internal static class FeatureEndpoints
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
             return ProviderModelsUnavailable(provider, "Provider model catalog is unavailable.");
+        }
+    }
+
+    private static async Task<IResult> DiscoverProviderModelsAsync(
+        ProviderMutationRequest request,
+        ProviderPluginDescriptorCatalog providerPlugins,
+        ProviderAdapterCatalog providerAdapters,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        if (!providerPlugins.TryGet(request.Type, out var descriptor)) return Invalid("Provider type is not installed.");
+        var discoveryRequest = request with { Name = "Model discovery", Model = "model-discovery", Enabled = true, DisplayOrder = 0 };
+        if (!TryNormalizeProviderRequest(discoveryRequest, descriptor, out var input, out var error)) return Invalid(error!);
+        var provider = new ProviderConfig(Guid.Empty, currentIdentity.User.Id, input!.Name, input.Type,
+            input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
+            TimeSpan.FromSeconds(input.RequestTimeoutSeconds), true, 0, input.EmbeddingDimensions, input.ConfigurationJson);
+        try
+        {
+            var models = (await providerAdapters.ListModelsAsync(provider, cancellationToken)).Select(ProviderModelResponse.FromProviderModel).ToArray();
+            string? connectionStatus = null;
+            if (providerAdapters.TryResolveCapability<IProviderHealthCapability>(provider.Type, out var health))
+            {
+                try
+                {
+                    connectionStatus = ProviderResultContract.Validate(
+                        await health!.GetHealthAsync(provider, cancellationToken)).Status;
+                }
+                catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+                {
+                    connectionStatus = "unavailable";
+                }
+            }
+            return Results.Ok(new
+            {
+                providerId = Guid.Empty,
+                providerType = provider.Type,
+                availability = "available",
+                error = (string?)null,
+                models,
+                connectionStatus
+            });
+        }
+        catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
+        {
+            return Results.Ok(new ProviderModelsResponse(Guid.Empty, provider.Type, "unavailable", "Provider model catalog is unavailable.", []));
         }
     }
 
@@ -1296,6 +1343,49 @@ internal static class FeatureEndpoints
         while (await reader.ReadAsync(cancellationToken))
             compactions.Add(ConversationCompactionResponse.Read(reader));
         return Results.Ok(compactions);
+    }
+
+    private static async Task<IResult> CompactOrdinaryConversationAsync(
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        ConversationCompactionMaintenance maintenance,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.name, p.type, p.base_url, c.selected_model,
+                   p.request_timeout_seconds, p.enabled, p.display_order,
+                   p.embedding_dimensions, p.configuration::text,
+                   EXISTS (SELECT 1 FROM runs WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running')),
+                   EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND trigger_run_id IS NULL AND status='pending')
+            FROM conversations c
+            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE c.id=@conversation AND c.owner_user_id=@owner;
+            """;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation", conversationId);
+        command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        if (!reader.GetBoolean(6))
+            return Results.Conflict(new { error = "The conversation provider is disabled." });
+        if (reader.GetBoolean(10))
+            return Results.Conflict(new { error = "Conversation has queued or running work." });
+        if (reader.GetBoolean(11))
+            return Results.Conflict(new { error = "Conversation compaction is already in progress." });
+        var provider = new ProviderConfig(
+            reader.GetGuid(0), currentIdentity.User.Id, reader.GetString(1), reader.GetString(2),
+            reader.IsDBNull(3) ? null : new Uri(reader.GetString(3)), reader.GetString(4),
+            TimeSpan.FromSeconds(reader.GetInt32(5)), true, reader.GetInt32(7),
+            reader.IsDBNull(8) ? null : reader.GetInt32(8),
+            reader.IsDBNull(9) ? "{}" : reader.GetString(9));
+        var outcome = await maintenance.CompactOrdinaryAsync(
+            currentIdentity.User.Id, conversationId, provider, cancellationToken);
+        return Results.Ok(outcome);
     }
 
     private static async Task<IResult> EstimateContextAsync(
