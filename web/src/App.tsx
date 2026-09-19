@@ -3750,7 +3750,7 @@ export function App() {
             labelledBy="memory-wiki-title"
             view="memory-wiki"
             rail={(
-              <WorkspaceRail labelledBy="memory-wiki-title">
+              <WorkspaceRail className="memory-wiki-rail" labelledBy="memory-wiki-title">
                 <WorkspaceHeader
                   actions={<>
                     {selectedAgent && <button aria-label="Refresh memory wiki pages" disabled={wikiLoading} onClick={() => setWikiRefresh((value) => value + 1)} type="button">Refresh pages</button>}
@@ -3760,9 +3760,11 @@ export function App() {
                   title="Memory Wiki"
                   titleId="memory-wiki-title"
                 />
-                {selectedAgent && <section className="wiki-maintenance" aria-label="Memory maintenance status">
-                  <div><strong>Maintenance</strong><span>{wikiMaintenance ? `${wikiMaintenance.pageCount} wiki pages · ${wikiMaintenance.dreamBacklog} source messages awaiting final review (including delayed stages)` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'} <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh</button></span></div>
-                  {wikiMaintenance && <>
+                {selectedAgent && <details className="wiki-maintenance" aria-label="Memory maintenance status">
+                  <summary><span><strong>Maintenance</strong><small>{wikiMaintenance ? `${wikiMaintenance.pageCount} pages · ${wikiMaintenance.dreamBacklog} awaiting review` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'}</small></span></summary>
+                  <div className="wiki-maintenance-body">
+                    <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh status</button>
+                    {wikiMaintenance && <>
                     {wikiMaintenance.curation && <div className="wiki-curation-status">
                       <strong>Curation · {wikiMaintenance.curation.state.replaceAll('_', ' ')}</strong>
                       <small>{wikiMaintenance.curation.readyExplicit} due explicit edits · {wikiMaintenance.curation.readyDream} due Dream candidates · {wikiMaintenance.curation.processing} processing · {wikiMaintenance.curation.delayed} delayed · {wikiMaintenance.curation.failed} failed</small>
@@ -3787,8 +3789,9 @@ export function App() {
                     {wikiMaintenance.consolidationProgress?.lastFullSweepAt && <small>Last full assurance sweep {new Date(wikiMaintenance.consolidationProgress.lastFullSweepAt).toLocaleString()} · unchanged pages rotate every {wikiMaintenance.consolidationAssuranceDays} days.</small>}
                     {wikiMaintenance.dream?.lastError && <small className="error">Dreaming · {wikiMaintenance.dream.lastError}</small>}
                     {wikiMaintenance.consolidation?.lastError && <small className="error">Consolidation · {wikiMaintenance.consolidation.lastError}</small>}
-                  </>}
-                </section>}
+                    </>}
+                  </div>
+                </details>}
                 <form className="wiki-search" onSubmit={(event) => {
                   event.preventDefault()
                   setWikiQuery(normalizeMemoryWikiQuery(wikiQueryInput))
@@ -3796,17 +3799,22 @@ export function App() {
                   <label htmlFor="wiki-search">Search pages</label>
                   <div><input disabled={!selectedAgent} id="wiki-search" maxLength={MEMORY_WIKI_QUERY_MAX_LENGTH} value={wikiQueryInput} onChange={(event) => setWikiQueryInput(event.target.value)} /><button disabled={!selectedAgent || wikiLoading} type="submit">Search</button></div>
                 </form>
-                <div className={workspaceClasses.list} aria-busy={wikiLoading}>
-                  {!selectedAgent && <p className="muted">Select an agent to browse its wiki.</p>}
-                  {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
-                  <WikiTopicTree pages={wikiPages} selected={selectedWikiPage?.id ?? selectedWikiPageId} select={setSelectedWikiPageId} />
-                  {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more matching pages at this cursor.' : 'No matching Wiki pages.'}</p>}
-                </div>
-                <div className="wiki-pagination">
-                  <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => { if (!wikiPageNavigationPending.current && wikiCursorHistory.current.length) { wikiPageNavigationPending.current = true; setWikiLoading(true); setWikiAfter(wikiCursorHistory.current.pop() ?? null) } }}>Previous topics</button>
-                  <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => { if (wikiNext && !wikiPageNavigationPending.current) { wikiPageNavigationPending.current = true; setWikiLoading(true); wikiCursorHistory.current.push(wikiAfter); setWikiAfter(wikiNext); setWikiNext(null) } }}>Next topics</button>
-                </div>
-                {selectedAgent && <small>Showing {wikiPages.length} pages in this directory window. Folders are derived from stored paths; more topics may be on later pages.</small>}
+                <nav aria-busy={wikiLoading} aria-label="Wiki topics" className="wiki-topic-navigator">
+                  <div className="wiki-topic-heading"><strong>{wikiQuery ? 'Search results' : 'Topics'}</strong><small>{wikiPages.length} in this window</small></div>
+                  <div className={`${workspaceClasses.list} wiki-topic-list`}>
+                    {!selectedAgent && <p className="muted">Select an agent to browse its wiki.</p>}
+                    {selectedAgent && wikiLoading && <p className="muted" role="status">Loading pages…</p>}
+                    <WikiTopicTree pages={wikiPages} selected={selectedWikiPage?.id ?? selectedWikiPageId} select={setSelectedWikiPageId} />
+                    {selectedAgent && !wikiLoading && !wikiError && wikiPages.length === 0 && <p className="muted">{wikiAfter ? 'No more matching pages at this cursor.' : 'No matching Wiki pages.'}</p>}
+                  </div>
+                  <div className="wiki-topic-footer">
+                    <div className="wiki-pagination">
+                      <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => { if (!wikiPageNavigationPending.current && wikiCursorHistory.current.length) { wikiPageNavigationPending.current = true; setWikiLoading(true); setWikiAfter(wikiCursorHistory.current.pop() ?? null) } }}>Previous topics</button>
+                      <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => { if (wikiNext && !wikiPageNavigationPending.current) { wikiPageNavigationPending.current = true; setWikiLoading(true); wikiCursorHistory.current.push(wikiAfter); setWikiAfter(wikiNext); setWikiNext(null) } }}>Next topics</button>
+                    </div>
+                    {selectedAgent && <small>Folders are derived from page paths.</small>}
+                  </div>
+                </nav>
               </WorkspaceRail>
             )}
           >
