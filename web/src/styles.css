@@ -763,7 +763,9 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .composer-actions { position: relative; display: flex; gap: var(--space-2); }
 .message-form .reasoning-expand-toggle { position: absolute; right: 0; bottom: calc(100% + 0.35rem); display: flex; grid-column: auto; align-items: center; gap: 0.35rem; margin: 0; color: var(--color-muted); font-size: 0.72rem; font-weight: 500; white-space: nowrap; }
 .reasoning-expand-toggle input { width: auto; min-height: 0; margin: 0; }
-.manual-compaction, .message-submit { width: 5.5rem; white-space: nowrap; }
+.manual-compaction, .message-submit { white-space: nowrap; }
+.manual-compaction { width: 6.75rem; }
+.message-submit { width: 5.5rem; }
 
 @media (max-width: 900px) {
   [data-view="chat"]:has(> .jobs-inspector), [data-view="chat"]:has(> .jobs-inspector.open) {

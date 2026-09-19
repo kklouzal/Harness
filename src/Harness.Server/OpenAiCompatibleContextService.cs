@@ -31,6 +31,8 @@ internal sealed class OpenAiCompatibleContextService
     private const string RuntimeProbeLateInstruction =
         "[Harness runtime-system-message capability probe: late instruction]";
 
+    private const string MeasurementAnchorContent = "[Context measurement anchor.]";
+
     private const string RuntimeProbeToolInstruction =
         "[Harness runtime-system-message capability probe: completed-tool instruction]";
 
@@ -727,7 +729,8 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         ThinkingControl? thinkingControl = null)
     {
-        var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, toolChoice, tools, thinkingControl);
+        var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+            EnsureTemplateMeasurementHasUserTurn(messages), toolChoice, tools, thinkingControl);
         using var document = await SendJsonAsync(
             provider,
             HttpMethod.Post,
@@ -743,6 +746,20 @@ internal sealed class OpenAiCompatibleContextService
         }
 
         return prompt.GetString()!;
+    }
+
+    // Some llama.cpp templates reject empty and assistant-only transcripts during
+    // token measurement. The anchor is measurement-only; every affected baseline
+    // and group measurement includes it, preserving their subtraction contract.
+    private static IReadOnlyList<HarnessMessage> EnsureTemplateMeasurementHasUserTurn(
+        IReadOnlyList<HarnessMessage> messages)
+    {
+        if (messages.Any(message => message.Kind == HarnessMessageKind.User
+            || message.Kind == HarnessMessageKind.GoalGuidance && !message.GoalSystemRole)) return messages;
+        var anchored = new HarnessMessage[messages.Count + 1];
+        for (var index = 0; index < messages.Count; index++) anchored[index] = messages[index];
+        anchored[^1] = HarnessMessage.User(MeasurementAnchorContent);
+        return anchored;
     }
 
     private async Task<int> TokenizeAsync(OpenAiCompatibleEndpoint provider, string content,

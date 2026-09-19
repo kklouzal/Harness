@@ -372,6 +372,30 @@ public sealed class OpenAiCompatibleContextServiceTests
     }
 
     [Fact]
+    public async Task ExactCount_AppendsMeasurementAnchorWhenTemplateHasNoUserTurn()
+    {
+        string? applyBody = null;
+        var handler = new RecordingHandler(async (request, _) =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/apply-template")
+            {
+                applyBody = await request.Content!.ReadAsStringAsync();
+                return Json("{\"prompt\":\"rendered\"}");
+            }
+            return Json("{\"tokens\":[1]}");
+        });
+
+        var count = await CreateService(handler).CountPromptTokensAsync(
+            Provider(), [HarnessMessage.Instruction("system"), HarnessMessage.Assistant("result")], CancellationToken.None);
+
+        Assert.Equal(1, count);
+        using var apply = JsonDocument.Parse(applyBody!);
+        var messages = apply.RootElement.GetProperty("messages").EnumerateArray().ToArray();
+        Assert.Equal("user", messages[^1].GetProperty("role").GetString());
+        Assert.Equal("[Context measurement anchor.]", messages[^1].GetProperty("content").GetString());
+    }
+
+    [Fact]
     public void DurableHistory_ReconstructsToolTurnsAndChronologyDeterministically()
     {
         var runId = Guid.Parse("10000000-0000-0000-0000-000000000000");
