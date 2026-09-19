@@ -208,13 +208,41 @@ internal sealed partial class MemoryMaintenanceStore
                   AND active.agent_id = agent.id
                   AND active.kind = 'consolidate'
                   AND active.status IN ('pending', 'processing'))
-              AND COALESCE((
+              AND (
+                  COALESCE((
                     SELECT max(COALESCE(previous.completed_at, previous.created_at))
                     FROM memory_maintenance_runs previous
                     WHERE previous.owner_user_id = agent.owner_user_id
                       AND previous.agent_id = agent.id
                       AND previous.kind = 'consolidate'), '-infinity'::timestamptz)
                   <= clock_timestamp() - interval '1 day'
+              -- Vector dimensions alone do not establish compatibility: embeddings
+              -- from distinct providers or models occupy distinct coordinate spaces.
+              -- Re-open a bounded window immediately whenever the selected profile
+              -- differs, so completed Wiki pages cannot retain stale vectors for a
+              -- day while the ordinary-memory index is already rebuilding.
+              OR EXISTS (
+                  SELECT 1
+                  FROM provider_defaults defaults
+                  JOIN providers embedding_provider
+                    ON embedding_provider.id = defaults.default_embedding_provider_id
+                   AND embedding_provider.owner_user_id = defaults.owner_user_id
+                   AND embedding_provider.enabled
+                   AND embedding_provider.embedding_dimensions IS NOT NULL
+                  JOIN agent_memory_wiki_pages page
+                    ON page.owner_user_id = agent.owner_user_id
+                   AND page.agent_id = agent.id
+                  LEFT JOIN memory_consolidation_page_state indexed
+                    ON indexed.page_id = page.id
+                  WHERE defaults.owner_user_id = agent.owner_user_id
+                    AND (indexed.page_id IS NULL
+                      OR indexed.indexed_revision <> page.revision
+                      OR indexed.embedding IS NULL
+                      OR indexed.embedding_revision <> page.revision
+                      OR indexed.embedding_provider <> embedding_provider.id::text
+                      OR indexed.embedding_model <> embedding_provider.model
+                      OR indexed.embedding_dimensions <> embedding_provider.embedding_dimensions)
+              ))
             ON CONFLICT (owner_user_id, agent_id)
                 WHERE kind='consolidate' AND status IN ('pending', 'processing')
             DO NOTHING;

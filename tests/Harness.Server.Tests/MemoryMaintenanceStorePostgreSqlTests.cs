@@ -2019,6 +2019,77 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task EmbeddingProfileChangeImmediatelySchedulesWikiVectorRebuild()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-embedding-profile-{Guid.NewGuid():N}",
+            "Maintenance Embedding Profile"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent);
+            var page = await new MemoryWikiStore(connectionString).UpsertAsync(
+                owner.Id, agent, "facts/profile", "Profile", "Durable embedding profile fact.");
+            var store = new MemoryMaintenanceStore(connectionString);
+            await store.EnsureDueRunsAsync();
+            var run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
+                await store.ClaimAsync());
+            Assert.Equal(agent, run.AgentId);
+            Assert.True(await store.RefreshConsolidationIndexAsync(run) > 0);
+            run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
+                await store.ClaimAsync());
+
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var seed = new NpgsqlCommand("""
+                    UPDATE memory_consolidation_page_state state
+                    SET embedding='[1,0,0]'::public.vector,
+                        embedding_provider=provider.id::text,
+                        embedding_model=provider.model,
+                        embedding_dimensions=provider.embedding_dimensions,
+                        embedding_revision=@revision
+                    FROM provider_defaults defaults
+                    JOIN providers provider
+                      ON provider.id=defaults.default_embedding_provider_id
+                     AND provider.owner_user_id=defaults.owner_user_id
+                    WHERE state.page_id=@page_id
+                      AND defaults.owner_user_id=@owner;
+                    UPDATE providers provider
+                    SET embedding_dimensions=4,
+                        configuration=provider.configuration || jsonb_build_object('embeddingDimensions', 4)
+                    FROM provider_defaults defaults
+                    WHERE provider.id=defaults.default_embedding_provider_id
+                      AND provider.owner_user_id=defaults.owner_user_id
+                      AND defaults.owner_user_id=@owner;
+                    """, connection);
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("page_id", page.Id);
+                seed.Parameters.AddWithValue("revision", page.Revision);
+                Assert.Equal(2, await seed.ExecuteNonQueryAsync());
+            }
+            Assert.True(await store.CompleteAsync(run));
+
+            // The preceding completed window is fresh, so this can only be
+            // scheduled by the changed embedding profile rather than the daily cadence.
+            await store.EnsureDueRunsAsync();
+            var rebuild = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
+                await store.ClaimAsync());
+            Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Consolidate, rebuild.Kind);
+            Assert.Equal(agent, rebuild.AgentId);
+            var pending = await store.LoadConsolidationEmbeddingBatchAsync(
+                rebuild, "ignored", "ignored", 4);
+            Assert.Single(pending);
+            Assert.Equal(page.Id, pending[0].PageId);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ConsolidationSchedulesExactlyOneBoundedDailyWindowPerAgent()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

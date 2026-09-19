@@ -10,7 +10,8 @@ internal sealed class MemoryMaintenanceCoordinator(
     ProviderAdapterCatalog providerAdapters,
     ILogger<MemoryMaintenanceCoordinator> logger)
 {
-    private DateTimeOffset nextScheduleScan;
+    private long nextScheduleScanTicks;
+    private long scheduleGeneration;
     internal const int DreamCandidateFetchSize = 128;
     internal const int MaxDreamPageMessages = 4_096;
     internal const int MaxDreamCandidates = 12;
@@ -58,10 +59,13 @@ internal sealed class MemoryMaintenanceCoordinator(
     internal async Task<MaintenanceWorkResult> ProcessOneAsync(
         CancellationToken cancellationToken = default)
     {
-        if (DateTimeOffset.UtcNow >= nextScheduleScan)
+        if (DateTimeOffset.UtcNow.Ticks >= Interlocked.Read(ref nextScheduleScanTicks))
         {
+            var generation = Interlocked.Read(ref scheduleGeneration);
             await store.EnsureDueRunsAsync(cancellationToken);
-            nextScheduleScan = DateTimeOffset.UtcNow + TimeSpan.FromMinutes(1);
+            if (generation == Interlocked.Read(ref scheduleGeneration))
+                Interlocked.Exchange(ref nextScheduleScanTicks,
+                    DateTimeOffset.UtcNow.AddMinutes(1).Ticks);
         }
         var run = await store.ClaimAsync(cancellationToken);
         if (run is null) return new MaintenanceWorkResult(false, false);
@@ -87,6 +91,15 @@ internal sealed class MemoryMaintenanceCoordinator(
                 logger.LogInformation("Memory maintenance failure transition was stale for run {RunId}", run.Id);
             return new MaintenanceWorkResult(true, false);
         }
+    }
+
+    // Provider settings commit outside the worker. Request the next durable
+    // schedule scan at its next safe work boundary; a generation avoids losing
+    // a concurrent request while a prior scan is in flight.
+    internal void RequestScheduleScan()
+    {
+        Interlocked.Increment(ref scheduleGeneration);
+        Interlocked.Exchange(ref nextScheduleScanTicks, 0);
     }
 
     private async Task<bool> ProcessDreamAsync(

@@ -136,7 +136,7 @@ internal static class FeatureEndpoints
             false, false, false, false, false, false, false, false, false));
     }
 
-    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> UpdateProviderAsync(Guid providerId, ProviderMutationRequest request, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, MemoryMaintenanceCoordinator memoryMaintenance, MemoryWikiWakeSignal memoryWakeSignal, CancellationToken cancellationToken)
     {
         if (!providerPlugins.TryGet(request.Type, out var requestedDescriptor))
             return Invalid("Provider type is not installed.");
@@ -265,6 +265,11 @@ internal static class FeatureEndpoints
         await using var command = ProviderCommand(updateSql, connection, transaction, providerId, currentIdentity.User.Id, input);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        if (isDefaultEmbedding)
+        {
+            memoryMaintenance.RequestScheduleScan();
+            memoryWakeSignal.Signal();
+        }
         return Results.NoContent();
     }
 
@@ -295,11 +300,15 @@ internal static class FeatureEndpoints
     private static Task<IResult> SetDefaultGoalLedgerProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.GoalLedger, c, p, a, i, t);
     private static Task<IResult> SetDefaultCompactionProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Compaction, c, p, a, i, t);
     private static Task<IResult> SetDefaultMemoryCuratorProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.MemoryCurator, c, p, a, i, t);
-    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, i, t);
+    private static Task<IResult> SetDefaultEmbeddingProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, MemoryMaintenanceCoordinator m, MemoryWikiWakeSignal w, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.Embedding, c, p, a, i, t, () =>
+    {
+        m.RequestScheduleScan();
+        w.Signal();
+    });
     private static Task<IResult> SetDefaultSpeechToTextProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.SpeechToText, c, p, a, i, t);
     private static Task<IResult> SetDefaultTextToSpeechProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.TextToSpeech, c, p, a, i, t);
     private static Task<IResult> SetDefaultImageGenerationProviderAsync(Guid providerId, IConfiguration c, ProviderPluginDescriptorCatalog p, ProviderAdapterCatalog a, CurrentIdentity i, CancellationToken t) => SetDefaultAsync(providerId, ProviderPurpose.ImageGeneration, c, p, a, i, t);
-    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken)
+    private static async Task<IResult> SetDefaultAsync(Guid providerId, ProviderPurpose purpose, IConfiguration configuration, ProviderPluginDescriptorCatalog providerPlugins, ProviderAdapterCatalog providerAdapters, CurrentIdentity currentIdentity, CancellationToken cancellationToken, Action? afterCommit = null)
     {
         var column = purpose switch
         {
@@ -352,6 +361,7 @@ internal static class FeatureEndpoints
         await using var command = new NpgsqlCommand(sql, connection, transaction); command.Parameters.AddWithValue("id", providerId); command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
         await command.ExecuteNonQueryAsync(cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        afterCommit?.Invoke();
         return Results.NoContent();
     }
 
