@@ -2480,7 +2480,6 @@ export function App() {
     ).then((outcome) => {
       if (selectedConversationIdRef.current !== conversationId) return
       if (outcome.status === 'failed') setChannelError('mutation', outcome.reason)
-      setConversationReload((revision) => revision + 1)
     }).catch((reason: unknown) => {
       if (selectedConversationIdRef.current === conversationId)
         setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not compact conversation context.')
