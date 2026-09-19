@@ -1360,6 +1360,8 @@ internal static class FeatureEndpoints
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         ConversationCompactionMaintenance maintenance,
+        IHostApplicationLifetime lifetime,
+        ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1393,9 +1395,28 @@ internal static class FeatureEndpoints
             TimeSpan.FromSeconds(reader.GetInt32(5)), true, reader.GetInt32(7),
             reader.IsDBNull(8) ? null : reader.GetInt32(8),
             reader.IsDBNull(9) ? "{}" : reader.GetString(9));
-        var outcome = await maintenance.CompactOrdinaryAsync(
-            currentIdentity.User.Id, conversationId, provider, cancellationToken);
-        return Results.Ok(outcome);
+        var ownerUserId = currentIdentity.User.Id;
+        var logger = loggerFactory.CreateLogger("ManualConversationCompaction");
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await maintenance.CompactOrdinaryAsync(
+                    ownerUserId, conversationId, provider, lifetime.ApplicationStopping);
+            }
+            catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
+            {
+                // Shutdown recovery marks any durable pending compaction interrupted.
+            }
+            catch (Exception exception)
+            {
+                logger.LogError(exception,
+                    "Manual conversation compaction failed for {ConversationId}", conversationId);
+            }
+        });
+        return Results.Accepted($"/api/conversations/{conversationId:D}/compactions",
+            new ConversationCompactionOutcome("pending",
+                "Conversation compaction is running in the background."));
     }
 
     private static async Task<IResult> EstimateContextAsync(
