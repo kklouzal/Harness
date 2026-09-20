@@ -36,6 +36,9 @@ internal static class ProviderTurnRequestContract
         if (request.Messages is not { Count: > 0 })
             throw new ArgumentException(
                 "At least one ordered provider message is required.", nameof(request));
+        if (!Enum.IsDefined(request.RequestLane))
+            throw new ArgumentOutOfRangeException(nameof(request),
+                "Provider request lane is invalid.");
     }
 }
 

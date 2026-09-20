@@ -13,10 +13,10 @@ internal sealed record RuntimeSettings(
     string? GoalLedgerMode = null,
     bool GoalLedgerEnableThinking = false,
     bool CompactionEnableThinking = false,
-    bool GoalLedgerPromptCaching = false,
-    bool CompactionPromptCaching = false,
-    bool MemoryPromptCaching = false,
-    bool SkillLearningPromptCaching = false);
+    bool GoalLedgerPromptCaching = true,
+    bool CompactionPromptCaching = true,
+    bool MemoryPromptCaching = true,
+    bool SkillLearningPromptCaching = true);
 
 internal enum HarnessBackgroundPromptWorkload
 {

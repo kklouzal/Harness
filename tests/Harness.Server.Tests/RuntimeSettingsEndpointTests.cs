@@ -243,10 +243,10 @@ public sealed class RuntimeSettingsEndpointTests
         Assert.Equal("activeCanary", current.GoalLedgerMode);
         Assert.False(current.GoalLedgerEnableThinking);
         Assert.False(current.CompactionEnableThinking);
-        Assert.False(current.GoalLedgerPromptCaching);
-        Assert.False(current.CompactionPromptCaching);
-        Assert.False(current.MemoryPromptCaching);
-        Assert.False(current.SkillLearningPromptCaching);
+        Assert.True(current.GoalLedgerPromptCaching);
+        Assert.True(current.CompactionPromptCaching);
+        Assert.True(current.MemoryPromptCaching);
+        Assert.True(current.SkillLearningPromptCaching);
         foreach (var mode in new[] { "active", "shadow", "disabled", "activeCanary" })
         {
             using var response = await client.PutAsJsonAsync("/api/settings", new

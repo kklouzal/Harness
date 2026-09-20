@@ -66,21 +66,21 @@ public sealed class RuntimeSettingsTests
     }
 
     [Fact]
-    public void BackgroundPromptCachingIsOptInAndScopedToItsWorkload()
+    public void BackgroundPromptReuseDefaultsOnAndCanBeDisabledPerWorkload()
     {
         var settings = new RuntimeSettings(4096, 900, 3600, 3, 4096, 8192, 0);
         foreach (var workload in Enum.GetValues<HarnessBackgroundPromptWorkload>())
-            Assert.Equal(HarnessPromptCaching.NoReuse, RuntimePromptCaching.For(settings, workload));
+            Assert.Equal(HarnessPromptCaching.PreferReuse, RuntimePromptCaching.For(settings, workload));
 
         settings = settings with
         {
-            GoalLedgerPromptCaching = true,
-            CompactionPromptCaching = true,
-            MemoryPromptCaching = true,
-            SkillLearningPromptCaching = true
+            GoalLedgerPromptCaching = false,
+            CompactionPromptCaching = false,
+            MemoryPromptCaching = false,
+            SkillLearningPromptCaching = false
         };
         foreach (var workload in Enum.GetValues<HarnessBackgroundPromptWorkload>())
-            Assert.Equal(HarnessPromptCaching.PreferReuse, RuntimePromptCaching.For(settings, workload));
+            Assert.Equal(HarnessPromptCaching.NoReuse, RuntimePromptCaching.For(settings, workload));
     }
 
     [PostgreSqlFact]
@@ -139,10 +139,10 @@ public sealed class RuntimeSettingsTests
                 CHECK (goal_ledger_mode IN ('disabled', 'shadow', 'activeCanary', 'active'));
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_enable_thinking boolean NOT NULL DEFAULT FALSE;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_enable_thinking boolean NOT NULL DEFAULT FALSE;
-            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_prompt_caching boolean NOT NULL DEFAULT FALSE;
-            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_prompt_caching boolean NOT NULL DEFAULT FALSE;
-            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS memory_prompt_caching boolean NOT NULL DEFAULT FALSE;
-            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_learning_prompt_caching boolean NOT NULL DEFAULT FALSE;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_prompt_caching boolean NOT NULL DEFAULT TRUE;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS compaction_prompt_caching boolean NOT NULL DEFAULT TRUE;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS memory_prompt_caching boolean NOT NULL DEFAULT TRUE;
+            ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS skill_learning_prompt_caching boolean NOT NULL DEFAULT TRUE;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS goal_ledger_max_tokens integer NOT NULL DEFAULT 16384 CHECK (goal_ledger_max_tokens BETWEEN 1 AND 131072);
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS foreground_exec_timeout_seconds integer NOT NULL DEFAULT 900;
             ALTER TABLE runtime_settings ADD COLUMN IF NOT EXISTS background_exec_timeout_seconds integer NOT NULL DEFAULT 3600;

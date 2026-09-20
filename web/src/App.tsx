@@ -4237,16 +4237,16 @@ export function App() {
                   {settingsGoalLedgerError && <small className="field-error" id="settings-goal-ledger-max-tokens-error">{settingsGoalLedgerError}</small>}
                 </fieldset>
                 <fieldset className="settings-timeouts">
-                  <legend>Background provider prompt caching</legend>
-                  <p className="muted">Main conversation requests always request prompt reuse. These controls are off by default. On llama.cpp, disabling reuse does not isolate a one-slot server: a background generation still occupies that slot. Preserve the active chat cache with a separate slot/process or idle-slot checkpoints. Providers with engine-wide automatic prefix caching, such as vLLM, may not support a per-request opt-out.</p>
-                  <label><input checked={settingsCompactionPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache summarization and compaction requests</label>
+                  <legend>Background prompt-prefix reuse</legend>
+                  <p className="muted">Main conversation requests always request prefix reuse. On a llama.cpp server with at least two advertised slots, Harness pins main conversations to slot 0 and background generation to slot 1. These controls affect reuse within the background lane; disabling one does not reserve or protect a server slot. Providers with engine-wide automatic prefix caching, such as vLLM, may not support a per-request opt-out.</p>
+                  <label><input checked={settingsCompactionPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsCompactionPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse summarization and compaction prefixes</label>
                   <small>Includes conversation, tool-pair, and goal-progress summaries.</small>
-                  <label><input checked={settingsGoalLedgerPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsGoalLedgerPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache goal-ledger requests</label>
-                  <small>Enable only when the provider has capacity isolated from the active conversation lane.</small>
-                  <label><input checked={settingsMemoryPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsMemoryPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache Memory Wiki requests</label>
+                  <label><input checked={settingsGoalLedgerPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsGoalLedgerPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse goal-ledger prefixes</label>
+                  <small>Enabled by default; llama.cpp background work remains on its dedicated lane.</small>
+                  <label><input checked={settingsMemoryPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsMemoryPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse Memory Wiki prefixes</label>
                   <small>Includes curation, durable-memory extraction, and wiki maintenance.</small>
-                  <label><input checked={settingsSkillLearningPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsSkillLearningPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Cache skill-learning requests</label>
-                  <small>Enable when repeated skill-learning work has a dedicated cache lane.</small>
+                  <label><input checked={settingsSkillLearningPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsSkillLearningPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse skill-learning prefixes</label>
+                  <small>Enabled by default for repeated skill-learning work.</small>
                 </fieldset>
                 <SkillModeSettings />
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}

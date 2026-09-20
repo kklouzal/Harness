@@ -764,6 +764,9 @@ internal sealed class RunWorker(
                         },
                         ResponseProgress: ResetProviderInactivityDeadline,
                         PromptCaching: HarnessPromptCaching.PreferReuse,
+                        RequestLane: claim.IsSubagent
+                            ? HarnessProviderRequestLane.BackgroundMaintenance
+                            : HarnessProviderRequestLane.ForegroundConversation,
                         Steering: steering,
                         ToolCompositionCallback: composing =>
                         {
@@ -1595,6 +1598,9 @@ internal sealed class RunWorker(
                                 return ValueTask.CompletedTask;
                             },
                             PromptCaching: HarnessPromptCaching.PreferReuse,
+                            RequestLane: claim.IsSubagent
+                                ? HarnessProviderRequestLane.BackgroundMaintenance
+                                : HarnessProviderRequestLane.ForegroundConversation,
                             Steering: steering,
                             ContextCheckpointResume: resumeContextCheckpoint,
                             UsageUpdatedCallback: usage =>

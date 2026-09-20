@@ -1,7 +1,9 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 
-internal readonly record struct OpenAiCompatibleCacheOptions(bool? CachePrompt = null);
+internal readonly record struct OpenAiCompatibleRequestOptions(
+    bool? CachePrompt = null,
+    int? SlotId = null);
 
 internal static class OpenAiCompatibleRequestBuilder
 {
@@ -27,7 +29,7 @@ internal static class OpenAiCompatibleRequestBuilder
         string toolChoice = "auto",
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         bool includePromptProgress = false,
-        OpenAiCompatibleCacheOptions cacheOptions = default,
+        OpenAiCompatibleRequestOptions requestOptions = default,
         ThinkingControl? thinkingControl = null,
         int? thinkingTokenBudget = null,
         string thinkingTokenBudgetFieldName = "thinking_token_budget")
@@ -45,8 +47,10 @@ internal static class OpenAiCompatibleRequestBuilder
         thinkingControl?.Apply(payload, true);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (includePromptProgress) payload["return_progress"] = true;
-        if (cacheOptions.CachePrompt is bool cachePrompt)
+        if (requestOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
+        if (requestOptions.SlotId is int slotId)
+            payload["id_slot"] = slotId;
         return SerializeAndBound(payload, messages.Any(message => message.HasVisualInput));
     }
 
@@ -96,7 +100,7 @@ internal static class OpenAiCompatibleRequestBuilder
         IReadOnlyList<HarnessMessage> messages,
         int maxCompletionTokens,
         double? temperature = null,
-        OpenAiCompatibleCacheOptions cacheOptions = default,
+        OpenAiCompatibleRequestOptions requestOptions = default,
         bool? enableThinking = null,
         HarnessJsonSchema? jsonSchema = null,
         HarnessFunctionDefinition? function = null,
@@ -115,8 +119,10 @@ internal static class OpenAiCompatibleRequestBuilder
             ["messages"] = OpenAiChatMessageTranslator.Translate(messages)
         };
         if (temperature is not null) payload["temperature"] = temperature.Value;
-        if (cacheOptions.CachePrompt is bool cachePrompt)
+        if (requestOptions.CachePrompt is bool cachePrompt)
             payload["cache_prompt"] = cachePrompt;
+        if (requestOptions.SlotId is int slotId)
+            payload["id_slot"] = slotId;
         (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (jsonSchema is not null)

@@ -228,6 +228,20 @@ internal sealed class OpenAiCompatibleContextService
             };
     }
 
+    internal async Task<int> GetLlamaTotalSlotsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(provider);
+        var endpoint = new OpenAiCompatibleEndpoint(
+            provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout);
+        var props = await TryGetPropsMetadataAsync(endpoint, cancellationToken, required: true);
+        return props?.TotalSlots is > 0
+            ? props.TotalSlots.Value
+            : throw new ProviderContextDiagnosticException(
+                "llama.cpp props metadata has no valid total slot count.");
+    }
+
     internal async Task<IReadOnlyList<HttpProviderModel>> ListModelsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken,
@@ -617,12 +631,16 @@ internal sealed class OpenAiCompatibleContextService
                 context = PositiveInt32(contextElement);
             }
 
+            var totalSlots = root.TryGetProperty("total_slots", out var slotsElement)
+                ? PositiveInt32(slotsElement)
+                : null;
+
             var compatible = root.TryGetProperty("chat_template_caps", out var caps)
                 && caps.ValueKind == JsonValueKind.Object
                 && TryGetTrue(caps, "supports_tools")
                 && TryGetTrue(caps, "supports_tool_calls")
                 && TryGetTrue(caps, "supports_system_role");
-            return new(context, compatible
+            return new(context, totalSlots, compatible
                 ? new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)
                 : new ProviderCompatibility(
                     ProviderCompatibilityState.Incompatible,
@@ -945,7 +963,10 @@ internal sealed class OpenAiCompatibleContextService
         || (exception is OperationCanceledException && !callerToken.IsCancellationRequested);
 
     private sealed class ResponseTooLargeException : Exception;
-    private sealed record PropsMetadata(int? ContextMaximum, ProviderCompatibility Compatibility);
+    private sealed record PropsMetadata(
+        int? ContextMaximum,
+        int? TotalSlots,
+        ProviderCompatibility Compatibility);
     private sealed record ModelMetadata(int? ContextMaximum, bool CompletionCapable);
     private sealed record LlamaMetadata(ProviderMetadata Metadata, bool CompletionCapable);
 }

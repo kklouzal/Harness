@@ -73,13 +73,13 @@ Shadow observation consumes provider resources but injects no goal guidance. The
 | `goalLedgerMode` | Deployment mode until saved | `disabled`, `shadow`, `activeCanary`, or `active`. Persistent installation-wide override; canary IDs remain deployment-configured. |
 | `goalLedgerEnableThinking` | `false` | Request optional thinking for goal-ledger analysis when supported by the provider. |
 | `compactionEnableThinking` | `false` | Request optional thinking for conversation/tool summarization and goal-progress summarization when supported. |
-| `goalLedgerPromptCaching` | `false` | Request prompt-cache reuse for Goal Ledger generation. |
-| `compactionPromptCaching` | `false` | Request prompt-cache reuse for conversation, tool-pair and goal-progress summarization. |
-| `memoryPromptCaching` | `false` | Request prompt-cache reuse for Memory Wiki curation and maintenance. |
-| `skillLearningPromptCaching` | `false` | Request prompt-cache reuse for skill learning. |
+| `goalLedgerPromptCaching` | `true` | Reuse matching Goal Ledger prompt prefixes when the provider supports request-level control. |
+| `compactionPromptCaching` | `true` | Reuse matching conversation, tool-pair and goal-progress summary prefixes. |
+| `memoryPromptCaching` | `true` | Reuse matching Memory Wiki curation and maintenance prefixes. |
+| `skillLearningPromptCaching` | `true` | Reuse matching skill-learning prompt prefixes. |
 | `revision` / request `expectedRevision` | Read current value | Optimistic concurrency; copy the current contract exactly rather than inventing an independent revision. |
 
-The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Mode, thinking and prompt-cache changes apply at new observation/provider-call boundaries; in-flight calls retain their admitted options. Enabling thinking can consume response capacity and increase latency. It does not bypass existing output/context limits. Returning goal mode to Shadow or Disabled stops new guidance; previously delivered guidance follows its existing context lifetime. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit. llama.cpp honors the background cache controls through `cache_prompt`, which controls prompt reuse, not slot isolation: a background generation can still replace a one-slot server's active KV state. Engines with automatic global prefix caching, including vLLM, may not provide a request-level opt-out.
+The first reserved-headroom and summary-target values can be seeded from the deployment keys above. Later saves persist across restart. Mode, thinking and prompt-prefix changes apply at new observation/provider-call boundaries; in-flight calls retain their admitted options. Enabling thinking can consume response capacity and increase latency. It does not bypass existing output/context limits. Returning goal mode to Shadow or Disabled stops new guidance; previously delivered guidance follows its existing context lifetime. Conversation summary output budgets derive from the configured targets and actual provider headroom; the short tool-pair summary allowance is a separate limit. llama.cpp receives `cache_prompt` for prefix reuse. When `/props` advertises two or more slots, Harness also sends main conversations to slot 0 and background generation to slot 1; slot placement is independent of these reuse controls. A one-slot server cannot isolate those lanes. Engines with automatic global prefix caching, including vLLM, may not provide a request-level opt-out.
 
 ## Provider roles
 

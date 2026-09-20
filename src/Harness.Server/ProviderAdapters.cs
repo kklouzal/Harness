@@ -120,8 +120,18 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     private string ThinkingTokenBudgetFieldName => IsVllm
         ? "thinking_token_budget"
         : "thinking_budget_tokens";
-    protected abstract OpenAiCompatibleCacheOptions CacheOptionsFor(
+    protected abstract OpenAiCompatibleRequestOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching);
+    protected virtual ValueTask<OpenAiCompatibleRequestOptions> RequestOptionsForAsync(
+        ProviderConfig provider,
+        HarnessPromptCaching promptCaching,
+        HarnessProviderRequestLane requestLane,
+        CancellationToken cancellationToken)
+    {
+        if (!Enum.IsDefined(requestLane))
+            throw new ArgumentOutOfRangeException(nameof(requestLane));
+        return ValueTask.FromResult(CacheOptionsFor(promptCaching));
+    }
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsImageToolResults: IsVllm, supportsVideoToolResults: IsVllm);
 
@@ -247,12 +257,17 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         double? temperature,
         int maxResponseBytes,
         HarnessPromptCaching promptCaching,
-        CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => chatTransport.CompleteNonStreamingAsync(
-            provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
-            maxResponseBytes, cancellationToken,
-            CacheOptionsFor(promptCaching)),
-        $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        var requestOptions = await RequestOptionsForAsync(
+            provider, promptCaching, HarnessProviderRequestLane.BackgroundMaintenance,
+            cancellationToken);
+        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => chatTransport.CompleteNonStreamingAsync(
+                provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
+                maxResponseBytes, cancellationToken, requestOptions),
+            $"{Descriptor.DisplayName} completion is unavailable.", cancellationToken);
+    }
 
     public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
         ProviderConfig provider,
@@ -265,10 +280,12 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
+        var requestOptions = await RequestOptionsForAsync(
+            provider, promptCaching, options.RequestLane, cancellationToken);
         return await OpenAiCompatibleFailureBoundary.InvokeAsync(
             () => chatTransport.CompleteNonStreamingAsync(
             provider, Descriptor.DisplayName, messages, maxCompletionTokens, temperature,
-            maxResponseBytes, cancellationToken, CacheOptionsFor(promptCaching),
+            maxResponseBytes, cancellationToken, requestOptions,
             enableThinking: options.EnableThinking,
             jsonSchema: options.JsonSchema, function: options.Function, additionalFunction: options.AdditionalFunction,
             thinkingTokenBudget: options.ThinkingTokenBudget,
@@ -281,6 +298,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         HarnessTurnRequest request,
         CancellationToken cancellationToken)
     {
+        var requestOptions = await RequestOptionsForAsync(
+            provider, request.PromptCaching, request.RequestLane, cancellationToken);
         var composingTools = false;
         async ValueTask ToolStartedAsync(HarnessToolCallStart call)
         {
@@ -310,7 +329,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                     cancellationToken,
                     IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
                     request.ProviderProgressCallback,
-                    CacheOptionsFor(request.PromptCaching),
+                    requestOptions,
                     request.ThinkingTokenBudget,
                     ThinkingTokenBudgetFieldName),
                 $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
@@ -334,7 +353,8 @@ internal sealed class LlamaCppProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport embeddingTransport) : OpenAiCompatibleProviderAdapter(
+    OpenAiEmbeddingTransport embeddingTransport,
+    LlamaCppRequestSlotResolver? requestSlotResolver = null) : OpenAiCompatibleProviderAdapter(
         contextService, statusProbe, chatTransport, embeddingTransport)
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
@@ -345,13 +365,28 @@ internal sealed class LlamaCppProviderAdapter(
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => false;
-    protected override OpenAiCompatibleCacheOptions CacheOptionsFor(
+    protected override OpenAiCompatibleRequestOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching) => promptCaching switch
         {
             HarnessPromptCaching.PreferReuse => new(CachePrompt: true),
             HarnessPromptCaching.NoReuse => new(CachePrompt: false),
             _ => throw new ArgumentOutOfRangeException(nameof(promptCaching))
         };
+
+    protected override async ValueTask<OpenAiCompatibleRequestOptions> RequestOptionsForAsync(
+        ProviderConfig provider,
+        HarnessPromptCaching promptCaching,
+        HarnessProviderRequestLane requestLane,
+        CancellationToken cancellationToken)
+    {
+        if (!Enum.IsDefined(requestLane))
+            throw new ArgumentOutOfRangeException(nameof(requestLane));
+        var cache = CacheOptionsFor(promptCaching);
+        var slot = requestSlotResolver is null
+            ? null
+            : await requestSlotResolver.ResolveSlotAsync(provider, requestLane, cancellationToken);
+        return cache with { SlotId = slot };
+    }
 }
 
 internal sealed class VllmProviderAdapter(
@@ -369,7 +404,7 @@ internal sealed class VllmProviderAdapter(
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => true;
-    protected override OpenAiCompatibleCacheOptions CacheOptionsFor(
+    protected override OpenAiCompatibleRequestOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching) => promptCaching switch
         {
             // vLLM's automatic prefix cache is an engine setting and has no enable/disable

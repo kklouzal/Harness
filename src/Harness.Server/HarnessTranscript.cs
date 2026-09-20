@@ -27,6 +27,12 @@ internal enum HarnessPromptCaching
     NoReuse
 }
 
+internal enum HarnessProviderRequestLane
+{
+    ForegroundConversation,
+    BackgroundMaintenance
+}
+
 internal enum HarnessFinishReason
 {
     Completed,
@@ -183,7 +189,8 @@ internal sealed record HarnessTurnRequest(
     Func<IReadOnlyList<HarnessOutputItem>, CancellationToken, Task>? OutputCompletedCallback = null,
     Func<bool, ValueTask>? ToolCompositionCallback = null,
     Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
-    GoalGuidanceTransport? GoalGuidance = null);
+    GoalGuidanceTransport? GoalGuidance = null,
+    HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.ForegroundConversation);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

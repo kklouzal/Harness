@@ -70,6 +70,7 @@ builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthentica
 builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
 builder.Services.AddSingleton<ThinkingControlDiscovery>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
+builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
 builder.Services.AddSingleton<OpenAiSpeechTransport>();

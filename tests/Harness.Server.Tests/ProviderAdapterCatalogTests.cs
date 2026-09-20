@@ -172,6 +172,7 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
         Assert.False(payload.RootElement.TryGetProperty("return_progress", out _));
         Assert.False(payload.RootElement.TryGetProperty("cache_prompt", out _));
+        Assert.False(payload.RootElement.TryGetProperty("id_slot", out _));
         Assert.Equal("inspect state", turn.ReasoningContent);
         Assert.Equal(["inspect ", "state"], reasoningDeltas);
         Assert.Equal("answer", turn.AssistantContent);
@@ -315,6 +316,99 @@ public sealed class ProviderAdapterCatalogTests
         Assert.Equal(expectCachePromptField,
             payload.RootElement.TryGetProperty("cache_prompt", out var cachePrompt));
         if (expectCachePromptField) Assert.Equal(expectedCachePrompt, cachePrompt.GetBoolean());
+    }
+
+    [Fact]
+    public async Task LlamaCppAdapter_RoutesForegroundAndBackgroundRequestsToDedicatedSlots()
+    {
+        var requests = new List<(string Path, string? Body)>();
+        var factory = new AnyNamedRecordingHttpClientFactory(async request =>
+        {
+            requests.Add((request.RequestUri!.AbsolutePath,
+                request.Content is null ? null : await request.Content.ReadAsStringAsync()));
+            return request.RequestUri.AbsolutePath switch
+            {
+                "/prefix/props" => Json("{\"total_slots\":2}"),
+                "/prefix/v1/chat/completions" => Json("""
+                    {"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+                    """),
+                _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+            };
+        });
+        var context = new OpenAiCompatibleContextService(factory);
+        var adapter = new LlamaCppProviderAdapter(
+            context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+
+        foreach (var lane in new[]
+                 {
+                     HarnessProviderRequestLane.ForegroundConversation,
+                     HarnessProviderRequestLane.BackgroundMaintenance
+                 })
+        {
+            await adapter.CompleteNonStreamingAsync(
+                provider, [HarnessMessage.User("request")], 16, 0, 4096,
+                HarnessPromptCaching.PreferReuse,
+                new HarnessTextCompletionOptions(EnableThinking: null, RequestLane: lane),
+                CancellationToken.None);
+        }
+
+        Assert.Equal(1, requests.Count(request => request.Path == "/prefix/props"));
+        var completions = requests
+            .Where(request => request.Path == "/prefix/v1/chat/completions")
+            .Select(request => JsonDocument.Parse(request.Body!))
+            .ToArray();
+        try
+        {
+            Assert.Equal(2, completions.Length);
+            Assert.Equal(0, completions[0].RootElement.GetProperty("id_slot").GetInt32());
+            Assert.Equal(1, completions[1].RootElement.GetProperty("id_slot").GetInt32());
+            Assert.All(completions,
+                payload => Assert.True(payload.RootElement.GetProperty("cache_prompt").GetBoolean()));
+        }
+        finally
+        {
+            foreach (var completion in completions) completion.Dispose();
+        }
+    }
+
+    [Fact]
+    public async Task LlamaCppAdapter_DoesNotEmitOutOfRangeSlotForSingleSlotServer()
+    {
+        string? observedBody = null;
+        var factory = new AnyNamedRecordingHttpClientFactory(async request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/props")
+                return Json("{\"total_slots\":1}");
+            observedBody = await request.Content!.ReadAsStringAsync();
+            return Json("""
+                {"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}
+                """);
+        });
+        var context = new OpenAiCompatibleContextService(factory);
+        var adapter = new LlamaCppProviderAdapter(
+            context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
+            new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
+            new Uri("http://provider.invalid/prefix/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+
+        await adapter.CompleteNonStreamingAsync(
+            provider, [HarnessMessage.User("request")], 16, 0, 4096,
+            HarnessPromptCaching.PreferReuse,
+            new HarnessTextCompletionOptions(EnableThinking: null,
+                RequestLane: HarnessProviderRequestLane.BackgroundMaintenance),
+            CancellationToken.None);
+
+        using var payload = JsonDocument.Parse(observedBody!);
+        Assert.False(payload.RootElement.TryGetProperty("id_slot", out _));
     }
 
     [Fact]

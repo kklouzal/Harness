@@ -233,11 +233,11 @@ public sealed class HarnessTranscriptTests
         using var firstRequest = JsonDocument.Parse(
             OpenAiCompatibleRequestBuilder.SerializeChatRequest(
                 "model", stable, true, 100,
-                cacheOptions: new(CachePrompt: true)));
+                requestOptions: new(CachePrompt: true)));
         using var secondRequest = JsonDocument.Parse(
             OpenAiCompatibleRequestBuilder.SerializeChatRequest(
                 "model", extended, true, 100,
-                cacheOptions: new(CachePrompt: true)));
+                requestOptions: new(CachePrompt: true)));
         Assert.Equal(
             firstRequest.RootElement.GetProperty("tools").GetRawText(),
             secondRequest.RootElement.GetProperty("tools").GetRawText());

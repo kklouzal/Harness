@@ -475,7 +475,8 @@ internal sealed record HarnessTextCompletionOptions(
     HarnessFunctionDefinition? AdditionalFunction = null,
     // -1 means provider-defined unlimited reasoning for interactive turns;
     // non-negative values are hard reasoning-token budgets for bounded work.
-    int? ThinkingTokenBudget = null);
+    int? ThinkingTokenBudget = null,
+    HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.BackgroundMaintenance);
 
 internal sealed record HarnessFunctionDefinition(string Name, string Description, JsonElement Parameters);
 
