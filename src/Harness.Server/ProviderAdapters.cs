@@ -33,6 +33,7 @@ internal static class OpenAiCompatibleFailureBoundary
 internal sealed class OpenAiHttpProviderTurnExecutor(
     string providerType,
     IOpenAiCompatibleToolChat toolAware,
+    bool supportsReasoningEffort = false,
     bool supportsImageToolResults = false,
     bool supportsVideoToolResults = false) : IProviderTurnExecutor
 {
@@ -49,7 +50,7 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         if (request.ContinuationId is not null)
             throw new InvalidOperationException(
                 $"{ProviderType} does not support durable continuation IDs.");
-        if (request.ReasoningEffort is not null)
+        if (request.ReasoningEffort is not null && !supportsReasoningEffort)
             throw new InvalidOperationException(
                 $"{ProviderType} does not advertise reasoning-effort selection.");
         if (request.ThinkingTokenBudget is < -1)
@@ -78,12 +79,14 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
     IProviderDeferredToolExecutionCapability,
     IProviderPromptCachingCapability,
+    IProviderReasoningEffortSelectionCapability,
     IProviderRuntimeSystemMessageCapability
 {
     internal const ProviderCapabilities Capabilities =
         ProviderCapabilities.Chat | ProviderCapabilities.Streaming |
         ProviderCapabilities.Tools | ProviderCapabilities.DeferredToolExecution |
         ProviderCapabilities.RequiredToolChoice |
+        ProviderCapabilities.ReasoningEffortSelection |
         ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion |
         ProviderCapabilities.Embeddings | ProviderCapabilities.ModelCatalog |
         ProviderCapabilities.Health | ProviderCapabilities.PromptCaching |
@@ -133,7 +136,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         return ValueTask.FromResult(CacheOptionsFor(promptCaching));
     }
     public IProviderTurnExecutor TurnExecutor =>
-        new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsImageToolResults: IsVllm, supportsVideoToolResults: IsVllm);
+        new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsReasoningEffort: true,
+            supportsImageToolResults: IsVllm, supportsVideoToolResults: IsVllm);
 
     public async Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,
@@ -145,9 +149,26 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        async () => (IReadOnlyList<ProviderModel>)(await contextService.ListModelsAsync(
-                provider, cancellationToken, Descriptor.DisplayName))
-            .Select(model => new ProviderModel(model.Id, model.ContextMaximum)).ToArray(),
+        async () =>
+        {
+            var models = await contextService.ListModelsAsync(
+                provider, cancellationToken, Descriptor.DisplayName);
+            var efforts = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
+            // Probe the selected model, or the sole served model during initial
+            // setup. Never multiply tokenizer traffic by a router-sized catalog.
+            var probedModel = models.FirstOrDefault(model => model.Id == provider.Model)
+                ?? (models.Count == 1 ? models[0] : null);
+            if (probedModel is not null)
+            {
+                var discovered = await contextService.ResolveReasoningEffortsAsync(
+                    provider with { Model = probedModel.Id }, cancellationToken);
+                if (discovered.Count > 0) efforts.Add(probedModel.Id, discovered);
+            }
+            return (IReadOnlyList<ProviderModel>)models.Select(model => new ProviderModel(
+                model.Id,
+                model.ContextMaximum,
+                SupportedReasoningEfforts: efforts.GetValueOrDefault(model.Id))).ToArray();
+        },
         $"{Descriptor.DisplayName} model catalog is unavailable.", cancellationToken);
 
     public async Task<float[]> EmbedAsync(
@@ -208,6 +229,26 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             : contextService.CountPromptTokensAsync(
                 provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken, tools),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+
+    public async Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice toolChoice,
+        IReadOnlyList<HarnessToolDefinition> tools,
+        HarnessPromptMeasurementOptions options,
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return await OpenAiCompatibleFailureBoundary.InvokeAsync(
+            () => IsVllm
+                ? contextService.CountVllmPromptTokensAsync(
+                    provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken,
+                    tools, options.ReasoningEffort)
+                : contextService.CountPromptTokensAsync(
+                    provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken,
+                    tools, options.ReasoningEffort),
+            $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
+    }
 
     public async Task<bool> ProbeRuntimeSystemMessageAsync(
         ProviderConfig provider,
@@ -331,7 +372,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                     request.ProviderProgressCallback,
                     requestOptions,
                     request.ThinkingTokenBudget,
-                    ThinkingTokenBudgetFieldName),
+                    ThinkingTokenBudgetFieldName,
+                    request.ReasoningEffort),
                 $"{Descriptor.DisplayName} chat is unavailable.", cancellationToken);
         }
         finally

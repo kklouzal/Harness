@@ -21,12 +21,14 @@ public sealed class ProviderModelEndpointTests
         string runtimeContextField)
     {
         var provider = Provider(providerType);
-        var handler = new StubHandler(_ => Json($$"""
-            {"data":[
-              {"id":"runtime-model","{{runtimeContextField}}":8192,"n_ctx_train":131072},
-              {"id":"training-only","n_ctx_train":262144}
-            ]}
-            """));
+        var handler = new StubHandler(request => request.RequestUri!.AbsolutePath == "/prefix/v1/models"
+            ? Json($$"""
+                {"data":[
+                  {"id":"runtime-model","{{runtimeContextField}}":8192,"n_ctx_train":131072},
+                  {"id":"training-only","n_ctx_train":262144}
+                ]}
+                """)
+            : Json("{}"));
         await using var factory = new CatalogFactory(provider, handler, new StubCodexAccountService());
         using var client = factory.CreateClient();
 
@@ -45,6 +47,35 @@ public sealed class ProviderModelEndpointTests
         Assert.Equal(JsonValueKind.Null, models[0].GetProperty("supportedReasoningEfforts").ValueKind);
         Assert.Equal(JsonValueKind.Null, models[0].GetProperty("isDefault").ValueKind);
         Assert.Equal(["/prefix/v1/models"], handler.Paths);
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    public async Task HttpProviders_AdvertiseOnlyDynamicallyVerifiedReasoningEfforts(string providerType)
+    {
+        var provider = Provider(providerType);
+        var handler = new StubHandler(request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/v1/models")
+                return Json("{\"data\":[{\"id\":\"runtime-model\",\"max_model_len\":8192}]}");
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var effort = body.RootElement.GetProperty("reasoning_effort").GetString();
+            var rendering = effort == "high" ? 1 : 0;
+            return providerType == ProviderTypes.Vllm
+                ? Json(JsonSerializer.Serialize(new { tokens = new[] { rendering } }))
+                : Json(JsonSerializer.Serialize(new { prompt = $"render-{rendering}" }));
+        });
+        await using var factory = new CatalogFactory(provider, handler, new StubCodexAccountService());
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync($"/api/providers/{provider.Id}/models");
+        using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal(["none", "high"], body.RootElement.GetProperty("models")[0]
+            .GetProperty("supportedReasoningEfforts").EnumerateArray()
+            .Select(value => value.GetString()));
     }
 
     [Fact]

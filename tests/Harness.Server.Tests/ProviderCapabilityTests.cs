@@ -75,6 +75,10 @@ public sealed class ProviderCapabilityTests
             ProviderCapabilities.PromptCaching));
         Assert.True(VllmProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.PromptCaching));
+        Assert.True(VllmProviderAdapter.PluginDescriptor.Supports(
+            ProviderCapabilities.ReasoningEffortSelection));
+        Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(
+            ProviderCapabilities.ReasoningEffortSelection));
         Assert.True(LlamaCppProviderAdapter.PluginDescriptor.Supports(
             ProviderCapabilities.DeferredToolExecution));
         Assert.False(LlamaCppProviderAdapter.PluginDescriptor.Supports(

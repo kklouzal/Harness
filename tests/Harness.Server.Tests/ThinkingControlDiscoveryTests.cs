@@ -145,6 +145,58 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Equal(expectedEffort, control.OnValue!.Value.GetString());
     }
 
+    [Theory]
+    [InlineData(ProviderTypes.Vllm)]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    public async Task DiscoversOnlyStableDistinctReasoningEffortsAndCaches(string type)
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            requests++;
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var effort = body.RootElement.GetProperty("reasoning_effort").GetString();
+            var rendering = effort switch
+            {
+                "none" => 0,
+                "minimal" => 1,
+                "low" => 1, // Same observable contract as minimal: deduplicated.
+                "medium" => 2,
+                "high" => 2,
+                "xhigh" => 3,
+                "max" => 3,
+                _ => -1
+            };
+            return type == ProviderTypes.Vllm
+                ? JsonSerializer.Serialize(new { tokens = new[] { rendering } })
+                : JsonSerializer.Serialize(new { prompt = $"render-{rendering}" });
+        }));
+        var provider = Provider(type);
+
+        Assert.Equal(["none", "minimal", "medium", "xhigh"],
+            await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        var afterDiscovery = requests;
+        Assert.Equal(["none", "minimal", "medium", "xhigh"],
+            await discovery.ResolveReasoningEffortsAsync(provider with { }, CancellationToken.None));
+        Assert.Equal(afterDiscovery, requests);
+    }
+
+    [Fact]
+    public async Task UnstableReasoningEffortIsNotAdvertised()
+    {
+        var high = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var effort = body.RootElement.GetProperty("reasoning_effort").GetString();
+            var token = effort == "none" ? 0 : effort == "high" ? ++high : 0;
+            return JsonSerializer.Serialize(new { tokens = new[] { token } });
+        }));
+
+        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(
+            Provider(ProviderTypes.Vllm), CancellationToken.None));
+    }
+
     [Fact]
     public async Task ProvidersDoNotBlockEachOtherAndCancellationAllowsRetry()
     {

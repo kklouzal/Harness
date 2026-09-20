@@ -18,6 +18,11 @@ internal sealed class OpenAiCompatibleContextService
         this.thinkingDiscovery = thinkingDiscovery ?? new(httpClientFactory);
     }
 
+    internal Task<IReadOnlyList<string>> ResolveReasoningEffortsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken) =>
+        thinkingDiscovery.ResolveReasoningEffortsAsync(provider, cancellationToken);
+
     internal const string HttpClientName = "openai-compatible.context";
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
@@ -380,9 +385,12 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken,
-        IReadOnlyList<HarnessToolDefinition>? tools = null)
+        IReadOnlyList<HarnessToolDefinition>? tools = null,
+        string? reasoningEffort = null)
     {
-        var control = await thinkingDiscovery.ResolveAsync(provider, cancellationToken);
+        var control = reasoningEffort is null
+            ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
+            : ThinkingControl.ReasoningEffort(reasoningEffort);
         return await CountVllmPromptTokensAsync(
             provider,
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
@@ -480,11 +488,14 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         string toolChoice,
         CancellationToken cancellationToken,
-        IReadOnlyList<HarnessToolDefinition>? tools = null) => await CountPromptTokensAsync(
+        IReadOnlyList<HarnessToolDefinition>? tools = null,
+        string? reasoningEffort = null) => await CountPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
             messages,
             toolChoice,
-            cancellationToken, tools, await thinkingDiscovery.ResolveAsync(provider, cancellationToken));
+            cancellationToken, tools, reasoningEffort is null
+                ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
+                : ThinkingControl.ReasoningEffort(reasoningEffort));
 
     internal async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,

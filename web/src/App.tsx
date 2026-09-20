@@ -46,6 +46,7 @@ import { hasRunDiagnostic, hasTerminalRunError } from './transcript.ts'
 import { GoalLedgerTree } from './GoalLedgerTree.ts'
 import { GoalHistory } from './GoalHistoryPanel.ts'
 import { SkillLibraryView } from './SkillLibraryView.tsx'
+import { HelpView } from './HelpView.tsx'
 import {
   COMPOSER_SESSION_KEY,
   createQueueItemId,
@@ -4277,6 +4278,7 @@ export function App() {
             </WorkspaceFrame>}
           </ChannelSettings>
         ),
+        help: () => <HelpView />,
         agents: () => (
           <WorkspaceFrame
           labelledBy="agents-title"

@@ -41,12 +41,19 @@ Provider inactivity timeout pauses while Core owns a tool callback; caller cance
 
 ## Thinking controls
 
-vLLM and llama.cpp discover thinking controls without generating responses. Harness reads
-`/tokenizer_info` (vLLM; requires `--enable-tokenizer-info-endpoint`) or `/props`
-(llama.cpp), then compares short on/off template renders or token-ID sequences. Both on and off
+vLLM and llama.cpp discover thinking controls without generating responses. Harness can read
+`/tokenizer_info` when vLLM explicitly enables that optional metadata endpoint, and reads `/props`
+from llama.cpp. Discovery does not require vLLM's tokenizer-info endpoint: Harness also compares
+short `/tokenize` or `/apply-template` renders directly. Both on and off
 renders must repeat identically before a difference is accepted. Discovery tries known boolean
 controls, metadata-supported effort controls, and the server's top-level `reasoning_effort`
 control. An accepted probe establishes a rendering effect, not guaranteed model compliance.
+
+For providers that accept request-level effort, model discovery separately probes `none`,
+`minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Harness advertises only stable renderings
+that differ from disabled mode and from already-advertised levels. The selected top-level
+`reasoning_effort` is included in both exact prompt measurement and generation. Unsupported or
+indistinguishable levels remain absent instead of being inferred from a protocol enum.
 
 Discovery has a four-second total request budget, at most 256 cached provider/model/config
 entries, and independent coordination across providers. Successful results are cached for
@@ -54,6 +61,10 @@ ten minutes and unknown results for one minute. An immutable provider snapshot p
 result so counting and generation cannot change modes halfway through an operation;
 new snapshots can refresh expired results. No generation probes or per-tool-iteration
 metadata polling are used. Logs identify the discovered control and its source.
+
+Effort-level discovery uses an independent cache with the same entry, timeout, and expiry
+bounds. Selected effort is persisted with the conversation, so generation does not repeat
+capability discovery on each turn.
 
 Normal conversation generation and exact counting explicitly request on when a control
 was discovered or configured. Hidden completion requests use their requested on/off value.
@@ -77,6 +88,10 @@ Stable agent instructions and tool definitions are kept ahead of evolving histor
 llama.cpp receives its native prefix-reuse preference. Harness discovers `total_slots` from `/props`; with at least two slots it pins main conversations to `id_slot: 0` and goal-ledger, compaction, memory, skill-learning, and subagent generation to `id_slot: 1`. `cache_prompt` controls reuse within the selected slot and never provides slot isolation. vLLM cache behavior is engine-owned; Harness does not invent llama.cpp fields for it. Codex owns Responses cache keys and native settings; the app-server protocol does not expose arbitrary cache TTL/breakpoint controls to Harness. Keep the actual provider’s cache settings and metrics consistent with its version. Instance-specific launch fixes are historical records, not universal client parameters.
 
 Cache-read/write and prompt/completion counts are recorded only where the provider reports them or the adapter has an exact documented translation. Cached tokens still occupy context. An absent metric is unknown, not zero. Prefix reuse is an optimization, not a correctness boundary or a reason to retain private/incorrect content indefinitely.
+
+For vLLM, launch with `--enable-prompt-tokens-details` to include cached-token details in usage,
+and `--enable-per-request-metrics` for per-request timing metrics. The complete provider launch
+matrix is also available in the web application's **Help** tab.
 
 ## Private goal and skill submissions
 

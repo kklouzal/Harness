@@ -58,6 +58,11 @@ internal sealed class ToolPairCompactionMaintenance(
                 loaded.Provider.Type, out var providerAdapter))
         {
             promptMetricsAdapter = providerAdapter;
+            var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
+            Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
+                providerAdapter!.CountPromptTokensAsync(
+                    loaded.Provider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
+                    measurementOptions, cancellationToken);
             var metadata = ProviderResultContract.Validate(
                 await providerAdapter!.GetOrchestrationMetadataAsync(
                     loaded.Provider, cancellationToken));
@@ -67,31 +72,23 @@ internal sealed class ToolPairCompactionMaintenance(
                 settings.ProtectedSuffixTokens, contextMaximum);
 
             baseline = ProviderResultContract.ValidatePromptTokenCount(
-                await providerAdapter.CountPromptTokensAsync(
-                    loaded.Provider, HarnessTranscript.Create("", []), cancellationToken));
+                await CountPromptAsync(HarnessTranscript.Create("", [])));
             systemTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await providerAdapter.CountPromptTokensAsync(
-                    loaded.Provider,
-                    OccupancyBaseTranscript(loaded),
-                    cancellationToken));
+                await CountPromptAsync(OccupancyBaseTranscript(loaded)));
             foreach (var message in loaded.Messages)
             {
                 var count = ProviderResultContract.ValidatePromptTokenCount(
-                    await providerAdapter.CountPromptTokensAsync(
-                        loaded.Provider,
-                        HarnessTranscript.Create("", [(message.Role, message.Content)]),
-                        cancellationToken));
+                    await CountPromptAsync(
+                        HarnessTranscript.Create("", [(message.Role, message.Content)])));
                 messageTokens[message.Id] = Math.Max(0, count - baseline);
             }
 
             foreach (var tool in loaded.Tools)
             {
                 var callCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await providerAdapter.CountPromptTokensAsync(
-                        loaded.Provider, ToolCallMessages(tool), cancellationToken));
+                    await CountPromptAsync(ToolCallMessages(tool)));
                 var pairCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await providerAdapter.CountPromptTokensAsync(
-                        loaded.Provider, ToolPairMessages(tool), cancellationToken));
+                    await CountPromptAsync(ToolPairMessages(tool)));
                 toolTokens[tool.Id] = (
                     Math.Max(0, callCount - baseline),
                     Math.Max(0, pairCount - callCount));
@@ -224,7 +221,8 @@ internal sealed class ToolPairCompactionMaintenance(
             {
                 var pairCount = ProviderResultContract.ValidatePromptTokenCount(
                     await promptMetricsAdapter.CountPromptTokensAsync(
-                        loaded.Provider, ToolPairMessages(summarizedTool), cancellationToken));
+                        loaded.Provider, ToolPairMessages(summarizedTool), HarnessToolChoice.Auto,
+                        HarnessToolCatalog.All, new(loaded.ReasoningEffort), cancellationToken));
                 summarizedCost = Math.Max(0, pairCount - baseline);
             }
             else
@@ -427,7 +425,7 @@ internal sealed class ToolPairCompactionMaintenance(
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills);
+            goalLedger, frames, false, skills, effort);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -603,7 +601,8 @@ internal sealed class ToolPairCompactionMaintenance(
         ProviderConfig Provider, Guid? ActiveRunId,
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
         GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills);
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
+        string? ReasoningEffort);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record LoadedTool(

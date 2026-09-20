@@ -158,6 +158,11 @@ internal sealed class ConversationCompactionMaintenance(
 
             int contextMaximum;
             int currentUsage;
+            var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
+            Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
+                promptMetrics!.CountPromptTokensAsync(
+                    contextProvider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
+                    measurementOptions, cancellationToken);
             if (hasExactMetrics)
             {
                 if (boundaryMeasurement is { UsageUnit: "tokens", IsExact: true })
@@ -176,9 +181,10 @@ internal sealed class ConversationCompactionMaintenance(
                 // metadata. Compare canonical durable projections on both sides
                 // so removing that transient content cannot masquerade as savings.
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics!.CountPromptTokensAsync(contextProvider,
-                        CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                            projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills), cancellationToken));
+                    await CountPromptAsync(CreateProjectedTranscript(
+                        loaded.SystemPrompt, loaded.ActiveCompaction,
+                        projected.Messages, projected.Tools, loaded.GoalLedger,
+                        goalFrames, goalSystemRole, loaded.Skills)));
             }
             else
             {
@@ -196,8 +202,7 @@ internal sealed class ConversationCompactionMaintenance(
 
             var baseline = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics!.CountPromptTokensAsync(
-                        contextProvider, HarnessTranscript.Create("", []), cancellationToken))
+                    await CountPromptAsync(HarnessTranscript.Create("", [])))
                 : HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
 
             // Never summarize the newest active iteration: its results may include
@@ -214,8 +219,7 @@ internal sealed class ConversationCompactionMaintenance(
                         selected.SelectMany(group => group.Tools).ToArray());
                 var usage = hasExactMetrics
                     ? ProviderResultContract.ValidatePromptTokenCount(
-                        await promptMetrics!.CountPromptTokensAsync(
-                            contextProvider, transcript, cancellationToken))
+                        await CountPromptAsync(transcript))
                     : HarnessTranscript.MeasureUtf8(transcript);
                 return Math.Max(0, usage - baseline);
             }
@@ -345,8 +349,7 @@ internal sealed class ConversationCompactionMaintenance(
             compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills);
             var contextUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics!.CountPromptTokensAsync(
-                        contextProvider, compactedTranscript, cancellationToken))
+                    await CountPromptAsync(compactedTranscript))
                 : HarnessTranscript.MeasureUtf8(compactedTranscript);
             if (contextUsageAfter >= currentUsage)
             {
@@ -374,7 +377,7 @@ internal sealed class ConversationCompactionMaintenance(
             withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics!.CountPromptTokensAsync(contextProvider, withReceipt, cancellationToken))
+                    await CountPromptAsync(withReceipt))
                 : HarnessTranscript.MeasureUtf8(withReceipt);
             var aggregateContentBytes = 0;
             var fitsAggregateContent = true;

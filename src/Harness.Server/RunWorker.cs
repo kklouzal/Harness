@@ -691,7 +691,8 @@ internal sealed class RunWorker(
             {
                 maxCompletionTokens = await CalculateCompletionAdmissionAsync(
                     provider, messages, toolChoice, promptMetrics,
-                    runtimeSettingsAccessor, cancellationToken, contextTools.RecordMeasurement, MaintainRequestAsync);
+                    runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                    contextTools.RecordMeasurement, MaintainRequestAsync);
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(provider.RequestTimeout);
@@ -739,6 +740,7 @@ internal sealed class RunWorker(
                             return ValueTask.CompletedTask;
                         },
                         MaxCompletionTokens: maxCompletionTokens,
+                        ReasoningEffort: claim.ProviderReasoningEffort,
                         ThinkingTokenBudget: -1,
                         ToolChoice: toolChoice,
                         ToolCallStartedCallback: call =>
@@ -1328,7 +1330,8 @@ internal sealed class RunWorker(
                 {
                     maxCompletionTokens = await CalculateCompletionAdmissionAsync(
                         provider, messages, HarnessToolChoice.Auto, promptMetrics,
-                        runtimeSettingsAccessor, cancellationToken, contextTools.RecordMeasurement);
+                        runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
+                        contextTools.RecordMeasurement);
                 }
             }
             using var callbackGate = new SemaphoreSlim(1, 1);
@@ -3459,6 +3462,11 @@ internal sealed class RunWorker(
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
+        var measurementOptions = new HarnessPromptMeasurementOptions(reasoningEffort);
+        Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
+            promptMetrics.CountPromptTokensAsync(
+                provider, input, toolChoice, HarnessToolCatalog.All,
+                measurementOptions, cancellationToken);
         var unprojectedMessages = goalLedgerProjection is not null && omitGoalProjection is not null
             ? messages.ToList() : null;
         if (goalLedgerProjection is not null)
@@ -3474,14 +3482,13 @@ internal sealed class RunWorker(
         }
         DropOptionalSkillsForTransport(messages);
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-            await promptMetrics.CountPromptTokensAsync(
-                provider, messages, toolChoice, cancellationToken));
+            await CountPromptAsync(messages));
         int? optionalFreePromptTokens = null;
         if (messages.Any(message => message.OptionalSkill))
         {
             var withoutGuidance = messages.Where(message => message.Kind != HarnessMessageKind.SkillGuidance).ToList();
-            var baseTokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
-                provider, withoutGuidance, toolChoice, cancellationToken));
+            var baseTokens = ProviderResultContract.ValidatePromptTokenCount(
+                await CountPromptAsync(withoutGuidance));
             // Reuse this count only when its projection is also the exact
             // maintenance base. Removing skills did not remove a pending goal
             // notice; charging it here would let optional guidance cause pressure.
@@ -3493,8 +3500,8 @@ internal sealed class RunWorker(
                 && ((long)promptTokenCount + reservedHeadroom >= contextMaximum || promptTokenCount - baseTokens > allowance))
             {
                 messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
-                promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
-                    provider, messages, toolChoice, cancellationToken));
+                promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+                    await CountPromptAsync(messages));
             }
         }
         // Procedures are optional additions, not a reason to discard a goal
@@ -3504,8 +3511,8 @@ internal sealed class RunWorker(
             && (long)promptTokenCount + reservedHeadroom >= contextMaximum)
         {
             messages.RemoveAll(message => message.PendingGoalGuidance);
-            promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
-                provider, messages, toolChoice, cancellationToken));
+            promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
+                await CountPromptAsync(messages));
         }
         if (goalLedgerProjection is not null && unprojectedMessages is not null
             && (long)contextMaximum - promptTokenCount - reservedHeadroom < 1)
@@ -3525,8 +3532,8 @@ internal sealed class RunWorker(
         if (maintainContext is not null && messages.Any(message => message.OptionalSkill || message.PendingGoalGuidance))
         {
             maintenanceMessages = messages.Where(message => !message.OptionalSkill && !message.PendingGoalGuidance).ToList();
-            maintenanceTokens = optionalFreePromptTokens ?? ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
-                provider, maintenanceMessages, toolChoice, cancellationToken));
+            maintenanceTokens = optionalFreePromptTokens ?? ProviderResultContract.ValidatePromptTokenCount(
+                await CountPromptAsync(maintenanceMessages));
         }
         if (maintainContext is not null
             && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,
@@ -3547,8 +3554,7 @@ internal sealed class RunWorker(
                     out var projected))
             {
                 var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetrics.CountPromptTokensAsync(
-                        provider, projected, toolChoice, cancellationToken));
+                    await CountPromptAsync(projected));
                 if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1)
                 {
                     messages = projected;
@@ -3570,6 +3576,7 @@ internal sealed class RunWorker(
         IProviderPromptMetricsCapability promptMetrics,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor,
         CancellationToken cancellationToken,
+        string? reasoningEffort = null,
         Action<int, int, int>? recordMeasurement = null,
         Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null)
     {
@@ -3584,9 +3591,13 @@ internal sealed class RunWorker(
         if (metadata.Capability.ContextMaximum is not int contextMaximum)
             throw new ProviderContextUnavailableException(
                 "Provider context metadata was unavailable.");
+        var measurementOptions = new HarnessPromptMeasurementOptions(reasoningEffort);
+        Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
+            promptMetrics.CountPromptTokensAsync(
+                provider, input, toolChoice, HarnessToolCatalog.All,
+                measurementOptions, cancellationToken);
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
-            await promptMetrics.CountPromptTokensAsync(
-                provider, messages, toolChoice, cancellationToken));
+            await CountPromptAsync(messages));
         var reservedHeadroom = (await (runtimeSettingsAccessor
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
@@ -3595,8 +3606,8 @@ internal sealed class RunWorker(
         if (maintainContext is not null && messages.Any(message => message.OptionalSkill || message.PendingGoalGuidance))
         {
             maintenanceMessages = messages.Where(message => !message.OptionalSkill && !message.PendingGoalGuidance).ToList();
-            maintenanceTokens = ProviderResultContract.ValidatePromptTokenCount(await promptMetrics.CountPromptTokensAsync(
-                provider, maintenanceMessages, toolChoice, cancellationToken));
+            maintenanceTokens = ProviderResultContract.ValidatePromptTokenCount(
+                await CountPromptAsync(maintenanceMessages));
         }
         if (maintainContext is not null
             && await maintainContext(maintenanceMessages, new ContextRequestMeasurement(0, default,

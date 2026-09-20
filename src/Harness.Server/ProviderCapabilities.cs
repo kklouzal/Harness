@@ -417,6 +417,22 @@ internal interface IProviderPromptMetricsCapability
             ? CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken)
             : throw new UnsupportedProviderCapabilityException(provider.Type, "Exact counting for selected tools");
 
+    // Interactive controls that change template rendering must be included in
+    // exact measurement. Hidden completion policy uses HarnessTextCompletionOptions.
+    Task<int> CountPromptTokensAsync(
+        ProviderConfig provider,
+        IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice toolChoice,
+        IReadOnlyList<HarnessToolDefinition> tools,
+        HarnessPromptMeasurementOptions options,
+        CancellationToken cancellationToken) =>
+        options.ReasoningEffort is null
+            ? ReferenceEquals(tools, HarnessToolCatalog.All)
+                ? CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken)
+                : CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken)
+            : throw new UnsupportedProviderCapabilityException(
+                provider.Type, "Exact counting with reasoning-effort selection");
+
     Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
@@ -429,6 +445,8 @@ internal interface IProviderPromptMetricsCapability
         CancellationToken cancellationToken) =>
         CountPlainPromptTokensAsync(provider, messages, cancellationToken);
 }
+
+internal sealed record HarnessPromptMeasurementOptions(string? ReasoningEffort = null);
 
 internal interface IProviderTextCompletionCapability
 {

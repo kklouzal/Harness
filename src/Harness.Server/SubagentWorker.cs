@@ -34,6 +34,10 @@ internal sealed class SubagentPromptMetrics(IProviderPromptMetricsCapability inn
     public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice choice, CancellationToken token) =>
         inner.CountPromptTokensAsync(provider, messages, choice, HarnessToolCatalog.ChildTools, token);
+    public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools,
+        HarnessPromptMeasurementOptions options, CancellationToken token) =>
+        inner.CountPromptTokensAsync(provider, messages, choice, HarnessToolCatalog.ChildTools, options, token);
     public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         CancellationToken token) => inner.CountPlainPromptTokensAsync(provider, messages, token);
     public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,

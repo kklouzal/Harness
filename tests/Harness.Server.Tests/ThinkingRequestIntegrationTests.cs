@@ -8,6 +8,55 @@ namespace Harness.Server.Tests;
 public sealed class ThinkingRequestIntegrationTests
 {
     [Theory]
+    [InlineData(ProviderTypes.Vllm)]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    public async Task SelectedReasoningEffortIsIdenticalForCountingAndGeneration(string type)
+    {
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Test", type,
+            new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0);
+        var requests = new List<(string Path, JsonElement Body)>();
+        using var handler = new Handler(async request =>
+        {
+            Assert.Equal(HttpMethod.Post, request.Method);
+            var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync()).RootElement.Clone();
+            requests.Add((request.RequestUri!.AbsolutePath, body));
+            return request.RequestUri.AbsolutePath switch
+            {
+                "/apply-template" => Json("{\"prompt\":\"rendered\"}"),
+                "/tokenize" => Json("{\"count\":2,\"tokens\":[1,2]}"),
+                _ => new(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                        Encoding.UTF8, "text/event-stream")
+                }
+            };
+        });
+        var factory = new Factory(handler);
+        var discovery = new ThinkingControlDiscovery(factory);
+        var context = new OpenAiCompatibleContextService(factory, discovery);
+        var transport = new OpenAiChatTransport(factory, discovery);
+        OpenAiCompatibleProviderAdapter adapter = type == ProviderTypes.Vllm
+            ? new VllmProviderAdapter(context, new(factory), transport, new(factory))
+            : new LlamaCppProviderAdapter(context, new(factory), transport, new(factory));
+        HarnessMessage[] messages = [HarnessMessage.User("Continue")];
+        var options = new HarnessPromptMeasurementOptions("high");
+
+        await adapter.CountPromptTokensAsync(provider, messages, HarnessToolChoice.Auto, [], options,
+            CancellationToken.None);
+        await adapter.CompleteChatAsync(provider, new(messages, provider.Model, Tools: [],
+            MaxCompletionTokens: 100, ReasoningEffort: "high"), CancellationToken.None);
+
+        var measured = requests.Single(item => type == ProviderTypes.Vllm
+            ? item.Path == "/tokenize" : item.Path == "/apply-template").Body;
+        var generated = requests.Single(item => item.Path == "/v1/chat/completions").Body;
+        Assert.Equal("high", measured.GetProperty("reasoning_effort").GetString());
+        Assert.Equal("high", generated.GetProperty("reasoning_effort").GetString());
+        Assert.False(measured.TryGetProperty("chat_template_kwargs", out _));
+        Assert.False(generated.TryGetProperty("chat_template_kwargs", out _));
+    }
+
+    [Theory]
     [InlineData(ProviderTypes.Vllm, "thinking", false)]
     [InlineData(ProviderTypes.LlamaCpp, "thinking", false)]
     [InlineData(ProviderTypes.Vllm, "reasoning_effort", true)]

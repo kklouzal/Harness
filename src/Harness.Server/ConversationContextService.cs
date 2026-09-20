@@ -56,7 +56,8 @@ internal sealed class ConversationContextService(
         currentMessages = SkillContextSession.Project(currentMessages, retainedSkills);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await adapter.CountPromptTokensAsync(
-                loaded.Provider, currentMessages, cancellationToken));
+                loaded.Provider, currentMessages, HarnessToolChoice.Auto,
+                HarnessToolCatalog.All, new(loaded.ReasoningEffort), cancellationToken));
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
@@ -70,7 +71,8 @@ internal sealed class ConversationContextService(
             candidateMessages = SkillContextSession.Project(candidateMessages, retainedSkills);
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await adapter.CountPromptTokensAsync(
-                    loaded.Provider, candidateMessages, cancellationToken));
+                    loaded.Provider, candidateMessages, HarnessToolChoice.Auto,
+                    HarnessToolCatalog.All, new(loaded.ReasoningEffort), cancellationToken));
         }
 
         return new(

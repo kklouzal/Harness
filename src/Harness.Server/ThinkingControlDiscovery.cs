@@ -11,6 +11,8 @@ internal sealed record ThinkingControl(string? Keyword, JsonElement? OnValue = n
     internal static readonly ThinkingControl Legacy = Boolean("enable_thinking", "unverified-legacy");
     internal static ThinkingControl Boolean(string keyword, string source) =>
         new(keyword, JsonSerializer.SerializeToElement(true), JsonSerializer.SerializeToElement(false), Source: source);
+    internal static ThinkingControl ReasoningEffort(string effort, string source = "selected") =>
+        new("reasoning_effort", JsonSerializer.SerializeToElement(effort), IsTopLevel: true, Source: source);
 
     internal ThinkingControl ForRequest(bool? enabled) => Keyword is null && enabled.HasValue ? Legacy : this;
 
@@ -44,6 +46,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     private readonly object cacheLock = new();
     private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config),
         CacheEntry> cache = new();
+    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config),
+        EffortCacheEntry> effortCache = new();
     private sealed class CacheEntry
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
@@ -51,8 +55,17 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         internal ThinkingControl Control = ThinkingControl.Unknown;
         internal int Users;
     }
+    private sealed class EffortCacheEntry
+    {
+        internal readonly SemaphoreSlim Gate = new(1, 1);
+        internal DateTimeOffset Expires;
+        internal IReadOnlyList<string> Efforts = [];
+        internal int Users;
+    }
     private const int MaximumEntries = 256;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(4);
+    private static readonly string[] ReasoningEffortCandidates =
+        ["minimal", "low", "medium", "high", "xhigh", "max"];
 
     internal static bool ValidateConfiguration(JsonElement configuration, out string? error)
     {
@@ -124,6 +137,86 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             return pinned.Control ??= await ResolveUnpinnedAsync(provider, cancellationToken);
         }
         finally { pinned.Gate.Release(); }
+    }
+
+    // Neither OpenAI-compatible server exposes a dependable per-model list of
+    // effort levels. Probe rendering without generation and advertise only
+    // stable, observably distinct levels.
+    internal async Task<IReadOnlyList<string>> ResolveReasoningEffortsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp)) return [];
+        var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
+        EffortCacheEntry entry;
+        lock (cacheLock)
+        {
+            if (!effortCache.TryGetValue(key, out entry!))
+            {
+                if (effortCache.Count >= MaximumEntries)
+                {
+                    var oldest = effortCache.Where(pair => pair.Value.Users == 0)
+                        .OrderBy(pair => pair.Value.Expires).FirstOrDefault();
+                    if (oldest.Value is null) return [];
+                    effortCache.Remove(oldest.Key);
+                }
+                entry = new EffortCacheEntry();
+                effortCache.Add(key, entry);
+            }
+            entry.Users++;
+        }
+        try
+        {
+            await entry.Gate.WaitAsync(cancellationToken);
+            try
+            {
+                if (entry.Expires > clock.GetUtcNow()) return entry.Efforts;
+                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                timeout.CancelAfter(provider.RequestTimeout < ProbeTimeout ? provider.RequestTimeout : ProbeTimeout);
+                IReadOnlyList<string> efforts;
+                try { efforts = await DiscoverReasoningEffortsAsync(provider, timeout.Token); }
+                catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
+                    || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+                { efforts = []; }
+                cancellationToken.ThrowIfCancellationRequested();
+                entry.Efforts = efforts;
+                entry.Expires = clock.GetUtcNow().Add(efforts.Count == 0
+                    ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10));
+                logger?.LogInformation(
+                    "Reasoning-effort discovery for provider {ProviderId}, model {Model}: {Efforts}",
+                    provider.Id, provider.Model, efforts.Count == 0 ? "none" : string.Join(',', efforts));
+                return efforts;
+            }
+            finally { entry.Gate.Release(); }
+        }
+        finally
+        {
+            lock (cacheLock) entry.Users--;
+        }
+    }
+
+    private async Task<IReadOnlyList<string>> DiscoverReasoningEffortsAsync(
+        ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        var off = ThinkingControl.ReasoningEffort("none", "effort-probe");
+        var offFirst = await RenderAsync(provider, off, true, cancellationToken);
+        if (offFirst is null) return [];
+        var offSecond = await RenderAsync(provider, off, true, cancellationToken);
+        if (offFirst != offSecond) return [];
+
+        var result = new List<string>();
+        var distinctRenders = new HashSet<string>(StringComparer.Ordinal) { offFirst };
+        foreach (var effort in ReasoningEffortCandidates)
+        {
+            var control = ThinkingControl.ReasoningEffort(effort, "effort-probe");
+            var first = await RenderAsync(provider, control, true, cancellationToken);
+            if (first is null || first == offFirst) continue;
+            var second = await RenderAsync(provider, control, true, cancellationToken);
+            if (first == second && distinctRenders.Add(first)) result.Add(effort);
+        }
+        return result.Count == 0 ? [] : Array.AsReadOnly(["none", .. result]);
     }
 
     private async Task<ThinkingControl> ResolveUnpinnedAsync(ProviderConfig provider, CancellationToken cancellationToken)

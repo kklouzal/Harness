@@ -21,7 +21,8 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
         Func<HarnessProviderProgress, ValueTask>? onProviderProgress = null,
         OpenAiCompatibleRequestOptions requestOptions = default,
         int? thinkingTokenBudget = null,
-        string thinkingTokenBudgetFieldName = "thinking_token_budget")
+        string thinkingTokenBudgetFieldName = "thinking_token_budget",
+        string? reasoningEffort = null)
     {
         var maxStreamBytes = RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens);
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
@@ -33,7 +34,9 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
             tools,
             includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp,
             requestOptions: requestOptions,
-            thinkingControl: await thinkingDiscovery.ResolveAsync(provider, cancellationToken),
+            thinkingControl: reasoningEffort is null
+                ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
+                : ThinkingControl.ReasoningEffort(reasoningEffort),
             thinkingTokenBudget: thinkingTokenBudget,
             thinkingTokenBudgetFieldName: thinkingTokenBudgetFieldName);
 
