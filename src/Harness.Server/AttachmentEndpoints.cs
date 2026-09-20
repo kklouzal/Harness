@@ -41,9 +41,10 @@ internal sealed record AttachmentMetadata(
 
 internal static class AttachmentLimits
 {
-    internal const int MaxFilesPerTurn = 8;
-    internal const long MaxFileBytes = 10 * 1024 * 1024;
-    internal const long MaxTurnBytes = 25 * 1024 * 1024;
+    internal const int MaxFilesPerTurn = 6;
+    internal const long MaxFileBytes = 25 * 1024 * 1024;
+    internal const long MaxTurnBytes = 150 * 1024 * 1024;
+    internal const string TurnLimitDescription = "6 files, 25 MiB per file, and 150 MiB total";
     internal const long MaxMultipartBytes = MaxFileBytes + 64 * 1024;
 }
 
@@ -226,7 +227,7 @@ internal static class AttachmentEndpoints
                 || reader.GetInt64(1) + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
                 return Results.Json(new
                 {
-                    error = $"A turn may stage at most {AttachmentLimits.MaxFilesPerTurn} files totaling 25 MiB."
+                    error = $"A turn may stage at most {AttachmentLimits.TurnLimitDescription}."
                 }, statusCode: StatusCodes.Status413PayloadTooLarge);
         }
 
@@ -393,7 +394,7 @@ internal static class AttachmentEndpoints
 
     private static IResult Invalid(string error) => Results.BadRequest(new { error });
     private static IResult TooLarge() => Results.Json(
-        new { error = "Each file must be no larger than 10 MiB." },
+        new { error = "Each file must be no larger than 25 MiB." },
         statusCode: StatusCodes.Status413PayloadTooLarge);
 }
 

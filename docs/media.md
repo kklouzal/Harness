@@ -26,7 +26,7 @@ The vLLM integration targets its supported multimodal contract, originally docum
 
 ### Bounds and lifetime
 
-All inputs are at most **10 MiB**. Static PNG/JPEG/WebP images are at most 8,192 pixels per side and 16 megapixels. MP4/Matroska/WebM video requires one video stream, positive known duration at most 120 seconds, at most 4,096 per side and 8 megapixels. Animated/unsupported images, cover-image-only or audio-only video do not qualify.
+All inputs are at most **25 MiB**. Static PNG/JPEG/WebP images are at most 8,192 pixels per side and 16 megapixels. MP4/Matroska/WebM video requires one video stream, positive known duration at most 120 seconds, at most 4,096 per side and 8 megapixels. Animated/unsupported images, cover-image-only or audio-only video do not qualify.
 
 Images are inspected without a subprocess. Video uses an exact private byte snapshot and installed `ffprobe`, with a ten-second deadline, forced demuxer, disabled network protocols and bounded output; cleanup follows cancellation/termination. Container checks are not full decoding or a provider memory guarantee. Prepare smaller inputs explicitly rather than expecting silent resizing/truncation.
 

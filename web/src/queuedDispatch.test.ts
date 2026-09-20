@@ -53,3 +53,9 @@ for (const refreshFails of [false, true]) test(`dispatch guard covers asynchrono
   assert.equal(guards.size, 0)
   assert.equal(state.conversation[0].phase, 'failed')
 })
+
+test('composer pastes clipboard files through the shared attachment uploader', () => {
+  assert.match(app, /onPaste=\{\(event: ClipboardEvent<HTMLTextAreaElement>\) => \{\n\s+const files = Array\.from\(event\.clipboardData\.files\)\n\s+if \(files\.length === 0\) return\n\s+event\.preventDefault\(\)\n\s+void uploadAttachments\(files\)/)
+  assert.match(app, /async function uploadAttachments\(files: Iterable<File> \| null\)/)
+  assert.match(app, /Up to 6 files, 25 MiB each, 150 MiB total\. Paste files into the message box to attach them\./)
+})

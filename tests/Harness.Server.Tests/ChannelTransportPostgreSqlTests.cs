@@ -2150,7 +2150,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id",
                 excessiveReceipt.Id));
             Assert.Equal(
-                "Harness accepts at most 8 attached files, 10 MiB per file, and 25 MiB total.",
+                "Harness accepts at most 6 files, 25 MiB per file, and 150 MiB total.",
                 await ScalarAsync<string>(connectionString,
                     "SELECT content FROM channel_outbox WHERE source_event_id=@id",
                     excessiveReceipt.Id));

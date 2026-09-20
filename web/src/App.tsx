@@ -4,6 +4,7 @@ import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { goalDeliveryContextKey, goalDeliveryLabel } from './goalGuidance.ts'
 import { TurnTimer } from './TurnTimer.tsx'
 import {
+  ClipboardEvent,
   FormEvent,
   KeyboardEvent,
   useEffect,
@@ -2330,21 +2331,22 @@ export function App() {
     if (transition.shouldDelete) void deleteConversation()
   }
 
-  async function uploadAttachments(files: FileList | null) {
+  async function uploadAttachments(files: Iterable<File> | null) {
     const conversationId = selectedConversationId
-    if (!conversationId || !files?.length || uploadingAttachments) return
+    if (!conversationId || !files || uploadingAttachments) return
     const selected = Array.from(files)
-    if (stagedAttachments.length + selected.length > 8) {
-      setAttachmentError('A turn can include at most 8 files.')
+    if (selected.length === 0) return
+    if (stagedAttachments.length + selected.length > 6) {
+      setAttachmentError('A turn can include at most 6 files.')
       return
     }
-    if (selected.some((file) => file.size > 10 * 1024 * 1024)) {
-      setAttachmentError('Each file must be no larger than 10 MiB.')
+    if (selected.some((file) => file.size > 25 * 1024 * 1024)) {
+      setAttachmentError('Each file must be no larger than 25 MiB.')
       return
     }
     const currentBytes = stagedAttachments.reduce((sum, attachment) => sum + attachment.byteLength, 0)
-    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > 25 * 1024 * 1024) {
-      setAttachmentError('Files in one turn can total at most 25 MiB.')
+    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > 150 * 1024 * 1024) {
+      setAttachmentError('Files in one turn can total at most 150 MiB.')
       return
     }
     attachmentUploadRef.current?.controller.abort()
@@ -4821,6 +4823,12 @@ export function App() {
                   if (!conversationId) return
                   setComposerDrafts((current) => setComposerDraft(current, conversationId, event.target.value))
                 }}
+                onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
+                  const files = Array.from(event.clipboardData.files)
+                  if (files.length === 0) return
+                  event.preventDefault()
+                  void uploadAttachments(files)
+                }}
                 onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
                   if (!shouldSubmitComposerKey(
                     event.key,
@@ -4842,13 +4850,13 @@ export function App() {
                   type="file"
                 />
                 <button
-                  disabled={Boolean(editedQueuedTurn) || uploadingAttachments || stagedAttachments.length >= 8}
+                  disabled={Boolean(editedQueuedTurn) || uploadingAttachments || stagedAttachments.length >= 6}
                   onClick={() => attachmentInputRef.current?.click()}
                   type="button"
                 >
                   {uploadingAttachments ? 'Uploading…' : 'Attach files'}
                 </button>
-                <span>Up to 8 files, 10 MiB each, 25 MiB total.</span>
+                <span>Up to 6 files, 25 MiB each, 150 MiB total. Paste files into the message box to attach them.</span>
               </div>
               {stagedAttachments.length > 0 && (
                 <ul className="staged-attachments" aria-label="Files ready to send">

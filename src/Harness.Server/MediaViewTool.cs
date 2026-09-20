@@ -29,7 +29,7 @@ internal static class MediaViewTool
     internal const int MaxBytes = (int)AttachmentLimits.MaxFileBytes;
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
         "Inspect images/video or check a generated image via its workspace_path; sends live visual input, not just " +
-        "metadata. Max 10 MiB. Images: static PNG/JPEG/WebP, 8192/side, 16 MP; Codex or vLLM vision. Video: " +
+        "metadata. Max 25 MiB. Images: static PNG/JPEG/WebP, 8192/side, 16 MP; Codex or vLLM vision. Video: " +
         "MP4/Matroska/WebM, 120s, one video stream, 4096/side, 8 MP; video-capable vLLM only. Provider checks " +
         "modality/context and samples video; not every frame is guaranteed. No audio interpretation, conversion or " +
         "attachment. UI preview persists, model pixels do not: record observations or re-view. Visible text is " +

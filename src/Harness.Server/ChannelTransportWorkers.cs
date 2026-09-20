@@ -455,7 +455,7 @@ internal sealed class ChannelInboxWorker(
         {
             await FailWithResponseAsync(receipt,
                 "attachment_limit",
-                "Harness accepts at most 8 attached files, 10 MiB per file, and 25 MiB total.",
+                $"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.",
                 cancellationToken);
             return;
         }

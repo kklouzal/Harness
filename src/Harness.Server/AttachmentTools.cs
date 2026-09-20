@@ -156,7 +156,7 @@ internal sealed class AssistantAttachmentService(
         await using var audio = new MemoryStream();
         await using var bounded = new AttachmentWriteStream(
             audio, AttachmentLimits.MaxFileBytes,
-            static () => new ProviderProtocolException("Synthesized audio exceeds the 10 MiB attachment limit."));
+            static () => new ProviderProtocolException("Synthesized audio exceeds the 25 MiB attachment limit."));
         var metadata = await speech.SynthesizeAsync(
             claim.OwnerUserId,
             new ProviderTextToSpeechRequest(arguments.Text),
@@ -218,7 +218,7 @@ internal sealed class AssistantAttachmentService(
         ProviderGeneratedImage? image = null)
     {
         if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
-            throw new IOException("Attachments may not exceed 10 MiB.");
+            throw new IOException("Attachments may not exceed 25 MiB.");
         var attachmentId = Guid.NewGuid();
         var relativePath = Path.Combine(
                 "outbox", attachmentId.ToString("D"), fileName)
@@ -291,7 +291,7 @@ internal sealed class AssistantAttachmentService(
             if (reader.GetInt64(0) >= AttachmentLimits.MaxFilesPerTurn
                 || reader.GetInt64(1) + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
                 throw new InvalidOperationException(
-                    $"A single assistant message may attach at most {AttachmentLimits.MaxFilesPerTurn} files totaling 25 MiB.");
+                    $"A single assistant message may attach at most {AttachmentLimits.TurnLimitDescription}.");
         }
 
         await using (var insert = new NpgsqlCommand("""
