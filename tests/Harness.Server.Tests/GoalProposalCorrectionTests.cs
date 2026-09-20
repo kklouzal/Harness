@@ -40,6 +40,71 @@ public sealed class GoalProposalCorrectionTests
     }
 
     [Fact]
+    public void LengthCorrectionReportsEveryOversizedFieldInOneFeedbackResult()
+    {
+        var violations = new[]
+        {
+            new GoalLedgerTextLengthViolation("$.operations[0].revise_detail.text", 1284, 1024, 600),
+            new GoalLedgerTextLengthViolation("$.operations[1].add_detail.text", 1100, 1024, 600)
+        };
+
+        var repair = GoalLedgerObserver.CreateCorrectionPrompt([], "{}", "Two fields are too long",
+            lengthViolations: violations);
+
+        using var data = ParseCorrection(repair[^1]);
+        Assert.False(data.RootElement.TryGetProperty("lengthViolation", out _));
+        Assert.Equal(violations.Select(violation => violation.Path),
+            data.RootElement.GetProperty("lengthViolations").EnumerateArray()
+                .Select(item => item.GetProperty("path").GetString()));
+    }
+
+    [Fact]
+    public void RepeatedProposalFeedbackIdentifiesSemanticRepeatAndSuppliesValidatedCandidate()
+    {
+        var original = GoalLedgerObserver.CreatePrompt(null, []);
+        var violation = new GoalLedgerTextLengthViolation(
+            "$.operations[0].revise_detail.text", 1284, 1024, 600);
+        var candidate = new GoalProposalRepairCandidate(
+            "split_progress_at_semantic_boundary",
+            "{\"decision\":\"apply\",\"operations\":[]}",
+            [violation.Path], ["sentence"]);
+        var repair = GoalLedgerObserver.CreateCorrectionPrompt(original, "{}", "Too long",
+            violation, lengthViolations: [violation], repeatedProposal: true,
+            repairCandidate: candidate);
+
+        using var data = ParseCorrection(repair[^1]);
+        Assert.True(data.RootElement.GetProperty("repeatedProposal").GetBoolean());
+        Assert.Contains("canonically identical",
+            data.RootElement.GetProperty("repeatFeedback").GetString());
+        var prepared = data.RootElement.GetProperty("coreValidatedRepairCandidate");
+        Assert.Equal(candidate.Strategy, prepared.GetProperty("strategy").GetString());
+        Assert.Equal("apply", prepared.GetProperty("arguments").GetProperty("decision").GetString());
+        Assert.Contains("has not been applied", prepared.GetProperty("validation").GetString());
+    }
+
+    [Fact]
+    public void RepairCandidateIsOmittedBeforeRejectingOtherwiseBoundedFeedback()
+    {
+        var original = new[]
+        {
+            HarnessMessage.User(new string('x', GoalLedgerSettings.MaxObserverInputBytes - 20_000))
+        };
+        var candidate = new GoalProposalRepairCandidate(
+            "split_progress_at_semantic_boundary",
+            JsonSerializer.Serialize(new { decision = "apply", padding = new string('y', 50_000) }),
+            ["$.operations[0].revise_detail.text"], ["sentence"]);
+
+        var repair = GoalLedgerObserver.CreateCorrectionPrompt(original, "{}", "Too long",
+            repairCandidate: candidate);
+
+        using var data = ParseCorrection(repair[^1]);
+        Assert.True(data.RootElement.GetProperty("repairCandidateOmittedDueToFeedbackBound").GetBoolean());
+        Assert.False(data.RootElement.TryGetProperty("coreValidatedRepairCandidate", out _));
+        Assert.InRange(GoalLedgerObserver.FeedbackBytes(repair), 1,
+            GoalLedgerSettings.MaxObserverInputBytes);
+    }
+
+    [Fact]
     public void RejectedFunctionReceivesPairedErrorWithoutDuplicatingItsArguments()
     {
         var original = GoalLedgerObserver.CreatePrompt(null, []);
@@ -222,7 +287,11 @@ public sealed class GoalProposalCorrectionTests
             {
                 var error = await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => observer.ObserveAsync(owner.Id, conversation, run, false, token));
                 Assert.InRange(error.Message.Length, 1, 1000);
-                if (scenario == "reject_twice") Assert.Contains("unknown property", error.Message);
+                if (scenario == "reject_twice")
+                {
+                    Assert.Contains("canonically unchanged", error.Message);
+                    Assert.Contains("unknown property", error.Message);
+                }
                 if (scenario == "no_room") Assert.Contains("cannot fit", error.Message);
                 if (scenario is "stale" or "stale_valid") Assert.Contains("changed", error.Message);
                 if (scenario == "count_unavailable") Assert.Contains("no goal generation was requested", error.Message);
@@ -248,6 +317,13 @@ public sealed class GoalProposalCorrectionTests
             if (rejected.RootElement.GetArrayLength() > 0)
                 Assert.Equal(scenario == "context_then_invalid" ? Rejected : plugin.FirstProposal,
                     rejected.RootElement[0].GetProperty("proposal").GetString());
+            if (scenario == "correct_third")
+            {
+                Assert.False(rejected.RootElement[0].GetProperty("correction")
+                    .GetProperty("canonicalRepeat").GetBoolean());
+                Assert.True(rejected.RootElement[1].GetProperty("correction")
+                    .GetProperty("canonicalRepeat").GetBoolean());
+            }
             using var contextRequests = JsonDocument.Parse(reader.GetString(6));
             Assert.Equal(scenario == "context_exhausted" ? 3 : scenario == "context_repeat" ? 2
                 : scenario is "context_no_match" or "context_missing" or "context_supplied" or "context_then_invalid" or "invalid_then_context" ? 1 : 0,
@@ -407,6 +483,8 @@ public sealed class GoalProposalCorrectionTests
                 }
                 if (scenario == "overspill")
                     Assert.Contains("spillover ceiling 20480", correction.RootElement.GetProperty("validationError").GetString());
+                if (scenario == "correct_third")
+                    Assert.Equal(Calls == 3, correction.RootElement.GetProperty("repeatedProposal").GetBoolean());
             }
             if (scenario == "tool_output_limit")
                 throw new ProviderFunctionSubmissionException("Fixture", "unexpected_call", new HarnessTextUsage(100, 10, 110),

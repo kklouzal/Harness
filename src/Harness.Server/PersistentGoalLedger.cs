@@ -146,6 +146,7 @@ internal static class PersistentGoalLedgerContract
             var newKinds = new Dictionary<Guid, string>();
             var nextAlias = state.NextAlias;
             var newAliases = new Dictionary<Guid, long>();
+            var lengthViolations = new List<GoalLedgerTextLengthViolation>();
             // Allocate local aliases before interpreting relationships, permitting forward references.
             for (var operationIndex = 0; operationIndex < operations.Length; operationIndex++)
             {
@@ -157,8 +158,9 @@ internal static class PersistentGoalLedgerContract
                     fields.Where(f => f.EndsWith('?')).Select(f => f[..^1]).ToArray(), "$.operations." + name);
                 operationPath += "." + name;
                 foreach (var field in fields.Select(f => f.TrimEnd('?')).Where(f => f is "text" or "outcome" or "explanation"))
-                    _ = Text(op, field, field == "text" ? MaximumDetailTextCharacters : 500);
-                _ = Text(op, "reason");
+                    _ = Text(op, field, field == "text" ? MaximumDetailTextCharacters : 500,
+                        lengthViolations, operationPath + "." + field);
+                _ = Text(op, "reason", 500, lengthViolations, operationPath + ".reason");
                 if (name is not ("add_goal" or "add_detail")) continue;
                 var local = Text(op, "newRef", 64);
                 if (!Regex.IsMatch(local, @"^new:[a-z][a-z0-9_-]{0,39}\z", RegexOptions.CultureInvariant)
@@ -170,6 +172,7 @@ internal static class PersistentGoalLedgerContract
                 nextAlias = checked(nextAlias + 1);
             }
             operationPath = null;
+            if (lengthViolations.Count > 0) throw Lengths(lengthViolations);
             Guid Resolve(JsonElement op, string field, string kind)
             {
                 var value = Text(op, field, 64);
@@ -459,11 +462,17 @@ internal static class PersistentGoalLedgerContract
         }
         catch (GoalLedgerUnavailableException exception) when (exception.ProposalRejected && operationPath is not null)
         {
+            var violations = exception.TextLengthViolations.Count > 0
+                ? exception.TextLengthViolations.Select(violation => violation with
+                { Path = operationPath + "." + violation.Path }).ToArray()
+                : exception.TextLengthViolation is { } single
+                    ? [single with { Path = operationPath + "." + single.Path }]
+                    : [];
             throw new GoalLedgerUnavailableException($"{operationPath}: {exception.Message}", exception)
             {
                 ProposalRejected = true,
-                TextLengthViolation = exception.TextLengthViolation is { } violation
-                    ? violation with { Path = operationPath + "." + violation.Path } : null
+                TextLengthViolation = violations.Length == 1 ? violations[0] : null,
+                TextLengthViolations = violations
             };
         }
         catch (JsonException)
@@ -554,7 +563,8 @@ internal static class PersistentGoalLedgerContract
         var state = Text(op, "state");
         return States.Contains(state) ? state : throw Invalid("state must be active, paused, satisfied, or cancelled.");
     }
-    private static string Text(JsonElement element, string field, int maximum = 500)
+    private static string Text(JsonElement element, string field, int maximum = 500,
+        List<GoalLedgerTextLengthViolation>? lengthViolations = null, string? violationPath = null)
     {
         if (element.ValueKind != JsonValueKind.Object)
             throw Invalid($"Expected an object containing '{field}'. Supply the documented tool argument object.");
@@ -571,14 +581,32 @@ internal static class PersistentGoalLedgerContract
             throw Invalid($"'{field}' has leading or trailing whitespace. Trim it.");
         var length = text.EnumerateRunes().Count();
         if (length > maximum)
-            throw new GoalLedgerUnavailableException($"'{field}' contains {length} Unicode characters; maximum {maximum}. Shorten this field while preserving the necessary information.")
+        {
+            var violation = new GoalLedgerTextLengthViolation(violationPath ?? field, length, maximum,
+                maximum == MaximumDetailTextCharacters ? 600 : maximum * 2 / 3);
+            if (lengthViolations is not null)
             {
-                ProposalRejected = true,
-                TextLengthViolation = field is "text" or "outcome" or "explanation" or "reason"
-                    ? new(field, length, maximum, maximum == MaximumDetailTextCharacters ? 600 : maximum * 2 / 3)
-                    : null
-            };
+                lengthViolations.Add(violation);
+                return text;
+            }
+            throw Lengths([violation], field);
+        }
         return text;
+    }
+
+    private static GoalLedgerUnavailableException Lengths(
+        IReadOnlyList<GoalLedgerTextLengthViolation> violations, string? singleField = null)
+    {
+        if (violations.Count == 0) throw new ArgumentException("At least one text-length violation is required.", nameof(violations));
+        var message = violations.Count == 1
+            ? $"'{singleField ?? violations[0].Path}' contains {violations[0].ActualCharacters} Unicode characters; maximum {violations[0].MaximumCharacters}. Shorten this field while preserving the necessary information."
+            : $"Goal delta contains {violations.Count} text fields above their Unicode limits. Rewrite every field listed in the structured validation feedback while preserving necessary information.";
+        return new GoalLedgerUnavailableException(message)
+        {
+            ProposalRejected = true,
+            TextLengthViolation = violations.Count == 1 ? violations[0] : null,
+            TextLengthViolations = violations.ToArray()
+        };
     }
     private static IReadOnlyList<string> Strings(JsonElement element, int maximum, string field)
     {
@@ -716,12 +744,27 @@ internal static class PersistentGoalLedgerContract
             properties = new
             {
                 decision = new { type = "string", @enum = new[] { "apply", "need_context", "capacity_exceeded" } },
-                operations = new { type = "array", minItems = 0, maxItems = MaximumOperations,
-                    items = new { anyOf = variants }, description = "Required when decision is apply. An atomic batch of justified changes; empty when no change is justified." },
-                requests = new { type = "object", anyOf = requestVariants,
-                    description = "Required when decision is need_context." },
-                reason = new { type = "string", minLength = 1, maxLength = 500,
-                    description = "Required when decision is capacity_exceeded." }
+                operations = new
+                {
+                    type = "array",
+                    minItems = 0,
+                    maxItems = MaximumOperations,
+                    items = new { anyOf = variants },
+                    description = "Required when decision is apply. An atomic batch of justified changes; empty when no change is justified."
+                },
+                requests = new
+                {
+                    type = "object",
+                    anyOf = requestVariants,
+                    description = "Required when decision is need_context."
+                },
+                reason = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = 500,
+                    description = "Required when decision is capacity_exceeded."
+                }
             }
         });
     }

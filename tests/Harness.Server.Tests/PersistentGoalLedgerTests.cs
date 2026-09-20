@@ -131,6 +131,31 @@ public sealed class PersistentGoalLedgerTests
         Assert.Empty(Empty.Goals);
     }
 
+    [Fact]
+    public void EveryOversizedFieldIsReportedTogetherWithoutPartialApplication()
+    {
+        var state = Apply(Empty, Add("a", "A"));
+        var originalRevision = state.Revision;
+        var oversized = string.Concat(Enumerable.Repeat("🚀", 1025));
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state,
+            Op("add_detail", ("newRef", "new:first"), ("goalRef", "g1"),
+                ("kind", "progress"), ("text", oversized)),
+            Op("add_detail", ("newRef", "new:second"), ("goalRef", "g1"),
+                ("kind", "progress"), ("text", oversized))));
+
+        Assert.Null(error.TextLengthViolation);
+        Assert.Equal([
+            "$.operations[0].add_detail.text",
+            "$.operations[1].add_detail.text"
+        ], error.TextLengthViolations.Select(violation => violation.Path));
+        Assert.All(error.TextLengthViolations, violation =>
+            Assert.Equal((1025, 1024, 600),
+                (violation.ActualCharacters, violation.MaximumCharacters, violation.RewriteTargetCharacters)));
+        Assert.Contains("2 text fields", error.Message);
+        Assert.Equal(originalRevision, state.Revision);
+        Assert.Empty(Assert.Single(state.Goals).Details);
+    }
+
     [Theory]
     [InlineData(null, "must be a JSON string")]
     [InlineData("", "must contain non-whitespace")]

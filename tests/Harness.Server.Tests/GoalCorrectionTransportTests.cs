@@ -86,7 +86,7 @@ public sealed class GoalCorrectionTransportTests
                 Assert.False(root.GetProperty("parallel_tool_calls").GetBoolean());
                 Assert.False(root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
                 if (providerType == ProviderTypes.LlamaCpp)
-                    Assert.False(root.GetProperty("cache_prompt").GetBoolean());
+                    Assert.True(root.GetProperty("cache_prompt").GetBoolean());
                 else
                     Assert.False(root.TryGetProperty("cache_prompt", out _));
                 Assert.Equal("submit_goal_delta", root.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString());

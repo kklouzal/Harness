@@ -483,10 +483,18 @@ internal sealed record GoalLedgerProjection(string Content, long Revision)
 internal sealed record GoalLedgerTextLengthViolation(string Path, int ActualCharacters,
     int MaximumCharacters, int RewriteTargetCharacters);
 
+internal sealed record GoalProposalRejectionAudit(
+    int Submission,
+    bool CanonicalRepeat,
+    int TextLengthViolationCount,
+    string? RepairStrategy,
+    bool RepairCandidateAvailable);
+
 internal sealed class GoalLedgerUnavailableException(string message, Exception? inner = null)
     : Exception(message, inner)
 {
     internal bool ProposalRejected { get; init; }
     internal bool ContextRequestRejected { get; init; }
     internal GoalLedgerTextLengthViolation? TextLengthViolation { get; init; }
+    internal IReadOnlyList<GoalLedgerTextLengthViolation> TextLengthViolations { get; init; } = [];
 }

@@ -651,23 +651,38 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     // Rejections are audit evidence, never applied operations. Persist before a
     // correction call; its success must not erase the first rejected proposal.
     internal Task RecordRejectedProposalAsync(GoalLedgerObservationSource source, Guid ownerUserId,
-        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, CancellationToken token) =>
-        RecordFeedbackAsync(source, ownerUserId, conversationId, proposal, reason, usage, false, token);
+        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, CancellationToken token,
+        GoalProposalRejectionAudit? audit = null) =>
+        RecordFeedbackAsync(source, ownerUserId, conversationId, proposal, reason, usage, false, token, audit);
 
     internal Task RecordContextRequestAsync(GoalLedgerObservationSource source, Guid ownerUserId,
         Guid conversationId, PersistentGoalContextRequestException request, string outcome,
         HarnessTextUsage? usage, CancellationToken token) =>
         RecordFeedbackAsync(source, ownerUserId, conversationId,
-            JsonSerializer.Serialize(new { refs = request.Refs, query = request.Query, origin = request.CoreRequested ? "core_duplicate_goal" : "model" }), outcome, usage, true, token);
+            JsonSerializer.Serialize(new { refs = request.Refs, query = request.Query, origin = request.CoreRequested ? "core_duplicate_goal" : "model" }), outcome, usage, true, token, null);
 
     private async Task RecordFeedbackAsync(GoalLedgerObservationSource source, Guid ownerUserId,
-        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, bool contextRequest, CancellationToken token)
+        Guid conversationId, string proposal, string reason, HarnessTextUsage? usage, bool contextRequest,
+        CancellationToken token, GoalProposalRejectionAudit? audit)
     {
         if (Encoding.UTF8.GetByteCount(proposal) > (contextRequest ? 100_000 : GoalLedgerSettings.MaxProviderResponseBytes))
             throw new GoalLedgerUnavailableException("Rejected goal proposal exceeded its audit storage bound.");
         var rejected = contextRequest
             ? JsonSerializer.Serialize(new { request = JsonSerializer.Deserialize<JsonElement>(proposal), outcome = TextBounds.Truncate(reason, 1000), usage })
-            : JsonSerializer.Serialize(new { proposal, reason = TextBounds.Truncate(reason, 1000), usage });
+            : JsonSerializer.Serialize(new
+            {
+                proposal,
+                reason = TextBounds.Truncate(reason, 1000),
+                usage,
+                correction = audit is null ? null : new
+                {
+                    submission = audit.Submission,
+                    canonicalRepeat = audit.CanonicalRepeat,
+                    textLengthViolationCount = audit.TextLengthViolationCount,
+                    repairStrategy = audit.RepairStrategy,
+                    repairCandidateAvailable = audit.RepairCandidateAvailable
+                }
+            });
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
