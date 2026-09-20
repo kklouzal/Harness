@@ -6,6 +6,7 @@
     "node": ">=24.13.1 <25"
   },
   "dependencies": {
-    "@playwright/cli": "0.1.19"
+    "@playwright/cli": "0.1.19",
+    "esbuild": "0.28.2"
   }
 }

@@ -24,7 +24,7 @@ Foreground/background default timeouts are 900/3,600 seconds and are adjustable 
 
 The command environment is deliberately bounded: Bash and trusted tool PATH, the workspace’s `.tools/bin`, `.home`, `.tmp`, locale/time zone, and the documented noninteractive/Playwright settings. No server/database/identity/Codex/channel secrets, `BASH_ENV`, profile or arbitrary workspace environment file is inherited. `TMPDIR` is persistent per-agent scratch; global `/tmp` and `/dev/shm` remain bounded shared volatile mounts.
 
-System packages cannot be installed at runtime. Bake common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file. No automatic `STATE.md` is created to compete with the goal ledger.
+System packages cannot be installed at runtime. The reviewed exec image provides `esbuild` 0.28.2 on `PATH`. Bake other common dependencies into the reviewed exec image; put occasional user-owned tools in the workspace. New workspace ignores cover `.harness`, `.tools`, `.home`, `.tmp` and Playwright state without replacing an existing user-maintained ignore file. No automatic `STATE.md` is created to compete with the goal ledger.
 
 Landlock confines persistent access to that workspace plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary.
 

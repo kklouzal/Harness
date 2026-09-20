@@ -29,7 +29,7 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Run builds, tests, workspace-local installs or CLI/network commands in fresh Bash at workspace root. " +
+        "Run builds, tests, workspace-local installs or CLI/network commands in fresh Bash at workspace root. esbuild is installed on PATH. " +
         "cwd/variables reset; HOME=.home (git-ignored), umask 002. Use $TMPDIR; /tmp is shared volatile 1 GiB " +
         "tmpfs. cgroups: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new

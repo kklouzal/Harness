@@ -20,6 +20,7 @@ ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers
 WORKDIR /opt/harness-browser
 COPY src/Harness.BrowserRuntime/package.json src/Harness.BrowserRuntime/package-lock.json ./
 RUN npm ci --ignore-scripts --omit=dev \
+    && ./node_modules/.bin/esbuild --version \
     && ./node_modules/.bin/playwright install --no-shell chromium \
     && npm cache clean --force
 
@@ -145,7 +146,9 @@ RUN mkdir -p /workspaces /run/harness-exec \
     && for tool in cargo rustc rustdoc rustfmt cargo-fmt clippy-driver cargo-clippy; do \
         ln -s "/opt/harness-rust/bin/$tool" "/usr/local/bin/$tool"; done \
     && ln -s /opt/go/bin/go /usr/local/bin/go \
-    && ln -s /opt/go/bin/gofmt /usr/local/bin/gofmt
+    && ln -s /opt/go/bin/gofmt /usr/local/bin/gofmt \
+    && ln -s /opt/harness-browser/node_modules/.bin/esbuild /usr/local/bin/esbuild \
+    && esbuild --version
 COPY --from=build /app .
 ENV HARNESS_EXEC_WORKSPACE_ROOT=/workspaces
 ENV HARNESS_EXEC_RUNTIME_SOCKET=/run/harness-exec/runtime.sock
