@@ -227,8 +227,10 @@ internal static class PersistentGoalStore
             FROM conversation_goal_ledger_updates gl
             JOIN messages m ON m.id=gl.source_message_id AND m.owner_user_id=gl.owner_user_id
                 AND m.conversation_id=gl.conversation_id AND m.execution_scope_id=gl.execution_scope_id
+            JOIN execution_scopes s ON s.id=gl.execution_scope_id
             WHERE gl.owner_user_id=@owner AND gl.conversation_id=@conversation
-                AND gl.status='succeeded' AND gl.execution_scope_id=@scope
+              AND gl.status='succeeded' AND gl.execution_scope_id=@scope
+              AND s.context_reset_at IS NULL
             ORDER BY gl.revision DESC LIMIT 1;
             """, connection, transaction);
         query.Parameters.AddWithValue("owner", owner);

@@ -545,6 +545,7 @@ export function App() {
   const [contextEstimateStatus, setContextEstimateStatus] = useState<'pending' | 'loading' | 'unavailable'>('pending')
   const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
   const [manualCompacting, setManualCompacting] = useState(false)
+  const [clearingContext, setClearingContext] = useState(false)
   const contextEstimateSequenceRef = useRef(0)
   const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
   const [loadingAgents, setLoadingAgents] = useState(true)
@@ -2458,7 +2459,7 @@ export function App() {
       setChannelError('mutation', null)
       return
     }
-    if (!selectedConversationId || manualCompacting || pendingCompaction || uploadingAttachments
+    if (!selectedConversationId || clearingContext || manualCompacting || pendingCompaction || uploadingAttachments
         || (!content.trim() && stagedAttachments.length === 0)) return
     const conversationId = selectedConversationId
     if (executionScopes?.conversationId === conversationId && executionScopes.selectionRequired && !resumeRuns[conversationId]) {
@@ -2490,6 +2491,27 @@ export function App() {
         setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not compact conversation context.')
     }).finally(() => {
       setManualCompacting(false)
+    })
+  }
+
+  function clearConversationContext() {
+    const conversationId = selectedConversationId
+    if (!conversationId || clearingContext || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
+    if (!window.confirm('Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context.')) return
+    setClearingContext(true)
+    setChannelError('mutation', null)
+    void api<{ status: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/context-reset`,
+      { method: 'POST' },
+    ).then(() => {
+      if (selectedConversationIdRef.current !== conversationId) return
+      // The durable-state event reloads the compaction projection. Keeping the
+      // transcript intact is intentional; only its model-visible boundary moves.
+    }).catch((reason: unknown) => {
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not clear conversation context.')
+    }).finally(() => {
+      setClearingContext(false)
     })
   }
 
@@ -4942,12 +4964,19 @@ export function App() {
                 </label>
                 <button
                   className="manual-compaction"
-                  disabled={manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+                  disabled={clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+                  onClick={clearConversationContext}
+                  title="Keep the transcript but remove all earlier context from the next model turn."
+                  type="button"
+                >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</button>
+                <button
+                  className="manual-compaction"
+                  disabled={clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
                   onClick={compactConversation}
                   title="Summarize older conversation history using the current provider settings."
                   type="button"
                 >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
-                <button className="message-submit" disabled={manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+                <button className="message-submit" disabled={clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
                   {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
                 </button>
               </div>

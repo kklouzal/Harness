@@ -1,5 +1,7 @@
 using Npgsql;
 using NpgsqlTypes;
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 
 internal static class FeatureEndpoints
@@ -24,6 +26,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/context-reset", ResetConversationContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-estimate", EstimateContextAsync);
         app.MapExecutionScopeEndpoints();
@@ -1417,6 +1420,138 @@ internal static class FeatureEndpoints
         return Results.Accepted($"/api/conversations/{conversationId:D}/compactions",
             new ConversationCompactionOutcome("pending",
                 "Conversation compaction is running in the background."));
+    }
+
+    // A reset retains the auditable transcript but advances the ordinary scope to
+    // an empty compaction boundary. The next turn therefore starts with only the
+    // agent instruction (plus that new user message), without creating a second
+    // conversation or deleting any durable evidence.
+    private static async Task<IResult> ResetConversationContextAsync(
+        Guid conversationId,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        AssistantDeltaBroadcaster deltaBroadcaster,
+        CancellationToken cancellationToken)
+    {
+        const string load = """
+            SELECT scope.id, scope.active_compaction_id,
+                   p.id, p.name, p.type, p.base_url, c.selected_model,
+                   p.request_timeout_seconds, p.configuration::text,
+                   EXISTS (SELECT 1 FROM runs WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running'))
+                   OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running')),
+                   EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
+                       AND owner_user_id=c.owner_user_id AND status='pending'),
+                   (SELECT m.id FROM messages m WHERE m.conversation_id=c.id
+                       AND m.owner_user_id=c.owner_user_id ORDER BY m.created_at DESC, m.id DESC LIMIT 1),
+                   (SELECT m.run_id FROM messages m WHERE m.conversation_id=c.id
+                       AND m.owner_user_id=c.owner_user_id ORDER BY m.created_at DESC, m.id DESC LIMIT 1)
+            FROM conversations c
+            INNER JOIN execution_scopes scope ON scope.conversation_id=c.id
+                AND scope.owner_user_id=c.owner_user_id AND scope.kind='ordinary'
+            INNER JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
+            WHERE c.id=@conversation AND c.owner_user_id=@owner
+            FOR UPDATE OF c, scope, p;
+            """;
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var read = new NpgsqlCommand(load, connection, transaction);
+        read.Parameters.AddWithValue("conversation", conversationId);
+        read.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        await using var reader = await read.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
+        if (reader.GetBoolean(9)) return Results.Conflict(new { error = "Conversation has queued or running work." });
+        if (reader.GetBoolean(10)) return Results.Conflict(new { error = "Conversation compaction is already in progress." });
+        if (reader.IsDBNull(11)) return Results.Ok(new { status = "not_needed" });
+
+        var scopeId = reader.GetGuid(0);
+        var parentId = reader.IsDBNull(1) ? (Guid?)null : reader.GetGuid(1);
+        var providerId = reader.GetGuid(2);
+        var providerName = reader.GetString(3);
+        var providerType = reader.GetString(4);
+        var providerBaseUrl = reader.IsDBNull(5) ? null : reader.GetString(5);
+        var model = reader.GetString(6);
+        var timeout = reader.GetInt32(7);
+        var providerConfiguration = reader.IsDBNull(8) ? "{}" : reader.GetString(8);
+        var lastMessageId = reader.GetGuid(11);
+        var lastRunId = reader.IsDBNull(12) ? (Guid?)null : reader.GetGuid(12);
+        await reader.DisposeAsync();
+
+        var resetId = Guid.NewGuid();
+        const string save = """
+            INSERT INTO conversation_compactions (
+                id, owner_user_id, conversation_id, parent_compaction_id, trigger_run_id,
+                is_context_reset,
+                status, cutoff_kind, cutoff_source_id, cutoff_created_at,
+                source_unit_count, source_rendered_tokens, source_digest,
+                output_rendered_tokens, model, content, recent_content, completed_at,
+                provider_id, provider_name, provider_type, provider_base_url,
+                provider_model, provider_configuration, provider_request_timeout_seconds)
+            VALUES (
+                @id, @owner, @conversation, @parent, NULL, TRUE,
+                'succeeded', @cutoff_kind, @cutoff_source_id, clock_timestamp(),
+                1, 0, @digest,
+                0, @model, '', '', clock_timestamp(),
+                @provider_id, @provider_name, @provider_type, @provider_base_url,
+                @provider_model, @provider_configuration::jsonb, @provider_timeout);
+
+            """;
+        await using var saveCommand = new NpgsqlCommand(save, connection, transaction);
+        saveCommand.Parameters.AddWithValue("id", resetId);
+        saveCommand.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+        saveCommand.Parameters.AddWithValue("conversation", conversationId);
+        saveCommand.Parameters.Add("parent", NpgsqlDbType.Uuid).Value = (object?)parentId ?? DBNull.Value;
+        saveCommand.Parameters.AddWithValue("cutoff_kind", lastRunId is null ? ConversationCompactionProjection.OrdinaryTurnKind : ConversationCompactionProjection.RunKind);
+        saveCommand.Parameters.AddWithValue("cutoff_source_id", lastRunId ?? lastMessageId);
+        // This is a boundary receipt rather than a generated summary, but it
+        // still needs a stable source identity for audit and chain validation.
+        var resetDigest = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(
+            $"context-reset:{conversationId:D}:{lastMessageId:D}:{lastRunId?.ToString("D") ?? "ordinary"}")))
+            .ToLowerInvariant();
+        saveCommand.Parameters.AddWithValue("digest", resetDigest);
+        saveCommand.Parameters.AddWithValue("model", model);
+        saveCommand.Parameters.AddWithValue("provider_id", providerId);
+        saveCommand.Parameters.AddWithValue("provider_name", providerName);
+        saveCommand.Parameters.AddWithValue("provider_type", providerType);
+        saveCommand.Parameters.AddWithValue("provider_base_url", (object?)providerBaseUrl ?? DBNull.Value);
+        saveCommand.Parameters.AddWithValue("provider_model", model);
+        saveCommand.Parameters.Add(new NpgsqlParameter("provider_configuration", NpgsqlDbType.Jsonb) { Value = providerConfiguration });
+        saveCommand.Parameters.AddWithValue("provider_timeout", timeout);
+        if (await saveCommand.ExecuteNonQueryAsync(cancellationToken) != 1)
+            throw new InvalidOperationException("Conversation context changed while it was being cleared.");
+
+        const string advance = """
+            UPDATE execution_scopes
+            SET active_compaction_id=@id,
+                provider_continuation_id=NULL,
+                provider_continuation_fingerprint=NULL,
+                context_reset_at=clock_timestamp(),
+                evidence_epoch=evidence_epoch+1
+            WHERE id=@scope AND owner_user_id=@owner AND conversation_id=@conversation
+              AND active_compaction_id IS NOT DISTINCT FROM @parent
+            RETURNING id;
+            """;
+        await using (var advanceCommand = new NpgsqlCommand(advance, connection, transaction))
+        {
+            advanceCommand.Parameters.AddWithValue("id", resetId);
+            advanceCommand.Parameters.AddWithValue("scope", scopeId);
+            advanceCommand.Parameters.AddWithValue("owner", currentIdentity.User.Id);
+            advanceCommand.Parameters.AddWithValue("conversation", conversationId);
+            advanceCommand.Parameters.Add("parent", NpgsqlDbType.Uuid).Value = (object?)parentId ?? DBNull.Value;
+            if (await advanceCommand.ExecuteScalarAsync(cancellationToken) is not Guid)
+                throw new InvalidOperationException("Conversation context changed while it was being cleared.");
+        }
+        await using (var clearLedger = new NpgsqlCommand(
+            "DELETE FROM goal_ledgers WHERE scope_id=@scope", connection, transaction))
+        {
+            clearLedger.Parameters.AddWithValue("scope", scopeId);
+            await clearLedger.ExecuteNonQueryAsync(cancellationToken);
+        }
+        await transaction.CommitAsync(cancellationToken);
+        deltaBroadcaster.NotifyDurableStateChanged(currentIdentity.User.Id, conversationId);
+        return Results.Ok(new { status = "cleared", contextResetId = resetId });
     }
 
     private static async Task<IResult> EstimateContextAsync(

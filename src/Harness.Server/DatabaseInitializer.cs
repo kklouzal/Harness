@@ -3137,6 +3137,7 @@ internal sealed class DatabaseInitializer(
             conversation_id uuid NOT NULL,
             parent_compaction_id uuid,
             trigger_run_id uuid,
+            is_context_reset boolean NOT NULL DEFAULT FALSE,
             status text NOT NULL CONSTRAINT conversation_compactions_status_check
                 CHECK (status IN ('pending', 'succeeded', 'failed')),
             cutoff_kind text NOT NULL
@@ -3191,6 +3192,7 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS recent_content text
             CHECK (recent_content IS NULL OR char_length(recent_content) <= 100000);
+        ALTER TABLE conversation_compactions ADD COLUMN IF NOT EXISTS is_context_reset boolean NOT NULL DEFAULT FALSE;
         DROP TRIGGER IF EXISTS conversation_compactions_success_immutable
             ON conversation_compactions;
         UPDATE conversation_compactions

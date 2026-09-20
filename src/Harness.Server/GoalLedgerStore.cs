@@ -88,6 +88,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             WHERE ((@scope::uuid IS NOT NULL AND s.id=@scope) OR (@scope::uuid IS NULL AND r.id=@run))
               AND m.owner_user_id=@owner AND m.conversation_id=@conversation
               AND m.role='user'
+              AND (s.context_reset_at IS NULL OR m.created_at>s.context_reset_at)
             ORDER BY m.created_at DESC,m.id DESC LIMIT 1;
             """, connection, transaction))
         {
@@ -126,8 +127,11 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                     a.original_file_name || '; ' || a.kind || '; ' || COALESCE(a.media_type,'unknown')
                     || '; bytes=' || a.byte_length::text,E'\n' ORDER BY a.ordinal)
                     FROM message_attachments a WHERE a.message_id=m.id),'') AS content
-                FROM messages m WHERE m.owner_user_id=@owner AND m.conversation_id=@conversation
+                FROM messages m
+                JOIN execution_scopes s ON s.id=m.execution_scope_id
+                WHERE m.owner_user_id=@owner AND m.conversation_id=@conversation
                   AND m.execution_scope_id=@scope AND m.role IN ('user','assistant')
+                  AND (s.context_reset_at IS NULL OR m.created_at>s.context_reset_at)
                 UNION ALL
                 SELECT t.id,COALESCE(t.goal_ledger_changed_at,t.completed_at),1,'tool',
                   'Tool ' || COALESCE(t.provider_tool_name,'exec') || '; status=' || t.status
@@ -135,8 +139,12 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                   || E'\nResult: ' || COALESCE(t.provider_result_content,t.provider_pair_summary,
                      t.stdout || E'\n' || t.stderr)
                   || CASE WHEN t.error IS NULL THEN '' ELSE E'\nError: ' || t.error END
-                FROM tool_executions t WHERE t.owner_user_id=@owner AND t.conversation_id=@conversation
-                  AND t.run_id IN (SELECT id FROM runs WHERE execution_scope_id=@scope) AND t.completed_at IS NOT NULL
+                FROM tool_executions t
+                JOIN runs source_run ON source_run.id=t.run_id
+                JOIN execution_scopes s ON s.id=source_run.execution_scope_id
+                WHERE t.owner_user_id=@owner AND t.conversation_id=@conversation
+                  AND source_run.execution_scope_id=@scope AND t.completed_at IS NOT NULL
+                  AND (s.context_reset_at IS NULL OR t.completed_at>s.context_reset_at)
                   AND t.provider_tool_name IS DISTINCT FROM 'skill_lookup'
             ), pending AS (
                 SELECT *,CASE WHEN (at,kind,id)=(@at,@kind,@event)

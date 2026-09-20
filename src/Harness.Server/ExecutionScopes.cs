@@ -26,6 +26,7 @@ internal static class ExecutionScopes
             root_run_id uuid,
             autonomous_epoch bigint NOT NULL DEFAULT 0 CHECK (autonomous_epoch>=0),
             evidence_epoch bigint NOT NULL DEFAULT 0 CHECK (evidence_epoch>=0),
+            context_reset_at timestamp with time zone,
             provider_continuation_id text,
             provider_continuation_fingerprint text,
             active_compaction_id uuid,
@@ -38,6 +39,7 @@ internal static class ExecutionScopes
         );
         CREATE UNIQUE INDEX IF NOT EXISTS execution_scopes_ordinary_idx
             ON execution_scopes(conversation_id) WHERE kind='ordinary';
+        ALTER TABLE execution_scopes ADD COLUMN IF NOT EXISTS context_reset_at timestamp with time zone;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS execution_scope_id uuid;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS autonomous_epoch bigint NOT NULL DEFAULT 0;
         ALTER TABLE runs ADD COLUMN IF NOT EXISTS request_resume_run_id uuid;

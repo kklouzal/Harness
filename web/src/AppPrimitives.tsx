@@ -71,6 +71,10 @@ export function ConversationCompactionBubble({
   const usageSummary = compaction.contextUsageAfter === null
     ? `${before} · current estimate refreshes after compaction`
     : `${before} → ${after}`
+  const isContextReset = compaction.status === 'succeeded'
+    && compaction.sourceUsage === 0
+    && compaction.archiveContent === ''
+    && compaction.recentContent === ''
   if (compaction.status === 'pending') {
     return (
       <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress" role="status">
@@ -87,6 +91,17 @@ export function ConversationCompactionBubble({
           <span>{before}{duration ? ` · ${duration}` : ''}</span>
         </div>
         <p>{compaction.error ?? 'Verbatim context was retained.'}</p>
+      </article>
+    )
+  }
+  if (isContextReset) {
+    return (
+      <article className={`compaction-bubble compaction-complete${compaction.active && compaction.activeKnown !== false ? ' active' : ''}`} aria-label="Conversation context cleared" role="status">
+        <div className="message-header">
+          <strong>Context cleared</strong>
+          <span>{duration ?? 'ready'}</span>
+        </div>
+        <p>The transcript remains available here. The next model turn starts with no earlier conversation context.</p>
       </article>
     )
   }

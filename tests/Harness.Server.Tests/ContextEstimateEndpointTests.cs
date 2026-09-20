@@ -15,6 +15,49 @@ namespace Harness.Server.Tests;
 public sealed class ContextEstimateEndpointTests
 {
     [PostgreSqlFact]
+    public async Task ContextResetPreservesTranscriptAndStartsTheNextPromptFresh()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(
+                connectionString, $"context-reset-{Guid.NewGuid():N}", "Owner",
+                "http://provider.invalid/prefix/", "/models/gemma.gguf"));
+        var handler = CountingHandler.Available();
+        try
+        {
+            await using var factory = new ContextFactory(connectionString, owner, handler);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await Post(client, conversation.Id, "Old question");
+            await Post(client, conversation.Id, "Old answer follow-up");
+
+            using var reset = await client.PostAsync(
+                $"/api/conversations/{conversation.Id}/context-reset", null);
+            reset.EnsureSuccessStatusCode();
+            using var resetBody = JsonDocument.Parse(await reset.Content.ReadAsStringAsync());
+            Assert.Equal("cleared", resetBody.RootElement.GetProperty("status").GetString());
+
+            using var messages = await client.GetAsync($"/api/conversations/{conversation.Id}/messages");
+            messages.EnsureSuccessStatusCode();
+            Assert.Equal(2, (await messages.Content.ReadFromJsonAsync<MessageResponse[]>())!.Length);
+
+            using var estimate = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/context-estimate",
+                new { candidateMessage = "New question" });
+            estimate.EnsureSuccessStatusCode();
+            Assert.Contains(handler.AppliedMessages, applied => applied.SequenceEqual(new[]
+            {
+                ("system", HarnessTranscript.WithCompactionAwareness("Answer carefully.")),
+                ("user", "New question")
+            }));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CodexEstimateReturnsBoundedUnavailableInsteadOfUnsupportedProviderFailure()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
