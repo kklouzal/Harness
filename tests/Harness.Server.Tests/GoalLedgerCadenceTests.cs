@@ -272,7 +272,7 @@ public sealed class GoalLedgerCadenceTests
                 await using var reader = await warning.ExecuteReaderAsync(token);
                 Assert.True(await reader.ReadAsync(token));
                 Assert.Equal("succeeded", reader.GetString(0));
-                Assert.False(reader.IsDBNull(1));
+                Assert.Equal(shadow, reader.IsDBNull(1));
             }
             else
             {
@@ -442,7 +442,9 @@ public sealed class GoalLedgerCadenceTests
             {
                 await using var warning = new NpgsqlCommand("SELECT goal_ledger_error FROM runs WHERE id=@run", connection);
                 warning.Parameters.AddWithValue("run", run);
-                Assert.IsType<string>(await warning.ExecuteScalarAsync(TestContext.Current.CancellationToken));
+                var value = await warning.ExecuteScalarAsync(TestContext.Current.CancellationToken);
+                if (shadow) Assert.Equal(DBNull.Value, value);
+                else Assert.IsType<string>(value);
             }
         }
         finally

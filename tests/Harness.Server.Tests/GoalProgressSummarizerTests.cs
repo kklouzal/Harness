@@ -18,9 +18,27 @@ public sealed class GoalProgressSummarizerTests
         Assert.Equal(2, adapter.Calls);
     }
 
+    [Fact]
+    public async Task SuppliedRuntimeSnapshotAvoidsAnotherSettingsRead()
+    {
+        var runtime = new CountingRuntimeSettingsAccessor(new(
+            4096, 900, 3600, 3, 4096, 8192, 7, CompactionEnableThinking: true));
+        var adapter = new SummaryAdapter { ExpectedThinking = false };
+        var service = new GoalProgressSummarizer(
+            new SummaryRegistry(adapter.Provider), new([adapter]), runtime);
+
+        var snapshot = runtime.Value with { CompactionEnableThinking = false };
+        var result = await service.CompleteAsync(adapter.Provider, Selection(),
+            TimeSpan.FromSeconds(10), TestContext.Current.CancellationToken, snapshot);
+
+        Assert.Equal("summarized", result.Result.Status);
+        Assert.Equal(0, runtime.Reads);
+        Assert.Equal(1, adapter.Calls);
+    }
+
     [Theory]
     [InlineData(500)]
-    [InlineData(768)]
+    [InlineData(1024)]
     [InlineData(800)]
     [InlineData(1537)]
     public async Task CompleteOversizedWordingReturnsWithoutTruncationOrAnotherCall(int length)
@@ -130,6 +148,18 @@ public sealed class GoalProgressSummarizerTests
     }
 
     private static GoalSummarySelection Selection() => GoalProgressSummary.Select(GoalProgressSummaryTests.State(), ["d2", "d3"]);
+
+    private sealed class CountingRuntimeSettingsAccessor(RuntimeSettings value) : IRuntimeSettingsAccessor
+    {
+        internal RuntimeSettings Value { get; } = value;
+        internal int Reads { get; private set; }
+        public Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Reads++;
+            return Task.FromResult(Value);
+        }
+    }
 
     private sealed class SummaryRegistry(ProviderConfig? selected) : IProviderRegistryReader
     {

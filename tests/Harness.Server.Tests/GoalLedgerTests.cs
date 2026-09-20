@@ -94,6 +94,14 @@ public sealed class GoalLedgerTests
         int context, int prompt, int headroom, int expected) =>
         Assert.Equal(expected, GoalLedgerObserver.CompletionAllowance(context, prompt, headroom));
 
+    [Theory]
+    [InlineData(32768, 8000, 4096, 1024, 17408)]
+    [InlineData(10000, 8000, 1000, 1024, 1000)]
+    public void ObserverCompletionAllowanceIncludesThinkingInsideTheProviderOutputLimit(
+        int context, int prompt, int headroom, int thinking, int expected) =>
+        Assert.Equal(expected,
+            GoalLedgerObserver.CompletionAllowance(context, prompt, headroom, thinking));
+
     [Fact]
     public void CompactLedgerCanRetainMoreThanEightDistinctUnresolvedGoals()
     {

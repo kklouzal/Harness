@@ -31,7 +31,6 @@ internal sealed record GoalLedgerSettings(
     internal const int MaxOutcomeCharacters = 500;
     internal const int MaxDetailCharacters = 500;
     internal const int MaxCompletionTokens = 16_384;
-    internal const int MaxBatchesPerObservation = 8;
     internal const int MaxProposalCorrections = 2;
     internal const int MinimumCompletionTokens = 256;
 

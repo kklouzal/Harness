@@ -41,7 +41,7 @@ public sealed class ConversationInputProvenanceTests
             await using (var transaction = await connection.BeginTransactionAsync(token))
             {
                 await ConversationInputMutation.MarkAppendAsync(connection, transaction, "internal_wake", "test-receipt", token);
-                await Sql("UPDATE messages SET content=content||repeat('w',20000) WHERE id=@message", transaction);
+                await Sql("UPDATE messages SET content=content||repeat('w',80000) WHERE id=@message", transaction);
                 Assert.Equal("", await Sql("SELECT current_setting('harness.input_origin',true)", transaction));
                 await transaction.CommitAsync(token);
             }
@@ -50,12 +50,12 @@ public sealed class ConversationInputProvenanceTests
             Task<GoalLedgerObservationSource> Begin() => store.BeginAsync(owner.Id, conversation, run, false, null, token);
             var first = await Begin();
             var firstEvent = Assert.Single(first.Events);
-            Assert.Equal(new GoalLedgerInputSpan(7, 20007, "internal_wake"), Assert.Single(firstEvent.Origins));
+            Assert.Equal(new GoalLedgerInputSpan(7, 80007, "internal_wake"), Assert.Single(firstEvent.Origins));
             Assert.True(first.HasMoreEvents);
             await store.ApplyAsync(first, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
             var next = await Begin();
             var nextEvent = Assert.Single(next.Events);
-            Assert.Equal(GoalLedgerStore.MaxObservedEventCharacters, nextEvent.Offset);
+            Assert.Equal(firstEvent.Content.EnumerateRunes().Count(), nextEvent.Offset);
             Assert.Equal(firstEvent.Origins, nextEvent.Origins);
             await store.ApplyAsync(next, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
             await Sql("""

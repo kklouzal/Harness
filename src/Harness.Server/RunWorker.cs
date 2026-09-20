@@ -1791,10 +1791,17 @@ internal sealed class RunWorker(
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested
             && exception is GoalLedgerUnavailableException or GoalLedgerAdmissionDeferredException)
         {
-            var reason = exception is GoalLedgerAdmissionDeferredException
-                ? "Goal analysis was deferred because another observation is pending."
-                : exception.Message;
-            await GoalLedgerRunWarnings.RecordAsync(connectionString, claim, reason, broadcaster, cancellationToken);
+            // Another observer owns the same durable cursor. This is normal
+            // serialization, not unavailable guidance and needs no run warning.
+            if (exception is GoalLedgerAdmissionDeferredException) return null;
+
+            // Shadow mode deliberately cannot supply goal guidance. Keep its
+            // diagnostics in the ledger inspector/audit trail instead of telling
+            // the user that an unavailable feature affected the main response.
+            if (await observer.TryGuidanceEnabledAsync(
+                    claim.OwnerUserId, claim.ConversationId, cancellationToken))
+                await GoalLedgerRunWarnings.RecordAsync(
+                    connectionString, claim, exception.Message, broadcaster, cancellationToken);
             return null;
         }
     }

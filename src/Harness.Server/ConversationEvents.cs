@@ -480,8 +480,12 @@ internal static class ConversationEvents
                    latest.error, latest.started_at, latest.completed_at,
                    latest.provider_name, latest.provider_model,
                    successful.revision, successful.source_message_id,
-                   successful.source_message_created_at, successful.ledger::text, latest.execution_scope_id
+                   successful.source_message_created_at, successful.ledger::text, latest.execution_scope_id,
+                   ledger.dirty_generation>ledger.observed_generation,
+                   ledger.dirty_generation>ledger.observed_generation
+                       AND ledger.failed_generation>=ledger.dirty_generation
             FROM latest
+            JOIN goal_ledgers ledger ON ledger.scope_id=latest.execution_scope_id
             LEFT JOIN LATERAL (
                 SELECT revision, source_message_id, source_message_created_at, ledger
                 FROM conversation_goal_ledger_updates candidate
@@ -590,7 +594,7 @@ internal static class ConversationEvents
                 reader.IsDBNull(11) ? null : reader.GetInt64(11),
                 reader.IsDBNull(12) ? null : reader.GetGuid(12),
                 reader.IsDBNull(13) ? null : reader.GetDateTime(13),
-                ledger);
+                ledger, reader.GetBoolean(16), reader.GetBoolean(17));
         }
 
         await reader.DisposeAsync();
@@ -669,7 +673,10 @@ internal static class ConversationEvents
         long? Revision,
         Guid? ProcessedThroughMessageId,
         DateTime? ProcessedThroughCreatedAt,
-        GoalLedger? Ledger, GoalGuidanceStatus? Delivery = null);
+        GoalLedger? Ledger,
+        bool CatchUpPending,
+        bool FailureHeld,
+        GoalGuidanceStatus? Delivery = null);
 
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,

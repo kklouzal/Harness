@@ -43,7 +43,7 @@ public sealed class GoalLedgerCoverageTests
               provider_result_content,provider_pair_summary,provider_pair_summarized_at,provider_pair_compacted_at,
               command,status,exit_code,requested_at,started_at,completed_at)
             VALUES (gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'partial',gen_random_uuid(),'exec','{}',
-              repeat('e',40000),'summary',statement_timestamp()-interval '121 days',statement_timestamp()-interval '121 days',
+              repeat('e',160000),'summary',statement_timestamp()-interval '121 days',statement_timestamp()-interval '121 days',
               'test','succeeded',0,statement_timestamp()-interval '121 days',statement_timestamp()-interval '121 days',
               statement_timestamp()-interval '121 days');
             """);
@@ -185,7 +185,7 @@ public sealed class GoalLedgerCoverageTests
               provider_result_content,command,status,exit_code,requested_at,completed_at)
             VALUES (gen_random_uuid(),@owner,@agent,@conversation,@run,1,1,'partial-call',gen_random_uuid(),
               'exec','{}',@content,'test','succeeded',0,statement_timestamp(),statement_timestamp());
-            """, new string('x', 40_000));
+            """, new string('x', 160_000));
         var partial = await fixture.BeginAsync();
         Assert.True(partial.HasMoreEvents);
         await fixture.CompleteAsync(partial);

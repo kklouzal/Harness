@@ -396,12 +396,14 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
       !isTimestamp(value.attemptSourceCreatedAt) || !isNullableString(value.error) ||
       !isTimestamp(value.startedAt) || !isNullableTimestamp(value.completedAt) ||
       !isNullableString(value.providerName) || !isNullableString(value.providerModel) ||
-      !isNullableInteger(value.revision) ||
+      !isNullableInteger(value.revision) || typeof value.catchUpPending !== 'boolean' ||
+      typeof value.failureHeld !== 'boolean' ||
       !(value.processedThroughMessageId === null || isId(value.processedThroughMessageId)) ||
       !isNullableTimestamp(value.processedThroughCreatedAt) ||
       ((value.processedThroughMessageId === null) !==
         (value.processedThroughCreatedAt === null)) ||
       ((value.revision === null) !== (value.ledger === null))) return false
+  if (value.failureHeld && !value.catchUpPending) return false
   if (value.status === 'pending' && (value.error !== null || value.completedAt !== null) ||
       value.status === 'failed' && (value.error === null || value.completedAt === null) ||
       value.status === 'succeeded' && (value.error !== null || value.completedAt === null)) return false

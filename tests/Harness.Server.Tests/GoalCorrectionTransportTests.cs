@@ -110,10 +110,10 @@ public sealed class GoalCorrectionTransportTests
                     var text = correction.GetProperty("content").GetString()!;
                     using var feedback = JsonDocument.Parse(text);
                     Assert.Equal("error", feedback.RootElement.GetProperty("status").GetString());
-                    var previousCount = requests.Count == 2 ? 838 : 837;
+                    var previousCount = requests.Count == 2 ? 1200 : 1199;
                     Assert.Contains($"{previousCount} Unicode characters", feedback.RootElement.GetProperty("validationError").GetString());
                     Assert.Equal(previousCount, feedback.RootElement.GetProperty("lengthViolation").GetProperty("actualCharacters").GetInt32());
-                    Assert.Equal(500, feedback.RootElement.GetProperty("lengthViolation").GetProperty("rewriteTargetCharacters").GetInt32());
+                    Assert.Equal(600, feedback.RootElement.GetProperty("lengthViolation").GetProperty("rewriteTargetCharacters").GetInt32());
                 }
                 var proposal = JsonNode.Parse(GoalLedgerTestDelta.FromPrompt(messages[1].GetProperty("content").GetString()!,
                     "Parser work", "Authorized parser change"))!;
@@ -124,7 +124,7 @@ public sealed class GoalCorrectionTransportTests
                     newRef = "new:progress",
                     goalRef = operations[0]!["newRef"]!.GetValue<string>(),
                     kind = "progress",
-                    text = requests.Count < 3 ? new string('x', requests.Count == 1 ? 838 : 837) : "Parser implemented; verification pending.",
+                    text = requests.Count < 3 ? new string('x', requests.Count == 1 ? 1200 : 1199) : "Parser implemented; verification pending.",
                     reason = "Record supported progress.",
                     evidenceRefs = new[] { operations[0]!["evidenceRefs"]![0]!.GetValue<string>() }
                 }));
@@ -162,7 +162,7 @@ public sealed class GoalCorrectionTransportTests
             for (var index = 0; index < 2; index++)
                 Assert.Equal(proposals[index], rejections.RootElement[index].GetProperty("proposal").GetString());
             Assert.Contains("Parser implemented; verification pending.", reader.GetString(2));
-            Assert.DoesNotContain(new string('x', 837), reader.GetString(2));
+            Assert.DoesNotContain(new string('x', 1199), reader.GetString(2));
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }

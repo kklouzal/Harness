@@ -8,6 +8,114 @@ namespace Harness.Server.Tests;
 public sealed class PersistentGoalStorePostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task PromptOrSchemaUpgradeReleasesOnlyTheHeldObsoleteGenerationOnce()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs,
+            $"goal-contract-retry-{Guid.NewGuid():N}", "Goal contract retry owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var seed = new NpgsqlCommand("""
+                UPDATE goal_ledgers SET initialized=TRUE,dirty_generation=1,
+                    observed_generation=0,failed_generation=1
+                WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run);
+                INSERT INTO conversation_goal_ledger_updates(id,owner_user_id,conversation_id,
+                    run_id,execution_scope_id,revision,status,isolated,source_message_id,
+                    source_message_created_at,prompt_version,schema_version,error,started_at,completed_at)
+                SELECT gen_random_uuid(),@owner,@conversation,@run,m.execution_scope_id,1,'failed',FALSE,
+                    m.id,m.created_at,@prompt,@schema,'Old model-facing contract rejected this evidence.',
+                    clock_timestamp(),clock_timestamp()
+                FROM messages m WHERE m.id=@user;
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation);
+                seed.Parameters.AddWithValue("run", run);
+                seed.Parameters.AddWithValue("user", user);
+                seed.Parameters.AddWithValue("prompt", GoalLedgerObserver.PromptVersion - 1);
+                seed.Parameters.AddWithValue("schema", GoalLedgerObserver.SchemaVersion);
+                await seed.ExecuteNonQueryAsync(token);
+            }
+
+            await DatabaseInitializer.InitializeAsync(config, token);
+            Assert.Equal((2L, 1L), await Generations());
+            await DatabaseInitializer.InitializeAsync(config, token);
+            Assert.Equal((2L, 1L), await Generations());
+
+            async Task<(long Dirty, long Failed)> Generations()
+            {
+                await using var query = new NpgsqlCommand("""
+                    SELECT dirty_generation,failed_generation FROM goal_ledgers
+                    WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run);
+                    """, connection);
+                query.Parameters.AddWithValue("run", run);
+                await using var reader = await query.ExecuteReaderAsync(token);
+                Assert.True(await reader.ReadAsync(token));
+                return (reader.GetInt64(0), reader.GetInt64(1));
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task GoalRuntimeChangesReleaseHeldWorkButUnrelatedSettingsDoNot()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs,
+            $"goal-runtime-retry-{Guid.NewGuid():N}", "Goal runtime retry owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (_, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await using (var hold = new NpgsqlCommand("""
+                UPDATE goal_ledgers SET initialized=TRUE,dirty_generation=1,
+                    observed_generation=0,failed_generation=1
+                WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run);
+                """, connection, transaction))
+            {
+                hold.Parameters.AddWithValue("run", run);
+                await hold.ExecuteNonQueryAsync(token);
+            }
+            Assert.Equal(1L, await Dirty());
+            await Change("UPDATE runtime_settings SET memory_prompt_caching=NOT memory_prompt_caching WHERE singleton");
+            Assert.Equal(1L, await Dirty());
+            await Change("UPDATE runtime_settings SET goal_ledger_enable_thinking=NOT goal_ledger_enable_thinking WHERE singleton");
+            Assert.Equal(2L, await Dirty());
+            await Change("UPDATE runtime_settings SET compaction_enable_thinking=NOT compaction_enable_thinking WHERE singleton");
+            Assert.Equal(3L, await Dirty());
+            await Change("UPDATE runtime_settings SET compaction_prompt_caching=NOT compaction_prompt_caching WHERE singleton");
+            Assert.Equal(4L, await Dirty());
+            await Change("UPDATE runtime_settings SET reserved_completion_tokens=reserved_completion_tokens+1 WHERE singleton");
+            Assert.Equal(5L, await Dirty());
+
+            async Task Change(string sql)
+            {
+                await using var command = new NpgsqlCommand(sql, connection, transaction);
+                await command.ExecuteNonQueryAsync(token);
+            }
+            async Task<long> Dirty()
+            {
+                await using var query = new NpgsqlCommand("""
+                    SELECT dirty_generation FROM goal_ledgers
+                    WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run);
+                    """, connection, transaction);
+                query.Parameters.AddWithValue("run", run);
+                return (long)(await query.ExecuteScalarAsync(token))!;
+            }
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task ExecutionConfigurationChangesFenceUnheldPendingWorkWithoutReobservingCleanScopes()
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
@@ -35,12 +143,20 @@ public sealed class PersistentGoalStorePostgreSqlTests
             Assert.Equal((before.Pending + 2, before.Clean), await Generations());
             await Change("UPDATE provider_defaults SET default_goal_ledger_provider_id=NULL WHERE owner_user_id=@owner");
             Assert.Equal((before.Pending + 3, before.Clean), await Generations());
+            await Change("UPDATE provider_defaults SET default_compaction_provider_id=NULL WHERE owner_user_id=@owner");
+            Assert.Equal((before.Pending + 4, before.Clean), await Generations());
+            await Change("""
+                UPDATE conversations SET selected_model=COALESCE(selected_model,'test-model')||'-changed'
+                    WHERE id=@pending_conversation;
+                """);
+            Assert.Equal((before.Pending + 5, before.Clean), await Generations());
 
             async Task Change(string sql)
             {
                 await using var command = new NpgsqlCommand(sql, connection);
                 command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("clean", clean.Run);
+                command.Parameters.AddWithValue("pending_conversation", pending.Conversation);
                 await command.ExecuteNonQueryAsync(token);
             }
             async Task<(long Pending, long Clean)> Generations()
@@ -621,7 +737,7 @@ public sealed class PersistentGoalStorePostgreSqlTests
         try
         {
             var (conversation, run, user) = await SeedRunningAsync(cs, owner.Id, token);
-            var content = "Build package; preserve these requirements. " + new string('x', 40_000);
+            var content = "Build package; preserve these requirements. " + new string('x', 160_000);
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync(token);
@@ -648,12 +764,17 @@ public sealed class PersistentGoalStorePostgreSqlTests
             var request = new PersistentGoalContextRequestException([$"d{detail.Alias}"], null);
             var expanded = await store.ExpandAsync(current, owner.Id, conversation, request, token);
             var recalled = Assert.Single(expanded.ContextEvidence);
-            Assert.Equal(prefix.Content, recalled.Content);
+            Assert.StartsWith(prefix.Content, recalled.Content, StringComparison.Ordinal);
+            Assert.True(recalled.Content.Length < continuation.Offset);
             Assert.Equal(0, recalled.Offset);
             Assert.Equal(continuation.ContentSha256, recalled.ContentSha256);
-            Assert.Equal(continuation, Assert.Single(expanded.Events));
-            Assert.Equal(current.InputCursor, expanded.InputCursor);
-            Assert.Equal(current.HasMoreEvents, expanded.HasMoreEvents);
+            var resizedContinuation = Assert.Single(expanded.Events);
+            Assert.Equal(continuation.Id, resizedContinuation.Id);
+            Assert.Equal(continuation.Offset, resizedContinuation.Offset);
+            Assert.Equal(continuation.ContentSha256, resizedContinuation.ContentSha256);
+            Assert.StartsWith(resizedContinuation.Content, continuation.Content, StringComparison.Ordinal);
+            Assert.True(expanded.InputCursor!.Offset <= current.InputCursor!.Offset);
+            Assert.True(expanded.HasMoreEvents);
             using var payload = JsonDocument.Parse(GoalLedgerObserver.CreatePayload(expanded.PreviousLedger,
                 expanded.Events, expanded.EarlierEventsOmitted, expanded.PersistentState, expanded.ContextEvidence));
             Assert.Equal(0, payload.RootElement.GetProperty("contextEvidence")[0].GetProperty("offset").GetInt32());

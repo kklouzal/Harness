@@ -16,7 +16,8 @@ internal sealed class GoalProgressSummarizer(
     // A purpose-specific request on the existing compaction provider. Do not use
     // conversation-summary truncation, fragment trees, or generation retries here.
     internal async Task<GoalSummaryGeneration> CompleteAsync(ProviderConfig provider,
-        GoalSummarySelection selection, TimeSpan availableTime, CancellationToken token)
+        GoalSummarySelection selection, TimeSpan availableTime, CancellationToken token,
+        RuntimeSettings? runtimeSnapshot = null)
     {
         token.ThrowIfCancellationRequested();
         HarnessTextUsage? usage = null;
@@ -26,8 +27,13 @@ internal sealed class GoalProgressSummarizer(
         deadline.CancelAfter(availableTime < provider.RequestTimeout ? availableTime : provider.RequestTimeout);
         try
         {
-            var enableThinking = runtimeSettings is not null
-                && (await runtimeSettings.GetAsync(deadline.Token)).CompactionEnableThinking;
+            // The goal observer supplies the snapshot that admitted its parent
+            // request. Standalone callers resolve one snapshot here. This keeps a
+            // helper continuation coherent and avoids another settings round trip.
+            var runtime = runtimeSnapshot ?? (runtimeSettings is null
+                ? null
+                : await runtimeSettings.GetAsync(deadline.Token));
+            var enableThinking = runtime?.CompactionEnableThinking == true;
             var messages = GoalProgressSummary.CreatePrompt(selection);
             var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
             var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
@@ -50,7 +56,10 @@ internal sealed class GoalProgressSummarizer(
                 return Unavailable("Selected details and required context do not fit the summarizer. Choose a smaller group; nothing was changed.");
             var response = await completion.CompleteNonStreamingAsync(provider, messages,
                 completionAllowance, 0, GoalProgressSummary.MaximumProviderResponseBytes,
-                await ResolvePromptCachingAsync(deadline.Token), options, deadline.Token);
+                runtime is null
+                    ? HarnessPromptCaching.NoReuse
+                    : RuntimePromptCaching.For(runtime, HarnessBackgroundPromptWorkload.Compaction),
+                options, deadline.Token);
             // Rejected content can still carry a valid provider usage receipt.
             // Capture only internally consistent counts before envelope validation
             // so discarded output does not silently erase an observed model bill.
@@ -86,11 +95,6 @@ internal sealed class GoalProgressSummarizer(
         GoalSummaryGeneration Unavailable(string note) => new(
             GoalSummaryResult.Unavailable("unavailable", selection.Details.Select(GoalProgressSummary.DetailRef).ToArray(), note), usage);
     }
-
-    private async Task<HarnessPromptCaching> ResolvePromptCachingAsync(CancellationToken token) =>
-        runtimeSettings is null
-            ? HarnessPromptCaching.NoReuse
-            : RuntimePromptCaching.For(await runtimeSettings.GetAsync(token), HarnessBackgroundPromptWorkload.Compaction);
 
     private static HarnessTextUsage? KnownUsage(HarnessTextUsage? value) =>
         value is { PromptTokens: >= 0, CompletionTokens: >= 0 } known

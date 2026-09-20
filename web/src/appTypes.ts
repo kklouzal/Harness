@@ -402,6 +402,8 @@ export type ConversationGoalLedger = {
   revision: number | null
   processedThroughMessageId: string | null
   processedThroughCreatedAt: string | null
+  catchUpPending: boolean
+  failureHeld: boolean
   ledger: {
     version?: number
     scopeId?: string

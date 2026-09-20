@@ -30,12 +30,12 @@ public sealed class GoalProposalCorrectionTests
     public void LengthCorrectionIncludesConcreteTargetAndRetainsEarlierFeedback()
     {
         var original = GoalLedgerObserver.CreatePrompt(null, []);
-        var violation = new GoalLedgerTextLengthViolation("$.operations[0].revise_detail.text", 917, 768, 500);
+        var violation = new GoalLedgerTextLengthViolation("$.operations[0].revise_detail.text", 1200, 1024, 600);
         var first = GoalLedgerObserver.CreateCorrectionPrompt(original, "first", "Too long", violation);
         var second = GoalLedgerObserver.CreateCorrectionPrompt(first, "second", "Still too long", violation);
         Assert.Same(first[^1], second[^2]);
         using var data = ParseCorrection(second[^1]);
-        Assert.Equal(500, data.RootElement.GetProperty("lengthViolation").GetProperty("rewriteTargetCharacters").GetInt32());
+        Assert.Equal(600, data.RootElement.GetProperty("lengthViolation").GetProperty("rewriteTargetCharacters").GetInt32());
         Assert.Contains("Do not merely shave", data.RootElement.GetProperty("repair").GetString());
     }
 

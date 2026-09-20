@@ -78,8 +78,20 @@ internal static class PersistentGoalStore
         CREATE OR REPLACE FUNCTION harness_retry_goal_configuration() RETURNS trigger LANGUAGE plpgsql AS $retry$
         BEGIN
             IF TG_TABLE_NAME='providers' THEN
-                IF NOT EXISTS (SELECT 1 FROM provider_defaults WHERE owner_user_id=NEW.owner_user_id
-                    AND default_goal_ledger_provider_id=NEW.id) THEN RETURN NEW; END IF;
+                UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
+                FROM execution_scopes scope WHERE ledger.scope_id=scope.id
+                    AND scope.owner_user_id=NEW.owner_user_id
+                    AND (ledger.dirty_generation>ledger.observed_generation
+                        OR ledger.failed_generation>=ledger.observed_generation)
+                    AND (EXISTS (SELECT 1 FROM provider_defaults defaults
+                            WHERE defaults.owner_user_id=NEW.owner_user_id
+                              AND (defaults.default_goal_ledger_provider_id=NEW.id
+                                OR defaults.default_compaction_provider_id=NEW.id))
+                        OR EXISTS (SELECT 1 FROM conversations conversation
+                            WHERE conversation.id=scope.conversation_id
+                              AND conversation.owner_user_id=NEW.owner_user_id
+                              AND conversation.provider_id=NEW.id));
+                RETURN NEW;
             END IF;
             UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
             FROM execution_scopes scope WHERE ledger.scope_id=scope.id
@@ -89,14 +101,47 @@ internal static class PersistentGoalStore
             RETURN NEW;
         END $retry$;
         DROP TRIGGER IF EXISTS harness_goal_default_retry ON provider_defaults;
-        CREATE TRIGGER harness_goal_default_retry AFTER UPDATE OF default_goal_ledger_provider_id ON provider_defaults
-            FOR EACH ROW WHEN(OLD.default_goal_ledger_provider_id IS DISTINCT FROM NEW.default_goal_ledger_provider_id)
+        CREATE TRIGGER harness_goal_default_retry AFTER UPDATE OF default_goal_ledger_provider_id,
+            default_compaction_provider_id ON provider_defaults
+            FOR EACH ROW WHEN((OLD.default_goal_ledger_provider_id,OLD.default_compaction_provider_id)
+                IS DISTINCT FROM (NEW.default_goal_ledger_provider_id,NEW.default_compaction_provider_id))
             EXECUTE FUNCTION harness_retry_goal_configuration();
         DROP TRIGGER IF EXISTS harness_goal_provider_retry ON providers;
         CREATE TRIGGER harness_goal_provider_retry AFTER UPDATE OF type,base_url,model,request_timeout_seconds,enabled,configuration ON providers
             FOR EACH ROW WHEN((OLD.type,OLD.base_url,OLD.model,OLD.request_timeout_seconds,OLD.enabled,OLD.configuration)
                 IS DISTINCT FROM (NEW.type,NEW.base_url,NEW.model,NEW.request_timeout_seconds,NEW.enabled,NEW.configuration))
             EXECUTE FUNCTION harness_retry_goal_configuration();
+        CREATE OR REPLACE FUNCTION harness_retry_goal_conversation_configuration() RETURNS trigger LANGUAGE plpgsql AS $retry$
+        BEGIN
+            UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
+            FROM execution_scopes scope WHERE ledger.scope_id=scope.id
+                AND scope.owner_user_id=NEW.owner_user_id AND scope.conversation_id=NEW.id
+                AND (ledger.dirty_generation>ledger.observed_generation
+                    OR ledger.failed_generation>=ledger.observed_generation);
+            RETURN NEW;
+        END $retry$;
+        DROP TRIGGER IF EXISTS harness_goal_conversation_retry ON conversations;
+        CREATE TRIGGER harness_goal_conversation_retry AFTER UPDATE OF provider_id,selected_model ON conversations
+            FOR EACH ROW WHEN((OLD.provider_id,OLD.selected_model)
+                IS DISTINCT FROM (NEW.provider_id,NEW.selected_model))
+            EXECUTE FUNCTION harness_retry_goal_conversation_configuration();
+        CREATE OR REPLACE FUNCTION harness_retry_goal_runtime_configuration() RETURNS trigger LANGUAGE plpgsql AS $retry$
+        BEGIN
+            UPDATE goal_ledgers SET dirty_generation=dirty_generation+1
+            WHERE dirty_generation>observed_generation OR failed_generation>=observed_generation;
+            RETURN NEW;
+        END $retry$;
+        DROP TRIGGER IF EXISTS harness_goal_runtime_retry ON runtime_settings;
+        CREATE TRIGGER harness_goal_runtime_retry AFTER UPDATE OF goal_ledger_mode,goal_ledger_enable_thinking,
+            goal_ledger_prompt_caching,goal_ledger_max_tokens,compaction_enable_thinking,
+            compaction_prompt_caching,reserved_completion_tokens ON runtime_settings
+            FOR EACH ROW WHEN((OLD.goal_ledger_mode,OLD.goal_ledger_enable_thinking,
+                OLD.goal_ledger_prompt_caching,OLD.goal_ledger_max_tokens,OLD.compaction_enable_thinking,
+                OLD.compaction_prompt_caching,OLD.reserved_completion_tokens)
+                IS DISTINCT FROM (NEW.goal_ledger_mode,NEW.goal_ledger_enable_thinking,
+                NEW.goal_ledger_prompt_caching,NEW.goal_ledger_max_tokens,NEW.compaction_enable_thinking,
+                NEW.compaction_prompt_caching,NEW.reserved_completion_tokens))
+            EXECUTE FUNCTION harness_retry_goal_runtime_configuration();
         """;
 
     // Startup imports local state before endpoints become ready. Batches bound
@@ -104,6 +149,27 @@ internal static class PersistentGoalStore
     internal static async Task MigrateAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
         CancellationToken token)
     {
+        // A held generation is correct only for the model-facing contract that
+        // rejected it. Prompt/schema upgrades must make that same durable evidence
+        // eligible again without requiring an unrelated user message.
+        await using (var release = new NpgsqlCommand("""
+            UPDATE goal_ledgers ledger SET dirty_generation=dirty_generation+1
+            WHERE ledger.dirty_generation>ledger.observed_generation
+              AND ledger.failed_generation>=ledger.dirty_generation
+              AND EXISTS (
+                SELECT 1 FROM conversation_goal_ledger_updates latest
+                WHERE latest.id=(
+                    SELECT candidate.id FROM conversation_goal_ledger_updates candidate
+                    WHERE candidate.execution_scope_id=ledger.scope_id
+                    ORDER BY candidate.revision DESC LIMIT 1)
+                  AND latest.status='failed'
+                  AND (latest.prompt_version<@prompt OR latest.schema_version<@schema));
+            """, connection, transaction))
+        {
+            release.Parameters.AddWithValue("prompt", GoalLedgerObserver.PromptVersion);
+            release.Parameters.AddWithValue("schema", GoalLedgerObserver.SchemaVersion);
+            await release.ExecuteNonQueryAsync(token);
+        }
         var after = Guid.Empty;
         while (true)
         {

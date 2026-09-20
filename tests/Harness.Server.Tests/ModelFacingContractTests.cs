@@ -39,7 +39,7 @@ public sealed class ModelFacingContractTests
     {
         const string proposal = "{\"decision\":\"apply\",\"operations\":[{\"op\":\"revise_goal\",\"outcome\":\"Keep justified work\"},{\"op\":\"revise_detail\",\"text\":\"overlong progress\"}]}";
         var original = new[] { HarnessMessage.Instruction("Original observer policy."), HarnessMessage.User("Original ledger and evidence.") };
-        var violation = new GoalLedgerTextLengthViolation("$.operations[1].text", 800, 768, 500);
+        var violation = new GoalLedgerTextLengthViolation("$.operations[1].text", 1200, 1024, 600);
         var result = GoalLedgerObserver.CreateCorrectionPrompt(original, proposal, "Shorten the detail.", violation);
         Assert.Equal(original.Length + 1, result.Count);
         Assert.Same(original[0], result[0]);
@@ -51,8 +51,8 @@ public sealed class ModelFacingContractTests
         using var data = JsonDocument.Parse(feedback[(feedback.IndexOf('\n') + 1)..]);
         Assert.Equal(proposal, data.RootElement.GetProperty("rejectedProposal").GetString());
         Assert.Equal("Shorten the detail.", data.RootElement.GetProperty("validationError").GetString());
-        Assert.Equal(800, data.RootElement.GetProperty("lengthViolation").GetProperty("actualCharacters").GetInt32());
-        Assert.Equal(768, data.RootElement.GetProperty("lengthViolation").GetProperty("maximumCharacters").GetInt32());
+        Assert.Equal(1200, data.RootElement.GetProperty("lengthViolation").GetProperty("actualCharacters").GetInt32());
+        Assert.Equal(1024, data.RootElement.GetProperty("lengthViolation").GetProperty("maximumCharacters").GetInt32());
     }
 
     [Theory]
@@ -68,9 +68,9 @@ public sealed class ModelFacingContractTests
     }
 
     [Theory]
-    [InlineData(768, false, 1)]
-    [InlineData(769, true, 2)]
-    [InlineData(1537, true, 3)]
+    [InlineData(1024, false, 1)]
+    [InlineData(1025, true, 2)]
+    [InlineData(2049, true, 3)]
     public void SummaryFeedbackRetainsExactCapacityAndNeverClaimsAnAppliedEdit(int size, bool split, int minimum)
     {
         var selection = GoalProgressSummary.Select(GoalProgressSummaryTests.State(), ["d2", "d3"]);
@@ -83,8 +83,8 @@ public sealed class ModelFacingContractTests
         Assert.Equal(minimum, json.RootElement.GetProperty("minimumEntriesByCharacterCount").GetInt32());
         Assert.Equal(2, json.RootElement.GetProperty("maximumSuggestedEntries").GetInt32());
         Assert.False(json.RootElement.GetProperty("ledgerChanged").GetBoolean());
-        Assert.Contains("Above 1536", GoalProgressSummary.Function.Description);
-        if (size > 1536) Assert.Contains("leave the originals unchanged", result.Note);
+        Assert.Contains("Above 2048", GoalProgressSummary.Function.Description);
+        if (size > 2048) Assert.Contains("leave the originals unchanged", result.Note);
     }
 
     [Fact]

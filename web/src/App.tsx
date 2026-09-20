@@ -4594,6 +4594,8 @@ export function App() {
                 {goalLedger.providerName && <span>{goalLedger.providerName} · {goalLedger.providerModel}</span>}
               </div>
               {goalLedger.error && <p className="error" role="status">{goalLedger.error} {goalLedgerFailureConsequence(goalLedger)}</p>}
+              {goalLedger.catchUpPending && !goalLedger.failureHeld && <p role="status">Accepted goal state is available while remaining evidence is processed at safe boundaries and during idle catch-up.</p>}
+              {goalLedger.failureHeld && <p role="status">Pending evidence is preserved. A relevant provider, runtime, prompt, or schema change will release it for another observation.</p>}
               {goalLedger.status === 'succeeded' && goalLedger.revision !== goalLedger.attemptRevision && <p role="status">The saved observation needs refresh before it can guide a new response.</p>}
               {goalLedger.delivery && <p className="goal-ledger-meta" role="status">
                 {goalDeliveryLabel(goalLedger.delivery)}{' '}

@@ -330,6 +330,8 @@ public sealed class ConversationEventsTests
             var ledger = snapshot.Data.GetProperty("goalLedger");
             Assert.Equal(selected.AttemptId, ledger.GetProperty("updateId").GetGuid());
             Assert.True(ledger.GetProperty("isolated").GetBoolean());
+            Assert.True(ledger.GetProperty("catchUpPending").GetBoolean());
+            Assert.True(ledger.GetProperty("failureHeld").GetBoolean());
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }

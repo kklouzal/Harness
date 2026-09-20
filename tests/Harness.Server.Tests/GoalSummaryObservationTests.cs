@@ -17,7 +17,7 @@ public sealed class GoalSummaryObservationTests
     public Task OneEntrySummaryReturnsToTheSameObservationBeforeAtomicReplacement() => Verify("short");
 
     [PostgreSqlFact]
-    public Task EightHundredCharactersCanBecomeTwoValidatedProgressDetails() => Verify("split");
+    public Task TwelveHundredCharactersCanBecomeTwoValidatedProgressDetails() => Verify("split");
 
     [PostgreSqlFact]
     public Task OverflowBeyondTwoEntriesCanBeDeclinedWithoutLosingTheOriginals() => Verify("too_long");
@@ -253,7 +253,7 @@ public sealed class GoalSummaryObservationTests
         if (scenario == "split")
         {
             var returned = summaries.RootElement[0].GetProperty("result");
-            Assert.Equal(800, returned.GetProperty("characterCount").GetInt32());
+            Assert.Equal(1200, returned.GetProperty("characterCount").GetInt32());
             Assert.True(returned.GetProperty("splitRequired").GetBoolean());
             Assert.Equal(plugin.SummaryText, returned.GetProperty("summary").GetString());
         }
@@ -294,7 +294,7 @@ public sealed class GoalSummaryObservationTests
             Assert.Equal(scenario == "split" ? 2 : 1, progress.Length);
             Assert.All(progress, detail =>
             {
-                Assert.InRange(detail.GetProperty("text").GetString()!.EnumerateRunes().Count(), 1, 768);
+                Assert.InRange(detail.GetProperty("text").GetString()!.EnumerateRunes().Count(), 1, 1024);
                 Assert.Equal(fixture.InitialMessage.ToString(), Assert.Single(detail.GetProperty("evidenceRefs").EnumerateArray()).GetString());
             });
         }
@@ -427,8 +427,8 @@ public sealed class GoalSummaryObservationTests
         internal int SummaryCalls { get; private set; }
         internal string Evidence { get; set; } = "";
         internal Func<Task>? BeforeSummary { get; set; }
-        internal string SummaryText => scenario == "split" ? new string('a', 400) + new string('b', 400)
-            : scenario == "too_long" ? new string('x', 1600)
+        internal string SummaryText => scenario == "split" ? new string('a', 600) + new string('b', 600)
+            : scenario == "too_long" ? new string('x', 2400)
             : "Coordinate mismatch corrected; targeted tests pass. Live verification is still pending.";
         public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) => GetOrchestrationMetadataAsync(provider, token);
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken token) => Task.FromResult(
@@ -526,11 +526,12 @@ public sealed class GoalSummaryObservationTests
                 return fields;
             }
             var operations = scenario == "split"
-                ? new[] { Operation("revise_detail", "d2", text[..400]), Operation("revise_detail", "d3", text[400..]) }
+                ? new[] { Operation("revise_detail", "d2", text[..600]), Operation("revise_detail", "d3", text[600..]) }
                 : new[] { Operation("revise_detail", "d2", text), Operation("retract_detail", "d3") };
             return Call(PersistentGoalLedgerContract.SubmissionFunction.Name, JsonSerializer.Serialize(new { decision = "apply", operations }));
         }
-        private static HarnessTextCompletion Call(string name, string arguments) =>
-            new(arguments, HarnessFinishReason.Completed, new(100, 10, 110), new("call_0", name, arguments));
+        private HarnessTextCompletion Call(string name, string arguments) =>
+            new(arguments, HarnessFinishReason.Completed, new(100, 10, 110),
+                new("call_" + GoalCalls.ToString(System.Globalization.CultureInfo.InvariantCulture), name, arguments));
     }
 }

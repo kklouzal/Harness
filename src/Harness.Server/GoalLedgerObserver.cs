@@ -18,6 +18,23 @@ internal sealed class GoalLedgerObserver(
         settings.Resolve(await runtimeSettings.GetAsync(token)).Observes;
     internal async Task<bool> GuidanceEnabledAsync(Guid owner, Guid conversation, CancellationToken token) =>
         settings.Resolve(await runtimeSettings.GetAsync(token)).IsActive(owner, conversation);
+    internal async Task<bool> TryGuidanceEnabledAsync(Guid owner, Guid conversation, CancellationToken token)
+    {
+        try
+        {
+            return await GuidanceEnabledAsync(owner, conversation, token);
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception exception)
+        {
+            logger.LogWarning(exception,
+                "Could not resolve goal-guidance mode for conversation {ConversationId}", conversation);
+            return false;
+        }
+    }
     // A terminal run and the next admitted run can overlap. Serialize only their
     // observer work; entries exist only while callers hold or await a lease.
     // This is process-local, matching Harness's single-runtime deployment.
@@ -58,8 +75,8 @@ internal sealed class GoalLedgerObserver(
         internal int References;
     }
 
-    internal const int PromptVersion = 23;
-    internal const int SchemaVersion = 5;
+    internal const int PromptVersion = 24;
+    internal const int SchemaVersion = 6;
     private static readonly JsonSerializerOptions PayloadOptions = new(JsonSerializerDefaults.Web)
     {
         Encoder = ModelInputJson.Options.Encoder,
@@ -69,8 +86,8 @@ internal sealed class GoalLedgerObserver(
         Maintain persistent user-authorized goals from the supplied ledger view and chronological evidence. Make exactly one advertised private tool call per response, never prose or parallel calls. submit_goal_delta is the terminal decision; goal_summarize is an optional nonterminal request returning wording and counts to this same observation. After its result, continue to the terminal submission. Validation feedback means none of that decision was applied. Submit the complete corrected intended batch against the supplied ledger, retaining still-justified operations; do not treat the rejected proposal as saved state. You cannot perform foreground work or answer the user. No hidden conversation continues between observations.
         Return apply with operations only for justified changes; an empty operations array acknowledges evidence without changing goals. Omitted goals and details remain unchanged. Preserve identity for the same intended outcome, including refinement and reopening. Create independently useful subgoals only when they advance authorized work; never create a goal per command or manufacture tasks for casual conversation. When no goal is currently actionable, use set_focus with goalRef=null; preserve valid goals whose execution is deferred.
         Reference existing goals as g plus their alias, details as d plus their alias, and new objects as new:name. Core owns durable identities and revisions. Every operation needs supplied evidenceRefs (event UUIDs) and a concise reason. Assistant plans/promises are not verified progress or new authorization. Tool success establishes only the operation actually checked; incomplete fragments, absent logs and media filenames do not prove overall or visual success.
-        Progress describes current established state, not an activity log. Aim for 400–500 Unicode characters per detail; 768 is the strict maximum. Preserve findings, uncertainty, unresolved checks and implementation-versus-verification distinctions. For related existing progress needing consolidation, prefer goal_summarize({"detailRefs":["d12","d15"]}): supply only distinct current progress aliases under one goal, not their text, UUIDs, constraints or acceptance checks. Core resolves stored text/context/evidence and uses the compaction model. At most two requests per evidence batch, including invalid or repeated requests; repeating the same selection reuses its result and still consumes a request. When it is no longer advertised, submit the final decision instead.
-        The summary is proposed wording, not new evidence and not an applied edit. Use Core's exact characterCount, splitRequired and evidenceRefs. Up to 768 characters normally uses one entry. Overflow normally uses TWO coherent entries, each comfortably below 768 and preferably balanced near the supplied target. Keep caveats with their claims and separate established work from pending verification; do not slice mechanically, invent facts or duplicate the summary. If the output exceeds two entries' raw 1536-character capacity, shorten it faithfully into at most two entries or leave the originals unchanged. Never silently truncate. Apply the same one-or-two coherent progress-entry rule to new findings that cannot comfortably fit one entry; a direct revise_detail still has the same hard limit.
+        Progress describes current established state, not an activity log. Aim for 400–600 Unicode characters per detail; 1024 is the strict maximum. Preserve findings, uncertainty, unresolved checks and implementation-versus-verification distinctions. For related existing progress needing consolidation, prefer goal_summarize({"detailRefs":["d12","d15"]}): supply only distinct current progress aliases under one goal, not their text, UUIDs, constraints or acceptance checks. Core resolves stored text/context/evidence and uses the compaction model. At most two requests per evidence batch, including invalid or repeated requests; repeating the same selection reuses its result and still consumes a request. When it is no longer advertised, submit the final decision instead.
+        The summary is proposed wording, not new evidence and not an applied edit. Use Core's exact characterCount, splitRequired and evidenceRefs. Up to 1024 characters normally uses one entry. Overflow normally uses TWO coherent entries, each comfortably below 1024 and preferably balanced near the supplied target. Keep caveats with their claims and separate established work from pending verification; do not slice mechanically, invent facts or duplicate the summary. If the output exceeds two entries' raw 2048-character capacity, shorten it faithfully into at most two entries or leave the originals unchanged. Never silently truncate. Apply the same one-or-two coherent progress-entry rule to new findings that cannot comfortably fit one entry; a direct revise_detail still has the same hard limit.
         The final submit_goal_delta revises/adds the needed progress entries and retracts only the superseded ones atomically. No constraint, acceptance check, unresolved blocker or goal state is removed or changed merely to fit. Reuse original source-event evidenceRefs returned by Core, not the summary/tool-call ID. A split entry cites evidence supporting that entry; the summary itself adds no independent proof. If the helper is unavailable or unsafe, preserve the originals and submit other justified changes (or an empty delta). A summary request is not a validation correction and does not consume one of the two corrective submissions. Only terminal apply validation can commit; source/revision changes or total-budget failure leave the originals intact.
         Keep the rendered ledger within its supplied budget and units: exact main-provider tokens where available, an explicitly labeled UTF-8 safety bound for native providers without exact counting. A 25% spillover permits useful updates while consolidation catches up; it is not a new target. Exceeding the target alone is not capacity_exceeded. Above 100%, aggressively consolidate redundant or superseded progress into concise supported current-state summaries and retract replaced entries in the same proposal. Prefer this cleanup over adding granular history. Preserve independent facts, uncertainty, constraints, acceptance checks and unresolved blockers; never invent evidence or change goal status just to fit. Core counts the proposed ledger and permits up to two corrective continuations, shared across validation and submission errors. The supplied measurement covers the prior projection; do not invent token savings.
         active means still pursued, not necessarily executing. Honor an explicitly active goal even when the user says not to execute its work yet. paused preserves deferred intent; satisfied requires completion evidence; cancelled requires abandonment or correction of an invalid inference. A focus shift or cancelled run does not automatically cancel goals. An explicit request to record a goal authorizes recording it even when execution is deferred. Future intended work normally starts paused. Completing children does not automatically complete their parent. Preserve explicit sequencing, inherited constraints, blockers and acceptance checks. Reparenting never silently removes restrictions. Do not restate unchanged wording.
@@ -109,8 +126,9 @@ internal sealed class GoalLedgerObserver(
             var result = await ObserveCoreAsync(ownerUserId, conversationId, runId, isolated,
                 cancellationToken, failClosed, executionScopeId);
             // A deterministic pre-attempt failure must publish its hold before
-            // another observer can enter. Deferral/cancellation/storage errors bypass this.
-            if (pendingWork is not null && !result.Disabled)
+            // another observer can enter. Persisted attempts settle themselves;
+            // successful batches must not pay for a guaranteed no-op transaction.
+            if (pendingWork is not null && result.NeedsAdmissionHold)
                 await store.HoldFailedAdmissionAsync(pendingWork, cancellationToken);
             return result.Projection;
         }
@@ -132,7 +150,7 @@ internal sealed class GoalLedgerObserver(
         CancellationToken cancellationToken, bool failClosed = false) =>
         ObserveAsync(owner, conversation, Guid.Empty, false, cancellationToken, failClosed, scope);
 
-    private async Task<(GoalLedgerProjection? Projection, bool Disabled)> ObserveCoreAsync(
+    private async Task<(GoalLedgerProjection? Projection, bool Disabled, bool NeedsAdmissionHold)> ObserveCoreAsync(
         Guid ownerUserId, Guid conversationId, Guid runId, bool isolated,
         CancellationToken cancellationToken, bool failClosed, Guid? executionScopeId)
     {
@@ -144,7 +162,7 @@ internal sealed class GoalLedgerObserver(
         {
             var runtime = await runtimeSettings.GetAsync(cancellationToken);
             effectiveSettings = settings.Resolve(runtime);
-            if (!effectiveSettings.Observes) return (null, true);
+            if (!effectiveSettings.Observes) return (null, true, false);
             var active = effectiveSettings.IsActive(ownerUserId, conversationId);
             provider = await providerRegistry.GetDefaultGoalLedgerAsync(
                 ownerUserId, cancellationToken);
@@ -153,7 +171,7 @@ internal sealed class GoalLedgerObserver(
             if (!source.HasNewEvents)
                 return (active && source.PreviousLedger is not null
                     ? GoalLedgerProjection.From(source.PreviousLedger, source.Revision)
-                    : null, false);
+                    : null, false, false);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             if (provider is null)
                 throw new GoalLedgerUnavailableException(
@@ -194,9 +212,15 @@ internal sealed class GoalLedgerObserver(
                     ? ReasoningBudgetPolicy.For(HarnessReasoningWorkload.GoalLedger, contextMaximum)
                     : (int?)null;
                 summaries = new GoalSummarySession(store, progressSummarizer,
-                    runtime.GoalLedgerEnableThinking, thinkingTokenBudget);
+                    runtime.GoalLedgerEnableThinking, thinkingTokenBudget, runtime);
                 var options = summaries.OptionsFor(source.PersistentState);
-                var headroom = checked(runtime.ReservedCompletionTokens + (thinkingTokenBudget ?? 0));
+                var headroom = runtime.ReservedCompletionTokens;
+                var minimumCompletionTokens = ReasoningBudgetPolicy.CompletionAllowance(
+                    GoalLedgerSettings.MinimumCompletionTokens, thinkingTokenBudget);
+                // One observation uses one coherent runtime snapshot. A settings
+                // update advances the durable generation for a fresh observation.
+                var promptCaching = RuntimePromptCaching.For(
+                    runtime, HarnessBackgroundPromptWorkload.GoalLedger);
                 var inputBytes = GoalLedgerStore.DefaultInputBudget(source.PreviousLedger, source.PersistentState, source.ContextEvidence);
                 var expansions = 0;
                 var contextFeedback = new List<HarnessMessage>();
@@ -204,7 +228,7 @@ internal sealed class GoalLedgerObserver(
                 HarnessTextUsage? batchUsage = null;
                 var usageKnown = true;
                 var correctionsUsed = 0;
-                for (var batch = 0; ; batch++)
+                while (true)
                 {
                     options = summaries.OptionsFor(source.PersistentState);
                     var renderedLedger = source.PreviousLedger is null ? "" : GoalGuidance.Snapshot(source.PreviousLedger);
@@ -215,8 +239,9 @@ internal sealed class GoalLedgerObserver(
                     var messages = WithContextFeedback(CreatePrompt(source.PreviousLedger, source.Events, source.EarlierEventsOmitted, source.PersistentState, source.ContextEvidence, budget), contextFeedback);
                     var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                         await promptMetrics.CountPlainPromptTokensAsync(provider, messages, options, timeout.Token));
-                    var maxCompletionTokens = CompletionAllowance(contextMaximum, promptTokens, headroom);
-                    while (maxCompletionTokens < GoalLedgerSettings.MinimumCompletionTokens)
+                    var maxCompletionTokens = CompletionAllowance(
+                        contextMaximum, promptTokens, headroom, thinkingTokenBudget);
+                    while (maxCompletionTokens < minimumCompletionTokens)
                     {
                         if (summaries.RequestsUsed > 0)
                             throw new GoalLedgerUnavailableException(
@@ -238,7 +263,8 @@ internal sealed class GoalLedgerObserver(
                         messages = WithContextFeedback(CreatePrompt(source.PreviousLedger, source.Events, source.EarlierEventsOmitted, source.PersistentState, source.ContextEvidence, budget), contextFeedback);
                         promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                             await promptMetrics.CountPlainPromptTokensAsync(provider, messages, options, timeout.Token));
-                        maxCompletionTokens = CompletionAllowance(contextMaximum, promptTokens, headroom);
+                        maxCompletionTokens = CompletionAllowance(
+                            contextMaximum, promptTokens, headroom, thinkingTokenBudget);
                     }
                     HarnessTextUsage? lastUsage = null;
                     async Task<HarnessTextCompletion> CompleteAsync(IReadOnlyList<HarnessMessage> input, int allowance)
@@ -251,8 +277,7 @@ internal sealed class GoalLedgerObserver(
                         {
                             result = await completion.CompleteNonStreamingAsync(
                                 provider, input, allowance, 0,
-                                GoalLedgerSettings.MaxProviderResponseBytes, RuntimePromptCaching.For(
-                                    await runtimeSettings.GetAsync(timeout.Token), HarnessBackgroundPromptWorkload.GoalLedger),
+                                GoalLedgerSettings.MaxProviderResponseBytes, promptCaching,
                                 options, timeout.Token);
                         }
                         catch (ProviderFunctionSubmissionException exception)
@@ -316,8 +341,9 @@ internal sealed class GoalLedgerObserver(
                             contextFeedback.AddRange(correction.Skip(input.Count));
                             var correctionTokens = ProviderResultContract.ValidatePromptTokenCount(
                                 await promptMetrics.CountPlainPromptTokensAsync(provider, correction, options, timeout.Token));
-                            var correctionAllowance = CompletionAllowance(contextMaximum, correctionTokens, headroom);
-                            if (correctionAllowance < GoalLedgerSettings.MinimumCompletionTokens)
+                            var correctionAllowance = CompletionAllowance(
+                                contextMaximum, correctionTokens, headroom, thinkingTokenBudget);
+                            if (correctionAllowance < minimumCompletionTokens)
                                 throw new GoalLedgerUnavailableException(
                                     "Goal tool submission was rejected and its correction cannot fit the unchanged evidence snapshot: " + feedback, rejected);
                             return await CompleteWithCorrectionAsync(correction, correctionAllowance);
@@ -344,8 +370,9 @@ internal sealed class GoalLedgerObserver(
                                     source.EarlierEventsOmitted, source.PersistentState, source.ContextEvidence, budget), contextFeedback);
                                 var continuationTokens = ProviderResultContract.ValidatePromptTokenCount(
                                     await promptMetrics.CountPlainPromptTokensAsync(provider, messages, options, timeout.Token));
-                                var continuationAllowance = CompletionAllowance(contextMaximum, continuationTokens, headroom);
-                                if (continuationAllowance < GoalLedgerSettings.MinimumCompletionTokens)
+                                var continuationAllowance = CompletionAllowance(
+                                    contextMaximum, continuationTokens, headroom, thinkingTokenBudget);
+                                if (continuationAllowance < minimumCompletionTokens)
                                     throw new GoalLedgerUnavailableException(
                                         "Goal summary feedback cannot fit with the unchanged evidence and completion headroom. No goal update was applied.");
                                 result = await CompleteWithCorrectionAsync(messages, continuationAllowance);
@@ -369,8 +396,9 @@ internal sealed class GoalLedgerObserver(
                                 contextFeedback.AddRange(messages.Skip(originalCount));
                                 var correctionTokens = ProviderResultContract.ValidatePromptTokenCount(
                                     await promptMetrics.CountPlainPromptTokensAsync(provider, messages, options, timeout.Token));
-                                var correctionAllowance = CompletionAllowance(contextMaximum, correctionTokens, headroom);
-                                if (correctionAllowance < GoalLedgerSettings.MinimumCompletionTokens)
+                                var correctionAllowance = CompletionAllowance(
+                                    contextMaximum, correctionTokens, headroom, thinkingTokenBudget);
+                                if (correctionAllowance < minimumCompletionTokens)
                                     throw new GoalLedgerUnavailableException(
                                         "Goal proposal was rejected and its correction cannot fit the unchanged evidence snapshot: "
                                         + TextBounds.Truncate(rejected.Message, 750), rejected);
@@ -430,35 +458,14 @@ internal sealed class GoalLedgerObserver(
                             inputBytes = checked((int)remainingInputBytes);
                             source = await store.ResizeAsync(source, ownerUserId, conversationId, inputBytes, timeout.Token);
                         }
-                        batch--; // Context work is part of this evidence batch, not another admitted batch.
                         continue;
                     }
-                    batchUsage = null;
-                    usageKnown = true;
-                    expansions = 0;
-                    contextFeedback.Clear();
-                    contextRequests.Clear();
-                    summaries = new GoalSummarySession(store, progressSummarizer,
-                        runtime.GoalLedgerEnableThinking, thinkingTokenBudget);
-                    options = summaries.OptionsFor(source.PersistentState);
                     failedUsage = null;
                     deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
-                    if (!source.HasMoreEvents)
-                        return (active ? GoalLedgerProjection.From(ledger, source.Revision) : null, false);
-                    // Earlier batches are durable; an interrupted catch-up resumes there.
-                    source = null;
-                    // Reaching the bounded batch budget is continuation, not a
-                    // rejected proposal. Do not create and hold another attempt.
-                    if (batch + 1 == GoalLedgerSettings.MaxBatchesPerObservation)
-                        throw new GoalLedgerUnavailableException(
-                            "Goal-ledger catch-up reached its batch limit. Saved progress is retained; remaining evidence is still pending.");
-                    source = await store.BeginAsync(ownerUserId, conversationId, runId, isolated,
-                        provider, timeout.Token, executionScopeId: executionScopeId);
-                    inputBytes = GoalLedgerStore.DefaultInputBudget(source.PreviousLedger, source.PersistentState, source.ContextEvidence);
-                    if (!source.HasNewEvents)
-                        return (active && source.PreviousLedger is not null
-                            ? GoalLedgerProjection.From(source.PreviousLedger, source.Revision)
-                            : null, false);
+                    // One accepted chronological evidence window is one dispatch.
+                    // Its cursor is durable, so the idle worker can rotate fairly
+                    // and resume without coupling unrelated windows to this timeout.
+                    return (active ? GoalLedgerProjection.From(ledger, source.Revision) : null, false, false);
                 }
             }
             catch (OperationCanceledException exception) when (
@@ -472,21 +479,22 @@ internal sealed class GoalLedgerObserver(
         {
             if (failClosed)
                 throw new GoalLedgerUnavailableException(exception.Message, exception);
-            return (null, false);
+            return (null, false, false);
         }
         catch (GoalLedgerAdmissionDeferredException) { throw; }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
             if (source is { HasNewEvents: true })
-                await TryFailAsync(source, ownerUserId, conversationId,
+                _ = await TryFailAsync(source, ownerUserId, conversationId,
                     "Goal-ledger observation was cancelled.", failedUsage, holdGeneration: false);
             throw;
         }
         catch (Exception exception)
         {
-            if (source is { HasNewEvents: true })
-                await TryFailAsync(source, ownerUserId, conversationId, FailureText(exception), failedUsage,
-                    holdGeneration: ShouldHoldFailure(exception));
+            var shouldHold = ShouldHoldFailure(exception);
+            var settled = source is { HasNewEvents: true }
+                && await TryFailAsync(source, ownerUserId, conversationId, FailureText(exception), failedUsage,
+                    holdGeneration: shouldHold);
             logger.LogWarning(exception,
                 "Goal-ledger observation failed for run {RunId} in rollout mode {Mode}",
                 runId, effectiveSettings.WireMode);
@@ -497,7 +505,7 @@ internal sealed class GoalLedgerObserver(
             if (failClosed)
                 throw new GoalLedgerUnavailableException(
                     TextBounds.Truncate(FailureText(exception), 1000), exception);
-            return (null, false);
+            return (null, false, shouldHold && !settled);
         }
     }
 
@@ -561,13 +569,16 @@ internal sealed class GoalLedgerObserver(
         + message.ToolCalls.Sum(call => (long)Encoding.UTF8.GetByteCount(call.CallId)
             + Encoding.UTF8.GetByteCount(call.Name) + Encoding.UTF8.GetByteCount(call.ArgumentsJson)));
 
-    internal static int CompletionAllowance(int contextMaximum, int promptTokens, int headroom)
+    internal static int CompletionAllowance(
+        int contextMaximum, int promptTokens, int headroom, int? thinkingTokenBudget = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximum);
         ArgumentOutOfRangeException.ThrowIfNegative(promptTokens);
         ArgumentOutOfRangeException.ThrowIfNegative(headroom);
         var available = (long)contextMaximum - promptTokens - headroom;
-        return available <= 0 ? 0 : (int)Math.Min(GoalLedgerSettings.MaxCompletionTokens, available);
+        var requestedMaximum = ReasoningBudgetPolicy.CompletionAllowance(
+            GoalLedgerSettings.MaxCompletionTokens, thinkingTokenBudget);
+        return available <= 0 ? 0 : (int)Math.Min(requestedMaximum, available);
     }
 
     internal static IReadOnlyList<HarnessMessage> CreatePrompt(
@@ -633,7 +644,7 @@ internal sealed class GoalLedgerObserver(
                 "Goal-ledger provider returned invalid token usage.");
     }
 
-    private async Task TryFailAsync(
+    private async Task<bool> TryFailAsync(
         GoalLedgerObservationSource source,
         Guid ownerUserId,
         Guid conversationId,
@@ -647,11 +658,13 @@ internal sealed class GoalLedgerObserver(
             await store.FailAsync(
                 source, ownerUserId, conversationId, error, cleanup.Token, usage, holdGeneration);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            return true;
         }
         catch (Exception exception)
         {
             logger.LogWarning(exception,
                 "Could not persist failure for goal-ledger update {UpdateId}", source.AttemptId);
+            return false;
         }
     }
 

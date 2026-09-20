@@ -88,8 +88,8 @@ public sealed class PersistentGoalLedgerTests
     }
 
     [Theory]
-    [InlineData(768, true)]
-    [InlineData(769, false)]
+    [InlineData(1024, true)]
+    [InlineData(1025, false)]
     public void DetailTextLimitCountsUnicodeCharactersAndPreservesAtomicity(int length, bool accepted)
     {
         var state = Apply(Empty, Add("a", "A"));
@@ -107,15 +107,15 @@ public sealed class PersistentGoalLedgerTests
         {
             var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, add));
             Assert.Contains("$.operations[0]", error.Message);
-            Assert.Contains("769 Unicode characters; maximum 768", error.Message);
+            Assert.Contains("1025 Unicode characters; maximum 1024", error.Message);
             Assert.True(error.ProposalRejected);
-            Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].add_detail.text", 769, 768, 500), error.TextLengthViolation);
+            Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].add_detail.text", 1025, 1024, 600), error.TextLengthViolation);
             var withDetail = Apply(state, Op("add_detail", ("newRef", "new:d"), ("goalRef", "g1"),
                 ("kind", "progress"), ("text", "Original")));
             var revisionError = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(withDetail,
                 Op("revise_detail", ("detailRef", "d2"), ("text", text))));
-            Assert.Contains("maximum 768", revisionError.Message);
-            Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].revise_detail.text", 769, 768, 500), revisionError.TextLengthViolation);
+            Assert.Contains("maximum 1024", revisionError.Message);
+            Assert.Equal(new GoalLedgerTextLengthViolation("$.operations[0].revise_detail.text", 1025, 1024, 600), revisionError.TextLengthViolation);
             Assert.Equal("Original", Assert.Single(Assert.Single(withDetail.Goals).Details).Text);
         }
         Assert.Empty(Assert.Single(state.Goals).Details);
@@ -157,7 +157,7 @@ public sealed class PersistentGoalLedgerTests
             var properties = variant.GetProperty("properties");
             Assert.Contains("1 to 500 Unicode characters", properties.GetProperty("reason").GetProperty("description").GetString());
             if (properties.TryGetProperty("text", out var text))
-                Assert.Contains("1 to 768 Unicode characters", text.GetProperty("description").GetString());
+                Assert.Contains("1 to 1024 Unicode characters", text.GetProperty("description").GetString());
         }
     }
 

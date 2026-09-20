@@ -9,13 +9,16 @@ const saved: ConversationGoalLedger = {
   error: null, startedAt: '2026-09-06T00:00:01Z', completedAt: '2026-09-06T00:00:02Z',
   providerName: 'Observer', providerModel: 'model', revision: 1,
   processedThroughMessageId: 'message', processedThroughCreatedAt: '2026-09-06T00:00:00Z',
+  catchUpPending: false, failureHeld: false,
   ledger: { focus: 'Review', goals: [{ outcome: 'Review the design', state: 'active', details: [] }] },
 }
 
 test('ledger status reports saved state without claiming it covers the current conversation', () => {
   assert.equal(goalLedgerStatusLabel(saved), 'saved revision 1')
   assert.equal(goalLedgerStatusLabel({ ...saved, status: 'pending', attemptRevision: 2 }), 'observing…')
-  assert.equal(goalLedgerStatusLabel({ ...saved, status: 'failed', attemptRevision: 2 }), 'last observation failed')
+  assert.equal(goalLedgerStatusLabel({ ...saved, status: 'failed', attemptRevision: 2 }), 'retry pending')
+  assert.equal(goalLedgerStatusLabel({ ...saved, catchUpPending: true }), 'catching up…')
+  assert.equal(goalLedgerStatusLabel({ ...saved, status: 'failed', catchUpPending: true, failureHeld: true }), 'needs correction')
   assert.equal(goalLedgerStatusLabel({ ...saved, attemptRevision: 2 }), 'refresh needed')
 })
 

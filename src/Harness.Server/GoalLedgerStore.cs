@@ -6,7 +6,11 @@ using NpgsqlTypes;
 internal sealed class GoalLedgerStore(IConfiguration configuration)
 {
     internal const int MaxObservedEvents = 128;
-    internal const int MaxObservedEventCharacters = 16_384;
+    // A large event is still cursor-fragmented, but one event can fill the
+    // default observer window. BeginAsync bounds the aggregate fetched text to
+    // this window plus one character of the next event as a continuation sentinel.
+    // Exact token fitting can subsequently shrink it without spending a generation.
+    internal const int MaxObservedEventCharacters = GoalLedgerSettings.DefaultObserverInputBytes;
     // JSON escaping expands one input UTF-8 byte to at most six bytes. Each of
     // three proposals has a bounded reason and fixed metadata/usage overhead.
     internal const int MaxRejectedProposalStorageBytes = (GoalLedgerSettings.MaxProposalCorrections + 1) * (GoalLedgerSettings.MaxProviderResponseBytes * 6 + 1000 * 6 + 1024);
@@ -142,14 +146,28 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                   OR ((at,kind,id)=(@at,@kind,@event) AND (char_length(content)>@offset
                     OR (@partial AND encode(sha256(convert_to(content,'UTF8')),'hex') IS DISTINCT FROM @hash)))
                 ORDER BY at,kind,id LIMIT @count
+            ), windowed AS (
+                SELECT pending.*,
+                  row_number() OVER (ORDER BY at,kind,id) AS ordinal,
+                  COALESCE(sum(GREATEST(char_length(content)-skip,0)) OVER (
+                    ORDER BY at,kind,id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING),0) AS preceding_characters
+                FROM pending
+            ), bounded AS (
+                SELECT windowed.*,
+                  CASE WHEN preceding_characters<@characters
+                    THEN GREATEST(1,LEAST(@characters::bigint,@characters-preceding_characters))::integer
+                    ELSE 1 END AS take
+                FROM windowed
+                WHERE preceding_characters<@characters OR ordinal=(
+                  SELECT min(ordinal) FROM windowed WHERE preceding_characters>=@characters)
             )
-            SELECT id,at,kind,role,substring(content FROM skip+1 FOR @characters),
+            SELECT id,at,kind,role,substring(content FROM skip+1 FOR take),
               skip,char_length(content),encode(sha256(convert_to(content,'UTF8')),'hex'),
               CASE WHEN kind=0 THEN (SELECT jsonb_agg(jsonb_build_object('start',start_offset,'end',end_offset,'origin',origin))
                 FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends
-                  WHERE message_id=pending.id AND start_offset<skip+@characters AND end_offset>skip
+                  WHERE message_id=bounded.id AND start_offset<skip+take AND end_offset>skip
                   ORDER BY start_offset LIMIT 1025) spans) ELSE NULL END
-            FROM pending ORDER BY at,kind,id;
+            FROM bounded ORDER BY at,kind,id;
             """, connection, transaction))
         {
             Identity(command, ownerUserId, conversationId);
@@ -371,11 +389,11 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
                       AND tool.provider_tool_name IS DISTINCT FROM 'skill_lookup'
                 )
                 SELECT id,role,substring(content FROM 1 FOR CASE WHEN (at,kind,id)=(@frontier,@kind,@event)
-                        THEN LEAST(16384,@offset) ELSE 16384 END),at,char_length(content),kind,
+                        THEN LEAST(@characters,@offset) ELSE @characters END),at,char_length(content),kind,
                     encode(sha256(convert_to(content,'UTF8')),'hex'),
                     CASE WHEN kind=0 THEN (SELECT jsonb_agg(jsonb_build_object('start',start_offset,'end',end_offset,'origin',origin))
                         FROM (SELECT start_offset,end_offset,origin FROM conversation_input_appends
-                            WHERE message_id=evidence.id AND start_offset<16384 ORDER BY start_offset LIMIT 1025) spans) ELSE NULL END
+                            WHERE message_id=evidence.id AND start_offset<@characters ORDER BY start_offset LIMIT 1025) spans) ELSE NULL END
                 FROM evidence WHERE (at,kind,id)<=(@frontier,@kind,@event) ORDER BY at,kind,id LIMIT 33;
                 """, connection, transaction);
             read.Parameters.AddWithValue("ids", ids);
@@ -384,6 +402,7 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             read.Parameters.AddWithValue("kind", source.InputCursor?.Kind ?? 0);
             read.Parameters.AddWithValue("event", source.InputCursor?.Id ?? Guid.Empty);
             read.Parameters.AddWithValue("offset", source.InputCursor?.Offset ?? 0);
+            read.Parameters.AddWithValue("characters", MaxObservedEventCharacters);
             await using var reader = await read.ExecuteReaderAsync(token);
             while (await reader.ReadAsync(token))
             {

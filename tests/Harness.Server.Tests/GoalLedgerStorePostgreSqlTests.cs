@@ -67,8 +67,27 @@ public sealed class GoalLedgerStorePostgreSqlTests
             var content = new string('x', 14_500);
             var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, content);
             Assert.NotNull(await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None));
-            Assert.InRange(plugin.CallCount, 2, GoalLedgerSettings.MaxBatchesPerObservation);
-            Assert.Equal(1, plugin.MetadataCallCount);
+            Assert.Equal(1, plugin.CallCount);
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var finish = new NpgsqlCommand(
+                    "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", connection);
+                finish.Parameters.AddWithValue("run", run);
+                await finish.ExecuteNonQueryAsync();
+            }
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync();
+                await using var query = new NpgsqlCommand(
+                    "SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'", connection);
+                query.Parameters.AddWithValue("conversation", conversation);
+                var scope = (Guid)(await query.ExecuteScalarAsync())!;
+                while (string.Concat(plugin.ObservedContents).Length < content.Length)
+                    Assert.NotNull(await observer.ObserveScopeAsync(owner.Id, conversation, scope, CancellationToken.None));
+            }
+            Assert.True(plugin.CallCount > 1);
+            Assert.Equal(plugin.CallCount, plugin.MetadataCallCount);
             Assert.Equal(content, string.Concat(plugin.ObservedContents));
             Assert.All(plugin.Admissions, admission =>
             {
@@ -329,15 +348,30 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 new HashSet<Guid>(), new HashSet<Guid>()), new(configuration),
                 new StaticGoalLedgerRegistry(provider), new([plugin]), broadcaster,
                 NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(4096));
-            var content = new string('x', GoalLedgerStore.MaxObservedEventCharacters * 9 + 10);
+            // This formerly required ten 16K provider generations. The wider
+            // fetch still leaves multiple cursor fragments, proving resumption.
+            var content = new string('x', 16_384 * 9 + 10);
             var (conversation, run) = await InsertRunningConversationAsync(cs, owner.Id, content);
-            await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => observer.ObserveAsync(
+            Assert.NotNull(await observer.ObserveAsync(
                 owner.Id, conversation, run, false, CancellationToken.None));
-            Assert.Equal(GoalLedgerSettings.MaxBatchesPerObservation, plugin.CallCount);
+            Assert.Equal(1, plugin.CallCount);
             Assert.Equal(1, plugin.MetadataCallCount);
+            Guid scope;
             await using (var connection = new NpgsqlConnection(cs))
             {
                 await connection.OpenAsync();
+                await using (var finish = new NpgsqlCommand(
+                    "UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run", connection))
+                {
+                    finish.Parameters.AddWithValue("run", run);
+                    await finish.ExecuteNonQueryAsync();
+                }
+                await using (var scopeQuery = new NpgsqlCommand(
+                    "SELECT id FROM execution_scopes WHERE conversation_id=@conversation AND kind='ordinary'", connection))
+                {
+                    scopeQuery.Parameters.AddWithValue("conversation", conversation);
+                    scope = (Guid)(await scopeQuery.ExecuteScalarAsync())!;
+                }
                 await using var query = new NpgsqlCommand("""
                     SELECT ledger.failed_generation<ledger.dirty_generation,
                         ledger.dirty_generation>ledger.observed_generation,
@@ -353,9 +387,49 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 Assert.True(reader.GetBoolean(1));
                 Assert.Equal(0, reader.GetInt64(2));
             }
-            Assert.NotNull(await observer.ObserveAsync(owner.Id, conversation, run, false, CancellationToken.None));
-            Assert.Equal(10, plugin.CallCount);
+            while (string.Concat(plugin.ObservedContents).Length < content.Length)
+                Assert.NotNull(await observer.ObserveScopeAsync(owner.Id, conversation, scope, CancellationToken.None));
+            Assert.InRange(plugin.CallCount, 2, 9);
+            Assert.Equal(plugin.CallCount, plugin.MetadataCallCount);
             Assert.Equal(content, string.Concat(plugin.ObservedContents));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task EvidenceAdmissionBoundsAggregateFetchedTextAcrossLargePendingEvents()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            cs, $"ledger-fetch-window-{Guid.NewGuid():N}", "Ledger fetch window test");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run) = await InsertRunningConversationAsync(
+                cs, owner.Id, "Preserve this requested outcome.");
+            await using (var connection = new NpgsqlConnection(cs))
+            {
+                await connection.OpenAsync(token);
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    SELECT gen_random_uuid(),@owner,@conversation,@run,sequence,'assistant',repeat(chr(96+sequence),50000)
+                    FROM generate_series(1,3) sequence;
+                    """, connection);
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversation);
+                command.Parameters.AddWithValue("run", run);
+                await command.ExecuteNonQueryAsync(token);
+            }
+
+            var source = await new GoalLedgerStore(configuration).BeginAsync(
+                owner.Id, conversation, run, false, null, token,
+                maxInputBytes: GoalLedgerSettings.MaxObserverInputBytes);
+            var fetchedCharacters = source.Events.Sum(item => item.Content.EnumerateRunes().Count());
+            Assert.InRange(fetchedCharacters,
+                GoalLedgerStore.MaxObservedEventCharacters,
+                GoalLedgerStore.MaxObservedEventCharacters + 1);
+            Assert.True(source.HasMoreEvents);
         }
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
@@ -596,6 +670,8 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 connectionString, owner.Id, "Observe this with reasoning enabled.");
             Assert.NotNull(await shadow.ObserveAsync(owner.Id, thinkingConversation, thinkingRun, false, CancellationToken.None));
             Assert.True(plugin.LastOptions!.EnableThinking);
+            Assert.Equal(1024, plugin.LastOptions.ThinkingTokenBudget);
+            Assert.Equal(3996, plugin.LastCompletionAllowance);
             runtime.Value = runtime.Value with { GoalLedgerMode = "shadow", GoalLedgerEnableThinking = false };
 
             var (activeConversation, activeRun) = await InsertRunningConversationAsync(

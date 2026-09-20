@@ -343,6 +343,7 @@ test('persistent goal projection accepts empty state and rejects duplicate ident
     error: null, startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z',
     providerName: null, providerModel: null, revision: 1,
     processedThroughMessageId: 'message', processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+    catchUpPending: false, failureHeld: false,
   }
   const accepts = (ledger: unknown) => isConversationState({ ...representativeConversationState(),
     goalLedger: { ...base, ledger } }, 'conversation-a')
@@ -380,6 +381,8 @@ test('conversation-state validation accepts a complete sparse goal ledger', () =
     revision: 4,
     processedThroughMessageId: 'message-a',
     processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+    catchUpPending: false,
+    failureHeld: false,
     ledger: {
       focus: 'Finish the feature',
       goals: [{
@@ -430,6 +433,8 @@ test('conversation-state validation rejects empty or contradictory goal ledgers'
     providerName: 'Observer', providerModel: 'gemma', revision: 1,
     processedThroughMessageId: 'message-a',
     processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+    catchUpPending: false,
+    failureHeld: false,
     ledger: { focus: 'Focus', goals: [] },
   }
   assert.equal(isConversationState({ ...state, goalLedger }, 'conversation-a'), false)

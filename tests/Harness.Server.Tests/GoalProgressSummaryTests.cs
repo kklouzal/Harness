@@ -151,23 +151,23 @@ public sealed class GoalProgressSummaryTests
         var selection = GoalProgressSummary.Select(State(), ["d2", "d3"]);
         var prompt = GoalProgressSummary.CreatePrompt(selection);
         Assert.Equal(2, prompt.Count);
-        Assert.Contains("no more than 768", prompt[0].Content);
+        Assert.Contains("no more than 1024", prompt[0].Content);
         using var input = JsonDocument.Parse(prompt[1].Content!);
         Assert.Equal(2, input.RootElement.GetProperty("selectedProgress").GetArrayLength());
         Assert.Equal("d4", input.RootElement.GetProperty("contextualRequirements")[0].GetProperty("detailRef").GetString());
-        Assert.Equal(768, input.RootElement.GetProperty("maximumCharacters").GetInt32());
+        Assert.Equal(1024, input.RootElement.GetProperty("maximumCharacters").GetInt32());
         Assert.False(input.RootElement.TryGetProperty("conversation", out _));
         Assert.Equal(new[] { Evidence }, selection.EvidenceRefs);
     }
 
     [Theory]
     [InlineData(500, false, 1, true)]
-    [InlineData(768, false, 1, true)]
-    [InlineData(769, true, 2, true)]
-    [InlineData(800, true, 2, true)]
-    [InlineData(1536, true, 2, true)]
-    [InlineData(1537, true, 3, false)]
-    [InlineData(4096, true, 6, false)]
+    [InlineData(1024, false, 1, true)]
+    [InlineData(1025, true, 2, true)]
+    [InlineData(1600, true, 2, true)]
+    [InlineData(2048, true, 2, true)]
+    [InlineData(2049, true, 3, false)]
+    [InlineData(4096, true, 4, false)]
     public void CompleteSummaryHasExactCountsAndHonestTwoEntryCapacity(int length, bool split, int minimum, bool fits)
     {
         var text = string.Concat(Enumerable.Repeat("😀", length));
@@ -215,7 +215,7 @@ public sealed class GoalProgressSummaryTests
         Assert.Equal(summary[..400], applied.Goals[0].Details[0].Text);
         Assert.Equal(summary[400..], applied.Goals[0].Details[1].Text);
         Assert.Equal(original.Goals[0].Details[2], applied.Goals[0].Details[2]);
-        operations[1]["text"] = new string('b', 769);
+        operations[1]["text"] = new string('b', 1025);
         Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
             JsonSerializer.Serialize(new { decision = "apply", operations }), original, new HashSet<string> { Evidence }));
         Assert.Equal("Parser mismatch found; a correction is implemented.", original.Goals[0].Details[0].Text);

@@ -2,7 +2,9 @@ import type { ConversationGoalLedger } from './appTypes.ts'
 
 export function goalLedgerStatusLabel(ledger: ConversationGoalLedger): string {
   if (ledger.status === 'pending') return 'observing…'
-  if (ledger.status === 'failed') return 'last observation failed'
+  if (ledger.failureHeld) return 'needs correction'
+  if (ledger.catchUpPending) return 'catching up…'
+  if (ledger.status === 'failed') return 'retry pending'
   if (ledger.revision !== ledger.attemptRevision) return 'refresh needed'
   return `saved revision ${ledger.revision}`
 }

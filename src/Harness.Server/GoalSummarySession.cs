@@ -5,7 +5,8 @@ using System.Text.Json;
 // independent retries. The final submit_goal_delta remains the sole goal writer.
 internal sealed class GoalSummarySession(
     GoalLedgerStore store, GoalProgressSummarizer summarizer,
-    bool enableThinking = false, int? thinkingTokenBudget = null)
+    bool enableThinking = false, int? thinkingTokenBudget = null,
+    RuntimeSettings? runtimeSnapshot = null)
 {
     private readonly Dictionary<string, (GoalSummaryResult Result, ProviderConfig? Provider)> cache = new(StringComparer.Ordinal);
     internal int RequestsUsed { get; private set; }
@@ -69,7 +70,7 @@ internal sealed class GoalSummarySession(
                         Audit("running", null), append: true, provider.Id, token);
                     started = true;
                     var generated = await summarizer.CompleteAsync(provider, prepared.Selection,
-                        availableTime - elapsed.Elapsed, token);
+                        availableTime - elapsed.Elapsed, token, runtimeSnapshot);
                     result = generated.Result;
                     summaryUsage = generated.Usage;
                 }

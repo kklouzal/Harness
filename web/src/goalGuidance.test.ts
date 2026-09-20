@@ -13,6 +13,7 @@ const ledger = (value: GoalGuidanceDelivery | null, revision = 4) => ({
   attemptSourceMessageId: 'source', attemptSourceCreatedAt: '2026-01-01T00:00:00Z', error: null,
   startedAt: '2026-01-01T00:00:00Z', completedAt: '2026-01-01T00:00:00Z', providerName: 'provider', providerModel: 'model',
   revision, processedThroughMessageId: 'source', processedThroughCreatedAt: '2026-01-01T00:00:00Z',
+  catchUpPending: false, failureHeld: false,
   ledger: { focus: 'Current task', goals: [] }, delivery: value,
 }) satisfies ConversationGoalLedger
 
