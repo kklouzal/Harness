@@ -3487,6 +3487,226 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    [PostgreSqlTheory]
+    [InlineData("{\"command\":")]
+    [InlineData("[1,{\"command\":\"never dispatch\"}]")]
+    [InlineData("\"not an object\"")]
+    [InlineData("null")]
+    [InlineData("17")]
+    [InlineData("true")]
+    [InlineData("{\"command\":\"first\",\"command\":\"second\"}")]
+    [InlineData("{\"command\":\"never\\u0000dispatch\"}")]
+    public async Task InvalidToolDocumentsReplayAsObjectsWithOriginalProvenanceWithoutChangingDurableAudit(string receivedArguments)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var requests = new List<JsonElement>();
+            var workspace = Workspace(fixture);
+            var runtime = new RecordingExecRuntime(workspace)
+            {
+                ExecutionOverride = _ => throw new InvalidOperationException("Invalid arguments dispatched a command.")
+            };
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                requests.Add(body.RootElement.Clone());
+                if (requests.Count > 1)
+                    _ = AssertInvalidToolReplay(requests[^1], "invalid_replay", receivedArguments);
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolStream("invalid_replay", ExecTool.Name, receivedArguments))
+                    : Sse(HttpStatusCode.OK, TextStream("Invalid call safely corrected."));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, claim,
+                providerContextService: CreateProviderContextService(), execRuntime: runtime);
+            Assert.Equal(2, requests.Count);
+            Assert.Equal(0, runtime.CallCount);
+            var audit = Assert.Single(await ReadToolReplayAuditAsync(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("invalid_replay", audit.CallId);
+            Assert.Equal(receivedArguments, audit.Arguments);
+            Assert.Equal("malformed_arguments", audit.Status);
+            Assert.Null(audit.Command);
+            Assert.Equal(audit.Result, AssertInvalidToolReplay(requests[1], audit.CallId, receivedArguments));
+            using (var storedResult = JsonDocument.Parse(audit.Result))
+            {
+                Assert.False(storedResult.RootElement.TryGetProperty("harnessReplay", out _));
+                Assert.False(string.IsNullOrWhiteSpace(storedResult.RootElement.GetProperty("error").GetString()));
+            }
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+
+            var continuedId = await QueueToolReplayContinuationAsync(fixture);
+            var continuedClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            Assert.Equal(continuedId, continuedClaim.Id);
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, continuedClaim,
+                providerContextService: CreateProviderContextService(), execRuntime: runtime);
+            Assert.Equal(3, requests.Count);
+            Assert.Equal(0, runtime.CallCount);
+            Assert.Equal(audit.Result, AssertInvalidToolReplay(requests[2], audit.CallId, receivedArguments));
+            Assert.Equal(audit, Assert.Single(await ReadToolReplayAuditAsync(fixture.ConnectionString, fixture.RunId)));
+            Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, continuedId));
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, continuedId, fixture.ConversationId)).Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task MixedFailedToolReplayPreservesGroupOrderValidObjectsAndByteExactResultsAcrossNewRuns()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            const string invalidJson = "{\"command\":\"unfinished\",";
+            const string invalidNonobject = "[\"not executable\"]";
+            const string validArguments = " \n{ \"path\": \"replay-valid.txt\" }\n ";
+            const string schemaInvalidObject = "{\"command\":\"   \"}";
+            var ids = new[] { "mixed_bad_json", "mixed_valid", "mixed_nonobject", "mixed_schema_error" };
+            var rawArguments = new[] { invalidJson, validArguments, invalidNonobject, schemaInvalidObject };
+            var calls = ids.Select((id, index) => new
+            {
+                index,
+                id,
+                type = "function",
+                function = new { name = index == 1 ? FileTools.ReadName : ExecTool.Name, arguments = rawArguments[index] }
+            }).ToArray();
+            var workspace = Workspace(fixture);
+            await File.WriteAllTextAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "replay-valid.txt"), "Valid sibling content\n");
+            var runtime = new RecordingExecRuntime(workspace)
+            { ExecutionOverride = _ => throw new InvalidOperationException("A malformed sibling dispatched a command.") };
+            var requests = new List<JsonElement>();
+            using var client = new HttpClient(new StubHandler(async request =>
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                requests.Add(body.RootElement.Clone());
+                if (requests.Count > 1)
+                {
+                    _ = AssertInvalidToolReplay(requests[^1], ids[0], invalidJson);
+                    _ = AssertInvalidToolReplay(requests[^1], ids[2], invalidNonobject);
+                    Assert.Equal(validArguments, ReplayCall(requests[^1], ids[1]).GetProperty("function").GetProperty("arguments").GetString());
+                    Assert.Equal(schemaInvalidObject, ReplayCall(requests[^1], ids[3]).GetProperty("function").GetProperty("arguments").GetString());
+                }
+                return requests.Count == 1
+                    ? Sse(HttpStatusCode.OK, ToolCallsStream(calls))
+                    : Sse(HttpStatusCode.OK, TextStream("Mixed call group safely corrected."));
+            }));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, claim,
+                providerContextService: CreateProviderContextService(), execRuntime: runtime);
+            Assert.Equal(2, requests.Count);
+            Assert.Equal(0, runtime.CallCount);
+            var audit = await ReadToolReplayAuditAsync(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(ids, audit.Select(row => row.CallId));
+            Assert.Equal(rawArguments, audit.Select(row => row.Arguments));
+            Assert.Equal(new[] { "malformed_arguments", "succeeded", "malformed_arguments", "malformed_arguments" }, audit.Select(row => row.Status));
+            Assert.Single(audit.Select(row => row.TurnId).Distinct());
+            Assert.Equal(new[] { 1, 2, 3, 4 }, audit.Select(row => row.Sequence));
+            Assert.All(audit.Where(row => row.Status == "malformed_arguments"), row => Assert.Null(row.Command));
+            Assert.Equal(FileTools.ReadName, audit[1].Command);
+            using (var validResult = JsonDocument.Parse(audit[1].Result))
+            {
+                Assert.Equal("success", validResult.RootElement.GetProperty("outcome").GetString());
+                Assert.Equal("Valid sibling content\n", validResult.RootElement.GetProperty("content").GetString());
+            }
+
+            var continuedId = await QueueToolReplayContinuationAsync(fixture);
+            var continuedClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            Assert.Equal(continuedId, continuedClaim.Id);
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, continuedClaim,
+                providerContextService: CreateProviderContextService(), execRuntime: runtime);
+            Assert.Equal(3, requests.Count);
+            Assert.Equal(0, runtime.CallCount);
+            foreach (var request in requests.Skip(1))
+            {
+                var group = ReplayGroup(request, ids[0]);
+                Assert.Equal(ids, group.GetProperty("tool_calls").EnumerateArray().Select(call => call.GetProperty("id").GetString()));
+                var results = request.GetProperty("messages").EnumerateArray()
+                    .Where(message => message.GetProperty("role").GetString() == "tool").ToArray();
+                Assert.Equal(ids, results.Select(result => result.GetProperty("tool_call_id").GetString()));
+                Assert.Equal(audit[0].Result, AssertInvalidToolReplay(request, ids[0], invalidJson));
+                Assert.Equal(audit[2].Result, AssertInvalidToolReplay(request, ids[2], invalidNonobject));
+                Assert.Equal(audit[1].Result, results[1].GetProperty("content").GetString());
+                Assert.Equal(audit[3].Result, results[3].GetProperty("content").GetString());
+                using var unchangedSchemaFailure = JsonDocument.Parse(results[3].GetProperty("content").GetString()!);
+                Assert.False(unchangedSchemaFailure.RootElement.TryGetProperty("harnessReplay", out _));
+                Assert.Contains("nonblank", unchangedSchemaFailure.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
+            }
+            Assert.Equal(audit, await ReadToolReplayAuditAsync(fixture.ConnectionString, fixture.RunId));
+            Assert.Empty(await ReadToolExecutions(fixture.ConnectionString, continuedId));
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, continuedId, fixture.ConversationId)).Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    private static JsonElement ReplayGroup(JsonElement request, string callId) => Assert.Single(
+        request.GetProperty("messages").EnumerateArray(), message =>
+            message.GetProperty("role").GetString() == "assistant"
+            && message.TryGetProperty("tool_calls", out var calls)
+            && calls.EnumerateArray().Any(call => call.GetProperty("id").GetString() == callId));
+
+    private static JsonElement ReplayCall(JsonElement request, string callId) => Assert.Single(
+        ReplayGroup(request, callId).GetProperty("tool_calls").EnumerateArray(),
+        call => call.GetProperty("id").GetString() == callId);
+
+    private static string AssertInvalidToolReplay(JsonElement request, string callId, string receivedArguments)
+    {
+        var call = ReplayCall(request, callId);
+        Assert.Equal(ExecTool.Name, call.GetProperty("function").GetProperty("name").GetString());
+        var arguments = call.GetProperty("function").GetProperty("arguments").GetString();
+        Assert.Equal("{}", arguments);
+        using var parsedArguments = JsonDocument.Parse(arguments!);
+        Assert.Equal(JsonValueKind.Object, parsedArguments.RootElement.ValueKind);
+        Assert.Empty(parsedArguments.RootElement.EnumerateObject());
+        var messages = request.GetProperty("messages").EnumerateArray().ToArray();
+        var result = Assert.Single(messages, message => message.GetProperty("role").GetString() == "tool"
+            && message.GetProperty("tool_call_id").GetString() == callId);
+        var group = ReplayGroup(request, callId);
+        Assert.True(Array.FindIndex(messages, message => message.Equals(group))
+            < Array.FindIndex(messages, message => message.Equals(result)));
+        using var envelope = JsonDocument.Parse(result.GetProperty("content").GetString()!);
+        Assert.Equal(new[] { "harnessReplay", "receivedResult" }, envelope.RootElement.EnumerateObject().Select(property => property.Name).Order(StringComparer.Ordinal));
+        var provenance = envelope.RootElement.GetProperty("harnessReplay");
+        Assert.True(provenance.GetProperty("argumentsReplacedForReplay").GetBoolean());
+        Assert.Equal(receivedArguments, provenance.GetProperty("receivedArguments").GetString());
+        Assert.Equal(2, provenance.EnumerateObject().Count());
+        return Assert.IsType<string>(envelope.RootElement.GetProperty("receivedResult").GetString());
+    }
+
+    private static async Task<Guid> QueueToolReplayContinuationAsync(Fixture fixture)
+    {
+        var continuedId = Guid.NewGuid();
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand("""
+            INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@continued,@owner,@conversation,'queued');
+            INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                VALUES(@message,@owner,@conversation,@continued,0,'user','Continue after failed tool correction.');
+            """, connection);
+        command.Parameters.AddWithValue("continued", continuedId); command.Parameters.AddWithValue("owner", fixture.UserId);
+        command.Parameters.AddWithValue("conversation", fixture.ConversationId); command.Parameters.AddWithValue("message", Guid.NewGuid());
+        await command.ExecuteNonQueryAsync(TestContext.Current.CancellationToken);
+        return continuedId;
+    }
+
+    private sealed record ToolReplayAudit(string CallId, Guid TurnId, string Arguments, string Status,
+        string? Command, string Result, int Sequence);
+
+    private static async Task<ToolReplayAudit[]> ReadToolReplayAuditAsync(string connectionString, Guid runId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(TestContext.Current.CancellationToken);
+        await using var command = new NpgsqlCommand("""
+            SELECT provider_call_id,provider_turn_id,provider_arguments_json,status,command,provider_result_content,sequence
+            FROM tool_executions WHERE run_id=@run ORDER BY sequence;
+            """, connection);
+        command.Parameters.AddWithValue("run", runId);
+        await using var reader = await command.ExecuteReaderAsync(TestContext.Current.CancellationToken);
+        var rows = new List<ToolReplayAudit>();
+        while (await reader.ReadAsync(TestContext.Current.CancellationToken))
+            rows.Add(new(reader.GetString(0), reader.GetGuid(1), reader.GetString(2), reader.GetString(3),
+                reader.IsDBNull(4) ? null : reader.GetString(4), reader.GetString(5), reader.GetInt32(6)));
+        return rows.ToArray();
+    }
+
     [PostgreSqlFact]
     public async Task AskUserCompletesDeterministicallyWithoutAnotherProviderTurn()
     {

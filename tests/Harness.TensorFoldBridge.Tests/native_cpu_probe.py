@@ -5,6 +5,7 @@ generation are initialized. The initialized native App supplies the independent
 generation-preparation oracle; this probe is also reusable in the built image.
 """
 import base64
+from copy import deepcopy
 from dataclasses import replace
 import io
 from pathlib import Path
@@ -94,20 +95,22 @@ if has_grammar:
 results = []
 for index, request in enumerate(requests):
     request = {"model": app.served, "max_tokens": 1, **request}
-    prepared = app.prepare(request, True)
-    counted = count_request(app, {**request, "return_tokens": True}, RequestError)
+    # Independent inputs: neither native nor bridge preparation may warm or
+    # normalize a shared nested message into the other's oracle.
+    prepared = app.prepare(deepcopy(request), True)
+    counted = count_request(app, {**deepcopy(request), "return_tokens": True}, RequestError)
     assert counted["tokens"] == prepared.prompt, f"case {index}: count/native prompt mismatch"
     # Small context is intentional: native rejects; count remains exact, while
     # original app state and metadata are untouched by the count operation.
     small = App(app.engine, model_dir, app.served, default_thinking=True,
                 context_window=8, vision_max_images=50)
     try:
-        small.prepare(request, True)
+        small.prepare(deepcopy(request), True)
     except RequestError:
         pass
     else:
         raise AssertionError("native unexpectedly admitted an over-context prompt")
-    too_large = count_request(small, request, RequestError)
+    too_large = count_request(small, deepcopy(request), RequestError)
     assert too_large["count"] == len(prepared.prompt)
     assert small.effective_context_window == 8
     results.append({"case": index, "count": counted["count"], "over_context_count": too_large["count"],

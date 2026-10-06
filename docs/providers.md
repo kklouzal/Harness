@@ -29,6 +29,15 @@ llama.cpp, vLLM and TensorFold adapters translate the shared transcript/tool cat
 
 The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
 
+Historical function arguments must be template-ready JSON objects (depth at most 32,
+duplicate-free properties and persistable decoded text). Unsafe documents replay
+as `{}` with explicit `harnessReplay` original-argument provenance and the unchanged
+original result in `receivedResult`; raw stored arguments/results are never rewritten.
+Live correction, resumed history, counting, generation and maintenance share this
+projection. Valid object arguments, including schema-rejected calls, stay exact.
+This prevents a rejected tool call from poisoning TensorFold's native chat template;
+it does not authorize execution or replay of an external effect.
+
 Exact prompt measurement is provider-specific. llama.cpp uses its template/tokenization facilities with the actual selected model and matching generation options; vLLM uses its supported model/tokenization contract. Training context size, another model’s metadata, byte length, or cumulative usage is not substituted for runtime capacity. Required measurement follows the configured timeout and cancellation; informational probes have their own short deadline.
 
 ## TensorFold

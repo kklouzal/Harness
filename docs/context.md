@@ -37,6 +37,13 @@ Fragment planning is not an additive exact-token accounting contract. Native-tem
 
 Maintenance failures before summary creation are retained per execution scope/kind and shown in Chat, with phase/provider, bounded diagnostic and repeated-failure count. Resolution is version-checked so a concurrent newer failure cannot be cleared. Publication also verifies the full counted context, relevant provider/settings and exact tool-source snapshot: steering or changed evidence invalidates the candidate, leaving the prior authoritative projection intact. Successful publication is not relabeled failed because an auxiliary diagnostic read/write later fails.
 
+Malformed/non-object historical tool arguments use the same explicit, provenance-
+preserving replay projection as live correction and generation. Paired measurement
+windows include the original argument evidence; call-weight windows keep their
+deliberately empty result. Expanded replay content counts against the existing UTF-8
+limits. Published pair summaries use derived summary arguments, never resurrecting
+retired raw arguments. Original database receipts are unchanged.
+
 Conversation output allowance derives from the configured UTF-16 character targets, including the 15% character spill margin and minimum allocation. It is not a claim that one character equals one token. Requests are admitted against the summarizer’s actual capacity, splitting bounded inputs where necessary. Incomplete output or a completed summary above its spill ceiling fails; no material tail is silently clipped and partial summary chunks do not replace history. Existing source history and the previous active projection remain intact on failure. Optional thinking follows runtime `compactionEnableThinking` (off by default), with matching counting/generation options. Foreground maintenance counts the immutable run's selected reasoning mode, including its null/default mode; idle ordinary maintenance counts the current conversation selection. Only the defined explicit transient rejections receive their bounded retry.
 
 Native Codex may perform its own internal reduction. Harness does not interrupt arbitrary native callbacks on a usage signal: that signal does not prove all siblings settled or media was consumed. Opaque provider-internal summaries and retention are not fully controllable by Harness.

@@ -1,5 +1,6 @@
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
+using System.Text.Json;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -30,9 +31,13 @@ public sealed class ToolPairAccountingTests
     public Task ActiveLedgerIsCountedOnceAsGuidanceWithoutAnActiveCompaction() =>
         CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, ledger: true);
 
+    [PostgreSqlFact]
+    public Task MalformedStoredArgumentsUseSafeCallAndPairedEvidenceInEveryMeasurementWindow() =>
+        CheckAsync(assistantBytes: 1, resultBytes: 100, expectedSummaries: 0, malformed: true);
+
     private static async Task CheckAsync(
         int assistantBytes, int resultBytes, int expectedSummaries,
-        bool native = false, bool ledger = false)
+        bool native = false, bool ledger = false, bool malformed = false)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = PostgresTestSupport.Configuration(
@@ -70,14 +75,18 @@ public sealed class ToolPairAccountingTests
                     provider_call_id, provider_turn_id, assistant_message_id, provider_tool_name,
                     provider_arguments_json, provider_result_content, provider_pair_summary,
                     provider_pair_summarized_at, provider_pair_compacted_at,
-                    command, status, stdout, stderr, exit_code, requested_at, started_at, completed_at)
+                    command, status, stdout, stderr, exit_code, error, requested_at, started_at, completed_at)
                 SELECT gen_random_uuid(), @owner, @agent, @conversation, @run, n, n + 1,
-                       'call-' || n::text, @turn, @assistant, 'exec', '{}',
+                       'call-' || n::text, @turn, @assistant, 'exec',
+                       CASE WHEN @malformed AND n=1 THEN '{bad' ELSE '{}' END,
                        CASE WHEN @native AND n=1 THEN repeat('r', 900000) ELSE repeat('r', @result_bytes) END,
                        CASE WHEN @native AND n=1 THEN 'Previously summarized.' ELSE NULL END,
                        CASE WHEN @native AND n=1 THEN now() ELSE NULL END,
                        CASE WHEN @native AND n=1 THEN now() ELSE NULL END,
-                       'recorded command', 'succeeded', '', '', 0,
+                       CASE WHEN @malformed AND n=1 THEN NULL ELSE 'recorded command' END,
+                       CASE WHEN @malformed AND n=1 THEN 'malformed_arguments' ELSE 'succeeded' END,
+                       '', '', CASE WHEN @malformed AND n=1 THEN NULL ELSE 0 END,
+                       CASE WHEN @malformed AND n=1 THEN 'Arguments were invalid JSON' ELSE NULL END,
                        now() - interval '4 minutes', now() - interval '4 minutes', now() - interval '4 minutes'
                 FROM generate_series(1,2) n;
                 INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
@@ -96,6 +105,7 @@ public sealed class ToolPairAccountingTests
                 command.Parameters.AddWithValue("assistant_bytes", assistantBytes);
                 command.Parameters.AddWithValue("result_bytes", resultBytes);
                 command.Parameters.AddWithValue("native", native);
+                command.Parameters.AddWithValue("malformed", malformed);
                 await command.ExecuteNonQueryAsync();
             }
 
@@ -119,6 +129,34 @@ public sealed class ToolPairAccountingTests
             count.Parameters.AddWithValue("owner", owner.Id);
             Assert.Equal((long)expectedSummaries, await count.ExecuteScalarAsync());
             Assert.Equal(assistantBytes >= 15_000 ? 2 : 0, plugin.Completions);
+            if (malformed)
+            {
+                var windows = plugin.Counted.Where(messages => messages.Any(m => m.ToolCalls.Any(c => c.CallId == "call-1"))).ToArray();
+                Assert.Equal(2, windows.Length);
+                foreach (var window in windows)
+                {
+                    var call = Assert.Single(window.SelectMany(m => m.ToolCalls));
+                    Assert.Equal("{}", call.ArgumentsJson);
+                    using var result = JsonDocument.Parse(Assert.Single(window, m => m.Kind == HarnessMessageKind.ToolResult).Content!);
+                    Assert.Equal("{bad", result.RootElement.GetProperty("harnessReplay").GetProperty("receivedArguments").GetString());
+                }
+                Assert.Equal(new[] { 0, resultBytes }, windows.Select(window =>
+                {
+                    using var result = JsonDocument.Parse(Assert.Single(window, m => m.Kind == HarnessMessageKind.ToolResult).Content!);
+                    return result.RootElement.GetProperty("receivedResult").GetString()!.Length;
+                }));
+                await using var original = new NpgsqlCommand("""
+                    SELECT provider_arguments_json, provider_result_content, status, command
+                    FROM tool_executions WHERE conversation_id=@conversation AND provider_call_id='call-1';
+                    """, connection);
+                original.Parameters.AddWithValue("conversation", conversation);
+                await using var reader = await original.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("{bad", reader.GetString(0));
+                Assert.Equal(new string('r', resultBytes), reader.GetString(1));
+                Assert.Equal("malformed_arguments", reader.GetString(2));
+                Assert.True(reader.IsDBNull(3));
+            }
             if (ledger)
             {
                 var occupancy = Assert.Single(plugin.Counted, messages => messages.Any(message =>
@@ -180,6 +218,11 @@ public sealed class ToolPairAccountingTests
             HarnessToolChoice toolChoice, CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
+            foreach (var call in messages.SelectMany(message => message.ToolCalls))
+            {
+                using var arguments = JsonDocument.Parse(call.ArgumentsJson);
+                Assert.Equal(JsonValueKind.Object, arguments.RootElement.ValueKind);
+            }
             Assert.Contains(messages, message => message.Kind == HarnessMessageKind.User);
             Counted.Add(messages.ToArray());
             return Task.FromResult(1 + HarnessTranscript.MeasureUtf8(messages));

@@ -45,8 +45,9 @@ internal static class PrivateToolFeedback
         for (var index = 0; index < receivedCalls.Count; index++)
         {
             var received = receivedCalls[index];
-            var replayable = IsObject(received.ArgumentsJson);
-            calls[index] = new(received.CallId, received.Name, replayable ? received.ArgumentsJson : "{}");
+            var replay = ToolCallReplay.Create(received);
+            var replayable = !replay.ArgumentsReplaced;
+            calls[index] = replay.Call;
             JsonObject payload;
             try { payload = JsonNode.Parse(resultContent, documentOptions: new() { MaxDepth = 32 }) as JsonObject ?? new() { ["result"] = resultContent }; }
             catch (JsonException) { payload = new() { ["result"] = resultContent }; }
@@ -65,29 +66,4 @@ internal static class PrivateToolFeedback
         return results;
     }
 
-    private static bool ValidJson(JsonElement value)
-    {
-        if (value.ValueKind == JsonValueKind.Object)
-        {
-            var names = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var property in value.EnumerateObject())
-                if (!names.Add(property.Name) || !TextBounds.IsPersistable(property.Name) || !ValidJson(property.Value)) return false;
-        }
-        else if (value.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in value.EnumerateArray()) if (!ValidJson(item)) return false;
-        }
-        else if (value.ValueKind == JsonValueKind.String && !TextBounds.IsPersistable(value.GetString()!)) return false;
-        return true;
-    }
-
-    private static bool IsObject(string arguments)
-    {
-        try
-        {
-            using var document = JsonDocument.Parse(arguments, new JsonDocumentOptions { MaxDepth = 32 });
-            return document.RootElement.ValueKind == JsonValueKind.Object && ValidJson(document.RootElement);
-        }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException) { return false; }
-    }
 }

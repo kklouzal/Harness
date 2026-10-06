@@ -915,9 +915,10 @@ internal sealed class RunWorker(
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
 
+            var replays = turn.ToolCalls.Select(ToolCallReplay.Create).ToArray();
             messages.Add(HarnessMessage.Assistant(
                 turn.AssistantContent,
-                turn.ToolCalls));
+                replays.Select(replay => replay.Call).ToArray()));
             if (!string.IsNullOrWhiteSpace(turn.AssistantContent)) ledgerRefresh?.Request();
 
             var toolContext = new ToolExecutionContext(
@@ -949,7 +950,8 @@ internal sealed class RunWorker(
                 {
                     messages.Add(ToolResultMessage(
                         parsedCall.Call.ProviderCallId,
-                        MalformedToolResultContent(parsedCall.ArgumentError)).WithSource(parsedCall.ExecutionId));
+                        replays[callIndex].ResultContent(
+                            MalformedToolResultContent(parsedCall.ArgumentError))).WithSource(parsedCall.ExecutionId));
                     deltaBroadcaster?.NotifyDurableStateChanged(
                         claim.OwnerUserId, claim.ConversationId);
                     continue;
@@ -970,7 +972,8 @@ internal sealed class RunWorker(
                     {
                         messages.Add(ToolResultMessage(
                             wave[waveIndex].Call.ProviderCallId,
-                            results[waveIndex].Content).WithSource(wave[waveIndex].ExecutionId));
+                            replays[callIndex + waveIndex].ResultContent(
+                                results[waveIndex].Content)).WithSource(wave[waveIndex].ExecutionId));
                     }
 
                     callIndex = waveEnd - 1;
@@ -991,7 +994,8 @@ internal sealed class RunWorker(
                     return;
                 }
                 messages.Add(HarnessMessage.ToolResult(
-                    parsedCall.Call.ProviderCallId, result.Content, result.Image, result.Video).WithSource(parsedCall.ExecutionId));
+                    parsedCall.Call.ProviderCallId, replays[callIndex].ResultContent(result.Content),
+                    result.Image, result.Video).WithSource(parsedCall.ExecutionId));
             }
 
             // Native steering owns wake delivery for steering-capable providers. Keeping

@@ -246,7 +246,7 @@ public sealed class HarnessTranscriptTests
     }
 
     [Fact]
-    public void MalformedDurableToolArgumentsRemainRepresentable()
+    public void MalformedDurableToolArgumentsRemainExactEvidenceInTemplateSafeReplay()
     {
         var runId = Guid.NewGuid();
         var assistantId = Guid.NewGuid();
@@ -268,9 +268,16 @@ public sealed class HarnessTranscriptTests
         var assistant = serialized.RootElement.EnumerateArray()
             .Single(item => item.GetProperty("role").GetString() == "assistant");
         Assert.Equal(
-            "{not-json",
+            "{}",
             assistant.GetProperty("tool_calls")[0]
                 .GetProperty("function").GetProperty("arguments").GetString());
+        var result = serialized.RootElement.EnumerateArray()
+            .Single(item => item.GetProperty("role").GetString() == "tool");
+        using var evidence = JsonDocument.Parse(result.GetProperty("content").GetString()!);
+        Assert.Equal("{not-json", evidence.RootElement.GetProperty("harnessReplay")
+            .GetProperty("receivedArguments").GetString());
+        Assert.Equal(tools[0].ResultContent, evidence.RootElement.GetProperty("receivedResult").GetString());
+        Assert.Equal("{not-json", tools[0].ArgumentsJson);
     }
 
     [Fact]

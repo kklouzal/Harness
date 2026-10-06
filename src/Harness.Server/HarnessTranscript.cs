@@ -564,14 +564,18 @@ internal static class HarnessTranscript
                 : null;
             if (assistantContent is not null)
                 AddContextContentBytes(ref aggregateContentBytes, assistantContent);
+            var replays = tools.Select(tool => ToolCallReplay.Create(
+                new HarnessToolCall(tool.CallId, tool.ToolName,
+                    tool.IsSummary ? SummaryDerivedArguments() : tool.ArgumentsJson))).ToArray();
             var assistantMessage = HarnessMessage.Assistant(assistantContent,
-                tools.Select(tool => new HarnessToolCall(tool.CallId, tool.ToolName, tool.ArgumentsJson)).ToArray());
+                replays.Select(replay => replay.Call).ToArray());
             result.Add(assistantId is { } sourceId ? assistantMessage.WithSource(sourceId) : assistantMessage);
-            foreach (var tool in tools)
+            for (var toolIndex = 0; toolIndex < tools.Count; toolIndex++)
             {
-                var resultContent = tool.IsSummary
+                var tool = tools[toolIndex];
+                var resultContent = replays[toolIndex].ResultContent(tool.IsSummary
                     ? SummaryResultContent(tool.ResultContent)
-                    : tool.ResultContent;
+                    : tool.ResultContent);
                 AddContextContentBytes(ref aggregateContentBytes, resultContent);
                 result.Add(HarnessMessage.ToolResult(tool.CallId, resultContent).WithSource(tool.Id));
             }

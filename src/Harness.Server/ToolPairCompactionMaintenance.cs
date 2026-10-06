@@ -612,17 +612,16 @@ internal sealed class ToolPairCompactionMaintenance(
         var argumentsJson = tool.PairSummary is null
             ? tool.ArgumentsJson
             : HarnessTranscript.SummaryDerivedArguments();
+        var replay = ToolCallReplay.Create(new HarnessToolCall(
+            tool.ProviderCallId, tool.ToolName, argumentsJson));
         return
         [
             HarnessMessage.Instruction(""),
             HarnessMessage.Assistant(null,
             [
-                new HarnessToolCall(
-                    tool.ProviderCallId,
-                    tool.ToolName,
-                    argumentsJson)
+                replay.Call
             ]),
-            HarnessMessage.ToolResult(tool.ProviderCallId, resultContent)
+            HarnessMessage.ToolResult(tool.ProviderCallId, replay.ResultContent(resultContent))
         ];
     }
 
