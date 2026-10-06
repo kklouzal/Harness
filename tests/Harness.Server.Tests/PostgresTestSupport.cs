@@ -53,6 +53,15 @@ internal static class PostgresTestSupport
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
+        // Explicit owned fixture teardown, not a production deletion cascade.
+        // Raw user DELETE survival is independently tested for pending copies.
+        await using (var exists = new NpgsqlCommand("SELECT to_regclass('managed_attachment_retirements') IS NOT NULL", connection))
+            if ((bool)(await exists.ExecuteScalarAsync())!)
+            {
+                await using var retirements = new NpgsqlCommand("DELETE FROM managed_attachment_retirements WHERE owner_user_id=ANY(@ids)", connection);
+                retirements.Parameters.AddWithValue("ids", userIds);
+                await retirements.ExecuteNonQueryAsync();
+            }
         await using var command = new NpgsqlCommand("DELETE FROM users WHERE id = ANY(@ids)", connection);
         command.Parameters.AddWithValue("ids", userIds);
         await command.ExecuteNonQueryAsync();
@@ -91,12 +100,8 @@ internal sealed class DatabaseApplicationFactory(
 internal sealed class NoopExecRuntime : IExecRuntime
 {
     public Task<ExecTool.ExecResult> ExecuteAsync(
-        Guid agentId, string command, TimeSpan timeout, Guid executionId,
+        Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
         CancellationToken cancellationToken) => throw new NotSupportedException();
-
-    public Task<ExecFileResult> ExecuteToFilesAsync(
-        Guid agentId, string command, string stdoutRelativePath, string stderrRelativePath,
-        TimeSpan? timeout, CancellationToken cancellationToken) => throw new NotSupportedException();
 
     public Task<InteractiveResult> ExecuteInteractiveAsync(
         Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,

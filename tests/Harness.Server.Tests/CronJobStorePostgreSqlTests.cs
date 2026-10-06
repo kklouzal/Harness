@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class CronJobStorePostgreSqlTests
+public sealed partial class CronJobStorePostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task MutationsEnforceRevisionAndActiveRunGuardsThenDeleteHistory()

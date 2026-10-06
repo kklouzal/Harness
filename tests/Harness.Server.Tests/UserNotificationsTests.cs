@@ -1,12 +1,137 @@
 using System.Security.Cryptography;
+using System.Net;
 using System.Text.Json;
+using Lib.Net.Http.WebPush;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
+using Microsoft.AspNetCore.Hosting.Server;
+using Microsoft.AspNetCore.Hosting.Server.Features;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
 public sealed class UserNotificationsTests
 {
+    [Fact]
+    public async Task DefaultPushTransportDoesNotFollowAnActualLoopbackRedirect()
+    {
+        var builder = WebApplication.CreateSlimBuilder();
+        builder.Logging.ClearProviders();
+        builder.WebHost.UseUrls("http://127.0.0.1:0");
+        await using var app = builder.Build();
+        var redirected = 0;
+        app.MapPost("/start", async context =>
+        {
+            await context.Request.Body.CopyToAsync(Stream.Null, context.RequestAborted);
+            context.Response.StatusCode = 307;
+            context.Response.Headers.Location = "/destination";
+        });
+        app.MapPost("/destination", context =>
+        {
+            Interlocked.Increment(ref redirected);
+            context.Response.StatusCode = 201;
+            return Task.CompletedTask;
+        });
+        await app.StartAsync(TestContext.Current.CancellationToken);
+        var origin = Assert.Single(app.Services.GetRequiredService<IServer>()
+            .Features.Get<IServerAddressesFeature>()!.Addresses);
+        var keys = P256Keys();
+        using var transport = new WebPushTransport(new(true, keys.Public, keys.Private, "mailto:operator@example.test"));
+        var subscription = new PushSubscription { Endpoint = origin + "/start" };
+        subscription.SetKey(PushEncryptionKeyName.P256DH, keys.Public);
+        subscription.SetKey(PushEncryptionKeyName.Auth, Key(16));
+        var error = await Assert.ThrowsAsync<PushServiceClientException>(() =>
+            transport.Client.RequestPushMessageDeliveryAsync(subscription, new PushMessage("isolated fixture"),
+                TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5)));
+        Assert.Equal(HttpStatusCode.TemporaryRedirect, error.StatusCode);
+        Assert.Equal(0, Volatile.Read(ref redirected));
+        await app.StopAsync(TestContext.Current.CancellationToken);
+    }
+
+    [Theory]
+    [InlineData(HttpStatusCode.OK, true)]
+    [InlineData(HttpStatusCode.Created, true)]
+    [InlineData(HttpStatusCode.Accepted, true)]
+    [InlineData(HttpStatusCode.TemporaryRedirect, false)]
+    [InlineData(HttpStatusCode.Gone, false)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, false)]
+    public async Task PushTransportPreservesStatusWithoutReadingOrReplayingUntrustedBody(HttpStatusCode status, bool accepted)
+    {
+        var keys = P256Keys();
+        var body = new UnreadablePushBody();
+        var handler = new PushReplyHandler(() => new(status)
+        {
+            Content = body,
+            Headers = { Location = new Uri("https://127.0.0.1/private"), RetryAfter = new(TimeSpan.FromHours(1)) }
+        });
+        using var transport = new WebPushTransport(new(true, keys.Public, keys.Private, "mailto:operator@example.test"), handler);
+        var subscription = new PushSubscription { Endpoint = "https://fcm.googleapis.com/fcm/send/isolated" };
+        subscription.SetKey(PushEncryptionKeyName.P256DH, keys.Public);
+        subscription.SetKey(PushEncryptionKeyName.Auth, Key(16));
+        var send = transport.Client.RequestPushMessageDeliveryAsync(subscription, new PushMessage("fixture"),
+            TestContext.Current.CancellationToken);
+        if (accepted) await send.WaitAsync(TimeSpan.FromSeconds(2));
+        else
+        {
+            var error = await Assert.ThrowsAsync<PushServiceClientException>(() => send.WaitAsync(TimeSpan.FromSeconds(2)));
+            Assert.Equal(status, error.StatusCode);
+            Assert.Equal(string.Empty, error.Body);
+        }
+        Assert.Equal(1, handler.Calls);
+        Assert.True(body.Disposed);
+        Assert.Equal(0, body.Reads);
+        transport.Dispose();
+        Assert.True(handler.Disposed);
+        Assert.Throws<ObjectDisposedException>(() => transport.Client);
+    }
+
+    [Fact]
+    public async Task NotificationWorkerReleasesOwnedPushResourcesAfterCancellationJoinsReadinessWait()
+    {
+        var keys = P256Keys();
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["ConnectionStrings:Postgres"] = "Host=unused;Database=unused" }).Build();
+        using var broadcaster = new UserNotificationBroadcaster();
+        using var worker = new UserNotificationWorker(configuration, new DatabaseInitializationReadiness(), broadcaster,
+            new(true, keys.Public, keys.Private, "mailto:operator@example.test"), NullLogger<UserNotificationWorker>.Instance);
+        var transport = Assert.IsType<WebPushTransport>(typeof(UserNotificationWorker)
+            .GetField("_push", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance)!.GetValue(worker));
+        await worker.StartAsync(TestContext.Current.CancellationToken);
+        var execution = worker.ExecuteTask!;
+        worker.Dispose();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => execution.WaitAsync(TimeSpan.FromSeconds(2)));
+        Assert.Throws<ObjectDisposedException>(() => transport.Client);
+    }
+
+    private sealed class PushReplyHandler(Func<HttpResponseMessage> response) : HttpMessageHandler
+    {
+        internal int Calls;
+        internal bool Disposed;
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Calls++;
+            return Task.FromResult(response());
+        }
+        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+    }
+
+    private sealed class UnreadablePushBody : HttpContent
+    {
+        internal int Reads;
+        internal bool Disposed;
+        protected override Task SerializeToStreamAsync(Stream stream, TransportContext? context)
+        {
+            Reads++;
+            throw new InvalidOperationException("An untrusted error body must never be read.");
+        }
+        protected override bool TryComputeLength(out long length) { length = 0; return false; }
+        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+    }
+
     [Fact]
     public void WebPushConfigurationIsOptionalButNeverPartiallyEnabled()
     {
@@ -76,6 +201,28 @@ public sealed class UserNotificationsTests
         Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
             "https://fcm.googleapis.com/fcm/send/example", null!, Key(16)),
             out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/" + new string('x', 4096), publicKey, Key(16)),
+            out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            null!, publicKey, Key(16)), out _, out _));
+        Assert.False(UserNotificationEndpoints.TryValidateSubscription(new(
+            "https://fcm.googleapis.com/fcm/send/example", new string('A', 100_000), Key(16)),
+            out _, out _));
+    }
+
+    [Fact]
+    public void PushKeyDecodeRejectsOversizedInputBeforeAllocatingDecodedBytes()
+    {
+        Assert.Equal(65, WebPushSettings.DecodeBase64Url(Convert.ToBase64String(new byte[65]))!.Length);
+        Assert.Null(WebPushSettings.DecodeBase64Url(new string('A', 89)));
+        var oversized = new string('A', 1_000_000);
+        // Warm the guard; the input allocation is deliberately outside the
+        // measurement. This is a resource-bound assertion, not a speedup claim.
+        Assert.Null(WebPushSettings.DecodeBase64Url(oversized));
+        var before = GC.GetAllocatedBytesForCurrentThread();
+        Assert.Null(WebPushSettings.DecodeBase64Url(oversized));
+        Assert.InRange(GC.GetAllocatedBytesForCurrentThread() - before, 0, 1024);
     }
 
     [Fact]

@@ -25,7 +25,7 @@ internal sealed class DatabaseInitializer(
         $migration$;
         """;
 
-    private const string BootstrapSql = """
+    private const string BootstrapSql = $$"""
         CREATE TABLE IF NOT EXISTS users (
             id uuid PRIMARY KEY,
             trusted_lan_identity_key text NOT NULL UNIQUE,
@@ -1274,15 +1274,6 @@ internal sealed class DatabaseInitializer(
         $migration$;
         DO $migration$
         BEGIN
-            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_token_usage_check') THEN
-                ALTER TABLE runs ADD CONSTRAINT runs_token_usage_check CHECK (
-                    (prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL) OR
-                    (prompt_tokens >= 0 AND completion_tokens >= 0 AND total_tokens = prompt_tokens + completion_tokens));
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        BEGIN
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'runs'::regclass AND conname = 'runs_cached_prompt_tokens_check') THEN
                 ALTER TABLE runs ADD CONSTRAINT runs_cached_prompt_tokens_check CHECK (
                     cached_prompt_tokens IS NULL OR
@@ -1296,22 +1287,6 @@ internal sealed class DatabaseInitializer(
                 ALTER TABLE runs ADD CONSTRAINT runs_cache_write_prompt_tokens_check CHECK (
                     cache_write_prompt_tokens IS NULL OR
                     (cache_write_prompt_tokens >= 0 AND prompt_tokens IS NOT NULL AND cache_write_prompt_tokens <= prompt_tokens));
-            END IF;
-        END
-        $migration$;
-        DO $migration$
-        BEGIN
-            IF NOT EXISTS (
-                SELECT 1 FROM pg_constraint
-                WHERE conrelid = 'runs'::regclass
-                  AND conname = 'runs_provider_context_usage_check'
-            ) THEN
-                ALTER TABLE runs
-                    ADD CONSTRAINT runs_provider_context_usage_check CHECK (
-                        (provider_context_tokens IS NULL
-                         AND provider_context_maximum_tokens IS NULL)
-                        OR (provider_context_tokens >= 0
-                            AND provider_context_maximum_tokens > 0));
             END IF;
         END
         $migration$;
@@ -1665,12 +1640,6 @@ internal sealed class DatabaseInitializer(
             END IF;
         END
         $migration$;
-
-        DROP INDEX IF EXISTS agent_memories_scope_model_idx;
-        CREATE INDEX agent_memories_scope_model_idx
-            ON agent_memories (
-                owner_user_id, agent_id, embedding_provider, embedding_model, embedding_dimensions,
-                created_at DESC, memory_id);
 
         CREATE TABLE IF NOT EXISTS agent_memory_recall_suppressions (
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -2366,67 +2335,6 @@ internal sealed class DatabaseInitializer(
         END
         $migration$;
 
-        DO $migration$
-        DECLARE
-            actual record;
-            key_columns smallint[];
-        BEGIN
-            SELECT ARRAY[
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'conversation_id'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'created_at'),
-                (SELECT attnum FROM pg_attribute WHERE attrelid = 'reasoning_messages'::regclass AND attname = 'id')
-            ]::smallint[] INTO key_columns;
-
-            SELECT indexrelid, indisunique, indisvalid, indisready, indnkeyatts, indnatts,
-                   indkey::smallint[] AS indkey, indexprs, indpred, am.amname
-            INTO actual
-            FROM pg_index index_definition
-            INNER JOIN pg_class index_class ON index_class.oid = index_definition.indexrelid
-            INNER JOIN pg_am am ON am.oid = index_class.relam
-            WHERE index_definition.indrelid = 'reasoning_messages'::regclass
-              AND index_class.relname = 'reasoning_messages_conversation_order_idx'
-              AND index_class.relnamespace = current_schema()::regnamespace;
-
-            IF actual.indexrelid IS NOT NULL
-               AND (actual.indisunique
-                    OR NOT actual.indisvalid
-                    OR NOT actual.indisready
-                    OR actual.indnkeyatts <> 3
-                    OR actual.indnatts <> 3
-                    OR actual.indkey <> key_columns
-                    OR actual.indexprs IS NOT NULL
-                    OR actual.indpred IS NOT NULL
-                    OR actual.amname <> 'btree') THEN
-                DROP INDEX reasoning_messages_conversation_order_idx;
-            END IF;
-        END
-        $migration$;
-
-        DO $migration$
-        DECLARE
-            conflicting_index regclass;
-        BEGIN
-            SELECT index_class.oid::regclass INTO conflicting_index
-            FROM pg_class index_class
-            WHERE index_class.relkind = 'i'
-              AND index_class.relname = 'reasoning_messages_conversation_order_idx'
-              AND index_class.relnamespace = current_schema()::regnamespace
-              AND NOT EXISTS (
-                  SELECT 1 FROM pg_index
-                  WHERE indexrelid = index_class.oid
-                    AND indrelid = 'reasoning_messages'::regclass
-              );
-
-            IF conflicting_index IS NOT NULL THEN
-                RAISE EXCEPTION 'reserved reasoning index name is attached to another table: %',
-                    conflicting_index;
-            END IF;
-        END
-        $migration$;
-
-        CREATE INDEX IF NOT EXISTS reasoning_messages_conversation_order_idx
-            ON reasoning_messages (conversation_id, created_at, id);
-
         CREATE TABLE IF NOT EXISTS tool_executions (
             id uuid PRIMARY KEY,
             owner_user_id uuid NOT NULL REFERENCES users (id) ON DELETE CASCADE,
@@ -2957,14 +2865,6 @@ internal sealed class DatabaseInitializer(
             CONSTRAINT conversation_goal_ledger_updates_source_fkey
                 FOREIGN KEY (source_message_id, owner_user_id, conversation_id)
                 REFERENCES messages (id, owner_user_id, conversation_id) ON DELETE CASCADE,
-            CONSTRAINT conversation_goal_ledger_updates_provider_snapshot_check CHECK (
-                (provider_id IS NULL AND provider_name IS NULL AND provider_type IS NULL
-                 AND provider_base_url IS NULL AND provider_model IS NULL
-                 AND provider_request_timeout_seconds IS NULL)
-                OR
-                (provider_id IS NOT NULL AND provider_name IS NOT NULL
-                 AND provider_type IS NOT NULL AND provider_model IS NOT NULL
-                 AND provider_request_timeout_seconds BETWEEN 1 AND 600)),
             CONSTRAINT conversation_goal_ledger_updates_result_check CHECK (
                 (status='pending' AND ledger IS NULL AND error IS NULL AND completed_at IS NULL)
                 OR
@@ -2973,11 +2873,6 @@ internal sealed class DatabaseInitializer(
                 OR
                 (status='failed' AND ledger IS NULL AND error IS NOT NULL
                  AND completed_at IS NOT NULL)),
-            CONSTRAINT conversation_goal_ledger_updates_usage_check CHECK (
-                (prompt_tokens IS NULL AND completion_tokens IS NULL AND total_tokens IS NULL)
-                OR
-                (prompt_tokens >= 0 AND completion_tokens >= 0
-                 AND total_tokens = prompt_tokens + completion_tokens)),
             UNIQUE (conversation_id, revision)
         );
 
@@ -3891,6 +3786,10 @@ internal sealed class DatabaseInitializer(
             ADD COLUMN IF NOT EXISTS consolidation_complete boolean NOT NULL DEFAULT FALSE;
         ALTER TABLE memory_maintenance_runs
             ADD COLUMN IF NOT EXISTS embedding_unavailable boolean NOT NULL DEFAULT FALSE;
+        ALTER TABLE memory_maintenance_runs
+            ADD COLUMN IF NOT EXISTS failed_embedding_profile_fingerprint bytea
+                CHECK (failed_embedding_profile_fingerprint IS NULL
+                    OR octet_length(failed_embedding_profile_fingerprint)=32);
         -- Only legacy rows still have no target revision. Capture their old
         -- end-of-scan marker before assigning the migrated snapshot revision;
         -- later budget-ended runs deliberately remain incomplete across restarts.
@@ -3959,24 +3858,7 @@ internal sealed class DatabaseInitializer(
                 REFERENCES agent_memory_wiki_pages (id, owner_user_id, agent_id)
                 ON DELETE CASCADE,
             FOREIGN KEY (agent_id, owner_user_id)
-                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE,
-            CHECK ((embedding IS NULL AND embedding_provider IS NULL
-                    AND embedding_model IS NULL AND embedding_dimensions IS NULL
-                    AND embedding_revision IS NULL)
-                OR (embedding IS NOT NULL
-                    AND embedding_provider IS NOT NULL
-                    AND embedding_provider=btrim(embedding_provider)
-                    AND char_length(embedding_provider) BETWEEN 1 AND 2000
-                    AND embedding_model IS NOT NULL
-                    AND embedding_model=btrim(embedding_model)
-                    AND char_length(embedding_model) BETWEEN 1 AND 500
-                    AND embedding_dimensions BETWEEN 1 AND 4096
-                    AND public.vector_dims(embedding)=embedding_dimensions
-                    AND embedding_revision > 0)),
-            CHECK ((chunk_offset=0 AND chunk_keep_page_id IS NULL
-                    AND chunk_keep_revision IS NULL AND chunk_snapshot_revision IS NULL)
-                OR (chunk_offset > 0 AND chunk_keep_page_id IS NOT NULL
-                    AND chunk_keep_revision > 0 AND chunk_snapshot_revision >= indexed_revision))
+                REFERENCES agents (id, owner_user_id) ON DELETE CASCADE
         );
         CREATE INDEX IF NOT EXISTS memory_consolidation_page_state_review_idx
             ON memory_consolidation_page_state (
@@ -4990,14 +4872,6 @@ internal sealed class DatabaseInitializer(
         CREATE INDEX IF NOT EXISTS channel_outbox_sending_lease_idx
             ON channel_outbox (lease_until, id)
             WHERE status='sending';
-        DROP INDEX IF EXISTS channel_outbox_route_work_idx;
-        CREATE INDEX channel_outbox_route_work_idx
-            ON channel_outbox (
-                owner_user_id, account_id, conversation_kind, native_scope_id,
-                native_conversation_id, native_thread_id, native_target_user_id,
-                native_group_id, created_at, source_run_sequence, id)
-            WHERE status IN ('queued', 'sending');
-
         -- Message-granular projection is intentionally cut over from the instant
         -- this migration first runs. Without a durable watermark an upgraded
         -- installation would replay every historical intermediate assistant
@@ -5328,17 +5202,12 @@ internal sealed class DatabaseInitializer(
             DROP CONSTRAINT IF EXISTS message_attachments_channel_source_check;
         ALTER TABLE message_attachments
             ADD CONSTRAINT message_attachments_channel_source_check CHECK (
-                (source_channel_event_id IS NULL
-                 AND native_source_attachment_id IS NULL)
-                OR (native_source_attachment_id IS NOT NULL
-                    AND char_length(native_source_attachment_id) BETWEEN 1 AND 500));
+                {{AttachmentProvenance.ChannelSource}});
         ALTER TABLE message_attachments
             DROP CONSTRAINT IF EXISTS message_attachments_source_kind_check;
         ALTER TABLE message_attachments
             ADD CONSTRAINT message_attachments_source_kind_check CHECK (
-                source_tool_execution_id IS NULL
-                OR (source_channel_event_id IS NULL
-                    AND native_source_attachment_id IS NULL));
+                {{AttachmentProvenance.SourceKind}});
         CREATE UNIQUE INDEX IF NOT EXISTS message_attachments_channel_source_idx
             ON message_attachments (
                 owner_user_id, source_channel_event_id, native_source_attachment_id)
@@ -5726,12 +5595,12 @@ internal sealed class DatabaseInitializer(
             var user = await InitializeAsync(configuration, cancellationToken);
             currentIdentity.Set(user);
             readiness.MarkReady();
-            logger.LogInformation("Trusted-LAN user {UserId} initialized", user.Id);
+            if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation("Trusted-LAN user {UserId} initialized", user.Id);
         }
         catch (Exception exception)
         {
             readiness.MarkFailed(exception);
-            logger.LogCritical(exception, "Database and trusted-LAN identity initialization failed");
+            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Database and trusted-LAN identity initialization failed");
             throw;
         }
     }
@@ -5785,6 +5654,16 @@ internal sealed class DatabaseInitializer(
 
         var user = new CurrentUser(reader.GetGuid(0), reader.GetString(1));
         await reader.DisposeAsync();
+        await using (var accountingTuples = new NpgsqlCommand(AccountingTupleSchema.Sql, connection, transaction))
+            await accountingTuples.ExecuteNonQueryAsync(cancellationToken);
+        await using (var sourceGenerations = new NpgsqlCommand(ChannelSourceGeneration.SchemaSql, connection, transaction))
+            await sourceGenerations.ExecuteNonQueryAsync(cancellationToken);
+        await using (var nativeAvailability = new NpgsqlCommand(ChannelNativeAvailabilitySchema.Sql, connection, transaction))
+            await nativeAvailability.ExecuteNonQueryAsync(cancellationToken);
+        await using (var attachmentRetirements = new NpgsqlCommand(ManagedAttachmentRetirements.SchemaSql, connection, transaction))
+            await attachmentRetirements.ExecuteNonQueryAsync(cancellationToken);
+        await using (var startupIndexes = new NpgsqlCommand(StartupIndexSchema.Sql, connection, transaction))
+            await startupIndexes.ExecuteNonQueryAsync(cancellationToken);
         await using (var skillProvider = new NpgsqlCommand(SkillLearningProviderMigrationSql, connection, transaction))
             await skillProvider.ExecuteNonQueryAsync(cancellationToken);
         await using (var goalWarnings = new NpgsqlCommand(GoalLedgerRunWarnings.SchemaSql, connection, transaction))

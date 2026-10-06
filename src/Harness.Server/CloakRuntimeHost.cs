@@ -191,6 +191,12 @@ internal sealed class CloakRuntimeControl(
         services.GetRequiredService<CloakRuntimeHost>()
             .StopAccountAsync(accountId, cancellationToken);
 
+    internal Task<IAsyncDisposable> BeginAuthenticationSuspensionAsync(Guid accountId, CancellationToken cancellationToken) =>
+        services.GetRequiredService<CloakRuntimeHost>().BeginAuthenticationSuspensionAsync(accountId, cancellationToken);
+
+    internal void RequireAuthenticationSuspension(Guid accountId) =>
+        services.GetRequiredService<CloakRuntimeHost>().RequireAuthenticationSuspension(accountId);
+
     internal Task SetTypingAsync(
         Guid accountId,
         ChannelTypingIndicator indicator,
@@ -469,6 +475,7 @@ internal static class CloakMessageMutationMapper
 
 internal sealed class CloakRuntimeHost(
     IConfiguration configuration,
+    CloakAdapterSettings settings,
     DatabaseInitializationReadiness readiness,
     CloakCredentialStore credentials,
     ICloakBridgeLauncher bridge,
@@ -477,6 +484,7 @@ internal sealed class CloakRuntimeHost(
     ChannelOutboxStore outbox,
     ChannelTopologyStore topology,
     ChannelVoiceIngressQueue voiceIngress,
+    CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport
 {
@@ -484,6 +492,9 @@ internal sealed class CloakRuntimeHost(
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
     private readonly SemaphoreSlim _gate = new(1, 1);
+    // Serialize desired-state capture/start and acknowledged stop. Reader callbacks use only _gate.
+    private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
+    private readonly CloakAuthenticationSuspensions _authenticationSuspensions = new();
     private readonly Dictionary<Guid, RunningAccount> _running = [];
     private readonly Dictionary<Guid, RetryState> _retries = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
@@ -497,18 +508,104 @@ internal sealed class CloakRuntimeHost(
     private readonly Dictionary<Guid, string> _recoveryWarnings = [];
     private readonly Dictionary<Guid, string> _durableErrors = [];
     private readonly Dictionary<Guid, string> _transportErrors = [];
+    private readonly Dictionary<Guid, string> _voiceIngressWarnings = [];
 
     public string ChannelType => CloakChannelAdapter.Type;
 
     internal void Signal() => wakeSignal.Signal();
 
+    internal async Task ReportVoiceIngressAsync(ChannelAccountContext account, bool succeeded)
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (!_running.TryGetValue(account.Id, out var current) || current.Stopping
+                || !ReferenceEquals(current.Context, account)) return;
+            if (succeeded) _voiceIngressWarnings.Remove(account.Id);
+            else _voiceIngressWarnings[account.Id] =
+                "A Cloak voice utterance could not complete transcription or admission reporting; inspect its receipt/transcript before retrying. It will not be replayed automatically.";
+            await WriteRuntimeWarningAsync(_connectionString, account, RuntimeWarningLocked(account.Id), CancellationToken.None);
+        }
+        finally { _gate.Release(); }
+    }
+
+    internal void RequireAuthenticationSuspension(Guid accountId)
+    {
+        settings.RequireManagedProcessLifetime();
+        _authenticationSuspensions.RequireActive(accountId);
+    }
+
+    internal async Task<IAsyncDisposable> BeginAuthenticationSuspensionAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        settings.RequireManagedProcessLifetime();
+        await _lifecycleGate.WaitAsync(cancellationToken);
+        try
+        {
+            var identity = _authenticationSuspensions.Reserve(accountId);
+            try { await StopAccountCoreAsync(accountId, cancellationToken); }
+            catch { _authenticationSuspensions.Finish(accountId, identity, cleanupConfirmed: false); throw; }
+            return new AuthenticationSuspension(this, accountId, identity);
+        }
+        finally { _lifecycleGate.Release(); }
+    }
+
+    private sealed class AuthenticationSuspension(CloakRuntimeHost owner, Guid account, Guid identity) : IAsyncDisposable
+    {
+        private readonly object _gate = new();
+        private Task? _release;
+        public ValueTask DisposeAsync()
+        {
+            lock (_gate) return new(_release ??= owner.ReleaseAuthenticationSuspensionAsync(account, identity));
+        }
+    }
+
+    private async Task ReleaseAuthenticationSuspensionAsync(Guid accountId, Guid identity)
+    {
+        await _lifecycleGate.WaitAsync();
+        try
+        {
+            try
+            {
+                await bridge.CleanupHeldAccountAsync(accountId);
+                await spools.JoinAccountAsync(accountId, CancellationToken.None);
+                spools.ReopenAccount(accountId);
+            }
+            catch { _authenticationSuspensions.Finish(accountId, identity, cleanupConfirmed: false); throw; }
+            _authenticationSuspensions.Finish(accountId, identity, cleanupConfirmed: true);
+            wakeSignal.Signal();
+        }
+        finally { _lifecycleGate.Release(); }
+    }
+
     internal async Task StopAccountAsync(Guid accountId, CancellationToken cancellationToken)
     {
+        await _lifecycleGate.WaitAsync(cancellationToken);
+        try
+        {
+            if (_authenticationSuspensions.IsActive(accountId))
+                throw new ChannelAuthenticationUnavailableException("Cloak authentication owns this account; stop cannot race its canonical keystore.");
+            await StopAccountCoreAsync(accountId, cancellationToken);
+        }
+        finally { _lifecycleGate.Release(); }
+    }
+
+    private async Task StopAccountCoreAsync(Guid accountId, CancellationToken cancellationToken)
+    {
+        settings.RequireManagedProcessLifetime();
+        var failures = new List<Exception>();
+        try { spools.CloseAccount(accountId); }
+        catch (Exception exception) { failures.Add(exception); }
+        try { voiceIngress.CancelAccount(accountId); }
+        catch (Exception exception) { failures.Add(exception); }
         RunningAccount? running = null;
         await _gate.WaitAsync(cancellationToken);
         try
         {
-            if (_running.Remove(accountId, out var found)) running = found;
+            if (_running.TryGetValue(accountId, out var found))
+            {
+                running = found;
+                _running[accountId] = found with { Ready = false, Stopping = true };
+            }
             _retries.Remove(accountId);
             _permissionWarnings.Remove(accountId);
             _forumWarnings.Remove(accountId);
@@ -519,11 +616,43 @@ internal sealed class CloakRuntimeHost(
             _recoveryWarnings.Remove(accountId);
             _durableErrors.Remove(accountId);
             _transportErrors.Remove(accountId);
+            _voiceIngressWarnings.Remove(accountId);
         }
         finally { _gate.Release(); }
-        if (running is not null) await running.Process.DisposeAsync();
+        // Native playback owns transferred leases. Join it before awaiting those
+        // leases, while independently cancelled STT/TTS consumers may unwind.
+        if (running is not null)
+            try { await DisposeAccountProcessAsync(running); }
+            catch (Exception exception) { failures.Add(exception); }
+        try { await bridge.CleanupHeldAccountAsync(accountId); }
+        catch (Exception exception) { failures.Add(exception); }
+        try { await spools.JoinAccountAsync(accountId, cancellationToken); }
+        catch (Exception exception) { failures.Add(exception); }
+        if (failures.Count > 0)
+            throw new ChannelAuthenticationUnavailableException("Cloak account cleanup is held until native and server consumers settle; account state was not cleared.", new AggregateException(failures));
+        await _gate.WaitAsync(cancellationToken);
+        try { _running.Remove(accountId); }
+        finally { _gate.Release(); }
+        // Physical cleanup is already proved. A later metadata failure must not
+        // leak a server admission tombstone when no auth operation owns it.
+        if (!_authenticationSuspensions.IsHeld(accountId)) spools.ReopenAccount(accountId);
         await MarkStoppedAsync(accountId, cancellationToken);
         wakeSignal.Signal();
+    }
+
+    private async Task DisposeAccountProcessAsync(RunningAccount running)
+    {
+        try { await running.Process.DisposeAsync(); }
+        catch (Exception cleanup)
+        {
+            const string error = "Cloak adapter cleanup is unconfirmed; reconnect is blocked while the process remains owned. Retry stopping the account to retry cleanup.";
+            await _gate.WaitAsync();
+            try { _durableErrors[running.AccountId] = error; }
+            finally { _gate.Release(); }
+            try { await WriteStatusAsync(running.Context, "error", null, null, error, CancellationToken.None); }
+            catch (Exception persistence) { throw new AggregateException("Cloak cleanup failed and its durable warning could not be written.", cleanup, persistence); }
+            throw;
+        }
     }
 
     public async Task<ChannelSendResult> SendAsync(
@@ -616,29 +745,51 @@ internal sealed class CloakRuntimeHost(
     }
 
     // Ownership transfers at entry, including cancellation or an unavailable account.
+    internal async Task<CloakSpoolOwnership.Lease?> ReserveOwnedAudioAsync(
+        Guid accountId, string audioPath, CancellationToken cancellationToken)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            if (!_running.TryGetValue(accountId, out var running) || !running.Ready || running.Stopping
+                || _authenticationSuspensions.IsHeld(accountId) || spools.IsAccountClosed(accountId)
+                || !running.Process.IsAcceptingOperations || running.Process.HasExited) return null;
+            // Native readiness and server registration have one admission point;
+            // no stale pre-auth session snapshot can create a post-cutover writer.
+            return spools.Reserve(accountId, audioPath, ".audio", "N");
+        }
+        finally { _gate.Release(); }
+    }
+
     internal async Task<ChannelVoiceSession> PlayOwnedAudioAsync(
         Guid accountId,
         ChannelVoiceTarget target,
-        string audioPath,
+        CloakSpoolOwnership.Lease spool,
         CancellationToken cancellationToken)
     {
         var transferred = false;
+        Exception? primary = null;
         try
         {
+            if (spool.Account != accountId)
+                throw new ChannelProtocolException("Cloak playback spool account identity is invalid.");
+            spool.Token.ThrowIfCancellationRequested();
             var process = await ReadReadyProcessAsync(accountId, cancellationToken)
                 ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
             transferred = true;
-            return await process.PlayOwnedAudioAsync(target, audioPath, cancellationToken);
+            return await process.PlayOwnedAudioAsync(target, spool, cancellationToken);
         }
+        catch (Exception exception) { primary = exception; throw; }
         finally
         {
             if (!transferred)
             {
-                try { File.Delete(audioPath); }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+                try
                 {
-                    logger.LogWarning(exception, "Could not remove unplayed Cloak audio {AudioPath}", audioPath);
+                    spool.Finish();
                 }
+                catch (Exception cleanup) when (primary is not null)
+                { throw new AggregateException("Cloak playback was unavailable and owned audio cleanup failed.", primary, cleanup); }
             }
         }
     }
@@ -651,7 +802,8 @@ internal sealed class CloakRuntimeHost(
         try
         {
             return _running.TryGetValue(accountId, out var running)
-                   && running.Ready && !running.Process.HasExited
+                   && !_authenticationSuspensions.IsHeld(accountId) && !spools.IsAccountClosed(accountId)
+                   && running.Ready && !running.Stopping && running.Process.IsAcceptingOperations && !running.Process.HasExited
                 ? running.Process : null;
         }
         finally { _gate.Release(); }
@@ -667,7 +819,8 @@ internal sealed class CloakRuntimeHost(
                 try { await SynchronizeAsync(stoppingToken); }
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
-                    logger.LogWarning(exception, "Cloak account synchronization failed");
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Cloak account synchronization failed");
                 }
                 await wakeSignal.WaitAsync(TimeSpan.FromSeconds(2), stoppingToken);
             }
@@ -675,18 +828,78 @@ internal sealed class CloakRuntimeHost(
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
         finally
         {
+            // HTTP authentication may still own a verification bridge. Closing
+            // admission does not free its keys/process while verification runs.
+            var authentication = _authenticationSuspensions.CloseAdmissionAndJoinAsync();
+            var failures = new List<Exception>();
             RunningAccount[] processes;
+            await _lifecycleGate.WaitAsync(CancellationToken.None);
+            try
+            {
+                await _gate.WaitAsync(CancellationToken.None);
+                try
+                {
+                    processes = _running.Values.ToArray();
+                    foreach (var running in processes)
+                        _running[running.AccountId] = running with { Ready = false, Stopping = true };
+                }
+                finally { _gate.Release(); }
+            }
+            finally { _lifecycleGate.Release(); }
+            var cleanup = processes.Select(async running => await running.Process.DisposeAsync()).ToArray();
+            try { await Task.WhenAll(cleanup); }
+            catch
+            {
+                foreach (var task in cleanup)
+                    if (task.Exception is { } fault) failures.AddRange(fault.InnerExceptions);
+            }
             await _gate.WaitAsync(CancellationToken.None);
-            try { processes = _running.Values.ToArray(); _running.Clear(); }
+            try
+            {
+                for (var index = 0; index < cleanup.Length; index++)
+                    if (cleanup[index].IsCompletedSuccessfully
+                        && _running.TryGetValue(processes[index].AccountId, out var current)
+                        && ReferenceEquals(current.Process, processes[index].Process))
+                        _running.Remove(processes[index].AccountId);
+            }
             finally { _gate.Release(); }
-            await Task.WhenAll(processes.Select(
-                running => running.Process.DisposeAsync().AsTask()));
+            try { await authentication.WaitAsync(TimeSpan.FromSeconds(30)); }
+            catch (Exception failure) { failures.Add(failure); }
+            if (failures.Count > 0)
+                throw new AggregateException("Cloak shutdown completed independent cleanup attempts, but retained owners remain unconfirmed.", failures);
         }
     }
 
-    private async Task SynchronizeAsync(CancellationToken cancellationToken)
+    internal async Task SynchronizeAsync(CancellationToken cancellationToken)
+    {
+        await _lifecycleGate.WaitAsync(cancellationToken);
+        try { await SynchronizeCoreAsync(cancellationToken); }
+        finally { _lifecycleGate.Release(); }
+    }
+
+    private async Task SynchronizeCoreAsync(CancellationToken cancellationToken)
     {
         var desired = await ReadDesiredAsync(cancellationToken);
+        var closed = new HashSet<Guid>();
+        foreach (var accountId in desired.Keys.ToArray())
+        {
+            if (_authenticationSuspensions.IsHeld(accountId)) { desired.Remove(accountId); continue; }
+            if (!spools.IsAccountClosed(accountId)) continue;
+            closed.Add(accountId);
+            var account = desired[accountId];
+            desired.Remove(accountId);
+            try { await StopAccountCoreAsync(accountId, cancellationToken); }
+            catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+            {
+                const string warning = "Cloak server/native cleanup remains held; new runtime and speech admission are blocked until actual consumers and exact artifacts settle.";
+                await _gate.WaitAsync(cancellationToken);
+                try { _durableErrors[accountId] = warning; }
+                finally { _gate.Release(); }
+                await WriteStatusAsync(account.Context, "error", null, null, warning, cancellationToken);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Cloak account {AccountId} retained server spool cleanup ownership", accountId);
+            }
+        }
         var forumTargets = await ReadForumTargetsAsync(
             _connectionString, cancellationToken);
         var voiceConfigurations = await ReadVoiceConfigurationsAsync(
@@ -699,11 +912,14 @@ internal sealed class CloakRuntimeHost(
         {
             foreach (var (id, running) in _running.ToArray())
             {
+                if (closed.Contains(id)) continue; // Already attempted all native/server joins this pass.
                 if (!desired.TryGetValue(id, out var account)
                     || account.Revision != running.Revision
+                    || running.Stopping
+                    || !running.Process.IsAcceptingOperations
                     || running.Process.HasExited)
                 {
-                    _running.Remove(id);
+                    _running[id] = running with { Ready = false, Stopping = true };
                     _forumTargetKeys.Remove(id);
                     var exited = running.Process.HasExited
                                  && desired.TryGetValue(id, out account)
@@ -721,19 +937,27 @@ internal sealed class CloakRuntimeHost(
                         _recoveryWarnings.Remove(id);
                         _durableErrors.Remove(id);
                         _transportErrors.Remove(id);
+                        _voiceIngressWarnings.Remove(id);
                     }
                 }
             }
         }
         finally { _gate.Release(); }
-        foreach (var (running, _) in stopped) await running.Process.DisposeAsync();
+        foreach (var (running, _) in stopped)
+        {
+            await DisposeAccountProcessAsync(running);
+            await _gate.WaitAsync(cancellationToken);
+            try { _running.Remove(running.AccountId); }
+            finally { _gate.Release(); }
+        }
         foreach (var (running, exited) in stopped)
             if (exited)
             {
-                logger.LogWarning(
-                    "Cloak account {AccountId} adapter process exited unexpectedly; " +
-                    "restart is scheduled",
-                    running.AccountId);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(
+                        "Cloak account {AccountId} adapter process exited unexpectedly; " +
+                        "restart is scheduled",
+                        running.AccountId);
                 await MarkExitedAsync(running.AccountId, cancellationToken);
             }
             else await MarkStoppedAsync(running.AccountId, cancellationToken);
@@ -835,6 +1059,7 @@ internal sealed class CloakRuntimeHost(
             _recoveryWarnings.Remove(account.Context.Id);
             _durableErrors.Remove(account.Context.Id);
             _transportErrors.Remove(account.Context.Id);
+            _voiceIngressWarnings.Remove(account.Context.Id);
         }
         finally { _gate.Release(); }
         await WriteStatusAsync(
@@ -844,17 +1069,30 @@ internal sealed class CloakRuntimeHost(
             var token = await credentials.ReadTokenAsync(account.Context, cancellationToken)
                         ?? throw new ChannelAuthenticationUnavailableException(
                             "Stored Cloak credentials are unavailable.");
+            // A failed pre-registration startup may be retained by the launcher
+            // rather than _running. Join that reader before freezing its final
+            // persisted observation floor for the replacement generation.
+            await bridge.CleanupHeldAccountAsync(account.Context.Id);
+            var nativeObservedAtFloor = await ChannelNativeAvailability.ReadObservedAtFloorAsync(
+                _connectionString, account.Context.OwnerUserId, account.Context.Id, cancellationToken);
             var readyObserved = 0;
             var process = await bridge.StartAsync(
                 account.Context, account.Configuration, token,
                 credentials.PrepareKeystorePath(account.Context), verification: false,
                 value =>
                 {
-                    if (value.TryGetProperty("type", out var eventType)
-                        && eventType.GetString() == "ready")
-                        Interlocked.Exchange(ref readyObserved, 1);
+                    if (value.TryGetProperty("type", out var eventType))
+                    {
+                        if (eventType.GetString() == "ready") Interlocked.Exchange(ref readyObserved, 1);
+                        else if (eventType.GetString() == "fatal") Interlocked.Exchange(ref readyObserved, 0);
+                        else if (eventType.GetString() == "lifecycle" && value.TryGetProperty("status", out var status))
+                        {
+                            if (status.GetString() == "ready") Interlocked.Exchange(ref readyObserved, 1);
+                            else if (status.GetString() is "disconnected" or "reconnecting") Interlocked.Exchange(ref readyObserved, 0);
+                        }
+                    }
                     return HandleEventAsync(account.Context, account.Revision, value);
-                }, cancellationToken);
+                }, cancellationToken, nativeObservedAtFloor: nativeObservedAtFloor);
             var registered = false;
             try
             {
@@ -862,7 +1100,7 @@ internal sealed class CloakRuntimeHost(
                 try
                 {
                     registered = _running.TryAdd(account.Context.Id,
-                        new(account.Context.Id, account.Revision, process,
+                        new(account.Context.Id, account.Revision, process, account.Context,
                             Ready: Volatile.Read(ref readyObserved) == 1));
                 }
                 finally { _gate.Release(); }
@@ -874,13 +1112,32 @@ internal sealed class CloakRuntimeHost(
             {
                 // The reader callback also acquires _gate. Join it only after
                 // releasing that gate, including cancellation before registration.
-                if (!registered) await process.DisposeAsync();
+                if (!registered)
+                {
+                    try { await process.DisposeAsync(); }
+                    catch (Exception cleanup)
+                    {
+                        const string error = "Cloak adapter cleanup before registration is unconfirmed; reconnect is blocked until cleanup succeeds.";
+                        await _gate.WaitAsync();
+                        try
+                        {
+                            _running.TryAdd(account.Context.Id, new(account.Context.Id, account.Revision,
+                                process, account.Context, Ready: false, Stopping: true));
+                            _durableErrors[account.Context.Id] = error;
+                        }
+                        finally { _gate.Release(); }
+                        try { await WriteStatusAsync(account.Context, "error", null, null, error, CancellationToken.None); }
+                        catch (Exception persistence) { throw new AggregateException("Cloak pre-registration cleanup and warning persistence failed.", cleanup, persistence); }
+                        throw;
+                    }
+                }
             }
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(exception, "Cloak account {AccountId} could not start",
-                account.Context.Id);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Cloak account {AccountId} could not start",
+                    account.Context.Id);
             var error = SafeError(exception);
             await _gate.WaitAsync(cancellationToken);
             try { _durableErrors[account.Context.Id] = error; }
@@ -898,8 +1155,18 @@ internal sealed class CloakRuntimeHost(
         long revision,
         JsonElement value)
     {
+        await _gate.WaitAsync();
+        try
+        {
+            if (_running.TryGetValue(account.Id, out var observed)
+                && (observed.Stopping || observed.Revision != revision)) return;
+        }
+        finally { _gate.Release(); }
         if (!value.TryGetProperty("type", out var typeValue)) return;
-        switch (typeValue.GetString())
+        var eventType = typeValue.GetString();
+        if (eventType is "inbound" or "voice_utterance"
+            && (_authenticationSuspensions.IsHeld(account.Id) || spools.IsAccountClosed(account.Id))) return;
+        switch (eventType)
         {
             case "ready":
                 {
@@ -916,9 +1183,10 @@ internal sealed class CloakRuntimeHost(
                             CancellationToken.None);
                     }
                     finally { _gate.Release(); }
-                    logger.LogInformation(
-                        "Cloak account {AccountId} connected as bot {BotId}",
-                        account.Id, identity.BotId);
+                    if (logger.IsEnabled(LogLevel.Information))
+                        logger.LogInformation(
+                            "Cloak account {AccountId} connected as bot {BotId}",
+                            account.Id, identity.BotId);
                     break;
                 }
             case "permissions":
@@ -932,7 +1200,12 @@ internal sealed class CloakRuntimeHost(
                         out var commands,
                         out var voiceConnect,
                         out var voiceListen,
-                        out var voiceSpeak)) break;
+                        out var voiceSpeak))
+                        throw new ChannelProtocolException("Cloak returned invalid permissions metadata.");
+                    var observedAt = ReadPermissionObservedAt(value);
+                    if (observedAt is { } at)
+                        await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(
+                            _connectionString, account.OwnerUserId, account.Id, serverId!, viewText, at, CancellationToken.None);
                     await _gate.WaitAsync();
                     try
                     {
@@ -991,10 +1264,13 @@ internal sealed class CloakRuntimeHost(
                     }
                     finally { _gate.Release(); }
                     if (unknown > 0)
-                        logger.LogWarning(
-                            "Cloak account {AccountId} reported unknown visibility " +
-                            "for {BindingCount} configured bindings",
-                            account.Id, unknown);
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(
+                                "Cloak account {AccountId} reported unknown visibility " +
+                                "for {BindingCount} configured bindings",
+                                account.Id, unknown);
+                    }
                     if (changed)
                         await PersistRuntimeWarningAsync(
                             account, CancellationToken.None);
@@ -1080,21 +1356,27 @@ internal sealed class CloakRuntimeHost(
                 try
                 {
                     if (!voiceIngress.TryEnqueue(account, CloakVoiceUtterance.Parse(value)))
-                        logger.LogWarning(
-                            "Cloak voice ingress is full; dropped utterance for account {AccountId}",
-                            account.Id);
+                    {
+                        await ReportVoiceIngressAsync(account, succeeded: false);
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(
+                                "Cloak voice admission is full or closed; rejected completed utterance for account {AccountId}",
+                                account.Id);
+                    }
                 }
-                catch (ChannelProtocolException exception)
+                catch (ChannelProtocolException exception) when (!spools.IsAccountClosed(account.Id))
                 {
-                    if (value.TryGetProperty("audioPath", out var audioPath)
-                        && audioPath.ValueKind == JsonValueKind.String)
-                        voiceIngress.DeleteIfOwned(account.Id, audioPath.GetString()!);
-                    logger.LogWarning(exception,
-                        "Cloak returned an invalid voice utterance for account {AccountId}",
-                        account.Id);
+                    // A malformed/replayed frame grants no authority to unlink
+                    // another queued consumer's path. Native settlement and the
+                    // serialized orphan sweep own rejected unregistered files.
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception,
+                            "Cloak returned an invalid voice utterance for account {AccountId}",
+                            account.Id);
                 }
                 break;
             case "dropped":
+                if (logger.IsEnabled(LogLevel.Warning))
                 {
                     var reason = value.TryGetProperty("reason", out var reasonValue)
                                  && reasonValue.ValueKind == JsonValueKind.String
@@ -1105,10 +1387,10 @@ internal sealed class CloakRuntimeHost(
                         ? CloakBridgeLauncher.Bound(keyValue.GetString()!, 500)
                         : "(unknown)";
                     logger.LogWarning(
-                        "Cloak dropped inbound event {EventKey} for account {AccountId}: {Reason}",
-                        eventKey, account.Id, reason);
-                    break;
+                            "Cloak dropped inbound event {EventKey} for account {AccountId}: {Reason}",
+                            eventKey, account.Id, reason);
                 }
+                break;
             case "forum_poll":
                 {
                     var scopeId = value.TryGetProperty("scopeId", out var scopeValue)
@@ -1136,11 +1418,14 @@ internal sealed class CloakRuntimeHost(
                     await PersistRuntimeWarningAsync(
                         account, CancellationToken.None);
                     if (pollError is not null)
-                        logger.LogWarning(
-                            "Cloak forum polling failed for {ScopeId}/{ConversationId} " +
-                            "on account {AccountId}: {Error}",
-                            scopeId, conversationId, account.Id, pollError);
-                    else
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(
+                                "Cloak forum polling failed for {ScopeId}/{ConversationId} " +
+                                "on account {AccountId}: {Error}",
+                                scopeId, conversationId, account.Id, pollError);
+                    }
+                    else if (logger.IsEnabled(LogLevel.Information))
                     {
                         var postCount = value.TryGetProperty(
                                             "postCount", out var postCountValue)
@@ -1151,10 +1436,10 @@ internal sealed class CloakRuntimeHost(
                                              && recoveredValue.TryGetInt32(out var recovered)
                             ? recovered : 0;
                         logger.LogInformation(
-                            "Cloak forum polling inspected {PostCount} posts and " +
-                            "recovered {RecoveredCount} messages for " +
-                            "{ScopeId}/{ConversationId} on account {AccountId}",
-                            postCount, recoveredCount, scopeId, conversationId, account.Id);
+                                "Cloak forum polling inspected {PostCount} posts and " +
+                                "recovered {RecoveredCount} messages for " +
+                                "{ScopeId}/{ConversationId} on account {AccountId}",
+                                postCount, recoveredCount, scopeId, conversationId, account.Id);
                     }
                     break;
                 }
@@ -1177,15 +1462,21 @@ internal sealed class CloakRuntimeHost(
                     }
                     finally { _gate.Release(); }
                     if (recovery.Complete)
-                        logger.LogInformation(
-                            "Cloak account {AccountId} completed disconnect recovery " +
-                            "with {RecoveredCount} recovered messages",
-                            account.Id, recovery.RecoveredCount);
+                    {
+                        if (logger.IsEnabled(LogLevel.Information))
+                            logger.LogInformation(
+                                "Cloak account {AccountId} completed disconnect recovery " +
+                                "with {RecoveredCount} recovered messages",
+                                account.Id, recovery.RecoveredCount);
+                    }
                     else
-                        logger.LogWarning(
-                            "Cloak account {AccountId} completed partial disconnect " +
-                            "recovery with {RecoveredCount} recovered messages: {Warning}",
-                            account.Id, recovery.RecoveredCount, recovery.Warning);
+                    {
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(
+                                "Cloak account {AccountId} completed partial disconnect " +
+                                "recovery with {RecoveredCount} recovered messages: {Warning}",
+                                account.Id, recovery.RecoveredCount, recovery.Warning);
+                    }
                     if (changed)
                         await PersistRuntimeWarningAsync(
                             account, CancellationToken.None);
@@ -1216,12 +1507,18 @@ internal sealed class CloakRuntimeHost(
                         }
                         finally { _gate.Release(); }
                         if (status == "reconnecting")
-                            logger.LogInformation(
-                                "Cloak account {AccountId} is reconnecting", account.Id);
+                        {
+                            if (logger.IsEnabled(LogLevel.Information))
+                                logger.LogInformation(
+                                    "Cloak account {AccountId} is reconnecting", account.Id);
+                        }
                         else
-                            logger.LogWarning(
-                                "Cloak account {AccountId} disconnected: {Error}",
-                                account.Id, error);
+                        {
+                            if (logger.IsEnabled(LogLevel.Warning))
+                                logger.LogWarning(
+                                    "Cloak account {AccountId} disconnected: {Error}",
+                                    account.Id, error);
+                        }
                     }
                     else if (status == "ready")
                     {
@@ -1237,8 +1534,9 @@ internal sealed class CloakRuntimeHost(
                                 CancellationToken.None);
                         }
                         finally { _gate.Release(); }
-                        logger.LogInformation(
-                            "Cloak account {AccountId} reconnected", account.Id);
+                        if (logger.IsEnabled(LogLevel.Information))
+                            logger.LogInformation(
+                                "Cloak account {AccountId} reconnected", account.Id);
                     }
                     break;
                 }
@@ -1256,10 +1554,11 @@ internal sealed class CloakRuntimeHost(
                     }
                     finally { _gate.Release(); }
                     var category = CloakBridgeLauncher.ReadFatalCategory(value);
-                    logger.LogWarning(
-                        "Cloak account {AccountId} reported fatal adapter failure " +
-                        "({Category}): {Error}",
-                        account.Id, category ?? "unclassified", error);
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(
+                            "Cloak account {AccountId} reported fatal adapter failure " +
+                            "({Category}): {Error}",
+                            account.Id, category ?? "unclassified", error);
                     if (category == "credentials_rejected")
                     {
                         if (await MarkAuthenticationInvalidAsync(
@@ -1276,9 +1575,10 @@ internal sealed class CloakRuntimeHost(
                 {
                     var error = ReadOptionalError(value)
                                 ?? "Cloak adapter reported an error.";
-                    logger.LogWarning(
-                        "Cloak account {AccountId} adapter error: {Error}",
-                        account.Id, error);
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(
+                            "Cloak account {AccountId} adapter error: {Error}",
+                            account.Id, error);
                     break;
                 }
         }
@@ -1566,38 +1866,14 @@ internal sealed class CloakRuntimeHost(
             .Where(observation => observation.Reason != "visibility_unknown")
             .ToArray();
         if (definitive.Length == 0) return;
-        const string sql = """
-            UPDATE channel_bindings
-            SET native_available=@available,
-                native_availability_reason=@reason,
-                native_observed_at=@observed,
-                updated_at=clock_timestamp()
-            WHERE owner_user_id=@owner AND account_id=@account
-              AND enabled
-              AND native_scope_id IS NOT DISTINCT FROM @scope
-              AND native_conversation_id=@conversation
-              AND native_thread_id IS NOT DISTINCT FROM @thread
-              AND (native_observed_at IS NULL OR native_observed_at < @observed);
-            """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         foreach (var observation in definitive)
         {
-            await using var command = new NpgsqlCommand(sql, connection, transaction);
-            command.Parameters.AddWithValue("available", observation.Available);
-            command.Parameters.Add("reason", NpgsqlDbType.Text).Value =
-                (object?)observation.Reason ?? DBNull.Value;
-            command.Parameters.AddWithValue("observed", snapshot.ObservedAt);
-            command.Parameters.AddWithValue("owner", account.OwnerUserId);
-            command.Parameters.AddWithValue("account", account.Id);
-            command.Parameters.Add("scope", NpgsqlDbType.Text).Value =
-                (object?)observation.ScopeId ?? DBNull.Value;
-            command.Parameters.AddWithValue(
-                "conversation", observation.ConversationId);
-            command.Parameters.Add("thread", NpgsqlDbType.Text).Value =
-                (object?)observation.ThreadId ?? DBNull.Value;
-            await command.ExecuteNonQueryAsync(cancellationToken);
+            await ChannelNativeAvailability.ApplyCompleteBindingObservationAsync(connection, transaction,
+                account.OwnerUserId, account.Id, observation.ScopeId, observation.ConversationId,
+                observation.ThreadId, observation.Available, observation.Reason, snapshot.ObservedAt, cancellationToken);
         }
         await transaction.CommitAsync(cancellationToken);
     }
@@ -1727,6 +2003,17 @@ internal sealed class CloakRuntimeHost(
         return new(deliveryId, code, error);
     }
 
+    internal static DateTime? ReadPermissionObservedAt(JsonElement value)
+    {
+        // Untimestamped older bridge frames remain warning-only. Invalid present
+        // metadata cannot manufacture a permission recovery certificate.
+        if (!value.TryGetProperty("observedAt", out var observed)) return null;
+        if (observed.ValueKind != JsonValueKind.String || !observed.TryGetDateTime(out var at)
+            || at.Kind == DateTimeKind.Unspecified)
+            throw new ChannelProtocolException("Cloak permissions observation time is invalid.");
+        return at.ToUniversalTime();
+    }
+
     internal static bool TryReadPermissions(
         JsonElement value,
         out string? serverId,
@@ -1758,6 +2045,8 @@ internal sealed class CloakRuntimeHost(
             || server.ValueKind != JsonValueKind.String
             || string.IsNullOrWhiteSpace(server.GetString())
             || server.GetString()!.Length > 500
+            || server.GetString() != server.GetString()!.Trim()
+            || !TextBounds.IsPersistable(server.GetString()!)
             || !value.TryGetProperty("viewText", out var view)
             || view.ValueKind is not (JsonValueKind.True or JsonValueKind.False)
             || !value.TryGetProperty("messageSend", out var send)
@@ -1798,10 +2087,14 @@ internal sealed class CloakRuntimeHost(
 
     private string? RuntimeWarningLocked(Guid accountId)
     {
+        if (spools.IsAccountClosed(accountId) && !_authenticationSuspensions.IsActive(accountId))
+            return "Cloak server spool cleanup remains held; new speech/runtime admission is blocked until its consumers and artifacts settle.";
         if (_durableErrors.TryGetValue(accountId, out var durableError))
             return durableError;
         if (_transportErrors.TryGetValue(accountId, out var transportError))
             return transportError;
+        if (_voiceIngressWarnings.TryGetValue(accountId, out var voiceWarning))
+            return voiceWarning;
         if (_recoveryWarnings.TryGetValue(accountId, out var recoveryWarning))
             return recoveryWarning;
         if (_permissionWarnings.TryGetValue(accountId, out var permissionWarnings)
@@ -1992,7 +2285,9 @@ internal sealed class CloakRuntimeHost(
         Guid AccountId,
         long Revision,
         CloakBridgeProcess Process,
-        bool Ready);
+        ChannelAccountContext Context,
+        bool Ready,
+        bool Stopping = false);
 
     private sealed class MutableVoiceConfiguration(string? followUserId)
     {

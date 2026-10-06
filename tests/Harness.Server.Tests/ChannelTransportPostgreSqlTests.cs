@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ChannelTransportPostgreSqlTests
+public sealed partial class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task SlowOutboxRouteDoesNotBlockOtherRoutesOrAllowSameRouteOvertaking()
@@ -1298,6 +1298,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 conversation.AgentId, conversation.Id, RecordingTypingPlugin.Type);
             await ExecuteAsync(connectionString,
                 "UPDATE channel_bindings SET conversation_kind='direct', native_scope_id=NULL, native_conversation_id='dm-id' WHERE id=@id", bindingId);
+            await ResetResolvedTargetsForFixtureAsync(connectionString, owner.Id, accountId);
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var account = new ChannelAccountContext(accountId, owner.Id, RecordingTypingPlugin.Type,
                 JsonSerializer.SerializeToElement(new { }));
@@ -2033,7 +2034,11 @@ public sealed class ChannelTransportPostgreSqlTests
                 "attachment-edit-race", "server", "channel", "new text",
                 [new("old-native-file", "new.txt", "file", "text/plain")]),
                 CancellationToken.None);
+            var downloadsBeforeStaleReceipt = plugin.DownloadCount;
             await worker.ProcessAsync(staleReceipt, CancellationToken.None);
+            // The obsolete generation is rejected before native download or
+            // managed-copy publication; the revised claim downloads its file.
+            Assert.Equal(downloadsBeforeStaleReceipt, plugin.DownloadCount);
             Assert.Equal("received", await ScalarAsync<string>(connectionString,
                 "SELECT status FROM channel_inbound_events WHERE id=@id", staleReceipt.Id));
             Assert.Equal(0, await ScalarAsync<int>(connectionString,
@@ -2064,6 +2069,16 @@ public sealed class ChannelTransportPostgreSqlTests
                     SELECT id FROM channel_inbound_events WHERE run_id=@id);
                 """, revisedRunId, owner.Id);
             await attachmentIngress.DiscardAsync(revisedReceipt, CancellationToken.None);
+            Assert.Equal(1, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id", revisedReceipt.Id));
+            // This fixture deliberately unbound an admitted row with RAW SQL.
+            // Its expired processing receipt is not authorization to delete it;
+            // use the current source-only generation for this owned setup.
+            Assert.True(await attachmentIngress.DiscardExceptAsync(new(owner.Id, accountId, revisedReceipt.Id,
+                await ScalarAsync<long>(connectionString, "SELECT source_mutation_revision FROM channel_inbound_events WHERE id=@id", revisedReceipt.Id)),
+                [], CancellationToken.None));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM message_attachments WHERE source_channel_event_id=@id", revisedReceipt.Id));
 
             var stagedDelete = Envelope("attachment-delete-race", "allowed", "delete me") with
             {
@@ -2122,13 +2137,14 @@ public sealed class ChannelTransportPostgreSqlTests
                 relative = reader.GetString(4);
                 Assert.False(await reader.ReadAsync());
             }
-            Assert.Equal(5, plugin.DownloadCount);
+            Assert.Equal(4, plugin.DownloadCount);
             Assert.Equal(plugin.Bytes, await File.ReadAllBytesAsync(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
                     .EnsureAgentWorkspace(conversation.AgentId),
                 relative.Replace('/', Path.DirectorySeparatorChar))));
 
-            plugin.Bytes = new byte[9 * 1024 * 1024];
+            plugin.Bytes = new byte[checked((int)AttachmentLimits.MaxFileBytes + 1)];
+            var downloadsBeforeLimitAttempt = plugin.DownloadCount;
             var excessive = Envelope("attachment-limit", "allowed", "inspect") with
             {
                 Attachments = Enumerable.Range(1, 3)
@@ -2154,7 +2170,8 @@ public sealed class ChannelTransportPostgreSqlTests
                 await ScalarAsync<string>(connectionString,
                     "SELECT content FROM channel_outbox WHERE source_event_id=@id",
                     excessiveReceipt.Id));
-            Assert.Equal(8, plugin.DownloadCount);
+            Assert.Equal(downloadsBeforeLimitAttempt + 1, plugin.DownloadCount);
+            Assert.Equal(5, plugin.DownloadCount);
             Assert.Single(Directory.GetDirectories(Path.Combine(
                 factory.Services.GetRequiredService<WorkspaceSettings>()
                     .EnsureAgentWorkspace(conversation.AgentId),
@@ -2197,7 +2214,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 accountId, owner.Id, CloakChannelAdapter.Type,
                 System.Text.Json.JsonSerializer.SerializeToElement(new { }));
             var store = factory.Services.GetRequiredService<ChannelTopologyStore>();
-            var observed = DateTime.UtcNow;
+            var observed = DateTime.UtcNow.AddHours(1);
             var unavailable = new ChannelTopologyEvent(
                 "topology:delete", "conversation_unavailable", "server", "channel",
                 null, null, observed);
@@ -2289,9 +2306,8 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await ExecuteAsync(connectionString, """
                 UPDATE channel_bindings
-                SET native_available=FALSE,
-                    native_availability_reason='view_permission_missing',
-                    native_observed_at=clock_timestamp()
+                SET native_other_blocker='view_permission_missing',
+                    native_other_observed_at=clock_timestamp()
                 WHERE id=@id;
                 """, bindingId);
             var viewObservedAt = await ScalarAsync<DateTime>(connectionString,
@@ -2313,8 +2329,8 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await ExecuteAsync(connectionString, """
                 UPDATE channel_bindings
-                SET native_availability_reason='conversation_type_mismatch',
-                    native_observed_at=clock_timestamp()
+                SET native_other_blocker=NULL,native_other_observed_at=NULL,
+                    native_type_matches=FALSE,native_type_observed_at=clock_timestamp()
                 WHERE id=@id;
                 """, bindingId);
             var typeObservedAt = await ScalarAsync<DateTime>(connectionString,
@@ -2336,9 +2352,13 @@ public sealed class ChannelTransportPostgreSqlTests
 
             await ExecuteAsync(connectionString, """
                 UPDATE channel_bindings
-                SET native_thread_id='thread', native_observed_at=NULL
+                SET native_thread_id='thread'
                 WHERE id=@id;
                 """, bindingId);
+            await ApplyFullVisibilityForFixtureAsync(connectionString, owner.Id, accountId,
+                "thread", false, "conversation_type_mismatch", observed.AddSeconds(4));
+            var threadTypeObservedAt = await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_type_observed_at FROM channel_bindings WHERE id=@id", bindingId);
             await store.ReceiveAsync(account, new(
                 "topology:unrelated-thread-return", "subconversation_changed", "server",
                 "channel", "thread", null, observed.AddSeconds(4)),
@@ -2350,9 +2370,8 @@ public sealed class ChannelTransportPostgreSqlTests
                 connectionString,
                 "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
                 bindingId));
-            Assert.True(await IsNullAsync(connectionString,
-                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
-                bindingId));
+            Assert.Equal(threadTypeObservedAt, await ScalarAsync<DateTime>(connectionString,
+                "SELECT native_observed_at FROM channel_bindings WHERE id=@id", bindingId));
             await store.ReceiveAsync(account, new(
                 "topology:thread-delete", "subconversation_unavailable", "server", "channel",
                 "thread", null, observed.AddSeconds(5)), CancellationToken.None);
@@ -2361,12 +2380,12 @@ public sealed class ChannelTransportPostgreSqlTests
                 CancellationToken.None);
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
-            Assert.Equal("subconversation_unavailable", await ScalarAsync<string>(
+            Assert.Equal("conversation_type_mismatch", await ScalarAsync<string>(
                 connectionString,
                 "SELECT native_availability_reason FROM channel_bindings WHERE id=@id",
                 bindingId));
             var childObservedAt = await ScalarAsync<DateTime>(connectionString,
-                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                "SELECT native_subconversation_observed_at FROM channel_bindings WHERE id=@id",
                 bindingId);
 
             await store.ReceiveAsync(account, new(
@@ -2378,7 +2397,7 @@ public sealed class ChannelTransportPostgreSqlTests
             Assert.False(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
             Assert.Equal(childObservedAt, await ScalarAsync<DateTime>(connectionString,
-                "SELECT native_observed_at FROM channel_bindings WHERE id=@id",
+                "SELECT native_subconversation_observed_at FROM channel_bindings WHERE id=@id",
                 bindingId));
 
             await store.ReceiveAsync(account, new(
@@ -2387,6 +2406,10 @@ public sealed class ChannelTransportPostgreSqlTests
             await store.ApplyAsync(
                 Require(await store.ClaimAsync(CancellationToken.None)),
                 CancellationToken.None);
+            Assert.False(await ScalarAsync<bool>(connectionString,
+                "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
+            await ApplyFullVisibilityForFixtureAsync(connectionString, owner.Id, accountId,
+                "thread", true, null, observed.AddSeconds(8));
             Assert.True(await ScalarAsync<bool>(connectionString,
                 "SELECT native_available FROM channel_bindings WHERE id=@id", bindingId));
 
@@ -2423,9 +2446,8 @@ public sealed class ChannelTransportPostgreSqlTests
                 conversation.AgentId, conversation.Id);
             await ExecuteAsync(connectionString, """
                 UPDATE channel_bindings
-                SET native_available=FALSE,
-                    native_availability_reason='conversation_unavailable',
-                    native_observed_at=clock_timestamp()
+                SET native_conversation_available=FALSE,
+                    native_conversation_observed_at=clock_timestamp()
                 WHERE id=@id;
                 """, bindingId);
 
@@ -2640,6 +2662,7 @@ public sealed class ChannelTransportPostgreSqlTests
                 SET routing_mode='single', channel_mode='voice'
                 WHERE account_id=@id;
                 """, accountId);
+            await ResetResolvedTargetsForFixtureAsync(connectionString, owner.Id, accountId);
             var voiceTargets = (await CloakRuntimeHost.ReadVoiceConfigurationsAsync(
                 connectionString, CancellationToken.None))[accountId];
             Assert.True(voiceTargets.TargetsOverflowed);

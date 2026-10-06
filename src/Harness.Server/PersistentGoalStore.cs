@@ -121,9 +121,9 @@ internal static class PersistentGoalStore
             RETURN NEW;
         END $retry$;
         DROP TRIGGER IF EXISTS harness_goal_conversation_retry ON conversations;
-        CREATE TRIGGER harness_goal_conversation_retry AFTER UPDATE OF provider_id,selected_model ON conversations
-            FOR EACH ROW WHEN((OLD.provider_id,OLD.selected_model)
-                IS DISTINCT FROM (NEW.provider_id,NEW.selected_model))
+        CREATE TRIGGER harness_goal_conversation_retry AFTER UPDATE OF provider_id,selected_model,reasoning_effort ON conversations
+            FOR EACH ROW WHEN((OLD.provider_id,OLD.selected_model,OLD.reasoning_effort)
+                IS DISTINCT FROM (NEW.provider_id,NEW.selected_model,NEW.reasoning_effort))
             EXECUTE FUNCTION harness_retry_goal_conversation_configuration();
         CREATE OR REPLACE FUNCTION harness_retry_goal_runtime_configuration() RETURNS trigger LANGUAGE plpgsql AS $retry$
         BEGIN

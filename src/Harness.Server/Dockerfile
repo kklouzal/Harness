@@ -5,6 +5,7 @@ RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
 COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
 COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-engine.mjs
+COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
 
 FROM node:24.20.0-bookworm-slim AS cloak-adapter
@@ -14,6 +15,15 @@ RUN npm ci --ignore-scripts \
     && npm cache clean --force
 COPY src/Harness.CloakAdapter/bridge.mjs ./bridge.mjs
 COPY src/Harness.CloakAdapter/voice-engine.mjs ./voice-engine.mjs
+COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
+
+FROM node:24.20.0-bookworm-slim AS cloak-supervisor
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends gcc libc6-dev \
+    && rm -rf /var/lib/apt/lists/*
+COPY src/Harness.CloakAdapter/supervisor.c /tmp/harness-cloak-supervisor.c
+RUN gcc -O2 -Wall -Wextra -Werror -static -s \
+    -o /usr/local/bin/harness-cloak-supervisor /tmp/harness-cloak-supervisor.c
 
 FROM node:24.20.0-bookworm-slim AS browser-tools
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/harness-browser/browsers
@@ -186,6 +196,7 @@ COPY --from=codex /usr/local/bin/codex /usr/local/bin/codex
 COPY --from=codex /usr/local/bin/codex-code-mode-host /usr/local/bin/codex-code-mode-host
 COPY --from=cloak-adapter /usr/local/bin/node /usr/local/bin/node
 COPY --from=cloak-adapter /cloak /app/CloakAdapter
+COPY --from=cloak-supervisor /usr/local/bin/harness-cloak-supervisor /usr/local/bin/harness-cloak-supervisor
 RUN mkdir -p /var/lib/harness/workspaces /var/lib/harness/codex /var/lib/harness/channels/cloak /var/lib/harness/web-search \
     && touch /var/lib/harness/web-search/.harness-volume \
     && chown -R $APP_UID:$APP_UID /var/lib/harness \

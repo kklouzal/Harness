@@ -259,7 +259,9 @@ internal sealed class ExecJobStore(
             conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log");
         var stderrPath = VisibleOutputPath(
             conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log");
-        var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
+        // Status observation must not recreate/repair a removed workspace and
+        // make an unavailable log look like a valid empty output.
+        var agentWorkspace = Path.Combine(workspaceSettings.RootPath, reader.GetGuid(12).ToString("D"));
         var stdoutTail = ReadTail(
             agentWorkspace, conversationId, jobId, stdoutPath, "stdout.log", tailBytes);
         var stderrTail = ReadTail(
@@ -281,6 +283,10 @@ internal sealed class ExecJobStore(
             stderr_bytes = stderrBytes,
             stdout_tail = stdoutTail.Text,
             stderr_tail = stderrTail.Text,
+            stdout_tail_available = stdoutTail.Available,
+            stderr_tail_available = stderrTail.Available,
+            stdout_tail_error = stdoutTail.Error,
+            stderr_tail_error = stderrTail.Error,
             stdout_truncated = stdoutBytes > tailBytes,
             stderr_truncated = stderrBytes > tailBytes,
             stdout_path = stdoutPath,
@@ -452,11 +458,12 @@ internal sealed class ExecJobStore(
     {
         if (maximumBytes is < 0 or > TailBytes)
             throw new ArgumentOutOfRangeException(nameof(maximumBytes));
-        if (relativePath is null) return new("", false, 0);
+        if (relativePath is null) return new("", false, 0, Available: false);
         try
         {
             if (VisibleOutputPath(conversationId, jobId, relativePath, fileName) is null)
-                return new("", false, 0);
+                return new("", false, 0, Available: false,
+                    Error: "Tracked output path does not match this job; no output was read.");
             using var stream = WorkspaceFileSystem.OpenFileForRead(relativePath, agentWorkspace);
             var length = stream.Length;
             var truncated = length > maximumBytes;
@@ -467,7 +474,8 @@ internal sealed class ExecJobStore(
         }
         catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
         {
-            return new("", false, 0);
+            return new("", false, 0, Available: false,
+                Error: "Output tail could not be read; check its availability and permissions. No empty-output conclusion is valid.");
         }
     }
 
@@ -508,7 +516,7 @@ internal sealed class ExecJobStore(
         return encoding.GetString(bytes);
     }
 
-    internal sealed record TailResult(string Text, bool Truncated, long Bytes);
+    internal sealed record TailResult(string Text, bool Truncated, long Bytes, bool Available = true, string? Error = null);
 
     internal sealed record CancelResult(
         Guid JobId,

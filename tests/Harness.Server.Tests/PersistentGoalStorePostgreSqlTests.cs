@@ -150,6 +150,10 @@ public sealed class PersistentGoalStorePostgreSqlTests
                     WHERE id=@pending_conversation;
                 """);
             Assert.Equal((before.Pending + 5, before.Clean), await Generations());
+            await Change("UPDATE conversations SET reasoning_effort='high' WHERE id=@pending_conversation");
+            Assert.Equal((before.Pending + 6, before.Clean), await Generations());
+            await Change("UPDATE conversations SET reasoning_effort='high' WHERE id=@pending_conversation");
+            Assert.Equal((before.Pending + 6, before.Clean), await Generations());
 
             async Task Change(string sql)
             {

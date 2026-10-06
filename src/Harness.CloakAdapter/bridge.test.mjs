@@ -34,6 +34,7 @@ import {
   fetchQuestionCard,
   recoverQuestionCardWithCache,
   createBoundedSerialQueue,
+  createOwnedFfmpegResource,
   fetchActivityMessages,
   findForumPost,
   findThread,
@@ -55,6 +56,8 @@ import {
   parseRecoveredServerControl,
   permissionsEnvelope,
   PcmUtteranceSegmenter,
+  PcmBufferBudget,
+  MAX_AGGREGATE_PCM_BYTES,
   pcm16Wave,
   publishRuntimePresence,
   questionInteractionAllowed,
@@ -3893,26 +3896,53 @@ test('point container lookup avoids scans and rejects cross-parent results', asy
     new Set([JSON.stringify(['server', 'channel'])])), 'post')
 })
 
-test('a fatal startup closes even while the supervisor keeps its stdin pipe open', async () => {
+async function invalidBridgeInput(payload, keepStdinOpen = false) {
   const child = spawn(process.execPath, ['bridge.mjs'], { cwd: import.meta.dirname,
     stdio: ['pipe', 'pipe', 'pipe'] })
-  child.stdin.write('{"mode":"invalid"}\n')
-  const timeout = setTimeout(() => child.kill('SIGKILL'), 2_000)
-  const [code] = await once(child, 'exit')
-  clearTimeout(timeout)
+  // 'close', unlike 'exit', joins every owned stdio stream. Capture failures
+  // without throwing from data callbacks and skipping physical child cleanup.
+  const closed = new Promise(resolve => child.once('close', (code, signal) => resolve([code, signal])))
+  let stdout = '', stderr = '', failure = null, expired = false
+  child.once('error', reason => { failure ??= reason })
+  child.stdin.on('error', reason => { failure ??= reason })
+  for (const [stream, output] of [[child.stdout, true], [child.stderr, false]]) {
+    stream.setEncoding('utf8')
+    stream.on('error', reason => { failure ??= reason })
+    stream.on('data', chunk => {
+      if ((output ? stdout.length : stderr.length) + chunk.length > 16_384) {
+        failure ??= new Error('Owned invalid-input fixture exceeded its output budget')
+        child.kill('SIGKILL')
+      } else if (output) stdout += chunk
+      else stderr += chunk
+    })
+  }
+  const timeout = setTimeout(() => { expired = true; child.kill('SIGKILL') }, 2_000)
+  try {
+    if (keepStdinOpen) child.stdin.write(payload)
+    else child.stdin.end(payload)
+    const [code, signal] = await closed
+    if (failure) throw failure
+    assert.equal(expired, false, 'Invalid input must settle before the fixture watchdog fires')
+    assert.equal(signal, null)
+    return { code, stdout, stderr }
+  } finally {
+    clearTimeout(timeout)
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL')
+    child.stdin.destroy()
+    await closed
+  }
+}
+
+test('a fatal startup closes even while the supervisor keeps its stdin pipe open', async () => {
+  const { code, stdout } = await invalidBridgeInput('{"mode":"invalid"}\n', true)
   assert.equal(code, 1)
+  assert.deepEqual(JSON.parse(stdout), {
+    type: 'fatal', category: 'unavailable', error: 'Invalid Cloak bridge startup message.',
+  })
 })
 
 test('a malformed early line prevents later commands in the same input write', async () => {
-  const child = spawn(process.execPath, ['bridge.mjs'], { cwd: import.meta.dirname,
-    stdio: ['pipe', 'pipe', 'pipe'] })
-  let stdout = ''
-  child.stdout.setEncoding('utf8')
-  child.stdout.on('data', (chunk) => { stdout += chunk })
-  child.stdin.end('not-json\n{"mode":"invalid"}\n')
-  const timeout = setTimeout(() => child.kill('SIGKILL'), 2_000)
-  const [code] = await once(child, 'close')
-  clearTimeout(timeout)
+  const { code, stdout } = await invalidBridgeInput('not-json\n{"mode":"invalid"}\n')
   assert.equal(code, 1)
   const envelopes = stdout.trim().split('\n').map((line) => JSON.parse(line))
   assert.deepEqual(envelopes, [{
@@ -3926,18 +3956,127 @@ test('invalid UTF-8 input is fatal before JSON or later commands execute', async
     Buffer.from([0xff]),
   ]
   for (const payload of payloads) {
-    const child = spawn(process.execPath, ['bridge.mjs'], { cwd: import.meta.dirname,
-      stdio: ['pipe', 'pipe', 'pipe'] })
-    let stdout = ''
-    child.stdout.setEncoding('utf8')
-    child.stdout.on('data', (chunk) => { stdout += chunk })
-    child.stdin.end(payload)
-    const timeout = setTimeout(() => child.kill('SIGKILL'), 2_000)
-    const [code] = await once(child, 'close')
-    clearTimeout(timeout)
+    const { code, stdout } = await invalidBridgeInput(payload)
     assert.equal(code, 1)
     assert.deepEqual(stdout.trim().split('\n').map((line) => JSON.parse(line)), [{
       type: 'fatal', error: 'Cloak bridge input was not valid UTF-8.',
     }])
+  }
+})
+
+test('closed command queue joins admitted work and never dispatches a new request', async () => {
+  const queue = createBoundedSerialQueue(2)
+  let release
+  let completed = false
+  const accepted = queue.run(() => new Promise(resolve => { release = resolve }))
+  await Promise.resolve()
+  let dispatched = false
+  const queued = queue.run(() => { dispatched = true })
+  const queuedRejection = assert.rejects(queued, reason => reason.retryable === true && /closed before.*dispatched/.test(reason.message))
+  queue.close()
+  const settled = queue.settled().then(() => { completed = true })
+  await assert.rejects(queue.run(() => { throw new Error('must not execute') }), /closed.*not dispatched/)
+  assert.equal(completed, false)
+  release('receipt')
+  assert.equal(await accepted, 'receipt')
+  await settled
+  await queuedRejection
+  assert.equal(dispatched, false)
+  assert.equal(completed, true)
+})
+
+test('owned decoder interruption joins actual native child close, not merely its kill signal', async () => {
+  let child
+  const decoder = createOwnedFfmpegResource('owned-fixture.wav', {
+    spawnChild(executable, args, options) {
+      assert.equal(options.detached, false)
+      assert.equal(args[args.indexOf('-i') + 1], 'owned-fixture.wav')
+      child = spawn(process.execPath, ['--eval', 'process.stdout.write(Buffer.alloc(640));setInterval(()=>{},1000)'], options)
+      return child
+    },
+  })
+  const reader = decoder.resource.pcm[Symbol.asyncIterator]()
+  const frame = await reader.next()
+  assert.equal(frame.done, false)
+  assert.equal(frame.value.byteLength, 640)
+  let settled = false
+  const join = decoder.settled().then(() => { settled = true })
+  await Promise.resolve()
+  assert.equal(settled, false)
+  decoder.stop()
+  await join
+  await reader.return()
+  assert.equal(settled, true)
+  assert.equal(child.signalCode, 'SIGKILL')
+  assert.equal(child.exitCode, null)
+})
+
+test('aggregate PCM budget fails the whole receive operation and releases every owner', async () => {
+  const budget = new PcmBufferBudget(10_000)
+  let returned = false
+  async function* frames() {
+    try {
+      for (const identity of ['one', 'two']) yield { identity, frame: {
+        data: new Int16Array(1600).fill(1234), sampleRate: 16_000, channels: 1, samplesPerChannel: 1600,
+      } }
+    } finally { returned = true }
+  }
+  await assert.rejects(consumeVoiceFrames(frames(), () => true,
+    () => { throw new Error('No utterance was complete; no fake success.') }, { bufferBudget: budget }),
+  error => error.resourceLimit === true && /receive stream failed/.test(error.message))
+  assert.equal(returned, true)
+  assert.equal(budget.retainedBytes, 0)
+  assert.ok(budget.peakBytes <= 10_000)
+})
+
+test('PCM output ownership lasts until the awaited consumer settles, including failure', async () => {
+  const budget = new PcmBufferBudget(100_000)
+  let release, observed = false
+  async function* frames() {
+    yield { identity: 'one', frame: { data: new Int16Array(4000).fill(1234),
+      sampleRate: 16_000, channels: 1, samplesPerChannel: 4000 } }
+  }
+  const work = consumeVoiceFrames(frames(), () => true, async (_, pcm) => {
+    observed = true
+    assert.equal(budget.retainedBytes, pcm.byteLength)
+    await new Promise(resolve => { release = resolve })
+    assert.equal(budget.retainedBytes, pcm.byteLength)
+    throw new Error('Owned write failed')
+  }, { bufferBudget: budget })
+  while (!observed) await Promise.resolve()
+  assert.equal(budget.retainedBytes, 8000)
+  release()
+  await assert.rejects(work, /Owned write failed/)
+  assert.equal(budget.retainedBytes, 0)
+})
+
+test('default60s segmentation has an explicit64MiB aggregate raw-buffer ceiling across speakers', async () => {
+  const budget = new PcmBufferBudget()
+  const snapshots = []
+  async function* frames() {
+    for (let speaker = 0; speaker < 40; speaker++) {
+      // 59s keeps each default segment incomplete, so this exercises concurrent retained state.
+      const samples = 59 * 16_000
+      yield { identity: `speaker-${speaker}`, frame: { data: new Int16Array(samples).fill(1000),
+        sampleRate: 16_000, channels: 1, samplesPerChannel: samples } }
+      snapshots.push({ speakers: speaker + 1, retained: budget.retainedBytes,
+        peak: budget.peakBytes, memory: process.memoryUsage() })
+    }
+  }
+  await assert.rejects(consumeVoiceFrames(frames(), () => true, () => {
+    throw new Error('No complete utterance should be reported after exhaustion')
+  }, { bufferBudget: budget }), error => error.resourceLimit === true)
+  assert.equal(budget.retainedBytes, 0)
+  assert.ok(budget.peakBytes <= MAX_AGGREGATE_PCM_BYTES)
+  assert.ok(snapshots.length > 1 && snapshots.length < 40)
+  console.log(JSON.stringify({ check: 'Cloak aggregate PCM candidate budget', units: 'bytes',
+    maximum: MAX_AGGREGATE_PCM_BYTES, peakReserved: budget.peakBytes, snapshots,
+    limitation: 'Isolated controlled segmentation; RSS includes runtime/GC/native dependencies and is not a production room-capacity guarantee.' }))
+})
+
+test('transport failures after dispatch are indeterminate, not replayable retry receipts', () => {
+  for (const status of [0, 429, 500, 503]) {
+    assert.equal(classifySendError({ status, message: 'transport failure' }, true).outcome, 'indeterminate')
+    assert.equal(classifySendError({ status, message: 'transport failure' }, false).outcome, 'retryable')
   }
 })

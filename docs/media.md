@@ -6,6 +6,89 @@ Uploading or attaching a file, generating media, displaying its saved web previe
 
 `attach_file` snapshots one regular relative workspace file into the bounded attachment pipeline and associates it with the next assistant message. Generated images and `tts` use that delivery path automatically; do not attach their result a second time. User uploads remain staged until admitted with a turn. Ownership, aggregate limits, MIME/container validation and immutable hashes apply before use.
 
+Managed-copy publication distinguishes a failed database COMMIT from a missing
+acknowledgement. Harness checks the exact owned immutable attachment/source/tool
+receipt behind the publisher's existing row lock before deciding whether it
+committed. Confirmed publication keeps the copy and returns its original receipt;
+confirmed rollback removes only that owned copy. Unavailable or conflicting proof
+retains the exact GUID copy and reports its attachment ID/path rather than deleting
+possibly committed data or repeating generation. An upload may return503 with
+`publicationUnconfirmed`/`publicationConfirmed` and the retained identity. Reconcile
+that exact attachment before retrying. Rowless retained copies are explicit partial
+workspace artifacts, not silently reclaimed by staged-row retention. Cleanup faults
+remain actionable and preserve the primary error; no rollback is claimed if unlink
+failed. Invalid Unicode/NUL filenames are rejected before filesystem or database use.
+
+### Retiring staged copies
+
+Deleting an eligible staged attachment first atomically records its exact managed
+copy ownership and removes the staged database row. No file is unlinked until
+COMMIT is confirmed, including exact-receipt reconciliation after a lost response.
+Delivered attachments and ordinary user files are not retired by this operation.
+
+Physical cleanup atomically captures the old managed name into the service-private
+`Workspaces:RootPath/.harness-retirements/<attachment-id>/<filename>` directory,
+outside every agent workspace. The directory must be service-owned mode0700.
+Capture never overwrites or follows a symlink and has no cross-filesystem copying
+fallback. A new file subsequently created at the original name is never recaptured.
+Captured bytes must match the saved length/hash and be a regular file before
+unlinking; changed/nonregular copies remain inspectable, not silently discarded.
+Hash reads are bounded to the recorded length plus one overflow witness; short or
+extra bytes fail, never clip. Private-name ownership does not make an inode
+immutable against a preexisting hard link or open writer. Validation describes
+the observed bytes, not an atomic freeze of independent writers or secure erasure.
+Before the first public-name move or absence observation, the service commits a
+unique capture intent. Only that confirmed operation may act on the original name
+once. After a crash or lost response, an existing private copy can prove capture;
+an unresolved intent without a private copy is blocked as `capture_unconfirmed`,
+not permission to act on a potentially replaced original name. Capture ownership
+is durably recorded before any private unlink.
+
+A DELETE returning503 with `stagedRetired:true` and `cleanupPending:true` has
+already removed the staged receipt, but physical ownership remains in the durable
+retirement journal. `workspacePath`, `quarantinePath`, attachment ID and safe
+`errorCode` identify the exact retained artifact. `retirementUnconfirmed:true`
+instead means the database outcome could not be established; no blind unlink or
+automatic DELETE replay is authorized. Refresh reads before deciding what to do.
+
+The service retries transient physical failures with backoff, at most eight
+automatic attempts; changed copies and exhausted work remain blocked. A service
+operator should inspect/preserve the exact private artifact before correcting a
+permission problem or deliberately removing that captured copy. Then the owner
+can explicitly repeat DELETE for the same conversation/attachment ID to reconcile
+it. This does not reset automatic attempts, bypass byte checks, repeat inference,
+or remove a recreated original. The private directory is not an agent tool path;
+operator inspection uses its exact server-side path. Do not modify a private copy
+while its cleanup is running. Retirement ownership survives account/agent/user
+deletion; parent deletion is not proof that filesystem cleanup finished.
+Deleting users directly with privileged SQL is outside the supported HTTP lifecycle
+(there is no public user-deletion/admin-auth API). A retained blocked receipt for
+an already-deleted owner cannot use that former owner's authenticated DELETE.
+The administrator must inspect/preserve its exact private artifact and reconcile
+the journal as part of the existing privileged teardown procedure. Valid private
+cleanup still proceeds automatically; blocked ownership is not silently erased or
+automatically confirmed merely because the owner was deleted.
+
+For an unconfirmed capture, first inspect/preserve both reported paths. If the
+intended original still exists, an operator can safely move that exact retained
+copy into the private destination without overwriting anything, then request
+ordinary same-ID reconciliation. If both paths have been deliberately resolved
+and are absent, explicitly use DELETE with `?confirmMissingCopies=true`. This
+strict boolean defaultsfalse and applies only to an already-retired owned receipt;
+it never moves/deletes files or bypasses hashing. Files, directories and symlinks
+are presence, not absence; a present copy returns `copies_present`, and unknown IO
+cannot confirm absence. The acknowledgement records the observed absence; a new
+original path created later is outside retirement ownership and remains untouched.
+
+Completed retirement receipts retain acknowledgement evidence for120days before
+bounded metadata pruning. Unconfirmed publication artifacts without a canonical
+staged row are not automatically adopted into this separate retirement journal.
+Channel provenance follows the active attachment contract: deleting the source
+account/event can leave the native attachment ID while clearing its event link.
+That opaque ID is preserved in retirement, bounded to1–500 characters; it is not
+discarded or interpreted as a current account. Tool provenance cannot coexist
+with a channel event or retained native attachment ID.
+
 ## `media_view`
 
 `media_view` is the advertised workspace image/video viewing tool. It replaces the public `image_view`/`video_view` names; historical receipts remain history, not live aliases.
@@ -20,6 +103,7 @@ The path can also name a video. Detection uses file bytes, not an extension or m
 |---|---|---|
 | Pinned Codex tool protocol | Supported with a vision-capable model | Not supported by that protocol. |
 | Supported vLLM multimodal path | Requires an image-capable model and matching tokenizer | Requires a video-capable model and matching tokenizer. |
+| TensorFold CUDA with the owned counting launcher | Requires a vision-enabled model and matching native exact preparation | Requires a video-capable model and matching native exact preparation. |
 | llama.cpp adapter | Visual accounting unverified; not admitted as a supported path | Unsupported. |
 
 The vLLM integration targets its supported multimodal contract, originally documented for 0.27.1+. Actual endpoint/model compatibility still requires validation; no arbitrary future version is presumed equivalent. Tokenization and generation receive the same captured bytes/projection, but backend preprocessing settings can change independently. Frame sampling does not establish that every frame was examined, and this tool does not enable audio-in-video understanding.
@@ -30,7 +114,7 @@ All inputs are at most **25 MiB**. Static PNG/JPEG/WebP images are at most 8,192
 
 Images are inspected without a subprocess. Video uses an exact private byte snapshot and installed `ffprobe`, with a ten-second deadline, forced demuxer, disabled network protocols and bounded output; cleanup follows cancellation/termination. Container checks are not full decoding or a provider memory guarantee. Prepare smaller inputs explicitly rather than expecting silent resizing/truncation.
 
-Visual requests share the **32 MiB** allowance: 4 MiB reserved for text and 28 MiB for encoded media per deferred group. Normal text rules still apply. The model’s typed pixels/video live separately from the canonical textual receipt and are released after their supported consumption boundary. Existing maintenance preserves pending media; historical projection does not reread mutable files automatically.
+Visual requests share the **32 MiB** allowance: 4 MiB reserved for text and 28 MiB for encoded media per deferred group. Base64 needs `4 × ceil(raw_bytes / 3)` characters plus the data URL prefix. The 25 MiB file ceiling is independent: a file below that ceiling may still exceed encoded-group or serialized-request admission, and must be prepared smaller explicitly. No implicit truncation/resizing or automatic retransmission occurs. Normal text rules still apply. The model’s typed pixels/video live separately from the canonical textual receipt and are released after their supported consumption boundary. Existing maintenance preserves pending media; historical projection does not reread mutable files automatically.
 
 ### Saved previews
 
@@ -60,12 +144,17 @@ Speech-to-text and text-to-speech have independent explicit defaults. The suppor
 
 The `tts` tool creates a normal attachment from bounded generated audio. Channel voice additionally applies speaker authorization, utterance limits and playback-state rules described in [Channels](channels.md#voice). Successful synthesis is not proof that a remote room heard the complete response; room changes or interrupted playback can remain indeterminate. Transcriptions and synthesis text use validated Unicode/persistence boundaries.
 
+Audio media types and filenames must be valid before constructing a provider request. Duplicate
+transcription text/language fields and invalid recognized metadata fail explicitly; missing, null
+or blank optional language is unknown. Image prompts likewise retain valid Unicode scalars;
+invalid text is rejected before serialization rather than changed into replacement characters.
+
 ## Verification
 
 Use `npm --prefix web run test:media` with installed web/browser-runtime dependencies, FFmpeg and Chromium. It tests the actual preview component through a temporary Vite server and mocked owner-scoped media endpoints; external origins are blocked. `HARNESS_TEST_CHROMIUM_EXECUTABLE` selects an already installed compatible browser. The test does not install dependencies, contact a model or prove the model’s temporal understanding.
 
 ## Implementation reference
 
-[`MediaViewTool.cs`](../src/Harness.Server/MediaViewTool.cs); [`ToolMediaPreviews.cs`](../src/Harness.Server/ToolMediaPreviews.cs); [`VideoMediaReader.cs`](../src/Harness.Server/VideoMediaReader.cs); [`AttachmentEndpoints.cs`](../src/Harness.Server/AttachmentEndpoints.cs); [`Automatic1111ProviderAdapter.cs`](../src/Harness.Server/Automatic1111ProviderAdapter.cs); [`ProviderImageGeneration.cs`](../src/Harness.Server/ProviderImageGeneration.cs); [`OpenAiSpeechProviderAdapters.cs`](../src/Harness.Server/OpenAiSpeechProviderAdapters.cs).
+[`MediaViewTool.cs`](../src/Harness.Server/MediaViewTool.cs); [`ToolMediaPreviews.cs`](../src/Harness.Server/ToolMediaPreviews.cs); [`VideoMediaReader.cs`](../src/Harness.Server/VideoMediaReader.cs); [`AttachmentEndpoints.cs`](../src/Harness.Server/AttachmentEndpoints.cs); [`ManagedAttachmentRetirement.cs`](../src/Harness.Server/ManagedAttachmentRetirement.cs); [`Automatic1111ProviderAdapter.cs`](../src/Harness.Server/Automatic1111ProviderAdapter.cs); [`ProviderImageGeneration.cs`](../src/Harness.Server/ProviderImageGeneration.cs); [`OpenAiSpeechProviderAdapters.cs`](../src/Harness.Server/OpenAiSpeechProviderAdapters.cs).
 
 [Documentation index](README.md) · [Project README](../README.md)

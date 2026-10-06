@@ -279,21 +279,7 @@ internal sealed class CronJobStore(IConfiguration configuration)
         await LockScheduleAsync(connection, transaction, cancellationToken);
         Guid conversationId;
         await using (var command = new NpgsqlCommand("""
-            SELECT conversation_id, agent_id, revision,
-                   EXISTS (
-                       SELECT 1 FROM cron_job_runs cr
-                       INNER JOIN runs r ON r.id=cr.run_id
-                       WHERE cr.cron_job_id=cron_jobs.id
-                         AND r.status IN ('queued','running'))
-                   OR EXISTS (
-                       SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
-                       WHERE task.parent_conversation_id=cron_jobs.conversation_id
-                         AND task.owner_user_id=cron_jobs.owner_user_id
-                         AND (child.status IN ('queued','running') OR task.settled_at IS NULL
-                              OR EXISTS (SELECT 1 FROM exec_jobs execution
-                                  WHERE execution.conversation_id=task.child_conversation_id
-                                    AND (execution.status IN ('queued','running')
-                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))))
+            SELECT conversation_id, agent_id, revision
             FROM cron_jobs
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -308,7 +294,38 @@ internal sealed class CronJobStore(IConfiguration configuration)
                 return CronMutationStatus.NotFound;
             if (expectedRevision is not null && reader.GetInt64(2) != expectedRevision)
                 return CronMutationStatus.Conflict;
-            if (reader.GetBoolean(3)) return CronMutationStatus.Active;
+        }
+
+        // Match scheduler/admission lock order: job before conversation. Read
+        // active work only after this admission fence, using a fresh snapshot;
+        // a terminal parent run does not settle its detached background children.
+        await using (var conversation = new NpgsqlCommand("""
+            SELECT id FROM conversations WHERE id=@id AND owner_user_id=@owner FOR UPDATE;
+            """, connection, transaction))
+        {
+            conversation.Parameters.AddWithValue("id", conversationId);
+            conversation.Parameters.AddWithValue("owner", ownerUserId);
+            if (await conversation.ExecuteScalarAsync(cancellationToken) is null)
+                return CronMutationStatus.NotFound;
+        }
+        await using (var active = new NpgsqlCommand("""
+            SELECT EXISTS (
+                SELECT 1 FROM runs WHERE conversation_id=@conversation AND owner_user_id=@owner
+                    AND status IN ('queued','running'))
+                OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
+                    AND (status IN ('queued','running') OR (started_at IS NOT NULL AND process_settled_at IS NULL)))
+                OR EXISTS (SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
+                    WHERE task.parent_conversation_id=@conversation AND task.owner_user_id=@owner
+                        AND (child.status IN ('queued','running') OR task.settled_at IS NULL
+                            OR EXISTS (SELECT 1 FROM exec_jobs execution
+                                WHERE execution.conversation_id=task.child_conversation_id AND execution.owner_user_id=@owner
+                                    AND (execution.status IN ('queued','running')
+                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))));
+            """, connection, transaction))
+        {
+            active.Parameters.AddWithValue("conversation", conversationId);
+            active.Parameters.AddWithValue("owner", ownerUserId);
+            if (await active.ExecuteScalarAsync(cancellationToken) is true) return CronMutationStatus.Active;
         }
 
         await using (var command = new NpgsqlCommand(

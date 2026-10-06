@@ -10,6 +10,8 @@ internal static class ExecSandbox
     private const int OPath = 0x200000;
     private const int OCloexec = 0x80000;
     private const int PrSetNoNewPrivileges = 38;
+    private const int PrSetDumpable = 4;
+    private const int PrGetDumpable = 3;
     private const int LandlockRulePathBeneath = 1;
     private const uint LandlockCreateRulesetVersion = 1;
 
@@ -40,6 +42,20 @@ internal static class ExecSandbox
 
     private const ulong ReadOnly = ReadFile | ReadDirectory;
     private const ulong ReadExecute = ReadOnly | Execute;
+
+    internal static void ProtectRuntimeOwner()
+    {
+        // Landlock intentionally permits /proc for workspace tool diagnostics.
+        // Its same-UID child must not reopen PID1's control/proof descriptors or
+        // debug the trusted owner. Native exec restores normal child dumpability.
+        // The declared isolated image is Linux x64, matching this prctl ABI.
+        if (!OperatingSystem.IsLinux())
+            throw new InvalidOperationException("Execution runtime owner protection requires Linux.");
+        if (Prctl(PrSetDumpable, 0, 0, 0, 0) != 0)
+            ThrowLastError("Could not protect execution runtime process ownership");
+        if (Prctl(PrGetDumpable, 0, 0, 0, 0) != 0)
+            throw new InvalidOperationException("Execution runtime owner protection could not be confirmed.");
+    }
 
     internal static ProcessStartInfo BuildStartInfo(
         string workingDirectory,

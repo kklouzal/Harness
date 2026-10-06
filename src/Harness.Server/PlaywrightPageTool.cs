@@ -212,7 +212,7 @@ internal static partial class PlaywrightPageTool
             foreach (var property in document.RootElement.EnumerateObject())
             {
                 if (!seen.Add(property.Name))
-                    return Fail($"playwright_page arguments contain duplicate property '{property.Name}'.");
+                    return Fail($"playwright_page arguments contain duplicate property '{Bound(property.Name)}'.");
                 switch (property.Name)
                 {
                     case "action":
@@ -749,7 +749,7 @@ internal static partial class PlaywrightPageTool
         parsed = value.GetString();
         return parsed is not null
                && parsed.Length <= maximumLength
-               && !parsed.Contains('\0')
+               && TextBounds.IsPersistable(parsed)
                && (allowEmpty || !string.IsNullOrWhiteSpace(parsed));
     }
 
@@ -761,12 +761,12 @@ internal static partial class PlaywrightPageTool
     {
         parsed = null;
         if (value.ValueKind != JsonValueKind.Array) return false;
-        var items = value.EnumerateArray().ToArray();
-        if (items.Length is 0 || items.Length > maximumItems) return false;
-        var values = new string[items.Length];
-        for (var index = 0; index < items.Length; index++)
+        var count = value.GetArrayLength();
+        if (count == 0 || count > maximumItems) return false;
+        var values = new string[count];
+        for (var index = 0; index < count; index++)
         {
-            if (!TryString(items[index], maximumLength, false, out var item)) return false;
+            if (!TryString(value[index], maximumLength, false, out var item)) return false;
             values[index] = item!;
         }
         parsed = values;
@@ -839,8 +839,8 @@ internal static partial class PlaywrightPageTool
     }
 
     private static string Bound(string value) =>
-        TextBounds.Truncate(value, 100);
+        TextBounds.BoundDiagnostic(value, 100);
 
-    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_-]*$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[A-Za-z0-9][A-Za-z0-9_-]*\\z", RegexOptions.CultureInvariant)]
     private static partial Regex SessionPattern();
 }

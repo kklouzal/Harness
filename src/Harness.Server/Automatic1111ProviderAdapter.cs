@@ -113,9 +113,19 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
 
     internal static void ValidatePromptEcho(JsonElement response, ProviderImageGenerationRequest input)
     {
+        try { ValidatePromptEchoCore(response, input); }
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
+        {
+            throw new ProviderProtocolException("Image provider returned invalid request metadata text.", exception);
+        }
+    }
+
+    private static void ValidatePromptEchoCore(JsonElement response, ProviderImageGenerationRequest input)
+    {
         // Check the API request echo, not processed infotext: extensions can
         // legitimately transform conditioning text. Never expose prompt values
         // in diagnostics, and retain compatibility with APIs omitting the echo.
+        ValidateUniqueProperties(response);
         if (response.ValueKind != JsonValueKind.Object
             || !response.TryGetProperty("parameters", out var parameters)) return;
         if (parameters.ValueKind != JsonValueKind.Object)
@@ -129,6 +139,15 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     }
 
     internal static JsonObject PrepareReplay(JsonElement snapshot, ProviderImageGenerationRequest input)
+    {
+        try { return PrepareReplayCore(snapshot, input); }
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
+        {
+            throw new ProviderProtocolException("Image provider returned invalid last-generation snapshot text.", exception);
+        }
+    }
+
+    private static JsonObject PrepareReplayCore(JsonElement snapshot, ProviderImageGenerationRequest input)
     {
         ValidateUniqueProperties(snapshot);
         if (input.Mode is not ("txt2img" or "img2img"))
@@ -516,6 +535,16 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
     internal async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(ProviderConfig provider,
         CancellationToken cancellationToken)
     {
+        try { return await ListModelsCoreAsync(provider, cancellationToken); }
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
+        {
+            throw new ProviderProtocolException("Image provider returned invalid model catalog text.", exception);
+        }
+    }
+
+    private async Task<IReadOnlyList<ProviderModel>> ListModelsCoreAsync(ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
         using var request = new HttpRequestMessage(HttpMethod.Get,
             new Uri(provider.RequireBaseUrl(), "sdapi/v1/sd-models"));
         using var document = await SendAsync(provider, request, MaxCatalogBytes, cancellationToken);
@@ -558,11 +587,17 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             () => new ProviderProtocolException("Image provider response exceeded the size limit."), leaveOpen: true);
         try
         {
-            return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 32 }, timeout.Token);
+            var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions { MaxDepth = 32 }, timeout.Token);
+            try { ValidateUniqueProperties(document.RootElement); return document; }
+            catch { document.Dispose(); throw; }
         }
         catch (JsonException exception)
         {
             throw new ProviderProtocolException("Image provider returned invalid JSON.", exception);
+        }
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
+        {
+            throw new ProviderProtocolException("Image provider returned invalid JSON field names.", exception);
         }
     }
 
@@ -606,10 +641,21 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
         }
         catch (JsonException) { return " Validation details were not valid JSON."; }
         catch (ProviderProtocolException) { return " Validation details exceeded the diagnostic limit."; }
+        catch (InvalidOperationException) { return " Validation details contained invalid text."; }
     }
 
     internal static ProviderGeneratedImage ParseImage(JsonElement root, int width, int height)
     {
+        try { return ParseImageCore(root, width, height); }
+        catch (InvalidOperationException exception) when (exception is not ProviderProtocolException)
+        {
+            throw new ProviderProtocolException("Image provider returned invalid image or metadata text.", exception);
+        }
+    }
+
+    private static ProviderGeneratedImage ParseImageCore(JsonElement root, int width, int height)
+    {
+        ValidateUniqueProperties(root);
         if (root.ValueKind != JsonValueKind.Object
             || !root.TryGetProperty("images", out var images)
             || images.ValueKind != JsonValueKind.Array)
@@ -642,6 +688,7 @@ internal sealed class Automatic1111Transport(IHttpClientFactory httpClientFactor
             {
                 using var details = JsonDocument.Parse(info.GetString()!, new JsonDocumentOptions { MaxDepth = 16 });
                 var metadata = details.RootElement;
+                ValidateUniqueProperties(metadata);
                 if (metadata.ValueKind != JsonValueKind.Object)
                     throw new ProviderProtocolException("Image provider returned invalid generation metadata.");
                 CheckDimension(metadata, "width", width);

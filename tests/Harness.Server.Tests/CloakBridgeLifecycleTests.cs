@@ -1,13 +1,112 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class CloakBridgeLifecycleTests
+public sealed class CloakBridgeLifecycleTests(CloakSupervisorFixture native) : IClassFixture<CloakSupervisorFixture>
 {
+    [Fact]
+    public async Task RetainedProofInodeCannotAuthorizeDeletingAReplacementName()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-proof-inode-").FullName;
+        var proof = new CloakSettlementFile(root);
+        proof.Initialize();
+        try
+        {
+            File.Delete(proof.Path);
+            await File.WriteAllTextAsync(proof.Path, "foreign replacement");
+            var failure = Assert.Throws<ChannelAuthenticationUnavailableException>(proof.Dispose);
+            Assert.Contains("replacement was not deleted", failure.Message);
+            Assert.Equal("foreign replacement", await File.ReadAllTextAsync(proof.Path));
+            File.Delete(proof.Path); // Explicit fixture-owned replacement cleanup.
+            proof.Dispose();
+        }
+        finally
+        {
+            if (File.Exists(proof.Path)) File.Delete(proof.Path);
+            proof.Dispose();
+            Directory.Delete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task BoundedPipeDecoderRejectsOversizeOrMalformedUtf8BeforeParsing(bool malformed)
+    {
+        var bytes = malformed ? new byte[] { 0xff, (byte)'\n' } : new byte[8_388_608 + 1];
+        await using var stream = new MemoryStream(bytes, writable: false);
+        var decode = async () =>
+        {
+            await foreach (var _ in CloakBridgeProcess.ReadBoundedLinesAsync(stream))
+                throw new InvalidOperationException("Invalid external data must not yield a line.");
+        };
+        if (malformed) await Assert.ThrowsAsync<DecoderFallbackException>(decode);
+        else await Assert.ThrowsAsync<ChannelProtocolException>(decode);
+        Assert.True(stream.Position <= 8_388_608 + 16_384);
+    }
+
+    [Fact]
+    public async Task BoundedPipeDecoderPreservesSplitUnicodeAndRejectsIncompleteEof()
+    {
+        await using var valid = new MemoryStream(Encoding.UTF8.GetBytes("{\"text\":\"🐈\"}\r\n{}\n"));
+        var lines = new List<string>();
+        await foreach (var line in CloakBridgeProcess.ReadBoundedLinesAsync(valid)) lines.Add(line);
+        Assert.Equal(["{\"text\":\"🐈\"}", "{}"], lines);
+        await using var partial = new MemoryStream(Encoding.UTF8.GetBytes("{}"));
+        await Assert.ThrowsAsync<ChannelProtocolException>(async () =>
+        {
+            await foreach (var _ in CloakBridgeProcess.ReadBoundedLinesAsync(partial)) { }
+        });
+    }
+
+    [Fact]
+    public async Task ConcurrentDisposersJoinOneCleanupBeforeReleasingProcessAndOperations()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-dispose-").FullName;
+        var callbackEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseCallback = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string script = """
+            const readline=require('node:readline');
+            readline.createInterface({input:process.stdin}).on('line', line=>{
+              const command=JSON.parse(line);
+              if(command.type==='stop') process.exit(0);
+              process.stdout.write('{"type":"test_callback"}\n');
+            });
+            """;
+        var bridge = StartFakeBridge(root, script, async _ =>
+        {
+            callbackEntered.TrySetResult();
+            await releaseCallback.Task;
+        });
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            await bridge.SetForumTargetsAsync([], deadline.Token);
+            await callbackEntered.Task.WaitAsync(deadline.Token);
+            var first = bridge.DisposeAsync().AsTask();
+            var second = bridge.DisposeAsync().AsTask();
+            Assert.Same(first, second);
+            Assert.False(first.IsCompleted);
+            await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() => bridge.SetForumTargetsAsync([], deadline.Token));
+            releaseCallback.TrySetResult();
+            await first.WaitAsync(deadline.Token);
+            Assert.True(bridge.HasExited);
+            Assert.True(bridge.ProcessSettlementConfirmed);
+            await bridge.DisposeAsync();
+        }
+        finally
+        {
+            releaseCallback.TrySetResult();
+            await bridge.DisposeAsync();
+            Directory.Delete(root, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task LateTypingAcknowledgementCannotCompleteANewerStateChange()
     {
@@ -91,7 +190,8 @@ public sealed class CloakBridgeLifecycleTests
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
                     bridge.SendAsync(delivery with { Id = Guid.NewGuid() }, cancelled.Token));
             }
-            Assert.Empty(Directory.EnumerateFiles(root));
+            Assert.DoesNotContain(Directory.EnumerateFiles(root),
+                path => !path.EndsWith(".settlement", StringComparison.Ordinal));
             var sent = await bridge.SendAsync(new(Guid.NewGuid(), "group", new("server", "channel", null),
                 null, null, "still has capacity"), deadline.Token);
             Assert.Equal(ChannelSendOutcome.Sent, sent.Outcome);
@@ -100,6 +200,7 @@ public sealed class CloakBridgeLifecycleTests
         finally
         {
             await bridge.DisposeAsync();
+            Assert.Empty(Directory.EnumerateFiles(root));
             Directory.Delete(root, recursive: true);
         }
     }
@@ -132,7 +233,8 @@ public sealed class CloakBridgeLifecycleTests
             bridge = null;
             var failure = await Record.ExceptionAsync(() => write.WaitAsync(deadline.Token));
             Assert.NotNull(failure);
-            Assert.False(failure is OperationCanceledException, "Writer must finish after child termination, not outlive the test deadline.");
+            Assert.True(write.IsCompleted, "Shutdown must physically join the writer before returning.");
+            Assert.False(deadline.IsCancellationRequested, "Owned writer cancellation is not expiry of the test deadline.");
         }
         finally
         {
@@ -141,9 +243,11 @@ public sealed class CloakBridgeLifecycleTests
         }
     }
 
-    private static CloakBridgeProcess StartFakeBridge(string root, string script, Func<JsonElement, Task> onEvent)
+    private CloakBridgeProcess StartFakeBridge(string root, string script, Func<JsonElement, Task> onEvent)
     {
-        var start = new ProcessStartInfo("node")
+        var proof = new CloakSettlementFile(root);
+        proof.Initialize();
+        var start = new ProcessStartInfo(native.ExecutablePath)
         {
             UseShellExecute = false,
             RedirectStandardInput = true,
@@ -151,12 +255,130 @@ public sealed class CloakBridgeLifecycleTests
             RedirectStandardError = true,
             WorkingDirectory = root
         };
+        start.ArgumentList.Add(proof.Path);
+        start.ArgumentList.Add("node");
         start.ArgumentList.Add("--eval");
         start.ArgumentList.Add(script);
         var process = Process.Start(start) ?? throw new InvalidOperationException("Fake bridge did not start.");
-        var bridge = new CloakBridgeProcess(process, root, onEvent, NullLogger.Instance);
-        bridge.StartReading();
-        return bridge;
+        var bridge = new CloakBridgeProcess(process, root, onEvent, NullLogger.Instance, proof);
+        try
+        {
+            bridge.WaitSupervisorReadyAsync(CancellationToken.None).GetAwaiter().GetResult();
+            bridge.StartReading();
+            return bridge;
+        }
+        catch (Exception primary)
+        {
+            try { bridge.DisposeAsync().AsTask().GetAwaiter().GetResult(); }
+            catch (Exception cleanup) { throw new AggregateException("Fixture startup and owned native cleanup failed.", primary, cleanup); }
+            throw;
+        }
+    }
+
+    [Fact]
+    public async Task AcceptedSendReceiptSurvivesArtifactFailureAndCleanupRetryDoesNotReplayTheSend()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-sent-cleanup-").FullName;
+        var failed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var countPath = Path.Combine(root, "fixture-send-count.txt");
+        string? held = null;
+        const string script = """
+            const fs=require('node:fs');const readline=require('node:readline');let sends=0;
+            const emit=x=>process.stdout.write(JSON.stringify(x)+'\n');
+            readline.createInterface({input:process.stdin}).on('line',line=>{
+              const c=JSON.parse(line);if(c.type==='stop')process.exit(0);
+              if(c.type==='send'){
+                sends++;fs.writeFileSync('fixture-send-count.txt',String(sends));const path=c.attachments[0].path;fs.unlinkSync(path);fs.mkdirSync(path);
+                emit({type:'send_result',deliveryId:c.deliveryId,outcome:'sent',externalMessageId:'accepted'});
+                emit({type:'observed',path,sends});
+              }
+            });
+            """;
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "fatal") failed.TrySetResult();
+            return Task.CompletedTask;
+        });
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            var result = await bridge.SendAsync(new(Guid.NewGuid(), "group", new("server", "channel", null),
+                null, null, "one send", Attachments: [new("one.txt", "file", "text/plain", 1,
+                    _ => Task.FromResult<Stream>(new MemoryStream([1])))]), deadline.Token);
+            Assert.Equal(ChannelSendOutcome.Sent, result.Outcome);
+            Assert.Equal("accepted", result.ExternalMessageId);
+            await failed.Task.WaitAsync(deadline.Token);
+            held = Assert.Single(Directory.EnumerateDirectories(root));
+            Assert.False(bridge.IsAcceptingOperations);
+            await Assert.ThrowsAsync<ChannelAuthenticationUnavailableException>(() => bridge.DisposeAsync().AsTask());
+            Directory.Delete(held);
+            held = null;
+            await bridge.DisposeAsync();
+            Assert.Equal("1", await File.ReadAllTextAsync(countPath));
+            File.Delete(countPath);
+            Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+            // Cleanup fails immediately after the native receipt, before the
+            // generic callback; no send retry or effects replay is performed.
+        }
+        finally
+        {
+            if (held is not null && Directory.Exists(held)) Directory.Delete(held);
+            await bridge.DisposeAsync();
+            if (File.Exists(countPath)) File.Delete(countPath);
+            Directory.Delete(root);
+        }
+    }
+
+    [Theory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ManagedPersistenceFatalSettlesTheActualBlockedSdkOwnerWithoutCallerControlWrites(bool alreadyPublished, bool callbackFailure)
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-persist-fatal-").FullName;
+        var repository = Path.GetFullPath(Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+        var sdk = JsonSerializer.Serialize(new Uri(Path.Combine(repository, "src/Harness.CloakAdapter/node_modules/@cloak-software/bot-sdk/dist/index.js")).AbsoluteUri);
+        var checkedModule = JsonSerializer.Serialize(new Uri(Path.Combine(repository, "src/Harness.CloakAdapter/keystore.mjs")).AbsoluteUri);
+        var fatal = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var script = $$$"""
+            process.on('SIGTERM',()=>{});setInterval(()=>{},1000);
+            (async()=>{const{KeyManager}=await import({{{sdk}}});const{createCheckedKeystore}=await import({{{checkedModule}}});
+              let publications=0,baseline=0,writes=0;const runtime={{{JsonSerializer.Serialize(alreadyPublished)}}};
+              const store=createCheckedKeystore({read:async()=>null,
+                write:async()=>{if(runtime&&writes++===0)return;throw new Error('PRIVATE_FAULT_NOT_FOR_PUBLIC_DIAGNOSTICS')},describe:()=> 'owned fixture'},'ab',false,
+                ()=>process.stdout.write(JSON.stringify({type:'fatal',category:'keystore_persistence_failed',publications:publications-baseline,
+                  error:'Cloak canonical keystore persistence failed; authentication/readiness is unconfirmed.'})+'\n'));
+              const signal={async initIdentity(){},setLocalUserId(){},exportIdentity(){return 'fixture private identity'},exportPeers(){return{}},importPeers(){}};
+              const manager=new KeyManager({async request(){publications++;return[1]}},signal,{keystore:store,debug:true});
+              await manager.ensureIdentityPublished('ab');
+              if(runtime){baseline=publications;manager.setKey('target',Buffer.alloc(32),3);await manager.flush()}
+              process.stdout.write('UNSAFE_RETURN');
+            })().catch(()=>{process.exitCode=1});
+            """;
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "fatal")
+            {
+                Assert.Equal(0, value.GetProperty("publications").GetInt32());
+                fatal.TrySetResult();
+                if (callbackFailure) throw new InvalidOperationException("Controlled account status callback failure.");
+            }
+            return Task.CompletedTask;
+        });
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
+            await fatal.Task.WaitAsync(deadline.Token);
+            Assert.False(bridge.IsAcceptingOperations);
+            // No test writes the private native control byte. The production
+            // reader's owned finally must drive independent physical settlement.
+            while (!bridge.ProcessSettlementConfirmed) await Task.Delay(10, deadline.Token);
+            Assert.True(bridge.HasExited);
+            await bridge.DisposeAsync();
+            Assert.Empty(Directory.EnumerateFileSystemEntries(root));
+        }
+        finally { await bridge.DisposeAsync(); Directory.Delete(root); }
     }
 
     [Theory]
@@ -190,7 +412,9 @@ public sealed class CloakBridgeLifecycleTests
               }
             });
             """;
-        var start = new ProcessStartInfo("node")
+        var proof = new CloakSettlementFile(mediaRoot);
+        proof.Initialize();
+        var start = new ProcessStartInfo(native.ExecutablePath)
         {
             UseShellExecute = false,
             RedirectStandardInput = true,
@@ -198,6 +422,8 @@ public sealed class CloakBridgeLifecycleTests
             RedirectStandardError = true,
             WorkingDirectory = mediaRoot
         };
+        start.ArgumentList.Add(proof.Path);
+        start.ArgumentList.Add("node");
         start.ArgumentList.Add("--input-type=module");
         start.ArgumentList.Add("--eval");
         start.ArgumentList.Add(fakeBridge);
@@ -219,7 +445,8 @@ public sealed class CloakBridgeLifecycleTests
                     case "send_result": receipt.TrySetResult(); break;
                 }
                 return Task.CompletedTask;
-            }, NullLogger.Instance);
+            }, NullLogger.Instance, proof);
+            await bridge.WaitSupervisorReadyAsync(deadline.Token);
             bridge.StartReading();
             var bytes = Encoding.UTF8.GetBytes("attachment survives caller cancellation");
             var send = bridge.SendAsync(new ChannelDelivery(Guid.NewGuid(), "group", new("server", "channel", null),
@@ -263,7 +490,11 @@ public sealed class CloakBridgeLifecycleTests
     [InlineData(true)]
     public async Task CancelledVoiceCallerRetainsOwnedAudioUntilCompletionOrExit(bool exitWithoutReceipt)
     {
-        var root = Directory.CreateTempSubdirectory("harness-cloak-voice-owned-").FullName;
+        var parent = Directory.CreateTempSubdirectory("harness-cloak-voice-owned-").FullName;
+        var account = Guid.NewGuid();
+        var root = Path.Combine(parent, account.ToString("N"));
+        Directory.CreateDirectory(root);
+        var spools = Spools(parent);
         var staged = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var read = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
         var completed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -300,13 +531,15 @@ public sealed class CloakBridgeLifecycleTests
         {
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(20));
             using var caller = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
-            var path = Path.Combine(root, "voice.audio");
+            var path = Path.Combine(root, $"{Guid.NewGuid():N}.audio");
             await File.WriteAllTextAsync(path, "audio remains readable", deadline.Token);
-            var playback = bridge.PlayOwnedAudioAsync(new("server", "channel"), path, caller.Token);
+            var playback = bridge.PlayOwnedAudioAsync(new("server", "channel"), spools.Reserve(account, path, ".audio", "N"), caller.Token);
             await staged.Task.WaitAsync(deadline.Token);
             caller.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => playback);
             Assert.True(File.Exists(path));
+            spools.SweepOrphans(account);
+            Assert.True(File.Exists(path), "Caller cancellation does not retire the native consumer's shared reservation.");
             await bridge.SetForumTargetsAsync(exitWithoutReceipt
                 ? [new CloakForumTarget("server", "exit")]
                 : [], deadline.Token);
@@ -318,18 +551,81 @@ public sealed class CloakBridgeLifecycleTests
             }
             else await completed.Task.WaitAsync(deadline.Token);
             Assert.False(File.Exists(path));
+            Assert.Equal(0, spools.OwnerCount);
         }
         finally
         {
             if (bridge is not null) await bridge.DisposeAsync();
             Directory.Delete(root, recursive: true);
+            Directory.Delete(parent);
+        }
+    }
+
+    [Fact]
+    public async Task HealthyVoiceCapacityRejectionDoesNotInterruptAnIndependentNativeTextReceipt()
+    {
+        var parent = Directory.CreateTempSubdirectory("harness-cloak-capacity-text-").FullName;
+        var accountId = Guid.NewGuid();
+        var root = Path.Combine(parent, accountId.ToString("N"));
+        Directory.CreateDirectory(root);
+        var settings = new CloakAdapterSettings(new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["Channels:Cloak:MediaRootPath"] = parent }).Build());
+        var spools = new CloakSpoolOwnership(settings);
+        var queue = new ChannelVoiceIngressQueue(settings, spools);
+        var account = new ChannelAccountContext(accountId, Guid.NewGuid(), "cloak", JsonSerializer.SerializeToElement(new { }));
+        var owners = Enumerable.Range(0, CloakSpoolOwnership.MaximumOwners)
+            .Select(_ => spools.Reserve(accountId, Path.Combine(root, $"{Guid.NewGuid():N}.audio"), ".audio", "N")).ToArray();
+        var rejected = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
+        const string script = """
+            const fs=require('node:fs');const path=require('node:path');const crypto=require('node:crypto');
+            const readline=require('node:readline');const emit=x=>process.stdout.write(JSON.stringify(x)+'\n');
+            readline.createInterface({input:process.stdin}).on('line',line=>{
+              const c=JSON.parse(line);if(c.type==='stop')process.exit(0);
+              if(c.type==='send'){
+                const audioPath=path.join(process.cwd(),crypto.randomUUID()+'.wav');fs.writeFileSync(audioPath,'audio');
+                emit({type:'voice_utterance',eventKey:'voice:one',messageId:'one',scopeId:'server',conversationId:'voice',
+                  userId:'speaker',audioPath,mediaType:'audio/wav'});
+                emit({type:'send_result',deliveryId:c.deliveryId,outcome:'sent',externalMessageId:'independent-text'});
+              }
+            });
+            """;
+        var bridge = StartFakeBridge(root, script, value =>
+        {
+            if (value.GetProperty("type").GetString() == "voice_utterance")
+            {
+                var utterance = CloakVoiceUtterance.Parse(value);
+                Assert.False(queue.TryEnqueue(account, utterance));
+                rejected.TrySetResult(utterance.AudioPath);
+            }
+            return Task.CompletedTask;
+        });
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var result = await bridge.SendAsync(new(Guid.NewGuid(), "group", new("server", "channel", null), null, null, "independent text"), deadline.Token);
+            Assert.Equal(ChannelSendOutcome.Sent, result.Outcome);
+            Assert.Equal("independent-text", result.ExternalMessageId);
+            Assert.False(File.Exists(await rejected.Task.WaitAsync(deadline.Token)));
+            Assert.True(bridge.IsAcceptingOperations);
+            Assert.False(spools.IsAccountClosed(accountId));
+        }
+        finally
+        {
+            await bridge.DisposeAsync();
+            foreach (var owner in owners) owner.Finish();
+            queue.CloseAndDiscardPending();
+            Directory.Delete(root, recursive: true); Directory.Delete(parent);
         }
     }
 
     [Fact]
     public async Task PrecancelledVoicePlaybackConsumesAndDeletesOwnedFileWithoutLeakingSlots()
     {
-        var root = Directory.CreateTempSubdirectory("harness-cloak-voice-precancel-").FullName;
+        var parent = Directory.CreateTempSubdirectory("harness-cloak-voice-precancel-").FullName;
+        var account = Guid.NewGuid();
+        var root = Path.Combine(parent, account.ToString("N"));
+        Directory.CreateDirectory(root);
+        var spools = Spools(parent);
         const string script = """
             const readline = require('node:readline');
             readline.createInterface({input:process.stdin}).on('line', line => {
@@ -346,23 +642,27 @@ public sealed class CloakBridgeLifecycleTests
             cancelled.Cancel();
             for (var index = 0; index < 20; index++)
             {
-                var path = Path.Combine(root, $"{index}.audio");
+                var path = Path.Combine(root, $"{Guid.NewGuid():N}.audio");
                 await File.WriteAllTextAsync(path, "unused audio");
                 await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
-                    bridge.PlayOwnedAudioAsync(new("server", "channel"), path, cancelled.Token));
+                    bridge.PlayOwnedAudioAsync(new("server", "channel"), spools.Reserve(account, path, ".audio", "N"), cancelled.Token));
                 Assert.False(File.Exists(path));
             }
             using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
-            var last = Path.Combine(root, "last.audio");
+            var last = Path.Combine(root, $"{Guid.NewGuid():N}.audio");
             await File.WriteAllTextAsync(last, "usable audio", deadline.Token);
-            var result = await bridge.PlayOwnedAudioAsync(new("server", "channel"), last, deadline.Token);
+            var lastSpool = spools.Reserve(account, last, ".audio", "N");
+            var result = await bridge.PlayOwnedAudioAsync(new("server", "channel"), lastSpool, deadline.Token);
+            await lastSpool.ConsumerCompletion.Task.WaitAsync(deadline.Token);
             Assert.Equal("disconnected", result.Status);
             Assert.False(File.Exists(last));
+            Assert.Equal(0, spools.OwnerCount);
         }
         finally
         {
             await bridge.DisposeAsync();
             Directory.Delete(root, recursive: true);
+            Directory.Delete(parent);
         }
     }
 
@@ -406,7 +706,7 @@ public sealed class CloakBridgeLifecycleTests
             await started.Task.WaitAsync(deadline.Token);
             caller.Cancel();
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => download);
-            Assert.Empty(Directory.EnumerateFiles(root));
+            Assert.Empty(Directory.EnumerateFiles(root, "*.attachment"));
             await bridge.SetForumTargetsAsync([], deadline.Token);
             await completed.Task.WaitAsync(deadline.Token);
             Assert.Empty(Directory.EnumerateFiles(root, "*.attachment"));
@@ -415,6 +715,7 @@ public sealed class CloakBridgeLifecycleTests
         finally
         {
             await bridge.DisposeAsync();
+            Assert.Empty(Directory.EnumerateFiles(root));
             Directory.Delete(root, recursive: true);
         }
     }
@@ -439,6 +740,10 @@ public sealed class CloakBridgeLifecycleTests
     [Fact]
     public void QuestionMapperRejectsCorrelationOnCommands() =>
         Assert.Throws<ChannelProtocolException>(() => CloakInboundMapper.Parse(Inbound("cancel", Guid.NewGuid().ToString())));
+
+    private static CloakSpoolOwnership Spools(string root) => new(new CloakAdapterSettings(
+        new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
+        { ["Channels:Cloak:MediaRootPath"] = root }).Build()));
 
     private static JsonElement Inbound(string kind, object? questionId) => JsonSerializer.SerializeToElement(new
     {

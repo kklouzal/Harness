@@ -11,6 +11,7 @@ import {
   conversationSelectionMatches,
   decodeRunProviderMetrics,
   decodeRunsProviderMetrics,
+  decodeSteerRunResponse,
   emptyErrors,
   initialConversationLoad,
   isConversationState,
@@ -31,6 +32,22 @@ import {
   transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
+import { dispatchableHead, transitionQueuedTurn, type QueuedTurn } from './composerQueue.ts'
+
+test('only closed steering acknowledgements can choose a new-turn disposition', () => {
+  assert.deepEqual(decodeSteerRunResponse({ disposition: 'steered' }), { disposition: 'steered' })
+  assert.deepEqual(decodeSteerRunResponse({ disposition: 'restart' }), { disposition: 'restart' })
+  for (const response of [null, {}, [], { disposition: null }, { disposition: 'pending' }, { disposition: true }]) {
+    assert.throws(() => decodeSteerRunResponse(response), /disposition is invalid/)
+    const request: QueuedTurn = { id: 'original-request', content: 'steer once', phase: 'dispatching', steerRunId: 'original-run' }
+    // This is the App failure transition: an unproved 2xx is ambiguous, not
+    // a definite run_terminal/transcript_limit rejection that permits sending.
+    const retained = transitionQueuedTurn(request, 'failed', undefined, 'Invalid acknowledgement', request.steerRunId)
+    assert.equal(retained.id, 'original-request')
+    assert.equal(retained.steerRunId, 'original-run')
+    assert.equal(dispatchableHead([retained], { activeRun: false, latestRun: null, runs: [] }), null)
+  }
+})
 
 test('latest-request guards reject stale success, errors and cleanup after mutation refresh', async () => {
   const generation = { current: 0 }

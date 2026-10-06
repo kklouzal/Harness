@@ -103,7 +103,7 @@ internal static class CronJobEndpoints
         if (result == CronMutationStatus.Active)
             return Results.Conflict(new
             {
-                error = "A scheduled job cannot be deleted while its run is queued or active. Cancel or wait for it to finish."
+                error = "A scheduled job cannot be deleted while it or its delegated children have active work or process-unsettled background jobs. Wait for execution to settle or confirm stopped processes."
             });
         wakeSignal.Signal();
         return Results.NoContent();
@@ -143,6 +143,7 @@ internal static class CronJobEndpoints
         CancellationToken cancellationToken)
     {
         if (string.IsNullOrWhiteSpace(request.Prompt)
+            || !TextBounds.IsPersistable(request.Prompt)
             || request.Prompt.Length > MaximumPromptLength)
             return Invalid($"Prompt must contain 1 to {MaximumPromptLength} characters.");
         if (request.IntervalSeconds is < CronSchedule.MinimumIntervalSeconds
@@ -154,11 +155,13 @@ internal static class CronJobEndpoints
         if (request.ProviderId == Guid.Empty)
             return Invalid("Provider ID is required.");
         if (string.IsNullOrWhiteSpace(request.Model)
+            || !TextBounds.IsPersistable(request.Model)
             || request.Model.Length > ProviderConfig.MaxModelLength
             || request.Model != request.Model.Trim())
             return Invalid("Model must contain 1 to 500 characters without leading or trailing whitespace.");
         if (request.ReasoningEffort is not null
             && (string.IsNullOrWhiteSpace(request.ReasoningEffort)
+                || !TextBounds.IsPersistable(request.ReasoningEffort)
                 || request.ReasoningEffort.Length > 100
                 || request.ReasoningEffort != request.ReasoningEffort.Trim()))
             return Invalid("Thinking level must be null or contain 1 to 100 characters without surrounding whitespace.");

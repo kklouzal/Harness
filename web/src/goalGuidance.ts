@@ -1,5 +1,5 @@
 import { isRecord } from './jsonValues.ts'
-import type { ConversationGoalLedger, GoalGuidanceDelivery } from './appTypes.ts'
+import type { GoalGuidanceDelivery } from './appTypes.ts'
 
 const statuses = new Set(['not_delivered', 'current', 'pending', 'submitted', 'delivered',
   'delivery_unknown', 'retention_unknown', 'guidance_disabled', 'pending_evidence',
@@ -42,13 +42,4 @@ export function goalDeliveryLabel(value: GoalGuidanceDelivery): string {
     counting_unavailable: 'Counting unavailable; guidance deferred',
   }
   return `${acknowledged}. ${notes[value.status] ?? value.status}.${value.retentionUnknown ? ' Older native retention is not verified.' : ''}`
-}
-
-// An observation attempt is not a new prompt. Only changes to actual retained
-// input invalidate a delivered-context estimate. Before first delivery, the
-// semantic snapshot is the prospective full-ledger estimate.
-export function goalDeliveryContextKey(goal: ConversationGoalLedger | null): string {
-  const delivery = goal?.delivery
-  return delivery && delivery.retainedBytes > 0 ? `${delivery.windowId}:${delivery.deliveredRevision ?? ''}:${delivery.retainedBytes}:${delivery.retentionUnknown}` :
-    `undelivered:${JSON.stringify(goal?.ledger ?? null)}`
 }

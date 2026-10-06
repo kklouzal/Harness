@@ -52,7 +52,7 @@ internal static class CodexAppServerProtocol
 
     internal sealed record GetAccountResponse(
         [property: JsonPropertyName("account")] Account? Account,
-        [property: JsonPropertyName("requiresOpenaiAuth")] bool RequiresOpenaiAuth);
+        [property: JsonPropertyName("requiresOpenaiAuth"), JsonRequired] bool RequiresOpenaiAuth);
 
     internal sealed record Account(
         [property: JsonPropertyName("type")] string Type,
@@ -71,7 +71,7 @@ internal static class CodexAppServerProtocol
 
     internal sealed record AccountLoginCompletedNotification(
         [property: JsonPropertyName("loginId")] string? LoginId,
-        [property: JsonPropertyName("success")] bool Success,
+        [property: JsonPropertyName("success"), JsonRequired] bool Success,
         [property: JsonPropertyName("error")] string? Error,
         [property: JsonPropertyName("onboardingEntrypoint")] string? OnboardingEntrypoint);
 
@@ -193,22 +193,22 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("turn")] Turn Turn);
 
     internal sealed record TokenUsageBreakdown(
-        [property: JsonPropertyName("inputTokens")] long InputTokens,
-        [property: JsonPropertyName("cachedInputTokens")] long CachedInputTokens,
+        [property: JsonPropertyName("inputTokens"), JsonRequired] long InputTokens,
+        [property: JsonPropertyName("cachedInputTokens"), JsonRequired] long CachedInputTokens,
         [property: JsonPropertyName("cacheWriteInputTokens")] long CacheWriteInputTokens,
-        [property: JsonPropertyName("outputTokens")] long OutputTokens,
-        [property: JsonPropertyName("reasoningOutputTokens")] long ReasoningOutputTokens,
-        [property: JsonPropertyName("totalTokens")] long TotalTokens);
+        [property: JsonPropertyName("outputTokens"), JsonRequired] long OutputTokens,
+        [property: JsonPropertyName("reasoningOutputTokens"), JsonRequired] long ReasoningOutputTokens,
+        [property: JsonPropertyName("totalTokens"), JsonRequired] long TotalTokens);
 
     internal sealed record ThreadTokenUsage(
-        [property: JsonPropertyName("total")] TokenUsageBreakdown Total,
-        [property: JsonPropertyName("last")] TokenUsageBreakdown Last,
+        [property: JsonPropertyName("total"), JsonRequired] TokenUsageBreakdown Total,
+        [property: JsonPropertyName("last"), JsonRequired] TokenUsageBreakdown Last,
         [property: JsonPropertyName("modelContextWindow")] long? ModelContextWindow);
 
     internal sealed record ThreadTokenUsageUpdatedNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("turnId")] string TurnId,
-        [property: JsonPropertyName("tokenUsage")] ThreadTokenUsage TokenUsage);
+        [property: JsonPropertyName("tokenUsage"), JsonRequired] ThreadTokenUsage TokenUsage);
 
     internal sealed record ScopedDeltaNotification(
         [property: JsonPropertyName("threadId")] string ThreadId,

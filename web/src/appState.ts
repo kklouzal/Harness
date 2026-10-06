@@ -16,6 +16,17 @@ import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
 
+export type SteerRunResponse = { disposition: 'steered' | 'restart' }
+
+// A successful HTTP response is not proof of either steering disposition.
+// An invalid acknowledgement must retain the original request identity for
+// deliberate reconciliation, never turn the possibly applied write into a send.
+export function decodeSteerRunResponse(value: unknown): SteerRunResponse {
+  if (!isRecord(value) || (value.disposition !== 'steered' && value.disposition !== 'restart'))
+    throw new Error('Steering was acknowledged, but its disposition is invalid. Resolve this attempt before sending it as a new turn.')
+  return { disposition: value.disposition }
+}
+
 export class RunProviderMetricsDecodeError extends Error {
   constructor(message = 'Provider call metrics are invalid.') {
     super(message)

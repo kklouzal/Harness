@@ -9,6 +9,29 @@ namespace Harness.Server.Tests;
 public sealed class GoalGuidanceStoreTests
 {
     [PostgreSqlFact]
+    public async Task ExactGuidanceQuotaCountsBothCarriersWithTheSelectedTemplateControls()
+    {
+        await using var f = await Fixture.Create();
+        var session = await f.Session(effort: "high");
+        await f.Deliver(session);
+        Assert.Equal(2, f.Metrics.Options.Count);
+        Assert.All(f.Metrics.Options, options => Assert.Equal("high", options.ReasoningEffort));
+        var critical = (await f.Stored())!.Frames.Single();
+        Assert.True(critical.Cost >= 30);
+        f.Clock.Advance(GoalGuidance.ProgressInterval);
+        await f.Progress("Verification passed without deployment.");
+        await f.Deliver(session);
+        Assert.Equal(4, f.Metrics.Options.Count); // A post-assistant carrier needs its own baseline.
+        Assert.All(f.Metrics.Options, options => Assert.Equal("high", options.ReasoningEffort));
+        Assert.True((await f.Stored())!.RoutineUsed >= 30);
+        f.Clock.Advance(GoalGuidance.ProgressInterval);
+        await f.Progress("Additional verification passed without deployment.");
+        await f.Deliver(session);
+        Assert.Equal(5, f.Metrics.Options.Count); // Same placement/mode reuses that baseline.
+        Assert.All(f.Metrics.Options, options => Assert.Equal("high", options.ReasoningEffort));
+    }
+
+    [PostgreSqlFact]
     public async Task CombinedOfferRejectedBeforeWriteCannotAcknowledgeItsPreparedGoalLater()
     {
         await using var f = await Fixture.Create();
@@ -613,7 +636,16 @@ public sealed class GoalGuidanceStoreTests
     private sealed class Metrics : IProviderPromptMetricsCapability
     {
         internal int Calls;
+        internal List<HarnessPromptMeasurementOptions> Options { get; } = [];
         internal Action<IReadOnlyList<HarnessMessage>>? Inspect;
+        public async Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools,
+            HarnessPromptMeasurementOptions options, CancellationToken token)
+        {
+            Options.Add(options);
+            var result = await CountPromptTokensAsync(provider, messages, choice, tools, token);
+            return result + (options.ReasoningEffort == "high" && messages.Any(message => message.Kind == HarnessMessageKind.GoalGuidance) ? 30 : 0);
+        }
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token)
         { token.ThrowIfCancellationRequested(); Calls++; Assert.Empty(tools); HarnessTranscript.Validate(messages); Inspect?.Invoke(messages); return Task.FromResult(10 + messages.Sum(m => Encoding.UTF8.GetByteCount(m.Content ?? "")) / 4); }

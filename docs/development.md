@@ -55,6 +55,7 @@ dotnet build Harness.slnx --no-restore
 dotnet test --solution Harness.slnx --no-build
 dotnet format Harness.slnx --verify-no-changes --no-restore
 bash scripts/test-exec-launcher
+node scripts/test-upload-proxy.mjs
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
 docker compose config --quiet
@@ -62,6 +63,29 @@ git diff --check
 ```
 
 Linux/GCC headers are required for native launcher checks. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
+
+The upload-proxy check requires an existing `nginx` executable (or
+`HARNESS_TEST_NGINX_EXECUTABLE`) and uses ephemeral loopback listeners and an owned
+temporary configuration. It verifies the checked-in proxy's exact multipart body
+bound, including chunked overflow; it does not upload to production or certify
+attachment persistence. Missing NGINX is a failed prerequisite, not a passing test.
+
+The native runtime integration check needs Linux, Node24, a local Docker engine,
+permission to use it and set fixture UID1654 ownership (normally `sudo`), and a
+matching locally built execution image. It uses only a generated disposable
+container and fixture directories; no providers, existing volumes or Kubernetes:
+
+```bash
+sudo docker build --target exec-runtime -f src/Harness.Server/Dockerfile \
+  -t harness-exec-runtime:local-audit .
+sudo env HARNESS_TEST_EXEC_IMAGE=harness-exec-runtime:local-audit \
+  node scripts/test-exec-runtime.mjs
+```
+
+It checks native owner-descriptor isolation, foreground timeout/disconnect/scope
+joins, detached background isolation, duplicate and delayed-request fencing, and
+deliberately killed supervisor quarantine. Destroying that exact test container
+is required cleanup; it never treats killing a supervisor as child settlement.
 
 ### Isolated PostgreSQL
 
@@ -114,6 +138,8 @@ The native Codex code-mode host check has its own script and prerequisites; read
 Use Compose for the complete topology when possible. Running `dotnet run` alone does not create the execution sidecar, authentication state, database extension, or secrets. For split host development, explicitly configure the required server keys, provide the authenticated exec socket/token and workspace mapping, and preserve the same security boundaries. Do not copy an obsolete one-line startup command that omits the sidecar.
 
 The web dev server is started from `web` after `npm ci`. Inspect `vite.config.ts` for the configured API proxy and bind the backend to that intended address. Endpoint defaults differ between container and host loopback; test reachability from the actual caller.
+
+Managed Cloak is narrower than generic split-host API development: use the supported Linux server container with the server itself as PID1 and its private PID namespace. Standalone/non-PID1 launch, verification and destructive account lifecycle operations fail closed; merely installing the helper is not a restart-settlement proof. Credential inspection and other channel adapters remain usable in generic development. Native low-level tests own/join their isolated children, while the matching-image process-role gate must separately demonstrate actual PID1 acceptance. See [channel lifetime contracts](channels.md#cloak-setup-and-private-state).
 
 ## Change discipline
 

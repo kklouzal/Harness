@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Npgsql;
 using Xunit;
@@ -8,6 +9,42 @@ namespace Harness.Server.Tests;
 
 public sealed class ProviderDeletionTests
 {
+    [PostgreSqlFact]
+    public Task DeleteBlocksStartedSkillSnapshotAfterDefaultSwitchAndAllowsSettledRemoval() => WithFixture(async fixture =>
+    {
+        var conversation = await fixture.CreateConversation();
+        var jobId = Guid.NewGuid();
+        var callId = Guid.NewGuid();
+        var state = JsonSerializer.Serialize(new SkillLearningState([], [], 0, null, [], []));
+        await fixture.Execute("""
+            UPDATE providers SET type='tensorfold', base_url='https://retired.invalid/',
+                configuration='{"baseUrl":"https://retired.invalid/"}'::jsonb WHERE id=@old;
+            -- This is the durable dispatch receipt, not proof of model output.
+            INSERT INTO skill_learning_jobs(id,scope_id,evidence_epoch,mode,stage,state)
+            SELECT @job,scope.id,scope.evidence_epoch,'shadow','discovery',@state::jsonb
+            FROM execution_scopes scope WHERE scope.owner_user_id=@owner AND scope.conversation_id=@conversation;
+            INSERT INTO skill_learning_calls(id,job_id,stage,provider_id,status)
+            VALUES(@call,@job,'discovery',@old,'started');
+            UPDATE provider_defaults SET default_skill_learning_provider_id=@default WHERE owner_user_id=@owner;
+            """, ("conversation", conversation.Id), ("job", jobId), ("call", callId), ("state", state));
+        var preview = await fixture.Preview();
+        Assert.Empty(preview.DefaultRoles);
+        Assert.True(preview.ActiveWork);
+        Assert.NotNull(preview.Blocker);
+        await AssertStatus(HttpStatusCode.Conflict, fixture.Delete());
+        Assert.Equal(1L, await fixture.Scalar<long>("SELECT count(*) FROM providers WHERE id=@old"));
+        await fixture.Execute("""
+            UPDATE skill_learning_calls SET status='completed',completed_at=clock_timestamp(),
+                prompt_tokens=10,completion_tokens=2,total_tokens=12 WHERE id=@call;
+            UPDATE skill_learning_jobs SET stage='done',updated_at=clock_timestamp() WHERE id=@job;
+            """, ("call", callId), ("job", jobId));
+        Assert.False((await fixture.Preview()).ActiveWork);
+        await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
+        Assert.Equal(0L, await fixture.Scalar<long>("SELECT count(*) FROM providers WHERE id=@old"));
+        Assert.Equal(fixture.OldProvider, await fixture.Scalar<Guid>(
+            "SELECT provider_id FROM skill_learning_calls WHERE job_id IN (SELECT id FROM skill_learning_jobs WHERE scope_id IN (SELECT id FROM execution_scopes WHERE owner_user_id=@owner))"));
+    });
+
     [PostgreSqlFact]
     public Task Delete_MigratesConversationsAndInvalidatesDependentEditors() => WithFixture(async fixture =>
     {

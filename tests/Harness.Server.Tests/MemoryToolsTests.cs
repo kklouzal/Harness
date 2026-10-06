@@ -290,6 +290,17 @@ public sealed class MemoryToolsTests
         Assert.Equal("Embedding provider returned an invalid embedding response.", exception.Message);
     }
 
+    [Theory]
+    [InlineData("[0,0,0]")]
+    [InlineData("[1e-30,0,0]")]
+    [InlineData("[1e30,0,0]")]
+    public void EmbeddingResponseRejectsCosineUnusableFiniteVectors(string vector)
+    {
+        using var document = JsonDocument.Parse("{\"data\":[{\"index\":0,\"embedding\":" + vector + "}]}");
+        Assert.Throws<ProviderProtocolException>(() =>
+            OpenAiEmbeddingTransport.ParseEmbeddingBatchResponse(document.RootElement, 3, 1));
+    }
+
     [Fact]
     public void EmbeddingBatchResponseRestoresInputOrderAndRejectsDuplicateIndexes()
     {

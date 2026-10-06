@@ -24,6 +24,8 @@ Browser preferences independently select question, completion and failure/cancel
 
 A native notification and an in-page toast are separate channels. A completed HTTP push operation is not proof that the OS displayed it or the user read it.
 
+Push delivery does not follow service redirects. Responses are classified by status and headers; error bodies are discarded rather than retained or read without a deadline. The worker owns its HTTP client and VAPID signer until outstanding delivery work has stopped, then releases both. These transport receipts still do not prove notification display.
+
 ## Troubleshooting
 
 Check the HTTPS trust chain and secure-context status, site notification permission, the exact service-worker activation stage, VAPID consistency, endpoint validation and OS/enterprise notification policy. Distinguish browser subscription rejection from server registration failure. Do not repeatedly invoke LLM work to test a notification or bypass managed policy.

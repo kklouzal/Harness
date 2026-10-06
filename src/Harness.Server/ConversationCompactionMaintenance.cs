@@ -98,9 +98,9 @@ internal sealed class ConversationCompactionMaintenance(
         Guid ownerUserId,
         Guid conversationId,
         ProviderConfig contextProvider,
-        CancellationToken cancellationToken) =>
+        CancellationToken cancellationToken, bool requireFailureSettlement = false) =>
         MaintainAsync(ownerUserId, conversationId, null, contextProvider,
-            null, true, cancellationToken);
+            null, true, cancellationToken, requireFailureSettlement: requireFailureSettlement);
 
     private async Task<ConversationCompactionOutcome> MaintainAsync(
         Guid ownerUserId,
@@ -110,7 +110,8 @@ internal sealed class ConversationCompactionMaintenance(
         string? hint,
         bool manual,
         CancellationToken cancellationToken,
-        ContextRequestMeasurement? boundaryMeasurement = null)
+        ContextRequestMeasurement? boundaryMeasurement = null,
+        bool requireFailureSettlement = false)
     {
         ArgumentNullException.ThrowIfNull(contextProvider);
         ProviderCompactionService.ValidateCompactionHint(hint);
@@ -287,7 +288,7 @@ internal sealed class ConversationCompactionMaintenance(
 
             phase = "preparation";
             diagnosticProvider = null;
-            var compactionProvider = await compactionService.ResolveProviderAsync(cancellationToken);
+            var compactionProvider = await compactionService.ResolveProviderAsync(ownerUserId, cancellationToken);
             diagnosticProvider = compactionProvider;
             var compactionAdmission = await compactionService
                 .GetConversationSummaryAdmissionAsync(
@@ -386,7 +387,7 @@ internal sealed class ConversationCompactionMaintenance(
             if (contextUsageAfter >= currentUsage)
             {
                 await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
-                    "Conversation compaction did not reduce projected context usage.");
+                    "Conversation compaction did not reduce projected context usage.", requireFailureSettlement);
                 return new("not_needed", "The proposed summary did not reduce context usage; the prior projection was retained.", pendingId,
                     currentUsage, contextUsageAfter, usageUnit);
             }
@@ -428,14 +429,14 @@ internal sealed class ConversationCompactionMaintenance(
             if (!fitsAggregateContent)
             {
                 await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
-                    "Conversation compaction still exceeded the provider aggregate content limit.");
+                    "Conversation compaction still exceeded the provider aggregate content limit.", requireFailureSettlement);
                 return new("not_needed", "Protected history still exceeds the provider content limit; the prior projection was retained.",
                     pendingId, currentUsage, actualUsageAfter, usageUnit);
             }
             if (actualUsageAfter >= currentUsage)
             {
                 await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
-                    "Conversation compaction did not reduce context usage including its receipt.");
+                    "Conversation compaction did not reduce context usage including its receipt.", requireFailureSettlement);
                 return new("not_needed", "Receipt overhead eliminated the proposed savings; the prior projection was retained.", pendingId,
                     currentUsage, actualUsageAfter, usageUnit);
             }
@@ -464,15 +465,18 @@ internal sealed class ConversationCompactionMaintenance(
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             return committedOutcome;
         }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException cancelled) when (cancellationToken.IsCancellationRequested)
         {
             if (pendingId.HasValue)
-                await TryFailInterruptedAsync(
-                    pendingId.Value, ownerUserId, conversationId);
+                await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
+                    InterruptedError, requireFailureSettlement, cancelled);
             throw;
         }
         catch (Exception exception)
         {
+            // Required settlement already failed; do not replay that possibly
+            // committed write or hide it inside an ordinary provider outcome.
+            if (exception is CompactionFailureSettlementException) throw;
             if (committedOutcome is not null)
             {
                 if (logger.IsEnabled(LogLevel.Warning))
@@ -496,7 +500,7 @@ internal sealed class ConversationCompactionMaintenance(
             if (pendingId.HasValue)
             {
                 await TryFailAsync(
-                    pendingId.Value, ownerUserId, conversationId, failure);
+                    pendingId.Value, ownerUserId, conversationId, failure, requireFailureSettlement, reported);
             }
             if (scopeId is Guid scope)
             {
@@ -523,9 +527,11 @@ internal sealed class ConversationCompactionMaintenance(
         var runJoin = triggerRunId.HasValue
             ? "INNER JOIN runs r ON r.id = @run_id AND r.conversation_id = c.id "
               + "AND r.owner_user_id = c.owner_user_id AND r.status = 'running'"
-            : "LEFT JOIN LATERAL (SELECT provider_reasoning_effort FROM runs "
-              + "WHERE execution_scope_id=scope.id AND owner_user_id=c.owner_user_id "
-              + "ORDER BY created_at DESC, id DESC LIMIT 1) r ON TRUE";
+            : "";
+        // A run's null/default control is still its immutable selected mode.
+        // Idle maintenance instead measures the next current conversation request.
+        var effortExpression = triggerRunId.HasValue
+            ? "r.provider_reasoning_effort" : "c.reasoning_effort";
         var sql = $"""
             SELECT a.system_prompt,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
@@ -535,7 +541,7 @@ internal sealed class ConversationCompactionMaintenance(
                    gl.revision, gl.ledger::text, cc.completed_at,
                    EXISTS (SELECT 1 FROM subagent_tasks task
                        WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
-                   scope.id, COALESCE(r.provider_reasoning_effort, c.reasoning_effort), c.agent_id, scope.evidence_epoch
+                   scope.id, {effortExpression}, c.agent_id, scope.evidence_epoch
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={scopeSelection} AND scope.kind<>'legacy_unknown'
@@ -918,17 +924,11 @@ internal sealed class ConversationCompactionMaintenance(
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
-    private async Task TryFailInterruptedAsync(
-        Guid id,
-        Guid ownerUserId,
-        Guid conversationId) =>
-        await TryFailAsync(id, ownerUserId, conversationId, InterruptedError);
-
     private async Task TryFailAsync(
         Guid id,
         Guid ownerUserId,
         Guid conversationId,
-        string error)
+        string error, bool required = false, Exception? primary = null)
     {
         try
         {
@@ -938,6 +938,8 @@ internal sealed class ConversationCompactionMaintenance(
         }
         catch (Exception exception)
         {
+            if (required)
+                throw new CompactionFailureSettlementException(primary ?? new InvalidOperationException(error), exception);
             if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
                 "Could not mark conversation compaction {CompactionId} failed", id);
         }

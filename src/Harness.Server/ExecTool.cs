@@ -297,7 +297,8 @@ internal static class ExecTool
         TimeSpan? timeout = null,
         CancellationToken cancellationToken = default,
         Guid? executionId = null,
-        bool useTrustedLauncher = false)
+        bool useTrustedLauncher = false,
+        FileProcessOwner? processOwner = null)
     {
         var outputDirectory = $"{OutputRoot}/{(executionId ?? Guid.NewGuid()):N}";
         using var stdout = new BoundedUtf8Capture(
@@ -312,11 +313,13 @@ internal static class ExecTool
         ExecEnvironment? environment = null;
         try
         {
-            using var process = new Process
+            using var localProcess = processOwner is null ? new Process
             {
-                StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, useTrustedLauncher),
                 EnableRaisingEvents = true
-            };
+            } : null;
+            var process = localProcess ?? new Process { EnableRaisingEvents = true };
+            var proofPath = processOwner?.Prepare(process, useTrustedLauncher);
+            process.StartInfo = ExecSandbox.BuildStartInfo(workingDirectory, command, useTrustedLauncher, proofPath);
             environment = ApplyEnvironment(process.StartInfo, workingDirectory);
             using var readerShutdown = new CancellationTokenSource();
             using var timeoutSource = new CancellationTokenSource(timeout ?? Timeout);
@@ -325,7 +328,10 @@ internal static class ExecTool
                 timeoutSource.Token);
 
             cancellationToken.ThrowIfCancellationRequested();
-            if (!process.Start())
+            processOwner?.Starting();
+            var started = process.Start();
+            processOwner?.Started(started);
+            if (!started)
             {
                 return Failure("Process could not be started.", environment);
             }
@@ -342,6 +348,16 @@ internal static class ExecTool
                 stderrTask = stderr.CopyFromAsync(
                     process.StandardError.BaseStream, readerShutdown.Token);
                 await process.WaitForExitAsync(linked.Token);
+                if (useTrustedLauncher && processOwner is not null && !processOwner.ConfirmSettlement())
+                {
+                    // A dead native supervisor cannot subsequently write proof.
+                    // Its detached child may still hold the output pipes open;
+                    // do not wait until the whole command timeout to contain it.
+                    await FinishReadersBestEffortAsync(process, readerShutdown, stdoutTask, stderrTask);
+                    return Result("execution_failed", null,
+                        "Trusted supervisor exited without protected process-settlement proof. Owned children remain unconfirmed; controlled isolated-runtime recovery is required. No command was replayed.",
+                        stdout, stderr, environment, processOwner);
+                }
                 if (await TerminateRemainingProcessGroupAsync(processGroupId))
                 {
                     await FinishReadersBestEffortAsync(
@@ -351,7 +367,7 @@ internal static class ExecTool
                         Bound(
                             $"Command left background process(es) running in process group {processGroupId}; Harness terminated them.",
                             MaxErrorLength),
-                        stdout, stderr, environment);
+                        stdout, stderr, environment, processOwner);
                 }
                 await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
             }
@@ -365,7 +381,7 @@ internal static class ExecTool
                 return Result(
                     "timed_out", null,
                     $"Foreground command exceeded the configured {FormatTimeout(appliedTimeout)} timeout.",
-                    stdout, stderr, environment);
+                    stdout, stderr, environment, processOwner);
             }
             catch (OperationCanceledException)
             {
@@ -386,7 +402,7 @@ internal static class ExecTool
                 process.ExitCode == 0 ? "succeeded" : "failed",
                 process.ExitCode,
                 null,
-                stdout, stderr, environment);
+                stdout, stderr, environment, processOwner);
         }
         catch (OperationCanceledException)
         {
@@ -432,6 +448,7 @@ internal static class ExecTool
     internal static object ToProviderPayload(ExecResult result) => new
     {
         status = result.Status,
+        process_settlement_confirmed = result.ProcessSettlementConfirmed,
         exit_code = result.ExitCode,
         stdout = result.Stdout,
         stderr = result.Stderr,
@@ -556,7 +573,8 @@ internal static class ExecTool
         string? error,
         BoundedUtf8Capture stdout,
         BoundedUtf8Capture stderr,
-        ExecEnvironment environment)
+        ExecEnvironment environment,
+        FileProcessOwner? processOwner = null)
     {
         var stdoutResult = stdout.GetResult();
         var stderrResult = stderr.GetResult();
@@ -576,7 +594,8 @@ internal static class ExecTool
             stderrResult.Spilled,
             stderrResult.SpillPath,
             stderrResult.SpillError,
-            environment);
+            environment,
+            ProcessSettlementConfirmed: processOwner?.ConfirmSettlement() == true);
     }
 
     internal static async Task TerminateProcessGroupAsync(int processGroupId)
@@ -770,7 +789,10 @@ internal static class ExecTool
         bool StderrSpilled = false,
         string? StderrSpillPath = null,
         string? StderrSpillError = null,
-        ExecEnvironment? Environment = null);
+        ExecEnvironment? Environment = null,
+        [property: System.Text.Json.Serialization.JsonRequired] bool ProcessSettlementConfirmed = false,
+        ExecFileFence? Fence = null,
+        Guid? ExecutionId = null);
 
     internal sealed record ExecEnvironment(
         string Shell,

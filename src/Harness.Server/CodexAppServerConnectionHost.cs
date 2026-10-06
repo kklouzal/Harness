@@ -12,8 +12,9 @@ internal sealed class CodexAppServerConnectionHost(
 {
     private static readonly CodexAppServerProtocol.InitializeCapabilities Capabilities =
         new(ExperimentalApi: true);
+    internal const int MaximumPendingRevocations = 256;
     private readonly SemaphoreSlim _connectionGate = new(1, 1);
-    private readonly CancellationTokenSource _lifetime = new();
+    private readonly OwnedCancellationSignal _lifetime = new();
     private readonly object _disposeGate = new();
     private CodexAppServerConnection? _connection;
     private CodexAppServerLaunchOptions? _launchOptions;
@@ -22,6 +23,8 @@ internal sealed class CodexAppServerConnectionHost(
     private bool _retireRequested;
     private ConnectionAuthentication? _authentication;
     private Task? _disposeTask;
+    private readonly HashSet<Task> _pendingRevocations = [];
+    private Exception? _lifecycleFailure;
     private bool _disposed;
 
     internal async Task<CodexAppServerConnectionLease> AcquireAsync(
@@ -33,13 +36,12 @@ internal sealed class CodexAppServerConnectionHost(
     {
         ArgumentNullException.ThrowIfNull(launchOptions);
         ArgumentNullException.ThrowIfNull(clientInfo);
-        using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, _lifetime.Token);
+        using var linked = CreateLifetimeLink(cancellationToken);
         try
         {
             await _connectionGate.WaitAsync(linked.Token);
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested
+        catch (OperationCanceledException) when (Volatile.Read(ref _disposed)
                                                  && !cancellationToken.IsCancellationRequested)
         {
             throw new ObjectDisposedException(nameof(CodexAppServerConnectionHost));
@@ -47,7 +49,10 @@ internal sealed class CodexAppServerConnectionHost(
 
         try
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
+            // A queued acquisition may have linked before a revocation failed.
+            // Recheck the owner state after taking the connection gate, before
+            // any replacement startup or authentication IO.
+            lock (_disposeGate) ThrowIfUnavailable();
             if (_connection is not null
                 && (_connection.HasExited
                     || Volatile.Read(ref _authentication)?.IsRevoked == true
@@ -151,20 +156,58 @@ internal sealed class CodexAppServerConnectionHost(
         {
             if (_disposeTask is not null) return new(_disposeTask);
             _disposed = true;
-            _lifetime.Cancel();
-            return new(_disposeTask = DisposeCoreAsync());
+            return new(_disposeTask = DisposeCoreAsync(_pendingRevocations.ToArray()));
         }
     }
 
-    private async Task DisposeCoreAsync()
+    private async Task DisposeCoreAsync(Task[] revocations)
     {
+        // DisposeAsync publishes the shared task while holding its ownership
+        // gate. Start all arbitrary cancellation callbacks after that gate exits.
+        await Task.Yield();
+        Exception? cancellationFailure = null;
+        try { _lifetime.Cancel(); }
+        catch (Exception exception) { cancellationFailure = exception; }
+        // Every revocation task was published before disposal closed admission.
+        // They observe host cancellation and release the connection gate before
+        // the remaining current connection is closed below.
+        await Task.WhenAll(revocations);
         await _connectionGate.WaitAsync();
+        Exception? cleanupFailure = null;
         try { await CloseConnectionAsync(); }
+        catch (Exception exception) { cleanupFailure = exception; }
         finally
         {
             _connectionGate.Release();
             _lifetime.Dispose();
         }
+        Exception? lifecycleFailure;
+        lock (_disposeGate) lifecycleFailure = _lifecycleFailure;
+        var failures = new List<Exception>(3);
+        if (cancellationFailure is not null) failures.Add(cancellationFailure);
+        if (lifecycleFailure is not null) failures.Add(lifecycleFailure);
+        if (cleanupFailure is not null) failures.Add(cleanupFailure);
+        if (failures.Count == 1)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        if (failures.Count > 1)
+            throw new AggregateException("Codex host cancellation and connection cleanup failed.", failures);
+    }
+
+    private CancellationTokenSource CreateLifetimeLink(CancellationToken callerToken)
+    {
+        // Linking must finish before disposal can retire its parent signal.
+        lock (_disposeGate)
+        {
+            ThrowIfUnavailable();
+            return CancellationTokenSource.CreateLinkedTokenSource(callerToken, _lifetime.Token);
+        }
+    }
+
+    private void ThrowIfUnavailable()
+    {
+        if (_lifecycleFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_lifecycleFailure).Throw();
+        ObjectDisposedException.ThrowIf(_disposed, this);
     }
 
     private void OnNotificationReceived(ConnectionAuthentication state, CodexAppServerNotification notification)
@@ -181,30 +224,85 @@ internal sealed class CodexAppServerConnectionHost(
                 || authMode.ValueKind == JsonValueKind.Null)
             {
                 state.Revoke();
-                _ = CloseUnauthenticatedConnectionAsync(state);
+                QueueRevocation(state);
             }
         }
         catch
         {
             state.Revoke();
-            _ = CloseUnauthenticatedConnectionAsync(state);
+            QueueRevocation(state);
+        }
+    }
+
+    private void QueueRevocation(ConnectionAuthentication state)
+    {
+        lock (_disposeGate)
+        {
+            if (_disposed || !ReferenceEquals(Volatile.Read(ref _authentication), state)
+                || !state.TryQueueRevocation()) return;
+            if (_pendingRevocations.Count == MaximumPendingRevocations)
+            {
+                _lifecycleFailure ??= new CodexAppServerProtocolException(
+                    "Codex connection revocation capacity was exhausted; the shared host is unavailable.");
+                _disposed = true;
+                _disposeTask = DisposeCoreAsync(_pendingRevocations.ToArray());
+                // This bounded automatic shutdown is still owned by DisposeAsync.
+                // Observe its failure immediately as well as retaining the task.
+                _ = _disposeTask.ContinueWith(task => _ = task.Exception, CancellationToken.None,
+                    TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
+                return;
+            }
+            var task = CloseUnauthenticatedConnectionAsync(state);
+            state.RevocationTask = task;
+            _pendingRevocations.Add(task);
         }
     }
 
     private async Task CloseUnauthenticatedConnectionAsync(ConnectionAuthentication state)
     {
+        // QueueRevocation must publish ownership before this task can invoke IO
+        // cancellation/cleanup, and none of that work inherits the membership gate.
+        await Task.Yield();
         try
         {
-            await _connectionGate.WaitAsync(_lifetime.Token);
+            using var lifetime = CreateLifetimeLink(default);
+            await _connectionGate.WaitAsync(lifetime.Token);
             try
             {
-                if (ReferenceEquals(Volatile.Read(ref _authentication), state) && state.IsUnauthenticated)
-                    await CloseConnectionAsync(state.Connection);
+                try
+                {
+                    if (ReferenceEquals(Volatile.Read(ref _authentication), state) && state.IsUnauthenticated)
+                        await CloseConnectionAsync(state.Connection);
+                }
+                catch (Exception exception)
+                {
+                    // Publish failure before releasing the connection gate.
+                    // Already queued acquisitions must not start a replacement
+                    // while cleanup of this generation is known to have failed.
+                    RecordRevocationFailure(exception);
+                }
             }
             finally { _connectionGate.Release(); }
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
-        catch (ObjectDisposedException) { }
+        catch (OperationCanceledException) when (Volatile.Read(ref _disposed)) { }
+        catch (ObjectDisposedException) when (Volatile.Read(ref _disposed)) { }
+        catch (Exception exception)
+        {
+            RecordRevocationFailure(exception);
+        }
+        finally
+        {
+            // QueueRevocation holds this gate until the task and identity are
+            // published. Remove only after all cleanup/failure observation ends.
+            lock (_disposeGate) _pendingRevocations.Remove(state.RevocationTask!);
+        }
+    }
+
+    private void RecordRevocationFailure(Exception exception)
+    {
+        lock (_disposeGate)
+            _lifecycleFailure ??= new CodexAppServerProtocolException(
+                "Codex connection revocation cleanup failed; the shared host is unavailable.", exception);
     }
 
     private async Task CloseConnectionAsync(CodexAppServerConnection? expected = null)
@@ -230,8 +328,10 @@ internal sealed class CodexAppServerConnectionHost(
     private sealed class ConnectionAuthentication(CodexAppServerConnection connection)
     {
         private int _status; // 0 = unknown, 1 = unauthenticated, 2 = authenticated, 3 = revoked
+        private int _revocationQueued;
         internal CodexAppServerConnection Connection { get; } = connection;
         internal Action<CodexAppServerNotification>? NotificationHandler { get; set; }
+        internal Task? RevocationTask { get; set; }
         internal bool IsAuthenticated => Volatile.Read(ref _status) == 2;
         internal bool IsUnauthenticated => Volatile.Read(ref _status) is 1 or 3;
         internal bool IsRevoked => Volatile.Read(ref _status) == 3;
@@ -239,6 +339,7 @@ internal sealed class CodexAppServerConnectionHost(
         // login completion cannot revive it while retirement waits for the gate.
         // Ordinary unauthenticated reads remain distinct from this terminal state.
         internal void Revoke() => Interlocked.Exchange(ref _status, 3);
+        internal bool TryQueueRevocation() => Interlocked.Exchange(ref _revocationQueued, 1) == 0;
         internal void Set(bool authenticated)
         {
             var observed = Volatile.Read(ref _status);
@@ -328,8 +429,9 @@ internal sealed class CodexAppServerWarmupService(
             or InvalidOperationException
             or System.ComponentModel.Win32Exception)
         {
-            logger.LogInformation(exception,
-                "Codex app-server was not retained during startup because authenticated Codex access is unavailable");
+            if (logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation(exception,
+                    "Codex app-server was not retained during startup because authenticated Codex access is unavailable");
         }
     }
 }

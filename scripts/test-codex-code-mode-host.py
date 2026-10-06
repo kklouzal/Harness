@@ -3,18 +3,56 @@
 
 Python 3.11+. No model calls, credentials, or workspace files. Pass a direct host
 command, or `docker run --rm -i --network none --entrypoint
-/usr/local/bin/codex-code-mode-host IMAGE`. Overall deadline: 20 seconds.
+/usr/local/bin/codex-code-mode-host IMAGE`. IPC deadline: 20 seconds; independent
+owned cleanup controls have bounded waits and fail explicitly when unconfirmed.
 Verifies success and failure callback delivery, not provider/model tool selection.
 Wire contract: openai/codex rust-v0.149.0 code-mode-protocol/src/host.
 """
 import asyncio
 from contextlib import suppress
 import json
+import os
 import struct
 import sys
+import uuid
+
+
+async def container_control(docker, *arguments):
+    """Bounded, exact generated fixture target; never prints container output."""
+    process = await asyncio.create_subprocess_exec(
+        docker, *arguments, stdin=asyncio.subprocess.DEVNULL,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    async def collect():
+        output = bytearray()
+        while True:
+            chunk = await process.stdout.read(4097 - len(output))
+            if not chunk:
+                break
+            output.extend(chunk)
+            if len(output) > 4096:
+                raise RuntimeError("Fixture container-control response exceeded its bound")
+        await process.wait()
+        return process.returncode, output.decode("utf-8", errors="strict").strip()
+    try:
+        return await asyncio.wait_for(collect(), timeout=8)
+    finally:
+        if process.returncode is None:
+            with suppress(ProcessLookupError):
+                process.kill()
+        await process.wait()
 
 
 async def smoke(command):
+    container = None
+    native_started = False
+    if os.path.basename(command[0]) == "docker" and len(command) > 1 and command[1] == "run":
+        if any(argument in ("--name", "--cidfile") or argument.startswith(("--name=", "--cidfile="))
+               for argument in command[2:]):
+            raise ValueError("The smoke owns its generated container identity; omit --name and --cidfile")
+        nonce = uuid.uuid4().hex
+        container = (command[0], "harness-code-mode-smoke-" + nonce, nonce)
+        command = [*command[:2], "--name", container[1], "--label",
+                   "harness.audit.code-mode=" + nonce, *command[2:]]
     process = await asyncio.create_subprocess_exec(
         *command, stdin=asyncio.subprocess.PIPE, stdout=asyncio.subprocess.PIPE
     )
@@ -35,11 +73,13 @@ async def smoke(command):
             raise RuntimeError(message)
 
     async def run():
+        nonlocal native_started
         await send({"type": "connection/hello", "supportedVersions": [1],
                     "requiredCapabilities": [], "optionalCapabilities": []})
         hello = await receive()
         require(hello.get("type") == "connection/ready" and hello.get("selectedVersion") == 1,
                 "Host did not negotiate protocol V1")
+        native_started = True
         await send({"type": "operation/request", "id": 1,
                     "request": {"method": "session/open", "sessionId": "harness-smoke"}})
         opened = await receive()
@@ -111,11 +151,14 @@ async def smoke(command):
                           "javascript_execution": "passed", "structured_tool_failure": "passed",
                           "delegate_error": "passed", "shutdown": "passed"}))
 
+    primary = None
     try:
         await asyncio.wait_for(run(), timeout=20)
+    except BaseException as failure:
+        primary = failure
     finally:
+        failures = []
         if process.returncode is None:
-            # docker run forwards SIGTERM to its container; SIGKILL would orphan it.
             with suppress(ProcessLookupError):
                 process.terminate()
             try:
@@ -124,6 +167,31 @@ async def smoke(command):
                 with suppress(ProcessLookupError):
                     process.kill()
         await process.wait()
+        # A Docker CLI exit or SIGTERM does not prove container settlement.
+        # Address only our generated identity, validate its ownership label, and
+        # explicitly join/remove it even if the CLI has already failed/exited.
+        if container:
+            docker, name, nonce = container
+            try:
+                status, state = await container_control(docker, "container", "ls", "--all",
+                    "--filter", "name=^" + name + "$", "--format",
+                    '{{.Names}}|{{.Label "harness.audit.code-mode"}}')
+                if status != 0:
+                    raise RuntimeError("Owned code-mode fixture container inspection is unconfirmed: " + name)
+                if state:
+                    if state != name + "|" + nonce:
+                        raise RuntimeError("Fixture container identity ownership is unconfirmed; no removal attempted")
+                    status, _ = await container_control(docker, "rm", "--force", name)
+                    if status != 0:
+                        raise RuntimeError("Owned code-mode fixture container removal is unconfirmed")
+                elif not native_started and process.returncode != 0:
+                    raise RuntimeError("Container creation may still be unconfirmed; reconcile exact fixture identity: " + name)
+            except BaseException as failure:
+                failures.append(failure)
+        if primary:
+            failures.insert(0, primary)
+        if failures:
+            raise BaseExceptionGroup("Code-mode smoke or owned cleanup failed", failures)
 
 
 if __name__ == "__main__":

@@ -142,6 +142,29 @@ public sealed class OpenAiSpeechProviderAdapterTests
         Assert.DoesNotContain("before", failure.Message, StringComparison.Ordinal);
     }
 
+    [Theory]
+    [InlineData("{\"text\":\"one\",\"text\":\"two\"}")]
+    [InlineData("{\"text\":\"valid\",\"language\":\"en\",\"language\":null}")]
+    [InlineData("{\"text\":\"valid\",\"language\":123}")]
+    [InlineData("{\"text\":\"valid\",\"language\":false}")]
+    [InlineData("{\"text\":\"valid\",\"language\":{}}")]
+    public void TranscriptionRejectsAmbiguousOrInvalidRecognizedFields(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Throws<ProviderProtocolException>(() => OpenAiSpeechTransport.ParseTranscription(document.RootElement));
+    }
+
+    [Theory]
+    [InlineData("{\"text\":\" valid \"}")]
+    [InlineData("{\"text\":\" valid \",\"language\":null}")]
+    [InlineData("{\"text\":\" valid \",\"language\":\" \"}")]
+    [InlineData("{\"text\":\" valid \",\"duration\":10.5}")]
+    public void TranscriptionPreservesOptionalUnknownOrEmptyLanguage(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Equal(new ProviderSpeechToTextResult("valid"), OpenAiSpeechTransport.ParseTranscription(document.RootElement));
+    }
+
     [Fact]
     public void SpeechTextContractsRejectInvalidScalarsWithoutRejectingLiteralEscapes()
     {
@@ -172,6 +195,37 @@ public sealed class OpenAiSpeechProviderAdapterTests
             new ProviderTextToSpeechRequest("  ")));
         Assert.Throws<ProviderProtocolException>(() => ProviderSpeechContract.Validate(
             new ProviderSpeechAudio("text/plain")));
+    }
+
+    [Theory]
+    [InlineData("audio/")]
+    [InlineData("audio/*")]
+    [InlineData("audio/not a valid subtype")]
+    public void MalformedAudioMediaTypeFailsAtTheContractInsteadOfDuringHeaderConstruction(string mediaType)
+    {
+        using var audio = new MemoryStream([1, 2, 3]);
+        Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(new ProviderSpeechToTextRequest(audio, mediaType)));
+        Assert.Throws<ProviderProtocolException>(() => ProviderSpeechContract.Validate(new ProviderSpeechAudio(mediaType)));
+    }
+
+    [Theory]
+    [InlineData("audio/wav;rate=16000")]
+    [InlineData("audio/wav;invalid")]
+    public void SpeechMediaTypePreservesParametersAcceptedByTheTargetHeaderParser(string mediaType)
+    {
+        using var audio = new MemoryStream([1, 2, 3]);
+        Assert.Equal(mediaType, ProviderSpeechContract.Validate(new ProviderSpeechToTextRequest(audio, mediaType)).MediaType);
+    }
+
+    [Fact]
+    public void SpeechFilenameAndMediaTypeMustRetainValidUnicode()
+    {
+        using var audio = new MemoryStream([1, 2, 3]);
+        Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(
+            new ProviderSpeechToTextRequest(audio, "audio/wav", FileName: "bad\uD800.wav")));
+        Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(new ProviderSpeechToTextRequest(audio, "audio/\uD800")));
+        Assert.Equal("sample 🎵.wav", ProviderSpeechContract.Validate(
+            new ProviderSpeechToTextRequest(audio, "audio/wav", FileName: "sample 🎵.wav")).FileName);
     }
 
     [Fact]

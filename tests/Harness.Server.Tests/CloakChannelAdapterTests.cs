@@ -666,13 +666,33 @@ public sealed class CloakChannelAdapterTests
     }
 
     [Fact]
+    public void VoiceDisplayNameDistinguishesMissingNullAndInvalidPresentValues()
+    {
+        const string prefix = "{\"eventKey\":\"voice:one\",\"messageId\":\"one\",\"scopeId\":\"server\",\"conversationId\":\"voice\",\"userId\":\"speaker\",\"audioPath\":\"/tmp/one.wav\",\"mediaType\":\"audio/wav\"";
+        foreach (var tail in new[] { "}", ",\"userDisplayName\":null}" })
+        {
+            using var document = JsonDocument.Parse(prefix + tail);
+            Assert.Null(CloakVoiceUtterance.Parse(document.RootElement).NativeUserDisplayName);
+        }
+        foreach (var raw in new[] { "123", "true", "[]", "\"\"", "\"\\u0000\"", "\"\\uD800\"", JsonSerializer.Serialize(new string('x', 501)) })
+        {
+            using var document = JsonDocument.Parse(prefix + ",\"userDisplayName\":" + raw + "}");
+            var error = Assert.Throws<ChannelProtocolException>(() => CloakVoiceUtterance.Parse(document.RootElement));
+            Assert.Equal("Cloak returned an invalid voice userDisplayName field.", error.Message);
+            Assert.Null(error.InnerException);
+        }
+        using var valid = JsonDocument.Parse(prefix + ",\"userDisplayName\":\"Speaker 😀\"}");
+        Assert.Equal("Speaker 😀", CloakVoiceUtterance.Parse(valid.RootElement).NativeUserDisplayName);
+    }
+
+    [Fact]
     public void VoiceSpoolCleanupDeletesInvalidOwnedFilesOnly()
     {
         var root = Path.Combine(Path.GetTempPath(), $"harness-cloak-voice-{Guid.NewGuid():N}");
         var accountId = Guid.NewGuid();
         var accountRoot = Path.Combine(root, accountId.ToString("N"));
         var outside = Path.Combine(root, "outside.audio");
-        var owned = Path.Combine(accountRoot, "invalid.audio");
+        var owned = Path.Combine(accountRoot, $"{Guid.NewGuid():D}.wav");
         Directory.CreateDirectory(accountRoot);
         File.WriteAllBytes(owned, []);
         File.WriteAllBytes(outside, []);
@@ -681,12 +701,13 @@ public sealed class CloakChannelAdapterTests
             {
                 ["Channels:Cloak:MediaRootPath"] = root
             }).Build();
-        var queue = new ChannelVoiceIngressQueue(new CloakAdapterSettings(configuration));
+        var settings = new CloakAdapterSettings(configuration);
+        var queue = new ChannelVoiceIngressQueue(settings, new CloakSpoolOwnership(settings));
         try
         {
             queue.DeleteIfOwned(accountId, owned);
-            queue.DeleteIfOwned(accountId, outside);
-            queue.DeleteIfOwned(accountId, "\0");
+            Assert.Throws<ChannelProtocolException>(() => queue.DeleteIfOwned(accountId, outside));
+            Assert.Throws<ChannelProtocolException>(() => queue.DeleteIfOwned(accountId, "\0"));
 
             Assert.False(File.Exists(owned));
             Assert.True(File.Exists(outside));
@@ -708,7 +729,8 @@ public sealed class CloakChannelAdapterTests
             {
                 ["Channels:Cloak:StatePath"] = root
             }).Build();
-        var store = new CloakCredentialStore(new CloakAdapterSettings(configuration));
+        var settings = new CloakAdapterSettings(configuration);
+        var store = new CloakCredentialStore(settings);
         var account = new ChannelAccountContext(
             Guid.NewGuid(), Guid.NewGuid(), CloakChannelAdapter.Type,
             JsonSerializer.SerializeToElement(new { }));
@@ -745,12 +767,21 @@ public sealed class CloakChannelAdapterTests
             await store.WriteAsync(account, "bot.token.secret",
                 new("bot-id", "Harness bot"), CancellationToken.None);
 
-            store.ClearToken(account);
-            Assert.Null(await store.ReadTokenAsync(account, CancellationToken.None));
-            Assert.True(File.Exists(store.KeystorePath(account)));
-
-            store.DeleteAccountState(account);
-            Assert.False(Directory.Exists(Path.GetDirectoryName(store.KeystorePath(account))!));
+            if (settings.ManagedProcessLifetimeSupported)
+            {
+                store.ClearToken(account);
+                Assert.Null(await store.ReadTokenAsync(account, CancellationToken.None));
+                Assert.True(File.Exists(store.KeystorePath(account)));
+                store.DeleteAccountState(account);
+                Assert.False(Directory.Exists(Path.GetDirectoryName(store.KeystorePath(account))!));
+            }
+            else
+            {
+                Assert.Throws<ChannelAuthenticationUnavailableException>(() => store.ClearToken(account));
+                Assert.Throws<ChannelAuthenticationUnavailableException>(() => store.DeleteAccountState(account));
+                Assert.Equal("bot.token.secret", await store.ReadTokenAsync(account, CancellationToken.None));
+                Assert.True(File.Exists(store.KeystorePath(account)));
+            }
         }
         finally
         {

@@ -150,8 +150,13 @@ public sealed class MediaViewToolTests
     [Fact]
     public void CodexWirePayloadUsesImageItemNotTextAndFitsFrameBound()
     {
-        var bytes = Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray();
+        const string prefix = "data:image/png;base64,";
+        var encodedAllowance = HarnessProviderLimits.MaxVisualRequestBytes - HarnessProviderLimits.MaxProviderRequestBytes;
+        var rawBytes = (encodedAllowance - prefix.Length) / 4 * 3;
+        Assert.InRange(rawBytes, 1, MediaViewTool.MaxBytes);
+        var bytes = Enumerable.Repeat((byte)251, rawBytes).ToArray();
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(bytes));
+        new MediaViewBudget().Reserve(image);
         var items = CodexAppServerProtocol.DynamicToolCallOutputContentItem.FromResult(new("receipt", true, Image: image));
         var wire = JsonSerializer.SerializeToUtf8Bytes(new CodexAppServerProtocol.DynamicToolCallResponse(items, true),
             CodexAppServerConnection.ImageJsonOptions);

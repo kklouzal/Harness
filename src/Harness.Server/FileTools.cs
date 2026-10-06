@@ -859,8 +859,8 @@ internal static class FileTools
             {
                 currentBytes = await ReadAllBytesConfinedAsync(directory, cancellationToken);
                 currentText = StrictUtf8.GetString(currentBytes);
-                _ = StrictUtf8.GetBytes(arguments.OldText);
-                _ = StrictUtf8.GetBytes(arguments.NewText);
+                _ = StrictUtf8.GetByteCount(arguments.OldText);
+                _ = StrictUtf8.GetByteCount(arguments.NewText);
             }
             catch (Exception exception) when (exception is DecoderFallbackException or EncoderFallbackException)
             {
@@ -914,6 +914,13 @@ internal static class FileTools
                     "old_text and new_text are identical; the file was not rewritten.");
             }
 
+            var replacementBytes = (long)currentBytes.Length
+                - StrictUtf8.GetByteCount(arguments.OldText) + StrictUtf8.GetByteCount(arguments.NewText);
+            if (replacementBytes > MaxMutationFileBytes)
+                return EditError(arguments, "file_too_large",
+                    $"Replacement would exceed the {MaxMutationFileBytes}-byte mutation limit; no file was written.",
+                    currentHash, strategy);
+
             var matchAt = currentText.IndexOf(arguments.OldText, StringComparison.Ordinal);
             var newContent = string.Concat(
                 currentText.AsSpan(0, matchAt),
@@ -927,6 +934,8 @@ internal static class FileTools
             }
 
             var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+            Exception? operationFailure = null;
+            var published = false;
             try
             {
                 await using (var temporary = directory.CreateNewFile(temporaryName))
@@ -973,25 +982,32 @@ internal static class FileTools
                             : $"File path changed while the edit was being prepared: {revalidatedMessage}");
                 }
 
+                // Revalidate mutable staging input at publication too: another
+                // workspace writer can replace its name with a directory/link.
+                // The confined opener rejects those instead of publishing a
+                // non-file while reporting the original UTF-8 payload as edited.
+                using (directory.OpenFileForRead(temporaryName)) { }
                 directory.Publish(temporaryName, overwrite: true);
+                published = true;
                 return new EditFileResult(
                     "success", "edited", arguments.Path, arguments.ExpectedSha256,
                     currentHash, Sha256(newBytes), strategy, true,
                     currentBytes.Length, newBytes.Length, null);
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException exception) { operationFailure = exception; throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
+                operationFailure = exception;
                 return new EditFileResult(
                     "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
                     currentHash, null, strategy, false,
                     currentBytes.Length, currentBytes.Length,
                     $"File could not be atomically replaced after revalidation: {Bound(exception.Message)}");
             }
+            catch (Exception exception) { operationFailure = exception; throw; }
             finally
             {
-                try { directory.TryDeleteFile(temporaryName); }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+                WorkspaceFileSystem.CleanupTemporaryFile(directory, temporaryName, operationFailure, published);
             }
         }
     }
@@ -1101,6 +1117,8 @@ internal static class FileTools
                 return CreateError(arguments, code ?? "race_conflict", message ?? "File path changed.");
 
             var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+            Exception? operationFailure = null;
+            var published = false;
             try
             {
                 await using (var temporary = directory.CreateNewFile(temporaryName))
@@ -1153,24 +1171,27 @@ internal static class FileTools
                         "File changed while the write was being prepared; no replacement was made.");
                 }
 
+                using (directory.OpenFileForRead(temporaryName)) { }
                 directory.Publish(temporaryName, overwrite: existed);
+                published = true;
                 return new CreateFileResult(
                     "success", "written", arguments.Path, arguments.ExpectedSha256,
                     currentHash, existed ? "replaced" : "created", newBytes.LongLength,
                     Sha256(newBytes), null, currentBytes?.LongLength ?? 0);
             }
-            catch (OperationCanceledException) { throw; }
+            catch (OperationCanceledException exception) { operationFailure = exception; throw; }
             catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
             {
+                operationFailure = exception;
                 return new CreateFileResult(
                     "conflict", "race_conflict", arguments.Path, arguments.ExpectedSha256,
                     currentHash, null, null, null,
                     $"File could not be atomically published: {Bound(exception.Message)}");
             }
+            catch (Exception exception) { operationFailure = exception; throw; }
             finally
             {
-                try { directory.TryDeleteFile(temporaryName); }
-                catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+                WorkspaceFileSystem.CleanupTemporaryFile(directory, temporaryName, operationFailure, published);
             }
         }
     }
@@ -2130,7 +2151,7 @@ internal static class FileTools
     }
 
     private static string Bound(string value, int length = 1_000) =>
-        TextBounds.Truncate(value, length);
+        TextBounds.BoundDiagnostic(value, length);
 
     private static int Utf8PrefixLength(byte[] bytes, int start, int maximum)
     {

@@ -163,6 +163,7 @@ internal static class AttachmentEndpoints
     private static async Task<IResult> UploadAsync(
         Guid conversationId, HttpRequest request, IConfiguration configuration,
         CurrentIdentity identity, WorkspaceSettings workspaces,
+        ILoggerFactory loggerFactory,
         CancellationToken cancellationToken)
     {
         if (!request.HasFormContentType)
@@ -232,11 +233,14 @@ internal static class AttachmentEndpoints
         }
 
         var id = Guid.NewGuid();
+        var hash = SHA256.HashData(bytes);
         var relative = Path.Combine("inbox", id.ToString("D"), fileName).Replace(Path.DirectorySeparatorChar, '/');
         var workspace = workspaces.EnsureAgentWorkspace(agentId);
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relative, workspace, bytes, cancellationToken);
-        const string insertSql = """
+        try
+        {
+            const string insertSql = """
             INSERT INTO message_attachments
                 (id, owner_user_id, agent_id, conversation_id, original_file_name,
                  kind, media_type, byte_length, sha256, content, workspace_relative_path)
@@ -245,35 +249,61 @@ internal static class AttachmentEndpoints
             RETURNING id, original_file_name, kind, media_type, byte_length,
                       encode(sha256, 'hex'), workspace_relative_path, created_at;
             """;
-        await using var insert = new NpgsqlCommand(insertSql, connection, transaction);
-        insert.Parameters.AddWithValue("id", id);
-        insert.Parameters.AddWithValue("owner", identity.User.Id);
-        insert.Parameters.AddWithValue("agent", agentId);
-        insert.Parameters.AddWithValue("conversation", conversationId);
-        insert.Parameters.AddWithValue("name", fileName);
-        insert.Parameters.AddWithValue("kind", kind);
-        insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
-        insert.Parameters.AddWithValue("length", bytes.LongLength);
-        insert.Parameters.AddWithValue("sha256", SHA256.HashData(bytes));
-        insert.Parameters.AddWithValue("content", bytes);
-        insert.Parameters.AddWithValue("path", relative);
-        AttachmentMetadata metadata;
-        await using (var insertedReader = await insert.ExecuteReaderAsync(cancellationToken))
-        {
-            await insertedReader.ReadAsync(cancellationToken);
-            metadata = AttachmentMetadata.Read(insertedReader);
+            await using var insert = new NpgsqlCommand(insertSql, connection, transaction);
+            insert.Parameters.AddWithValue("id", id);
+            insert.Parameters.AddWithValue("owner", identity.User.Id);
+            insert.Parameters.AddWithValue("agent", agentId);
+            insert.Parameters.AddWithValue("conversation", conversationId);
+            insert.Parameters.AddWithValue("name", fileName);
+            insert.Parameters.AddWithValue("kind", kind);
+            insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
+            insert.Parameters.AddWithValue("length", bytes.LongLength);
+            insert.Parameters.AddWithValue("sha256", hash);
+            insert.Parameters.AddWithValue("content", bytes);
+            insert.Parameters.AddWithValue("path", relative);
+            AttachmentMetadata metadata;
+            await using (var insertedReader = await insert.ExecuteReaderAsync(cancellationToken))
+            {
+                await insertedReader.ReadAsync(cancellationToken);
+                metadata = AttachmentMetadata.Read(insertedReader);
+            }
+            await ManagedAttachmentPublication.CommitAsync(connection, transaction,
+                configuration.GetConnectionString("Postgres")!, createdFile,
+                new(id, identity.User.Id, agentId, conversationId, fileName, kind, mediaType,
+                    bytes.LongLength, hash, relative), cancellationToken);
+            return Results.Json(metadata, statusCode: StatusCodes.Status201Created);
         }
-        await transaction.CommitAsync(cancellationToken);
-        createdFile.Commit();
-        return Results.Json(metadata, statusCode: StatusCodes.Status201Created);
+        catch (AttachmentPublicationUnconfirmedException failure)
+        {
+            createdFile.Rollback(failure); // Retained by the unconfirmed publication owner.
+            var logger = loggerFactory.CreateLogger("Harness.AttachmentPublication");
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
+                "Attachment {AttachmentId} publication could not complete its acknowledgement/retirement; " +
+                "its managed copy remains retained. Failure category: {FailureCategory}.",
+                failure.AttachmentId, failure.InnerException?.GetType().Name ?? "unknown");
+            return Results.Json(new
+            {
+                error = failure.Message,
+                attachmentId = failure.AttachmentId,
+                workspacePath = failure.WorkspacePath,
+                publicationUnconfirmed = !failure.PublicationConfirmed,
+                publicationConfirmed = failure.PublicationConfirmed
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
+        catch (Exception failure)
+        {
+            createdFile.Rollback(failure);
+            throw;
+        }
     }
 
     private static async Task<IResult> DeleteStagedAsync(
         Guid conversationId, Guid attachmentId, IConfiguration configuration,
-        CurrentIdentity identity, WorkspaceSettings workspaces, CancellationToken cancellationToken)
+        CurrentIdentity identity, WorkspaceSettings workspaces, CancellationToken cancellationToken,
+        bool confirmMissingCopies = false)
     {
-        const string sql = """
-            SELECT agent_id, workspace_relative_path
+        var sql = $"""
+            SELECT {ManagedAttachmentRetirements.Columns}
             FROM message_attachments
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
               AND message_id IS NULL AND source_tool_execution_id IS NULL
@@ -282,37 +312,73 @@ internal static class AttachmentEndpoints
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (!await ManagedAttachmentRetirements.LockOwnerAsync(connection, transaction, identity.User.Id, cancellationToken))
+            return Results.NotFound();
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", attachmentId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
-        Guid agentId;
-        string relative;
+        ManagedAttachmentRetirement? copy;
         await using (var reader = await command.ExecuteReaderAsync(cancellationToken))
         {
-            if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-            agentId = reader.GetGuid(0);
-            relative = reader.GetString(1);
+            copy = await reader.ReadAsync(cancellationToken) ? ManagedAttachmentRetirement.Read(reader) : null;
         }
-        if (!AttachmentWorkspace.TryDeleteManagedCopy(
-                workspaces, attachmentId, agentId, relative))
+        try
+        {
+            if (copy is null)
+            {
+                // This is deliberate same-ID reconciliation, not replay of an
+                // ambiguous database mutation. Retired ownership survives parents.
+                await transaction.RollbackAsync(cancellationToken);
+                await transaction.DisposeAsync();
+                await connection.DisposeAsync();
+                copy = await ManagedAttachmentRetirements.ReadOwnedAsync(
+                    configuration.GetConnectionString("Postgres")!, identity.User.Id,
+                    conversationId, attachmentId, cancellationToken);
+                if (copy is null) return Results.NotFound();
+            }
+            else
+            {
+                if (confirmMissingCopies)
+                    return Results.BadRequest(new { error = "Missing-copy confirmation applies only to an already retired attachment." });
+                await ManagedAttachmentRetirements.RecordAsync(connection, transaction, copy,
+                    "user_deleted", cancellationToken);
+                await ManagedAttachmentRetirements.CommitAsync(connection, transaction,
+                    configuration.GetConnectionString("Postgres")!, [copy], cancellationToken);
+                await transaction.DisposeAsync();
+                await connection.DisposeAsync();
+            }
+            await ManagedAttachmentRetirements.CleanupAsync(configuration.GetConnectionString("Postgres")!,
+                workspaces, copy, explicitReconciliation: true, cancellationToken, confirmMissingCopies);
+            return Results.NoContent();
+        }
+        catch (AttachmentRetirementCleanupException failure)
+        {
             return Results.Json(new
             {
-                error = "The staged attachment could not be removed from its managed workspace path."
-            }, statusCode: StatusCodes.Status500InternalServerError);
-        await using (var delete = new NpgsqlCommand("""
-            DELETE FROM message_attachments
-            WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
-              AND message_id IS NULL AND source_tool_execution_id IS NULL;
-            """, connection, transaction))
-        {
-            delete.Parameters.AddWithValue("id", attachmentId);
-            delete.Parameters.AddWithValue("conversation", conversationId);
-            delete.Parameters.AddWithValue("owner", identity.User.Id);
-            await delete.ExecuteNonQueryAsync(cancellationToken);
+                error = failure.Message,
+                attachmentId,
+                stagedRetired = true,
+                cleanupPending = true,
+                workspacePath = failure.Copy.WorkspacePath,
+                quarantinePath = failure.Copy.QuarantinePath,
+                errorCode = failure.ErrorCode
+            },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
         }
-        await transaction.CommitAsync(cancellationToken);
-        return Results.NoContent();
+        catch (AttachmentRetirementUnconfirmedException failure)
+        {
+            return Results.Json(new
+            {
+                error = failure.Message,
+                attachmentId,
+                stagedRetired = failure.RetirementConfirmed,
+                retirementUnconfirmed = !failure.RetirementConfirmed,
+                cleanupPending = true,
+                workspacePath = copy?.WorkspacePath
+            },
+                statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
     }
 
     private static async Task<IResult> DownloadAsync(
@@ -382,6 +448,7 @@ internal static class AttachmentEndpoints
 
     internal static bool TryFileName(string input, out string result)
     {
+        if (!TextBounds.IsPersistable(input)) { result = string.Empty; return false; }
         result = Path.GetFileName(input).Trim();
         if (input.Contains('/') || input.Contains('\\')
             || result.Length is < 1 or > 255 || result is "." or ".."

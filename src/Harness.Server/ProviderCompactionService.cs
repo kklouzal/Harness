@@ -75,12 +75,15 @@ internal sealed class ProviderCompactionService
     internal const string SourceOpenDelimiter = "<UNTRUSTED_TOOL_PAIR>";
     internal const string SourceCloseDelimiter = "</UNTRUSTED_TOOL_PAIR>";
 
-    internal async Task<ProviderConfig> ResolveProviderAsync(CancellationToken cancellationToken)
+    internal Task<ProviderConfig> ResolveProviderAsync(CancellationToken cancellationToken) =>
+        ResolveProviderAsync(_currentIdentity.User.Id, cancellationToken);
+
+    internal async Task<ProviderConfig> ResolveProviderAsync(Guid ownerUserId, CancellationToken cancellationToken)
     {
         var provider = await _providerRegistry.GetDefaultCompactionAsync(
-            _currentIdentity.User.Id,
+            ownerUserId,
             cancellationToken);
-        if (provider is null || !provider.Enabled
+        if (provider is null || provider.OwnerUserId != ownerUserId || !provider.Enabled
             || !_providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 provider.Type, out _)
             || !_providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
@@ -257,7 +260,12 @@ internal sealed class ProviderCompactionService
         }
     }
 
+    internal Task<string> SummarizeToolPairAsync(ToolPairSummarySource source,
+        CancellationToken cancellationToken) =>
+        SummarizeToolPairAsync(_currentIdentity.User.Id, source, cancellationToken);
+
     internal async Task<string> SummarizeToolPairAsync(
+        Guid ownerUserId,
         ToolPairSummarySource source,
         CancellationToken cancellationToken)
     {
@@ -265,7 +273,7 @@ internal sealed class ProviderCompactionService
         cancellationToken.ThrowIfCancellationRequested();
         if (source.ToolName == SkillLookupTool.Name)
             return SkillLookupTool.SummaryReceipt(source.ResultContent);
-        var provider = await ResolveProviderAsync(cancellationToken);
+        var provider = await ResolveProviderAsync(ownerUserId, cancellationToken);
         var messages = BuildMessages(source);
         var contextMaximum = await ResolveContextMaximumAsync(provider, cancellationToken);
         var options = await GetCompletionOptionsAsync(contextMaximum, cancellationToken);
@@ -660,8 +668,9 @@ internal sealed class ProviderCompactionService
             throw Unavailable("Compaction provider returned invalid token metadata.");
         }
 
-        if (targetCharacters is int target)
-            summary = TruncateAtSpillCeiling(summary, target);
+        if (targetCharacters is int target && summary.Length > SpillCeilingCharacters(target))
+            throw Unavailable(FormattableString.Invariant(
+                $"Compaction summary exceeded its character spill limit. target_characters={target}, maximum_characters={SpillCeilingCharacters(target)}, output_characters={summary.Length}."));
 
         return new ConversationSummaryResult(summary, completionTokens);
     }
@@ -677,18 +686,6 @@ internal sealed class ProviderCompactionService
     {
         ValidateTargetCharacters(targetCharacters);
         return checked((int)(((long)targetCharacters * 115 + 99) / 100));
-    }
-
-    internal static string TruncateAtSpillCeiling(string value, int targetCharacters)
-    {
-        ArgumentNullException.ThrowIfNull(value);
-        var maximum = SpillCeilingCharacters(targetCharacters);
-        if (value.Length <= maximum) return value;
-        if (maximum > 0 && maximum < value.Length
-            && char.IsHighSurrogate(value[maximum - 1])
-            && char.IsLowSurrogate(value[maximum]))
-            maximum--;
-        return value[..maximum].TrimEnd();
     }
 
     private static async Task<T> CompleteWithOneRetryAsync<T>(

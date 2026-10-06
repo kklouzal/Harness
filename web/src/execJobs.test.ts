@@ -4,6 +4,7 @@ import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import {
   canCancelExecJob,
+  decodeExecJobDetail,
   execJobDetailPath,
   execJobDetailRequestMatches,
   execJobDetailRevision,
@@ -121,4 +122,40 @@ test('runtime inspector exposes every concurrent terminal and active count', () 
   assert.match(markup, /Terminal<\/dt><dd>2 of 2/)
   assert.match(markup, /session-a/)
   assert.match(markup, /session-b/)
+})
+
+test('output detail validates optional availability without inventing legacy values', () => {
+  const detail = { ...job('job-a', 'succeeded', '2026-01-01T00:00:00Z'),
+    stdoutTail: '', stderrTail: '', stdoutTruncated: false, stderrTruncated: false }
+  assert.strictEqual(decodeExecJobDetail(detail), detail)
+  assert.equal(Object.hasOwn(decodeExecJobDetail(detail), 'stdoutTailAvailable'), false)
+  assert.equal(decodeExecJobDetail({ ...detail, stdoutTailAvailable: null, stdoutTailError: null }).stdoutTailAvailable, null)
+  for (const available of [false, true])
+    assert.equal(decodeExecJobDetail({ ...detail, stdoutTailAvailable: available }).stdoutTailAvailable, available)
+  for (const stream of ['stdout', 'stderr']) {
+    for (const invalid of [undefined, 0, '', 'false', {}, []])
+      assert.throws(() => decodeExecJobDetail({ ...detail, [`${stream}TailAvailable`]: invalid }), /availability is invalid/)
+    for (const invalid of [undefined, 0, false, {}, []])
+      assert.throws(() => decodeExecJobDetail({ ...detail, [`${stream}TailError`]: invalid }), /availability is invalid/)
+    assert.throws(() => decodeExecJobDetail({ ...detail, [`${stream}TailAvailable`]: true,
+      [`${stream}TailError`]: 'cannot read' }), /availability is invalid/)
+    assert.throws(() => decodeExecJobDetail({ ...detail, [`${stream}Tail`]: null }), /output metadata is invalid/)
+  }
+})
+
+test('runtime output warns on unreadable tails and distinguishes legacy unknown from valid empty', () => {
+  const selected = job('job-a', 'succeeded', '2026-01-01T00:00:00Z')
+  const base = { ...selected, stdoutTail: 'untrusted stale text', stderrTail: '', stdoutTruncated: false, stderrTruncated: false }
+  const render = (detail: typeof base & { stdoutTailAvailable?: boolean | null; stdoutTailError?: string | null }) =>
+    renderToStaticMarkup(createElement(RuntimeInspector, {
+      open: true, conversationId: 'conversation-a', jobs: [selected], interactiveSessions: [], selectedJobId: selected.id,
+      detail, detailLoading: false, error: null, cancellingJobId: null, onToggle() {}, onSelect() {}, onCancel() {},
+    }))
+  const unavailable = render({ ...base, stdoutTailAvailable: false, stdoutTailError: 'Owned output file could not be read.' })
+  assert.match(unavailable, /stdout tail unavailable.*Owned output file could not be read/)
+  assert.match(unavailable, /not proof of empty output/)
+  assert.doesNotMatch(unavailable, /untrusted stale text|No stdout output/)
+  assert.match(render({ ...base, stdoutTail: '' }), /stdout tail availability was not reported/)
+  assert.doesNotMatch(render({ ...base, stdoutTail: '' }), /No stdout output/)
+  assert.match(render({ ...base, stdoutTail: '', stdoutTailAvailable: true }), /No stdout output/)
 })

@@ -49,6 +49,7 @@ internal static class ProviderImageGenerationContract
     internal static bool ValidDimension(int? value) => value == ImageSize;
     internal static bool ValidPrompt(string? value) => !string.IsNullOrWhiteSpace(value)
         && value.Length <= MaxPromptCharacters * 2 && value == value.Trim()
+        && TextBounds.IsPersistable(value)
         && value.EnumerateRunes().Count() <= MaxPromptCharacters;
 
     internal static ProviderGeneratedImage Validate(ProviderGeneratedImage? image)

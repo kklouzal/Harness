@@ -48,8 +48,14 @@ public sealed class VllmImageViewTests
     [Fact]
     public void GroupAndWireBudgetsBoundImagesWithoutEscapingBase64Expansion()
     {
-        var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
-            Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray()));
+        const string prefix = "data:image/png;base64,";
+        // A file ceiling is not wire admission. Select the largest canonical
+        // Base64 body fitting half the independent encoded group allowance.
+        var encodedPerImage = (HarnessProviderLimits.MaxVisualRequestBytes - HarnessProviderLimits.MaxProviderRequestBytes) / 2;
+        var rawBytes = (encodedPerImage - prefix.Length) / 4 * 3;
+        Assert.InRange(rawBytes, 1, MediaViewTool.MaxBytes);
+        var image = new HarnessImageInput(prefix + Convert.ToBase64String(
+            Enumerable.Repeat((byte)251, rawBytes).ToArray()));
         var budget = new MediaViewBudget();
         budget.Reserve(image);
         budget.Reserve(image);
@@ -60,6 +66,20 @@ public sealed class VllmImageViewTests
         budget = new MediaViewBudget();
         for (var count = 0; count < 100; count++) budget.Reserve(small);
         // Image count belongs to the selected provider, not Harness's transport budget.
+    }
+
+    [Fact]
+    public void FileSnapshotCeilingDoesNotBypassEncodedGroupOrSerializedWireLimits()
+    {
+        Assert.Equal(25 * 1024 * 1024, MediaViewTool.MaxBytes);
+        var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
+            Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray()));
+        Assert.True(image.DataUrl.Length > HarnessProviderLimits.MaxVisualRequestBytes);
+        Assert.Throws<IOException>(() => new MediaViewBudget().Reserve(image));
+        Assert.Throws<InvalidOperationException>(() =>
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64));
+        Assert.Throws<InvalidOperationException>(() =>
+            OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("qwen", Messages(image), "auto"));
     }
 
     [Theory]

@@ -5798,6 +5798,7 @@ public sealed partial class RunWorkerPostgreSqlTests
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             Guid agentId,
+            Guid runId,
             string command,
             TimeSpan timeout,
             Guid executionId,
@@ -5813,15 +5814,6 @@ public sealed partial class RunWorkerPostgreSqlTests
                 cancellationToken,
                 executionId);
         }
-
-        public Task<ExecFileResult> ExecuteToFilesAsync(
-            Guid agentId,
-            string command,
-            string stdoutRelativePath,
-            string stderrRelativePath,
-            TimeSpan? timeout,
-            CancellationToken cancellationToken) =>
-            throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,
@@ -5869,12 +5861,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         internal List<(ExecInteractiveTool.Arguments Arguments, int? ActiveSessionLimit)> Calls { get; } = [];
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId, string command, TimeSpan timeout, Guid executionId,
+            Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
             CancellationToken cancellationToken) => throw new NotSupportedException();
-
-        public Task<ExecFileResult> ExecuteToFilesAsync(
-            Guid agentId, string command, string stdoutRelativePath, string stderrRelativePath,
-            TimeSpan? timeout, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,

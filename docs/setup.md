@@ -74,7 +74,15 @@ Reviewed generic skills can survive routine cleanup of their original conversati
 
 ## Kubernetes and HTTPS
 
-The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs, ingress and cert-manager setup. Its checked-in manifests currently reference `43b4fe6` image tags; that is not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
+The [Kubernetes runbook](../deploy/kubernetes/README.md) describes one site’s image distribution, secrets, PVCs, ingress and cert-manager setup. Its checked-in image tags are release records, not proof that the latest source is built or deployed. Verify/revise the intended image identities and site addresses before applying them.
+
+Attachment uploads send one file per HTTP request. Both the web proxy and newly
+configured managed HTTPS ingress allow the canonical **25 MiB + 64 KiB multipart**
+body (26,279,936 bytes); the separate per-turn allowance remains six files / 150 MiB.
+An older managed Ingress may retain the former 11 MiB proxy limit: a source/image
+upgrade alone does not change that existing resource. During an authorized upgrade,
+save its existing hostname again in Settings → HTTPS to reconcile the annotation,
+or have the operator align an externally managed proxy with this body limit.
 
 Managed HTTPS is opt-in and requires the documented Kubernetes permissions/controllers. Its public-CA download does not expose the CA private key. Trust the issuing CA through the operating system/browser policy rather than treating a certificate-warning bypass as a secure-context configuration. Browser push requires the appropriate trustworthy origin and separate permission.
 

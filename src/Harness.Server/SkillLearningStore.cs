@@ -56,6 +56,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
             CHECK(prompt_tokens IS NULL OR prompt_tokens>=0),
             CHECK(completion_tokens IS NULL OR completion_tokens>=0),
             CHECK(total_tokens IS NULL OR total_tokens>=0));
+        CREATE INDEX IF NOT EXISTS skill_learning_calls_started_provider_idx
+            ON skill_learning_calls(provider_id) WHERE status='started';
         DO $migration$
         BEGIN
             IF EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='skill_learning_calls'::regclass
@@ -631,6 +633,22 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
     {
         await using var connection = await OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
+        // Deletion owns the owner's UPDATE lock while checking active work.
+        // Register the started receipt under its compatible KEY SHARE gate:
+        // deletion either sees this receipt or wins before any provider IO.
+        await using (var owner = new NpgsqlCommand("SELECT id FROM users WHERE id=@owner FOR KEY SHARE", connection, transaction))
+        {
+            owner.Parameters.AddWithValue("owner", job.Owner);
+            if (await owner.ExecuteScalarAsync(token) is not Guid) throw new SkillLearningStaleException();
+        }
+        await using (var selected = new NpgsqlCommand("""
+            SELECT id FROM providers WHERE id=@provider AND owner_user_id=@owner AND enabled FOR KEY SHARE;
+            """, connection, transaction))
+        {
+            selected.Parameters.AddWithValue("provider", provider); selected.Parameters.AddWithValue("owner", job.Owner);
+            if (await selected.ExecuteScalarAsync(token) is not Guid)
+                throw new ProviderUnavailableException("Skill learning provider changed before dispatch; no generation was requested.");
+        }
         var id = Guid.NewGuid();
         await using var command = new NpgsqlCommand("""
             UPDATE skill_learning_jobs j SET attempts=j.attempts+1,updated_at=clock_timestamp()

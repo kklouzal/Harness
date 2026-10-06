@@ -39,6 +39,72 @@ public sealed class ChannelCapabilityTests
     }
 
     [Fact]
+    public void ChannelPayloadsRejectUnpersistableUnicodeWithoutRewritingValidContent()
+    {
+        var message = new ChannelInboundEnvelope("event", "message", "group", new("scope", "channel", null),
+            "user", null, "message", null, "  valid 😀\ncontent  ", DateTime.UtcNow);
+        var mutation = new ChannelMessageMutationEnvelope("edit", "edit", "message", "scope", "channel",
+            message.Content);
+        Assert.Equal(message.Content, ChannelInboundContract.Validate(message).Content);
+        Assert.Equal(message.Content, ChannelMessageMutationContract.Validate(mutation).Content);
+        foreach (var invalid in new[] { "nul\0text", "unpaired\ud800", "unpaired\udfff" })
+        {
+            Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Content = invalid }));
+            Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Kind = "model", Content = invalid }));
+            Assert.Throws<ChannelProtocolException>(() => ChannelMessageMutationContract.Validate(mutation with { Content = invalid }));
+            Assert.Throws<ChannelProtocolException>(() => ChannelMessageMutationContract.Validate(mutation with { EventKey = invalid }));
+            Assert.Throws<ChannelProtocolException>(() => new ChannelSendResult(ChannelSendOutcome.Sent, ExternalMessageId: invalid).Validate());
+            Assert.Throws<ChannelProtocolException>(() => new ChannelSendResult(ChannelSendOutcome.Indeterminate, Error: invalid).Validate());
+            Assert.Throws<ChannelProtocolException>(() => ChannelAuthenticationContract.Validate(new(true, invalid)));
+        }
+        // Existing opaque diagnostic length is bounded by the durable receipt owner, not coerced by this contract.
+        new ChannelSendResult(ChannelSendOutcome.Failed, Error: new('x', 2_000)).Validate();
+    }
+
+    [Fact]
+    public void NullForeignPayloadElementsProduceProtocolErrorsBeforeDereference()
+    {
+        var message = new ChannelInboundEnvelope("event", "message", "group", new("scope", "channel", null),
+            "user", null, "message", null, "content", DateTime.UtcNow);
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Address = null! }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Address = null!, ChannelMode = "voice" }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Mentions = [null!] }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Attachments = [null!] }));
+        var attachment = new ChannelAttachmentReference("file", "file.txt", "file", null, null, message.Address);
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Attachments = [attachment with { Address = null! }] }));
+        Assert.Throws<ChannelProtocolException>(() => ChannelInboundContract.Validate(message with { Attachments = [attachment with { MediaType = "application/\ud800" }] }));
+        var mutation = new ChannelMessageMutationEnvelope("edit", "edit", "message", "scope", "channel", "content", [null!]);
+        Assert.Throws<ChannelProtocolException>(() => ChannelMessageMutationContract.Validate(mutation));
+        Assert.Throws<ChannelProtocolException>(() => ChannelMessageMutationContract.Validate(mutation with
+        {
+            Attachments = [new("file", "file.txt", "file", "application/\ud800")]
+        }));
+    }
+
+    [Fact]
+    public void PluginMetadataRejectsMalformedUnicodeAndTrailingNewlineKeys()
+    {
+        var descriptor = new ChannelPluginDescriptor("test", "Test", ChannelCapabilities.None, []);
+        foreach (var invalid in new[] { "nul\0text", "unpaired\ud800", "unpaired\udfff" })
+        {
+            Assert.Throws<InvalidOperationException>(() => ChannelPluginDescriptorCatalog.ValidateDescriptor(descriptor with { Type = invalid }));
+            Assert.Throws<InvalidOperationException>(() => ChannelPluginDescriptorCatalog.ValidateDescriptor(descriptor with { DisplayName = invalid }));
+            Assert.Throws<InvalidOperationException>(() => ChannelPluginDescriptorCatalog.ValidateDescriptor(descriptor with
+            {
+                ConfigurationFields = [new("token", invalid, ChannelConfigurationFieldType.Secret)]
+            }));
+            Assert.Throws<InvalidOperationException>(() => ChannelPluginDescriptorCatalog.ValidateDescriptor(descriptor with
+            {
+                ConfigurationFields = [new("token", "Token", ChannelConfigurationFieldType.Secret, HelpText: invalid)]
+            }));
+        }
+        Assert.Throws<InvalidOperationException>(() => ChannelPluginDescriptorCatalog.ValidateDescriptor(descriptor with
+        {
+            ConfigurationFields = [new("token\n", "Token", ChannelConfigurationFieldType.Secret)]
+        }));
+    }
+
+    [Fact]
     public void EmptyCatalogIsValidBeforeTheFirstExternalAdapterIsInstalled()
     {
         var catalog = new ChannelAdapterCatalog([]);

@@ -8,6 +8,39 @@ namespace Harness.Server.Tests;
 public sealed class ThinkingControlDiscoveryTests
 {
     [Theory]
+    [InlineData("duplicate")]
+    [InlineData("surrogate")]
+    [InlineData("nul")]
+    public async Task AmbiguousOrUnpersistableTemplateRenderingCannotAdvertiseAControl(string malformed)
+    {
+        var factory = new Factory(request =>
+        {
+            if (request.Method == HttpMethod.Get) return "{}";
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.TryGetProperty("enable_thinking", out var flag) && flag.ValueKind == JsonValueKind.True;
+            var text = enabled ? "on" : "off";
+            return malformed switch
+            {
+                "duplicate" => "{\"prompt\":\"ignored\",\"prompt\":\"" + text + "\"}",
+                "surrogate" => "{\"prompt\":\"" + text + "\\ud800\"}",
+                "nul" => "{\"prompt\":\"" + text + "\\u0000\"}",
+                _ => throw new InvalidOperationException("Unknown fixture")
+            };
+        });
+        var result = await new ThinkingControlDiscovery(factory).ResolveAsync(Provider("llama.cpp"), CancellationToken.None);
+        Assert.Null(result.Keyword);
+    }
+
+    [Fact]
+    public async Task InvalidOptionalTemplateHintDoesNotEscapeAsAnUnclassifiedDecoderFailure()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(request => request.Method == HttpMethod.Get
+            ? "{\"chat_template\":\"\\ud800\"}" : "{\"prompt\":\"unchanged\"}"));
+        Assert.Null((await discovery.ResolveAsync(Provider("llama.cpp"), CancellationToken.None)).Keyword);
+    }
+
+    [Theory]
     [InlineData("vllm", "thinking")]
     [InlineData("llama.cpp", "enable_thinking")]
     [InlineData("tensorfold", "enable_thinking")]

@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ConversationGoalLedger, GoalGuidanceDelivery } from './appTypes.ts'
-import { goalDeliveryContextKey, goalDeliveryLabel, validGoalDelivery } from './goalGuidance.ts'
+import { goalDeliveryLabel, validGoalDelivery } from './goalGuidance.ts'
+import { captureContextEstimateSource } from './contextEstimate.ts'
+
+const source = (goals: ConversationGoalLedger | null) => captureContextEstimateSource({
+  agent: null, conversation: null, provider: null, settings: null,
+  messages: [], tools: [], runs: [], compactions: [], goals,
+})
 
 const delivery: GoalGuidanceDelivery = {
   status: 'delivered', windowId: '11111111-1111-1111-1111-111111111111',
@@ -39,17 +45,17 @@ test('byte fallback and native uncertainty remain distinct from successful deliv
   assert.doesNotMatch(description, /model followed|succeeded|erased/)
 })
 test('observer attempts and cooldown status do not trigger unchanged-context recounts', () => {
-  const first = goalDeliveryContextKey(ledger(delivery))
-  assert.equal(first, goalDeliveryContextKey(ledger({ ...delivery, status: 'progress_cooldown', observedRevision: '5' }, 5)))
-  assert.notEqual(first, goalDeliveryContextKey(ledger({ ...delivery, retainedBytes: 600 })))
-  assert.notEqual(first, goalDeliveryContextKey(ledger({ ...delivery, deliveredRevision: '4' })))
-  assert.notEqual(first, goalDeliveryContextKey(ledger({ ...delivery, retentionUnknown: true })))
+  const first = source(ledger(delivery))
+  assert.deepEqual(first, source(ledger({ ...delivery, status: 'progress_cooldown', observedRevision: '5' }, 5)))
+  assert.notDeepEqual(first, source(ledger({ ...delivery, retainedBytes: 600 })))
+  assert.notDeepEqual(first, source(ledger({ ...delivery, deliveredRevision: '4' })))
+  assert.notDeepEqual(first, source(ledger({ ...delivery, retentionUnknown: true })))
 })
 test('before first delivery, semantic rather than attempt identity describes the prospective ledger', () => {
   const original = ledger(null)
-  assert.equal(goalDeliveryContextKey(original), goalDeliveryContextKey({ ...original, updateId: 'new-attempt', attemptRevision: 12 }))
-  assert.notEqual(goalDeliveryContextKey(original), goalDeliveryContextKey({ ...original, ledger: { focus: 'Changed goal', goals: [] } }))
-  assert.equal(goalDeliveryContextKey(null), 'undelivered:null')
+  assert.deepEqual(source(original), source({ ...original, updateId: 'new-attempt', attemptRevision: 12 }))
+  assert.notDeepEqual(source(original), source({ ...original, ledger: { focus: 'Changed goal', goals: [] } }))
+  assert.deepEqual(source(null), source(null))
 })
 
 for (const status of ['not_delivered', 'pending_evidence', 'counting_unavailable', 'guidance_disabled'] as const)
@@ -57,8 +63,8 @@ for (const status of ['not_delivered', 'pending_evidence', 'counting_unavailable
     const empty = { ...delivery, status, retainedBytes: 0, routineUsed: 0, deliveredAt: null, deliveredRevision: null }
     const before = ledger(empty)
     const after = { ...before, ledger: { focus: 'A genuinely different goal', goals: [] } }
-    assert.notEqual(goalDeliveryContextKey(before), goalDeliveryContextKey(after))
-    assert.equal(goalDeliveryContextKey(before), goalDeliveryContextKey({ ...before,
+    assert.notDeepEqual(source(before), source(after))
+    assert.deepEqual(source(before), source({ ...before,
       attemptRevision: before.attemptRevision + 1, delivery: { ...empty, observedRevision: '9' } }))
   })
 

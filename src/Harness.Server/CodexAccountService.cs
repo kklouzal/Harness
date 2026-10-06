@@ -40,16 +40,15 @@ internal static class CodexAccountAuthentication
     {
         if (account is null) return;
         if (account.Email?.Length > MaxAccountFieldLength
-            || account.PlanType?.Length > MaxAccountFieldLength)
+            || account.PlanType?.Length > MaxAccountFieldLength
+            || account.Email is not null && !TextBounds.IsPersistable(account.Email)
+            || account.PlanType is not null && !TextBounds.IsPersistable(account.PlanType))
             throw new CodexAppServerProtocolException(
                 "Codex app-server returned oversized account metadata.");
         var valid = account.Type switch
         {
             "apiKey" => account.Email is null && account.PlanType is null,
             "chatgpt" => account.PlanType is not null,
-            "chatgptAuthTokens" => account.PlanType is not null,
-            "agentIdentity" => true,
-            "personalAccessToken" => true,
             "amazonBedrock" => account.Email is null && account.PlanType is null,
             _ => false
         };
@@ -146,7 +145,11 @@ internal sealed class CodexAccountService(
     CodexSettings settings,
     TimeProvider timeProvider) : ICodexAccountService, IAsyncDisposable
 {
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
+    };
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
     private static readonly TimeSpan LoginSessionLifetime = TimeSpan.FromMinutes(15);
@@ -172,6 +175,7 @@ internal sealed class CodexAccountService(
     private int _activeLoginAdmissions;
     private TaskCompletionSource? _loginAdmissionsDrained;
     private Task? _disposeTask;
+    private Exception? _loginLifecycleFailure;
     private bool _disposed;
 
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
@@ -201,13 +205,14 @@ internal sealed class CodexAccountService(
         lock (_loginAdmissionGate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_loginLifecycleFailure is not null) ExceptionDispatchInfo.Capture(_loginLifecycleFailure).Throw();
             AcquireLoginSlots(_activeLoginSlots, _retainedLoginSlots, cancellationToken);
             _activeLoginAdmissions++;
         }
 
         CodexAppServerConnectionLease? lease = null;
         CodexAppServerNotificationCollector? notifications = null;
-        CancellationTokenSource? lifetime = null;
+        OwnedCancellationSignal? lifetime = null;
         try
         {
             lease = await connectionHost.AcquireAsync(
@@ -221,7 +226,7 @@ internal sealed class CodexAccountService(
             ValidateDeviceCodeLogin(response);
 
             var expiresAt = timeProvider.GetUtcNow() + LoginSessionLifetime;
-            lifetime = new CancellationTokenSource(LoginSessionLifetime, timeProvider);
+            lifetime = new OwnedCancellationSignal();
             var session = new LoginSession(
                 response.LoginId,
                 expiresAt,
@@ -236,8 +241,9 @@ internal sealed class CodexAccountService(
                 {
                     publicLoginId = CreatePublicLoginId();
                 } while (!_loginSessions.TryAdd(publicLoginId, session));
-                // Disposal must see the observer together with its session.
-                // The observer may complete synchronously; this gate is reentrant.
+                // Publish both owned tasks before disposal can snapshot the session.
+                // Their initial yield prevents callback/cleanup work under this gate.
+                session.ExpiryTask = ExpireLoginSessionAsync(session);
                 session.ObserverTask = ObserveLoginSessionAsync(publicLoginId, session);
                 lifetime = null;
                 lease = null;
@@ -345,16 +351,23 @@ internal sealed class CodexAccountService(
         }
     }
 
-    private static async Task DisposeCoreAsync(
+    private async Task DisposeCoreAsync(
         LoginSession[] sessions,
         Task admissionsDrained,
         CodexAppServerConnectionHost connectionHost,
         SemaphoreSlim activeLoginSlots,
         SemaphoreSlim retainedLoginSlots)
     {
+        // DisposeAsync publishes the coalesced task while holding the admission
+        // gate; cancellation callbacks must not inherit that gate.
+        await Task.Yield();
         try
         {
-            foreach (var session in sessions) session.Lifetime.Cancel();
+            foreach (var session in sessions)
+            {
+                try { session.Lifetime.Cancel(); }
+                catch (Exception exception) { RecordLoginLifecycleFailure(exception); }
+            }
             try
             {
                 await Task.WhenAll(sessions
@@ -371,16 +384,34 @@ internal sealed class CodexAccountService(
             activeLoginSlots.Dispose();
             retainedLoginSlots.Dispose();
         }
+        if (_loginLifecycleFailure is not null)
+            ExceptionDispatchInfo.Capture(_loginLifecycleFailure).Throw();
+    }
+
+    private async Task ExpireLoginSessionAsync(LoginSession session)
+    {
+        await Task.Yield();
+        var remaining = session.ExpiresAt - timeProvider.GetUtcNow();
+        try
+        {
+            if (remaining > TimeSpan.Zero)
+                await Task.Delay(remaining, timeProvider, session.Token);
+        }
+        catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { return; }
+        // This remains automatic even when nobody polls or reads notifications.
+        // The observer joins this task before retiring the signal or session.
+        session.Lifetime.Cancel();
     }
 
     private async Task ObserveLoginSessionAsync(string publicLoginId, LoginSession session)
     {
+        await Task.Yield();
         CodexLoginCompletionState completionState;
         try
         {
             while (true)
             {
-                var notification = (await session.Notifications.ReadAsync(session.Lifetime.Token)).Value;
+                var notification = (await session.Notifications.ReadAsync(session.Token)).Value;
                 if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountLoginCompletedMethod,
                         StringComparison.Ordinal))
                     continue;
@@ -392,14 +423,14 @@ internal sealed class CodexAccountService(
                     break;
                 }
                 var account = await CodexAccountAuthentication.ReadAsync(
-                    session.Connection, session.Lifetime.Token);
+                    session.Connection, session.Token);
                 completionState = account.IsAuthenticated()
                     ? CodexLoginCompletionState.Succeeded
                     : CodexLoginCompletionState.Failed;
                 break;
             }
         }
-        catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (session.Token.IsCancellationRequested)
         {
             completionState = CodexLoginCompletionState.Expired;
         }
@@ -426,7 +457,7 @@ internal sealed class CodexAccountService(
             completionState = CodexLoginCompletionState.Unavailable;
             session.Lease.Invalidate();
             try { await session.Lease.DisposeAsync(); }
-            catch { }
+            catch (Exception retryFailure) { cleanupFailure = new AggregateException(exception, retryFailure); }
         }
         finally
         {
@@ -434,23 +465,30 @@ internal sealed class CodexAccountService(
         }
         session.Completion.TrySetResult(new(completionState, session.ExpiresAt));
 
-        var remaining = session.ExpiresAt - timeProvider.GetUtcNow();
-        if (remaining > TimeSpan.Zero)
+        try { await session.ExpiryTask!; }
+        catch (Exception exception)
         {
-            try { await Task.Delay(remaining, timeProvider, session.Lifetime.Token); }
-            catch (OperationCanceledException) when (session.Lifetime.IsCancellationRequested) { }
+            cleanupFailure = cleanupFailure is null ? exception : new AggregateException(cleanupFailure, exception);
         }
         lock (_loginAdmissionGate)
         {
-            session.Lifetime.Cancel();
             if (_loginSessions.TryRemove(new KeyValuePair<string, LoginSession>(publicLoginId, session)))
             {
                 RememberExpiredLoginId(publicLoginId);
                 _retainedLoginSlots.Release();
             }
-            session.Lifetime.Dispose();
         }
-        if (cleanupFailure is not null) ExceptionDispatchInfo.Capture(cleanupFailure).Throw();
+        // Retirement is outside the membership gate and cannot race an active
+        // cancellation into CTS.Dispose. The expiry task is already joined.
+        session.Lifetime.Dispose();
+        if (cleanupFailure is not null) RecordLoginLifecycleFailure(cleanupFailure);
+    }
+
+    private void RecordLoginLifecycleFailure(Exception failure)
+    {
+        lock (_loginAdmissionGate)
+            _loginLifecycleFailure ??= new CodexAppServerProtocolException(
+                "Codex device-code login lifecycle cleanup failed; the account service is unavailable.", failure);
     }
 
     private void RememberExpiredLoginId(string loginId)
@@ -508,12 +546,15 @@ internal sealed class CodexAccountService(
         if (!string.Equals(response.Type, "chatgptDeviceCode", StringComparison.Ordinal)
             || string.IsNullOrWhiteSpace(response.LoginId)
             || response.LoginId.Length > MaxLoginIdLength
+            || !TextBounds.IsPersistable(response.LoginId)
             || string.IsNullOrWhiteSpace(response.VerificationUrl)
             || response.VerificationUrl.Length > MaxVerificationUrlLength
             || string.IsNullOrWhiteSpace(response.UserCode)
             || response.UserCode.Length > MaxUserCodeLength
+            || !TextBounds.IsPersistable(response.UserCode)
             || !Uri.TryCreate(response.VerificationUrl, UriKind.Absolute, out var verificationUri)
-            || verificationUri.Scheme != Uri.UriSchemeHttps)
+            || verificationUri.Scheme != Uri.UriSchemeHttps
+            || !string.IsNullOrEmpty(verificationUri.UserInfo))
             throw new CodexAppServerProtocolException("Codex app-server returned an invalid device-code login response.");
     }
 
@@ -581,24 +622,32 @@ internal sealed class CodexAccountService(
         }
     }
 
-    private void ThrowIfDisposed() => ObjectDisposedException.ThrowIf(
-        Volatile.Read(ref _disposed), this);
+    private void ThrowIfDisposed()
+    {
+        lock (_loginAdmissionGate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_loginLifecycleFailure is not null) ExceptionDispatchInfo.Capture(_loginLifecycleFailure).Throw();
+        }
+    }
 
     private sealed class LoginSession(
         string protocolLoginId,
         DateTimeOffset expiresAt,
         CodexAppServerConnectionLease lease,
         CodexAppServerNotificationCollector notifications,
-        CancellationTokenSource lifetime)
+        OwnedCancellationSignal lifetime)
     {
         internal string ProtocolLoginId { get; } = protocolLoginId;
         internal DateTimeOffset ExpiresAt { get; } = expiresAt;
         internal CodexAppServerConnectionLease Lease { get; } = lease;
         internal CodexAppServerConnection Connection => Lease.Connection;
         internal CodexAppServerNotificationCollector Notifications { get; } = notifications;
-        internal CancellationTokenSource Lifetime { get; } = lifetime;
+        internal OwnedCancellationSignal Lifetime { get; } = lifetime;
+        internal CancellationToken Token { get; } = lifetime.Token;
         internal TaskCompletionSource<CodexLoginCompletion> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task? ObserverTask { get; set; }
+        internal Task? ExpiryTask { get; set; }
     }
 }

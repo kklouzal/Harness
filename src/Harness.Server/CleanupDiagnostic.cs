@@ -15,7 +15,7 @@ internal static class CleanupDiagnostic
         {
             // Quarantine remains authoritative even when the optional diagnostic
             // cannot be stored. Configuration/programming faults are not suppressed.
-            logger.LogError(exception, "Could not persist foreground cleanup diagnostic for run {RunId}; conversation remains quarantined", runId);
+            if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception, "Could not persist foreground cleanup diagnostic for run {RunId}; conversation remains quarantined", runId);
             return false;
         }
     }

@@ -29,6 +29,7 @@ const keys = [
   'setProviderForm', 'setProviderFormErrors', 'setProviderNotice', 'setProviderFormMode', 'setProviderMutation',
   'setProviderModelCatalog', 'setProviderModelCatalogLoading', 'setProviderDiscoveryConnectionStatus',
   'setProviderStatus', 'setGoalLedgerDeployment', 'setConversations', 'setContextEstimate',
+  'acknowledgeContextControlChange',
   'refreshRegistryProviderStatus', 'api', 'decodeProviders', 'latestRequestGuard', 'providerSupports',
   'providerDraft', 'validateProviderDraft', 'providerRequest', 'jsonRequest', 'reorderedProviderIds',
   'providerDeletionBlocker', 'providerDeletionConfirmation', 'providerDeletionPath', 'HTMLElement', 'window', 'document',
@@ -85,7 +86,7 @@ function fixture(editing: string | null = idA) {
     providerFormErrors: {}, providerNotice: null, providerStatus: null,
     providerModelCatalog: null, providerModelCatalogLoading: false, providerDiscoveryConnectionStatus: null,
     goalLedgerDeployment: { mode: 'active', observes: true, activeForAll: true, canaryOwnerCount: 0 },
-    conversations: [], contextEstimate: null,
+    conversations: [], contextEstimate: null, contextControlRevision: 0,
     settingsSaving: false, settingsError: null, settingsStatus: null, settingsLoading: false, settingsPercentage: '',
     settingsTokens: '4096', settingsValidation: null, settingsValidationTarget: null,
     settingsForegroundExecSeconds: '900', settingsBackgroundExecSeconds: '3600', settingsInteractiveSessionLimit: '3',
@@ -99,6 +100,7 @@ function fixture(editing: string | null = idA) {
   const shared: Record<string, any> = {
     ...refs, decodeProviders, latestRequestGuard, providerSupports, providerDraft, validateProviderDraft,
     providerRequest, jsonRequest, reorderedProviderIds, reservePercentage,
+    acknowledgeContextControlChange: () => { state.contextControlRevision++ },
     refreshRegistryProviderStatus: (id: string) => { refs.selectedSettingsProviderIdRef.current = id; state.selectedSettingsProviderId = id },
     api: (path: string, init?: RequestInit) => new Promise((resolve, reject) => {
       const call = { path, init, done: false, resolve(value: any) { call.done = true; resolve(value) },
@@ -164,6 +166,7 @@ test('a confirmed provider write closes its own form before the ancillary read c
   await flush()
   assert.equal(f.state.providerFormMode, 'closed')
   assert.equal(f.state.providerNotice, 'Provider added.')
+  assert.equal(f.state.contextControlRevision, 1)
   await f.finishReads(true)
   await work
   assert.equal(f.state.providerNotice, 'Provider added.')
@@ -232,6 +235,7 @@ test('rejected provider update leaves its form available and does not claim save
   assert.equal(f.state.providerFormMode, 'edit')
   assert.equal(f.state.editingProviderId, idA)
   assert.equal(f.state.providerNotice, null)
+  assert.equal(f.state.contextControlRevision, 0)
   assert.equal(f.state.providerError, 'Provider still in use')
   assert.equal(f.refs.providerMutationPendingRef.current, false)
 })
@@ -259,6 +263,7 @@ for (const mode of [null, 'disabled', 'shadow', 'active-canary', 'active']) {
     f.pending[0].resolve(saved)
     await flush()
     assert.deepEqual(f.state.runtimeSettings, saved)
+    assert.equal(f.state.contextControlRevision, 1)
     assert.equal(f.state.goalLedgerDeployment, null)
     f.pending[1].resolve({ available: true })
     f.pending[2].reject(new Error('status unavailable'))

@@ -14,6 +14,8 @@ if (args.Length > 0 && args[0] == ExecRuntimeHost.InvocationArgument)
 }
 
 var builder = WebApplication.CreateBuilder(args);
+builder.Services.ConfigureHttpJsonOptions(options =>
+    options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
 builder.Services.Configure<Microsoft.AspNetCore.Http.Features.FormOptions>(options =>
 {
     options.MultipartBodyLengthLimit = AttachmentLimits.MaxMultipartBytes;
@@ -108,6 +110,7 @@ builder.Services.AddSingleton<ChannelSubconversationRouter>();
 builder.Services.AddSingleton<IChannelConversationControl>(sp =>
     sp.GetRequiredService<ChannelConversationControl>());
 builder.Services.AddSingleton<CloakAdapterSettings>();
+builder.Services.AddSingleton<CloakSpoolOwnership>();
 builder.Services.AddSingleton<CloakCredentialStore>();
 builder.Services.AddSingleton<ICloakBridgeLauncher, CloakBridgeLauncher>();
 builder.Services.AddSingleton<ChannelRuntimeWakeSignal>();
@@ -142,6 +145,8 @@ builder.Services.AddSingleton<ProviderCompactionService>();
 builder.Services.AddSingleton<ConversationContextService>();
 builder.Services.AddSingleton<ToolPairCompactionMaintenance>();
 builder.Services.AddSingleton<ConversationCompactionMaintenance>();
+builder.Services.AddSingleton<ManualConversationCompactionService>();
+builder.Services.AddHostedService(sp => sp.GetRequiredService<ManualConversationCompactionService>());
 builder.Services.AddSingleton<RuntimeContextStatusService>();
 builder.Services.AddSingleton<ContextStatusService>();
 builder.Services.AddSingleton(TimeProvider.System);
@@ -227,7 +232,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
 
     if (string.IsNullOrWhiteSpace(connectionString))
     {
-        logger.LogWarning("PostgreSQL connection string is not configured");
+        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("PostgreSQL connection string is not configured");
         return Results.Json(
             new { error = "The database is unavailable.", status = "not_ready", database = "unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
@@ -244,7 +249,7 @@ app.MapGet("/api/health/ready", async (IConfiguration configuration, ILogger<Pro
     }
     catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
     {
-        logger.LogWarning(exception, "PostgreSQL readiness check failed");
+        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "PostgreSQL readiness check failed");
         return Results.Json(
             new { error = "The database is unavailable.", status = "not_ready", database = "unavailable" },
             statusCode: StatusCodes.Status503ServiceUnavailable);
@@ -446,7 +451,7 @@ internal sealed record UpdateRuntimeSettingsRequest(
     int InteractiveSessionLimit,
     int ArchiveSummaryTargetCharacters,
     int RecentSummaryTargetCharacters,
-    long ExpectedRevision,
+    [property: System.Text.Json.Serialization.JsonRequired] long ExpectedRevision,
     int? GoalLedgerMaxTokens = null,
     string? GoalLedgerMode = null,
     bool? GoalLedgerEnableThinking = null,

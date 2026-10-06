@@ -235,12 +235,17 @@ internal static class ProviderSpeechContract
 
     private static bool ValidMediaType(string? value) =>
         value is { Length: > 0 and <= 200 }
+        && TextBounds.IsPersistable(value)
         && value == value.Trim()
-        && value.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
-        && !value.Any(char.IsControl);
+        && !value.Any(char.IsControl)
+        && System.Net.Http.Headers.MediaTypeHeaderValue.TryParse(value, out var parsed)
+        && parsed.MediaType is { Length: > 6 } mediaType
+        && mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
+        && !mediaType.Contains('*');
 
     private static bool ValidFileName(string? value) =>
         value is { Length: > 0 and <= MaxFileNameLength }
+        && TextBounds.IsPersistable(value)
         && value == value.Trim()
         && value == Path.GetFileName(value)
         && !value.Contains('/')

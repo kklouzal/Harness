@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { AMBIGUOUS_DISPATCH_ERROR } from './composerSession.ts'
+import { AMBIGUOUS_DISPATCH_ERROR, decodeComposerSession } from './composerSession.ts'
 import {
   canDeleteConversation,
   describeLocalUnsentWork,
@@ -41,6 +41,15 @@ const knownA = [
   { id: 'failed', agentId: 'a', title: 'Failed current' },
 ]
 const knownB = [{ id: 'both', agentId: 'b', title: 'Both current' }]
+
+test('recovered prototype-named queues summarize without inherited drafts or metadata', () => {
+  const recovered = decodeComposerSession('{"version":2,"drafts":{"keep":"draft"},"queues":{"constructor":[{"id":"queued","content":"work","phase":"failed"}],"__proto__":[{"id":"other","content":"more","phase":"failed"}]},"conversations":{}}')
+  const items = summarizeUnsentWork(recovered, 'keep')
+  assert.equal(items.length, 2)
+  assert.ok(items.every(item => !item.draft && item.queuedCount === 1 && item.agentId === null && item.title === 'Unavailable conversation'))
+  assert.equal(summarizeConversationUnsentWork(recovered, 'constructor').queuedTurnCount, 1)
+  assert.equal(summarizeConversationUnsentWork(recovered, 'toString').conversationCount, 0)
+})
 
 test('summary exposes no message bodies and distinguishes exact, unresolved, and stale targets', () => {
   const items = summarizeUnsentWork(state, 'selected', knownA, 'a')

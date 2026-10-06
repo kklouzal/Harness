@@ -4,6 +4,18 @@ import type { ConversationCompaction } from './appTypes.ts'
 import { compareTimestamps } from './timestampOrder.ts'
 
 export type CompactionPage = { items: ConversationCompaction[]; beforeId: string | null; hasMore: boolean }
+export type InitialCompactions = {
+  items: ConversationCompaction[]
+  attempts: CompactionPage
+  boundary: ConversationCompaction | null
+}
+
+export class CompactionSnapshotProtocolError extends Error {
+  constructor() {
+    super('Compaction updates returned conflicting terminal outcomes. Reload the conversation; the known receipt was retained.')
+    this.name = 'CompactionSnapshotProtocolError'
+  }
+}
 
 export const compareCompactions = (left: ConversationCompaction, right: ConversationCompaction) =>
   compareTimestamps(left.createdAt, right.createdAt) || (left.id < right.id ? -1 : left.id > right.id ? 1 : 0)
@@ -15,7 +27,18 @@ export function reconcileCompactionSnapshot(
   current: ConversationCompaction[], snapshot: ConversationCompaction[],
 ): ConversationCompaction[] {
   const complete = snapshot.filter((item) => item.active).length < 50
-  const updated = new Map(snapshot.map((item) => [item.id, { ...item, activeKnown: true }]))
+  const known = new Map(current.map((item) => [item.id, item]))
+  const updated = new Map<string, ConversationCompaction>(snapshot.map((item): [string, ConversationCompaction] => {
+    const previous = known.get(item.id)
+    if (previous && previous.status !== 'pending') {
+      if (item.status === 'pending')
+        return [item.id, { ...previous, activeKnown: false }]
+      if (item.status !== previous.status) throw new CompactionSnapshotProtocolError()
+    }
+    // Same terminal phase can still update payload privacy/pruning and pointer
+    // membership. The guard does not freeze either independent mutable field.
+    return [item.id, { ...item, activeKnown: true }]
+  }))
   for (const item of current) {
     if (!updated.has(item.id)) updated.set(item.id, complete
       ? { ...item, active: false, activeKnown: true }
@@ -68,22 +91,54 @@ export async function loadCompactionPage(
   return { items: validated, beforeId: validated[0]?.id ?? null, hasMore: validated.length === 50 }
 }
 
-/** Fetch past unsuccessful attempts until a successful boundary is available. */
+/** One indexed latest/previous successful boundary, independent of failed-tail
+ * length. A returned row does not prove another older boundary exists; only an
+ * empty lookup establishes exhaustion at this read's snapshot.
+ */
+export async function loadSuccessfulCompaction(
+  conversationId: string,
+  before: ConversationCompaction | null,
+  signal: AbortSignal,
+): Promise<ConversationCompaction | null> {
+  signal.throwIfAborted()
+  const query = new URLSearchParams({ succeededOnly: 'true', limit: '1' })
+  if (before) query.set('beforeId', before.id)
+  const items = await api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/compactions?${query}`, { signal })
+  signal.throwIfAborted()
+  if (!Array.isArray(items) || items.length > 1) throw new Error('Invalid successful compaction lookup.')
+  const item: unknown = items[0]
+  if (item === undefined) return null
+  if (!isConversationCompaction(item, conversationId) || item.status !== 'succeeded'
+      || before && compareCompactions(item, before) >= 0)
+    throw new Error('Invalid or nonadvancing successful compaction boundary.')
+  return { ...item, activeKnown: true }
+}
+
+/** The attempt window and semantic boundary have separate cursors/coverage.
+ * Initial loading is two bounded reads, never a scan through failed attempts.
+ */
 export async function loadRecentCompactions(
   conversationId: string,
   signal: AbortSignal,
-): Promise<CompactionPage> {
-  let result = await loadCompactionPage(conversationId, null, signal)
-  let succeeded = result.items.filter((item) => item.status === 'succeeded').length
-  const pages = [result.items]
-  while (succeeded < 1 && result.hasMore) {
-    signal.throwIfAborted()
-    const older = await loadCompactionPage(conversationId, result.beforeId, signal)
-    if (older.items.length && result.items.length && compareCompactions(older.items[older.items.length - 1]!, result.items[0]!) >= 0)
-      throw new Error('Compaction history cursor did not advance.')
-    pages.push(older.items)
-    succeeded += older.items.filter((item) => item.status === 'succeeded').length
-    result = older
+): Promise<InitialCompactions> {
+  signal.throwIfAborted()
+  const [attempts, boundary] = await Promise.all([
+    loadCompactionPage(conversationId, null, signal),
+    loadSuccessfulCompaction(conversationId, null, signal),
+  ])
+  signal.throwIfAborted()
+  const items = attempts.items.slice()
+  if (boundary) {
+    const index = items.findIndex((item) => item.id === boundary.id)
+    if (index < 0) items.push(boundary)
+    else {
+      const attempt = items[index]!
+      if (attempt.status === 'failed') throw new CompactionSnapshotProtocolError()
+      // A pending attempt can finish between the two snapshot reads. The
+      // successful lookup is a terminal receipt, never replaced by old pending
+      // fields; pointer membership can still be unknown across those snapshots.
+      items[index] = { ...boundary, activeKnown: attempt.active === boundary.active }
+    }
   }
-  return { ...result, items: pages.reverse().flat() }
+  return { items: items.sort(compareCompactions), attempts, boundary }
 }

@@ -59,6 +59,10 @@ The llama.cpp adapter handles a classified native context rejection by tokenizin
 
 Each source keeps its complete projected text and an atomic set of vectors. Message recall and Wiki consolidation compare the best matching window and return a source only once; they do not average windows or duplicate results. A configuration/policy fingerprint, source hash, dimensions and Wiki revision fence publication and invalidate stale vectors. Changing provider URL/configuration/model, not only its display name, requires rebuilding derived vectors. Native floating-point inference is not promised bit-identical between batches.
 
+Embedding results must have finite components and a positive finite float32 squared norm for native cosine use. Zero, underflowed or overflowing norms are rejected without normalizing or rewriting the returned vector. A nonfinite cosine score from a previously stored message or Wiki vector fails the affected recall/review explicitly; it is not a ranked match or evidence that pages can be merged. The diagnostic exposes only the authorized source kind/UUID, never raw source text. The existing owner-scoped memory-index retry endpoint also accepts a verified malformed Ready-state **message** vector cache: submit its diagnostic source-message ID after correcting the provider. It rejects healthy Ready rows, changed source/provenance, live jobs, suppression and retired indexes, and preserves the existing neutral memory identity, full source/attachments and historical job accounting. Acknowledgement schedules the normal index worker; it does not embed inline or confirm successful repair. Wiki page IDs are not source-message IDs and are not admitted by that endpoint. No deployment-wide invalid-vector scan or automatic repair is implied by these checks.
+
+When a claimed Wiki consolidation encounters an undefined comparison, it independently checks the current vectors' self-distance under the original lease, current provider profile and page revision/full-content identity. Only a proven malformed page's **complete derived vector set** is removed; other pages' valid sets, source bodies, IDs and revisions remain unchanged. The failed comparison produces no successful review. The existing next maintenance quantum rebuilds the affected set, subject to its normal budget; changed authority or an unproved pairwise failure fails explicitly instead of evicting an innocent cache. This is on-encounter recovery, not a global scan or ordinary-recall success fallback.
+
 Deterministic provider/configuration/protocol/input failures are quarantined immediately; classified transient transport/timeouts, 408/429 and 5xx responses have at most eight failed attempts before quarantine. Current classified attempts are separate from lifetime history, so older poison-job attempts remain auditable without exhausting the corrected policy before it runs. Lifetime accounting is a nonnegative JSON-safe integer and fails explicitly at exhaustion. Unchanged periodic backfill does not reset a failed job's budget; corrected source/configuration invalidates that failure deterministically.
 
 Memory Wiki's **Conversation memory index** panel shows owner/agent-scoped queue state and up to 100 quarantined sources. Correct the cause, select sources and explicitly retry them; the atomic recovery endpoint accepts 1–100 distinct IDs and rejects foreign, leased or changed selections. Recovery acknowledgement means work was scheduled, not indexed successfully. If the follow-up read fails, refresh status without automatically repeating the write. Queue diagnostics expose bounded owned error codes, never raw source text or unrestricted provider error bodies.
@@ -85,6 +89,8 @@ This is not an arbitrary automatic move/merge/split engine. Complementary pages 
 
 The daily allowance adapts from six to at most 24 provider calls per agent, with a separate 2,048-page cap for database-only routing/deduplication work. The eight strongest candidates enter a comparison; exact admission uses a 4,096-token completion reserve. Changed pages lead; unchanged pages rotate through a longer assurance pass. Pending curation and processing Dream work take priority under the existing overdue-work rules. Optional semantic neighborhood routing here belongs to factual Wiki maintenance—**not** skill retrieval.
 
+An optional embedding failure disables that profile for the current lexical-fallback window. The owned failed-profile fingerprint prevents unchanged missing vectors from immediately reopening completed windows; both transient and deterministic failures are reevaluated at the existing daily cycle. A changed provider/configuration is eligible immediately, as is a new source revision after the prior frozen target settles. Incomplete targets retain bounded daily catch-up before newer revisions are admitted. Legacy failures without a recorded fingerprint receive one current reevaluation. Failure recording rechecks the whole admitted page batch and selected profile, so an old failure cannot suppress corrected source/configuration.
+
 ## Retention and forgetting
 
 The 120-day storage floor is eligibility, not universal automatic deletion. Canonical transcripts, attached database bytes and Wiki pages remain until the applicable explicit owning-resource deletion. A delivered workspace copy is ordinary agent file data; deleting its conversation does not silently remove a path still used by the agent.
@@ -92,6 +98,19 @@ The 120-day storage floor is eligibility, not universal automatic deletion. Cano
 Unattached staged uploads, eligible old channel caches, retired payloads and proven-cold reconstructible vectors have their own conditions. Cold-vector retirement requires completed source reviews/curation and a later completed consolidation proof; it retains source identity and can schedule replacement indexing if that proof becomes stale. Failed/unresolved work is not treated as successfully consolidated merely because it is old.
 
 Storage maintenance handles up to 100 items per class every six hours, with a five-minute failed-class retry. Autovacuum, database backups and PVC snapshots remain operator responsibilities. Skills use a separate usage-renewed inactivity clock, described in [Goals and skills](goals-and-skills.md#retention-and-withdrawal).
+
+Staged-file eligibility counts and selection share the same predicate: an old,
+unattached exact managed copy must not belong to active conversation/run, tool,
+or channel-source work. Database retirement precedes physical capture/cleanup;
+pending physical ownership remains in a durable journal even after parent deletion.
+`pendingManagedCopyRetirements` includes its `blockedManagedCopyRetirements` subset,
+not completed acknowledgements. These optional additive counts are unavailable,
+not zero, on older responses that omit them. The120-day threshold applies to new
+age-based retirements, not cleanup retries of already-retired younger copies.
+Pending cleanup and new retirements share the100-admission per-pass cap; completed
+receipt pruning is separately capped100. See [staged-copy recovery](media.md#retiring-staged-copies)
+for exact IDs/paths, private quarantine, eight automatic attempts and explicit
+reconciliation without replay or hash bypass.
 
 ## Wiki navigation and maintenance status
 

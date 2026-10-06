@@ -1,4 +1,5 @@
 using System.Threading.Channels;
+using System.Text;
 
 internal interface IRunSteeringSource
 {
@@ -25,7 +26,8 @@ internal sealed class RunSteeringInstruction(string content)
 
 // A run owns one ordered steering lane. Explicit queued follow-ups are additive,
 // so Core must never collapse them; replacement edits remain correct because the
-// provider observes each replacement in arrival order and the newest one wins.
+// source replacements are monotonic under the offer gate. A previously
+// acknowledged newer mutation cannot be followed by a late obsolete edit.
 internal sealed class RunSteeringCoordinator
 {
     private const int CompletedTombstoneLimit = 1024;
@@ -72,35 +74,91 @@ internal sealed class RunSteeringCoordinator
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(replacementInstruction);
         ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
-        RunSteeringInstruction instruction;
+        cancellationToken.ThrowIfCancellationRequested();
+        var instruction = Offer(runId, requestId, replacementInstruction);
+        return instruction is not null && await instruction.Delivery.WaitAsync(cancellationToken);
+    }
+
+    internal async Task<bool> TrySteerSourceReplacementAsync(
+        Guid runId, string requestId, string replacementInstruction,
+        Guid sourceEventId, long mutationRevision, CancellationToken cancellationToken = default)
+    {
+        if (sourceEventId == Guid.Empty || mutationRevision < 0)
+            throw new ArgumentException("Channel replacement source identity is invalid.");
+        cancellationToken.ThrowIfCancellationRequested();
+        var instruction = Offer(runId, requestId, replacementInstruction, sourceEventId, mutationRevision);
+        return instruction is not null && await instruction.Delivery.WaitAsync(cancellationToken);
+    }
+
+    private RunSteeringInstruction? Offer(
+        Guid runId, string requestId, string content, Guid? sourceEventId = null, long mutationRevision = 0)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(content);
+        ArgumentException.ThrowIfNullOrWhiteSpace(requestId);
+        if (!TextBounds.IsPersistable(content) || !TextBounds.IsPersistable(requestId)
+            || requestId.Length > HarnessProviderLimits.MaxToolCallIdLength)
+            throw new ArgumentException("Run steering request contains invalid or oversized text.");
+        var bytes = Encoding.UTF8.GetByteCount(content);
+        if (bytes > HarnessProviderLimits.MaxAggregateContextContentBytes) return null;
         lock (_gate)
         {
             if (_completed.Contains(runId))
-                return false;
+                return null;
             if (!_entries.TryGetValue(runId, out var entry))
             {
                 entry = new Entry();
                 _entries.Add(runId, entry);
             }
-            if (entry.Offers.TryGetValue(requestId, out instruction!))
+            if (sourceEventId is { } source)
             {
-                if (!string.Equals(instruction.Content, replacementInstruction,
-                        StringComparison.Ordinal))
+                if (entry.SourceEventId is Guid existing && existing != source)
+                    throw new InvalidOperationException("A run cannot accept replacements from different channel sources.");
+                if (entry.SourceEventId is not null && mutationRevision < entry.GreatestSourceRevision)
+                    return null;
+                if (entry.SourceEventId is not null && mutationRevision == entry.GreatestSourceRevision
+                    && entry.LatestSourceRequestId != requestId)
+                    throw new InvalidOperationException("A source revision cannot be offered with a different request identity.");
+            }
+            if (entry.Offers.TryGetValue(requestId, out var existingOffer))
+            {
+                if (!string.Equals(existingOffer.Instruction.Content, content, StringComparison.Ordinal)
+                    || existingOffer.SourceEventId != sourceEventId
+                    || existingOffer.MutationRevision != mutationRevision)
                     throw new InvalidOperationException(
                         "A run steering request ID cannot be reused with different content.");
+                return existingOffer.Instruction;
             }
-            else
+            // Retire only settled superseded replacements. Every admitted
+            // additive instruction and the latest exact replay handle remain.
+            var retired = entry.Offers.Where(pair => pair.Value.SourceEventId is not null
+                         && pair.Value.MutationRevision < mutationRevision
+                         && pair.Value.Instruction.Delivery.IsCompleted).Select(pair => pair.Key).ToArray();
+            var retirementBytes = retired.Sum(key => entry.Offers[key].ContentBytes);
+            if (bytes > HarnessProviderLimits.MaxAggregateContextContentBytes - entry.RetainedBytes + retirementBytes)
+                return null;
+            foreach (var old in retired)
             {
-                instruction = new(replacementInstruction);
-                entry.Offers.Add(requestId, instruction);
-                if (!entry.Channel.Writer.TryWrite(instruction))
-                {
-                    entry.Offers.Remove(requestId);
-                    throw new InvalidOperationException("Run steering lane is closed.");
-                }
+                entry.RetainedBytes -= entry.Offers[old].ContentBytes;
+                entry.Offers.Remove(old);
             }
+            var instruction = new RunSteeringInstruction(content);
+            var offered = new Offered(instruction, bytes, sourceEventId, mutationRevision);
+            entry.Offers.Add(requestId, offered);
+            entry.RetainedBytes += bytes;
+            if (!entry.Channel.Writer.TryWrite(instruction))
+            {
+                entry.Offers.Remove(requestId);
+                entry.RetainedBytes -= bytes;
+                return null;
+            }
+            if (sourceEventId is not null)
+            {
+                entry.SourceEventId = sourceEventId;
+                entry.GreatestSourceRevision = mutationRevision;
+                entry.LatestSourceRequestId = requestId;
+            }
+            return instruction;
         }
-        return await instruction.Delivery.WaitAsync(cancellationToken);
     }
 
     internal void Complete(Guid runId)
@@ -110,8 +168,8 @@ internal sealed class RunSteeringCoordinator
             if (_entries.Remove(runId, out var entry))
             {
                 entry.Channel.Writer.TryComplete();
-                foreach (var instruction in entry.Offers.Values)
-                    instruction.Close();
+                foreach (var offer in entry.Offers.Values)
+                    offer.Instruction.Close();
                 while (entry.Channel.Reader.TryRead(out var instruction))
                     instruction.Close();
             }
@@ -150,9 +208,16 @@ internal sealed class RunSteeringCoordinator
                 AllowSynchronousContinuations = false
             });
         internal bool Registered { get; set; }
-        internal Dictionary<string, RunSteeringInstruction> Offers { get; } =
+        internal Dictionary<string, Offered> Offers { get; } =
             new(StringComparer.Ordinal);
+        internal int RetainedBytes;
+        internal Guid? SourceEventId;
+        internal long GreatestSourceRevision;
+        internal string? LatestSourceRequestId;
     }
+
+    internal sealed record Offered(
+        RunSteeringInstruction Instruction, int ContentBytes, Guid? SourceEventId, long MutationRevision);
 
     internal sealed class Registration : IRunSteeringSource, IDisposable
     {
@@ -170,7 +235,7 @@ internal sealed class RunSteeringCoordinator
 
         public bool HasPendingInput
         {
-            get { lock (_owner._gate) return _entry.Offers.Values.Any(offer => !offer.Delivery.IsCompleted); }
+            get { lock (_owner._gate) return _entry.Offers.Values.Any(offer => !offer.Instruction.Delivery.IsCompleted); }
         }
 
         public IAsyncEnumerable<RunSteeringInstruction> ReadAllAsync(

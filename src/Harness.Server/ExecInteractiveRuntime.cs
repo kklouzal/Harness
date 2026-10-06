@@ -1157,4 +1157,7 @@ internal sealed record InteractiveRuntimeRequest(
     int? Columns,
     int? ActiveSessionLimit);
 
-internal sealed record InteractiveCloseResponse(int Closed);
+internal sealed record InteractiveCloseResponse(
+    [property: System.Text.Json.Serialization.JsonRequired] int Closed,
+    [property: System.Text.Json.Serialization.JsonRequired] int ForegroundClosed = 0,
+    [property: System.Text.Json.Serialization.JsonRequired] bool ForegroundSettlementConfirmed = true);

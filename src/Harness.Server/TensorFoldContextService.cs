@@ -159,7 +159,7 @@ internal sealed class TensorFoldContextService(
                 payload is null ? HttpMethod.Get : HttpMethod.Post, endpoint, payload,
                 promptMeasurement ? OpenAiCompatibleContextService.MaxTemplateResponseBytes
                     : OpenAiCompatibleContextService.MaxMetadataResponseBytes,
-                timeout.Token, "TensorFold", promptMeasurement, visualInput, allowDuplicateProperties: false);
+                timeout.Token, "TensorFold", promptMeasurement, visualInput);
         }
         catch (Exception exception) when (exception is HttpRequestException or IOException or TimeoutException
             || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)

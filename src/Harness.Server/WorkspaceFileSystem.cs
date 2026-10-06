@@ -15,9 +15,16 @@ internal static class WorkspaceFileSystem
     private const int OPath = 0x200000;
     private const uint RenameNoReplace = 0x01;
     private const int AtRemoveDirectory = 0x200;
+    private const int AtEmptyPath = 0x1000;
+    private const uint StatxType = 0x0001;
+    private const uint StatxMode = 0x0002;
+    private const uint StatxUid = 0x0008;
+    private const ushort FileTypeMask = 0xf000;
+    private const ushort RegularFileType = 0x8000;
     private const int ErrorNotFound = 2;
     private const int ErrorAlreadyExists = 17;
     private const int ErrorDirectoryNotEmpty = 39;
+    private const int ErrorSymlinkLoop = 40;
     private const ulong ResolveNoCrossDevice = 0x01;
     private const ulong ResolveNoMagicLinks = 0x02;
     private const ulong ResolveNoSymbolicLinks = 0x04;
@@ -88,6 +95,49 @@ internal static class WorkspaceFileSystem
         return parent.OpenFileForRead();
     }
 
+    internal static DirectoryHandle? OpenParentIfExists(string workspace, string relativePath)
+    {
+        try { return OpenParent(workspace, relativePath, createParents: false); }
+        catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return null; }
+    }
+
+    // Service-owned retirement storage is outside every GUID agent workspace.
+    // Refuse an existing directory with different ownership/permissions rather
+    // than adopting or changing it. Each component is resolved on an owned fd.
+    internal static DirectoryHandle OpenRetirementDestination(string root, Guid attachmentId, string fileName)
+    {
+        RequireLinux();
+        var current = OpenWorkspace(root);
+        try
+        {
+            foreach (var component in new[] { ".harness-retirements", attachmentId.ToString("D") })
+            {
+                if (MkdirAt(current, component, 0x1c0) != 0)
+                {
+                    var error = Marshal.GetLastPInvokeError();
+                    if (error != ErrorAlreadyExists)
+                        throw NativeIOException("Could not create private attachment retirement directory", error);
+                }
+                var next = OpenAt2Handle(current, component, OPath | ODirectory | OCloexec, 0);
+                try
+                {
+                    const uint requested = StatxType | StatxMode | StatxUid;
+                    if (Statx(next, "", AtEmptyPath, requested, out var metadata) != 0)
+                        throw NativeIOException("Could not inspect private attachment retirement directory");
+                    if ((metadata.Mask & requested) != requested
+                        || (metadata.Mode & FileTypeMask) != 0x4000
+                        || (metadata.Mode & 0x0fff) != 0x1c0 || metadata.Uid != GetEffectiveUserId())
+                        throw new IOException("Attachment retirement directory must be service-owned mode 0700.");
+                }
+                catch { next.Dispose(); throw; }
+                current.Dispose();
+                current = next;
+            }
+            return new DirectoryHandle(current, fileName);
+        }
+        catch { current.Dispose(); throw; }
+    }
+
     internal static async Task<CreatedFile> CreateNewFileAsync(
         string relativePath,
         string workspace,
@@ -106,11 +156,10 @@ internal static class WorkspaceFileSystem
             parent.Publish(temporaryName, overwrite: false);
             return new CreatedFile(parent);
         }
-        catch
+        catch (Exception operationFailure)
         {
-            try { parent.TryDeleteFile(temporaryName); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
-            parent.Dispose();
+            try { CleanupTemporaryFile(parent, temporaryName, operationFailure); }
+            finally { parent.Dispose(); }
             throw;
         }
     }
@@ -125,6 +174,7 @@ internal static class WorkspaceFileSystem
             return;
         using var parent = OpenParent(workspace, normalized, createParents: false);
         var temporaryName = $".harness-{Guid.NewGuid():N}.tmp";
+        var published = false;
         try
         {
             using (var stream = parent.CreateNewFile(temporaryName))
@@ -132,16 +182,32 @@ internal static class WorkspaceFileSystem
                 stream.Write(content);
                 stream.Flush();
             }
-            try { parent.Publish(temporaryName, overwrite: false); }
+            try { parent.Publish(temporaryName, overwrite: false); published = true; }
             catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorAlreadyExists) { }
         }
-        catch
+        catch (Exception operationFailure)
         {
-            try { parent.TryDeleteFile(temporaryName); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
+            CleanupTemporaryFile(parent, temporaryName, operationFailure);
             throw;
         }
-        parent.TryDeleteFile(temporaryName);
+        CleanupTemporaryFile(parent, temporaryName, published: published);
+    }
+
+    internal static void CleanupTemporaryFile(DirectoryHandle directory, string temporaryName,
+        Exception? operationFailure = null, bool published = false)
+    {
+        // A successful rename consumed the owned staging name. Anything now
+        // occupying it was created by another writer and is not ours to unlink.
+        if (published) return;
+        try { directory.TryDeleteFile(temporaryName); }
+        catch (Exception cleanupFailure) when (cleanupFailure is IOException or UnauthorizedAccessException)
+        {
+            var message = $"File operation did not complete, but cleanup of owned temporary file '{temporaryName}' failed. Inspect the file and temporary artifact before retrying; no rollback is being claimed.";
+            var cause = operationFailure is null ? cleanupFailure : new AggregateException(operationFailure, cleanupFailure);
+            if (operationFailure is OperationCanceledException cancelled)
+                throw new OperationCanceledException(message, cause, cancelled.CancellationToken);
+            throw new IOException(message, cause);
+        }
     }
 
     internal static bool TryDeleteFileAndEmptyParent(string relativePath, string workspace)
@@ -171,6 +237,22 @@ internal static class WorkspaceFileSystem
         }
     }
 
+    // Only an already durably captured managed copy permits this call. Remove
+    // its empty GUID directory, never the original file name or a new file.
+    internal static void PruneEmptyFileParent(string relativePath, string workspace)
+    {
+        var normalized = NormalizeRelativePath(relativePath, workspace, allowWorkspaceRoot: false);
+        var parentRelative = Path.GetDirectoryName(normalized);
+        if (string.IsNullOrEmpty(parentRelative) || parentRelative == ".") return;
+        try
+        {
+            using var area = new DirectoryHandle(OpenDirectory(workspace,
+                Path.GetDirectoryName(parentRelative) ?? "."), Path.GetFileName(parentRelative));
+            _ = area.TryDeleteEmptyDirectory(area.FileName); // ENOTEMPTY is preserved, not cleanup failure.
+        }
+        catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { }
+    }
+
     internal sealed class DirectoryHandle(SafeFileHandle handle, string fileName) : IDisposable
     {
         private readonly SafeFileHandle _handle = handle;
@@ -179,6 +261,11 @@ internal static class WorkspaceFileSystem
 
         internal FileStream OpenFileForRead() =>
             OpenFile(FileName, flags: ONonBlock | OCloexec, FileAccess.Read);
+
+        // Uses the already owned directory descriptor, including when its path
+        // has been renamed. Resolution still rejects symlinks/nonregular files.
+        internal FileStream OpenFileForRead(string name) =>
+            OpenFile(name, flags: ONonBlock | OCloexec, FileAccess.Read);
 
         internal FileStream CreateNewFile(
             string name,
@@ -197,6 +284,20 @@ internal static class WorkspaceFileSystem
             {
                 return false;
             }
+        }
+
+        // Existence only, including nonregular/symlink leaf artifacts. Used by
+        // service-private retirement capture; reading still requires a regular
+        // file. FileName is one validated leaf, so ELOOP cannot name an ancestor.
+        internal bool EntryExists()
+        {
+            try
+            {
+                using var entry = OpenAt2Handle(_handle, FileName, OPath | ONoFollow | OCloexec, 0);
+                return true;
+            }
+            catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorNotFound) { return false; }
+            catch (WorkspaceIOException exception) when (exception.NativeErrorCode == ErrorSymlinkLoop) { return true; }
         }
 
         internal bool IsCurrentParent(string workspace, string relativePath)
@@ -220,6 +321,17 @@ internal static class WorkspaceFileSystem
                     _handle, FileName,
                     overwrite ? 0 : RenameNoReplace) != 0)
                 throw NativeIOException("Could not atomically publish workspace file");
+        }
+
+        // Atomic ownership capture. No overwrite, symlink following or EXDEV
+        // fallback; a new original name after this move is never ours to delete.
+        internal bool TryMoveTo(DirectoryHandle destination)
+        {
+            if (RenameAt2(_handle, FileName, destination._handle, destination.FileName, RenameNoReplace) == 0)
+                return true;
+            var error = Marshal.GetLastPInvokeError();
+            if (error == ErrorNotFound) return false;
+            throw NativeIOException("Could not capture managed attachment for retirement", error);
         }
 
         internal bool TryDeleteFile(string name)
@@ -256,6 +368,13 @@ internal static class WorkspaceFileSystem
             var fileHandle = OpenAt2Handle(_handle, name, flags, mode);
             try
             {
+                // Opening a directory/FIFO read-only can succeed on Linux.
+                // Validate the pinned descriptor, not a second path lookup.
+                // statx predates the required openat2 kernel contract.
+                if (Statx(fileHandle, "", AtEmptyPath, StatxType, out var metadata) != 0)
+                    throw NativeIOException("Could not inspect confined workspace file type");
+                if ((metadata.Mask & StatxType) == 0 || (metadata.Mode & FileTypeMask) != RegularFileType)
+                    throw new IOException("Confined workspace file must be a regular file.");
                 return new FileStream(fileHandle, access, bufferSize, isAsync: false);
             }
             catch
@@ -275,15 +394,24 @@ internal static class WorkspaceFileSystem
 
         internal void Commit() => _committed = true;
 
+        internal void Rollback(Exception? operationFailure = null)
+        {
+            var parentHandle = _parent;
+            if (parentHandle is null || _committed) return;
+            // This exact owned GUID copy is now either removed or explicitly
+            // reported retained. Disposal must not retry and mask that result.
+            _committed = true;
+            CleanupTemporaryFile(parentHandle, parentHandle.FileName, operationFailure);
+        }
+
         public void Dispose()
         {
             var parentHandle = Interlocked.Exchange(ref _parent, null);
             if (parentHandle is null) return;
             try
             {
-                if (!_committed) parentHandle.TryDeleteFile(parentHandle.FileName);
+                if (!_committed) CleanupTemporaryFile(parentHandle, parentHandle.FileName);
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException) { }
             finally
             {
                 parentHandle.Dispose();
@@ -340,7 +468,8 @@ internal static class WorkspaceFileSystem
         string workspace,
         bool allowWorkspaceRoot)
     {
-        if (string.IsNullOrWhiteSpace(relativePath) || Path.IsPathFullyQualified(relativePath))
+        if (string.IsNullOrWhiteSpace(relativePath) || !TextBounds.IsPersistable(relativePath)
+            || Path.IsPathFullyQualified(relativePath))
             throw new IOException("Workspace path must be nonempty and relative.");
         var root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(workspace));
         var candidate = Path.GetFullPath(Path.Combine(root, relativePath));
@@ -385,6 +514,26 @@ internal static class WorkspaceFileSystem
         internal ulong Mode;
         internal ulong Resolve;
     }
+
+    // Linux UAPI struct statx is 256 bytes. Only these explicitly requested
+    // fields are observed; fixed offsets avoid libc's platform-specific stat.
+    [StructLayout(LayoutKind.Explicit, Size = 256)]
+    private struct FileTypeMetadata
+    {
+        [FieldOffset(0)] internal uint Mask;
+        [FieldOffset(20)] internal uint Uid;
+        [FieldOffset(28)] internal ushort Mode;
+    }
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "statx", SetLastError = true, CharSet = CharSet.Ansi,
+        BestFitMapping = false, ThrowOnUnmappableChar = true)]
+    private static extern int Statx(SafeFileHandle descriptor, string path, int flags,
+        uint mask, out FileTypeMetadata metadata);
+
+    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
+    [DllImport("libc", EntryPoint = "geteuid")]
+    private static extern uint GetEffectiveUserId();
 
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "open", SetLastError = true, CharSet = CharSet.Ansi,

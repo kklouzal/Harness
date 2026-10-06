@@ -146,15 +146,32 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
     {
         try
         {
-            if (root.ValueKind != JsonValueKind.Object
-                || !root.TryGetProperty("text", out var textValue)
-                || textValue.ValueKind != JsonValueKind.String)
+            if (root.ValueKind != JsonValueKind.Object)
                 throw new ProviderProtocolException(
                     "Speech-to-text provider returned an invalid transcription response.");
-            var language = root.TryGetProperty("language", out var languageValue)
-                           && languageValue.ValueKind == JsonValueKind.String
-                ? languageValue.GetString()
-                : null;
+            JsonElement textValue = default;
+            string? language = null;
+            var seenText = false;
+            var seenLanguage = false;
+            foreach (var property in root.EnumerateObject())
+            {
+                if (property.Name == "text")
+                {
+                    if (seenText || property.Value.ValueKind != JsonValueKind.String)
+                        throw new ProviderProtocolException("Speech-to-text provider returned an invalid transcription response.");
+                    seenText = true;
+                    textValue = property.Value;
+                }
+                else if (property.Name == "language")
+                {
+                    if (seenLanguage || property.Value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+                        throw new ProviderProtocolException("Speech-to-text provider returned invalid language metadata.");
+                    seenLanguage = true;
+                    language = property.Value.ValueKind == JsonValueKind.Null ? null : property.Value.GetString();
+                }
+            }
+            if (!seenText)
+                throw new ProviderProtocolException("Speech-to-text provider returned an invalid transcription response.");
             return ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(
                 textValue.GetString()?.Trim() ?? string.Empty,
                 string.IsNullOrWhiteSpace(language) ? null : language.Trim()));

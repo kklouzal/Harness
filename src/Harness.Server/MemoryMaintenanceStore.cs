@@ -194,7 +194,8 @@ internal sealed partial class MemoryMaintenanceStore
             LEFT JOIN LATERAL (
                 SELECT NOT previous.consolidation_complete AS incomplete,
                        previous.cutoff_at, previous.target_revision,
-                       previous.target_page_count
+                       previous.target_page_count, previous.embedding_unavailable,
+                       previous.failed_embedding_profile_fingerprint
                 FROM memory_maintenance_runs previous
                 WHERE previous.owner_user_id = agent.owner_user_id
                   AND previous.agent_id = agent.id
@@ -235,6 +236,15 @@ internal sealed partial class MemoryMaintenanceStore
                   LEFT JOIN memory_consolidation_page_state indexed
                     ON indexed.page_id = page.id
                   WHERE defaults.owner_user_id = agent.owner_user_id
+                    -- A completed lexical fallback must not turn a NULL vector
+                    -- into an immediate retry loop against the unchanged failed
+                    -- profile. The normal daily gate still retries it. Fresh
+                    -- revisions are eligible after the old frozen target settles;
+                    -- incomplete targets retain their bounded catch-up lifecycle.
+                    AND (NOT COALESCE(continuation.embedding_unavailable,FALSE)
+                      OR continuation.failed_embedding_profile_fingerprint IS DISTINCT FROM
+                          harness_embedding_profile_fingerprint(embedding_provider.*)
+                      OR (NOT continuation.incomplete AND page.revision > continuation.target_revision))
                     AND (indexed.page_id IS NULL
                       OR indexed.indexed_revision <> page.revision
                       OR indexed.embedding IS NULL
@@ -1117,6 +1127,8 @@ internal sealed partial class MemoryMaintenanceStore
                        state.content_hash, state.normalized_hash, state.routing_text,
                        state.chunk_offset, state.chunk_keep_page_id,
                        state.chunk_keep_revision, state.chunk_snapshot_revision,
+                       state.embedding_provider_fingerprint AS source_profile,
+                       target.embedding_provider_fingerprint AS target_profile,
                        state.normalized_hash=target.normalized_hash AS exact_match,
                        lower(btrim(page.title))=lower(btrim(target.title)) AS title_match,
                        ts_rank_cd(state.search_vector,
@@ -1143,7 +1155,7 @@ internal sealed partial class MemoryMaintenanceStore
             SELECT id, path, title, markdown, created_at, updated_at, revision,
                    content_hash, normalized_hash, routing_text,
                    chunk_offset, chunk_keep_page_id, chunk_keep_revision,
-                   chunk_snapshot_revision
+                   chunk_snapshot_revision, semantic_score, source_profile, target_profile
             FROM scored
             WHERE exact_match OR title_match OR lexical_score > 0.01
                OR semantic_score > 0.35
@@ -1166,7 +1178,13 @@ internal sealed partial class MemoryMaintenanceStore
             command.Parameters.AddWithValue("limit", MaxConsolidationNeighbors);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             while (await reader.ReadAsync(cancellationToken))
+            {
+                if (!reader.IsDBNull(14) && !double.IsFinite(reader.GetDouble(14)))
+                    throw new WikiEmbeddingCorruptionException([
+                        new(target.Page.Id, target.Page.Revision, target.ContentHash, reader.GetFieldValue<byte[]>(16)),
+                        new(reader.GetGuid(0), reader.GetInt64(6), reader.GetFieldValue<byte[]>(7), reader.GetFieldValue<byte[]>(15))]);
                 candidates.Add(ReadConsolidationPage(reader));
+            }
         }
         return new ConsolidationNeighborhood(target, candidates);
     }
@@ -1379,21 +1397,66 @@ internal sealed partial class MemoryMaintenanceStore
 
     internal async Task<bool> DisableConsolidationEmbeddingsForRunAsync(
         MaintenanceRun run,
+        IReadOnlyList<ConsolidationEmbeddingPage> pages,
+        ProviderConfig provider,
         CancellationToken cancellationToken = default)
     {
-        if (run.Kind != MaintenanceKind.Consolidate) return false;
+        if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
+            || pages.Count is < 1 or > ConsolidationEmbeddingBatchSize
+            || pages.Select(page => page.PageId).Distinct().Count() != pages.Count
+            || pages.Any(page => page.Revision <= 0 || page.Revision > run.TargetRevision.Value)
+            || provider.OwnerUserId != run.OwnerUserId || !provider.Enabled) return false;
+        var fingerprint = EmbeddingIndexProfile.Fingerprint(provider);
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, fingerprint, cancellationToken))
+            throw new ConsolidationProjectionChangedException();
+        var expected = pages.ToDictionary(page => page.PageId);
+        await using (var sources = new NpgsqlCommand("""
+            SELECT id,revision FROM agent_memory_wiki_pages
+            WHERE owner_user_id=@owner AND agent_id=@agent AND id=ANY(@pages)
+            ORDER BY id FOR SHARE;
+            """, connection, transaction))
+        {
+            sources.Parameters.AddWithValue("owner", run.OwnerUserId); sources.Parameters.AddWithValue("agent", run.AgentId);
+            sources.Parameters.AddWithValue("pages", pages.Select(page => page.PageId).ToArray());
+            var matched = 0;
+            await using var reader = await sources.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            { if (expected[reader.GetGuid(0)].Revision != reader.GetInt64(1)) throw new ConsolidationProjectionChangedException(); matched++; }
+            if (matched != pages.Count) throw new ConsolidationProjectionChangedException();
+        }
+        await using (var index = new NpgsqlCommand("""
+            SELECT page_id,indexed_revision,routing_text FROM memory_consolidation_page_state
+            WHERE owner_user_id=@owner AND agent_id=@agent AND page_id=ANY(@pages)
+            ORDER BY page_id FOR SHARE;
+            """, connection, transaction))
+        {
+            index.Parameters.AddWithValue("owner", run.OwnerUserId); index.Parameters.AddWithValue("agent", run.AgentId);
+            index.Parameters.AddWithValue("pages", pages.Select(page => page.PageId).ToArray());
+            var matched = 0;
+            await using var reader = await index.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            {
+                var page = expected[reader.GetGuid(0)];
+                if (page.Revision != reader.GetInt64(1) || page.RoutingText != reader.GetString(2))
+                    throw new ConsolidationProjectionChangedException();
+                matched++;
+            }
+            if (matched != pages.Count) throw new ConsolidationProjectionChangedException();
+        }
         await using (var disable = new NpgsqlCommand("""
             UPDATE memory_maintenance_runs
-            SET embedding_unavailable=TRUE, updated_at=clock_timestamp()
+            SET embedding_unavailable=TRUE, failed_embedding_profile_fingerprint=@fingerprint,
+                updated_at=clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner_user_id AND agent_id=@agent_id
               AND kind='consolidate' AND status='processing' AND lease_id=@lease_id;
             """, connection, transaction))
         {
             AddScopeParameters(disable, run);
+            disable.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
             if (await disable.ExecuteNonQueryAsync(cancellationToken) != 1) return false;
         }
         if (!await AdvanceConsolidationUnitAsync(

@@ -91,7 +91,10 @@ internal sealed class ChannelMessageMutationService(
             connection, transaction, account.OwnerUserId, sources[0], cancellationToken);
         Guid? cancelledRunId = null;
         Guid? steeredRunId = null;
+        ChannelSourceGeneration? steeredGeneration = null;
         string? steeredReplacement = null;
+        var cleanupGeneration = new ChannelSourceGeneration(
+            account.OwnerUserId, account.Id, source.Id, source.MutationRevision);
         IReadOnlyList<ChannelAttachmentReference>? retainedAttachments = null;
         var discardAllAttachments = false;
         var stateChanged = false;
@@ -120,9 +123,12 @@ internal sealed class ChannelMessageMutationService(
             }
             else if (source.Status is "received" or "processing" && source.RunId is null)
             {
-                await UpdateSourceContentAsync(
+                cleanupGeneration = cleanupGeneration with
+                {
+                    Revision = await UpdateSourceContentAsync(
                     connection, transaction, source.Id, input.Content!,
-                    replacementAttachments, cancellationToken);
+                    replacementAttachments, source.MutationRevision, cancellationToken)
+                };
                 if (attachmentsChanged)
                     retainedAttachments = replacementAttachments;
                 disposition = "queued_message_edited";
@@ -148,10 +154,13 @@ internal sealed class ChannelMessageMutationService(
                     await transaction.CommitAsync(cancellationToken);
                     return;
                 }
-                await UpdateAdmittedContentAsync(
+                cleanupGeneration = cleanupGeneration with
+                {
+                    Revision = await UpdateAdmittedContentAsync(
                     connection, transaction, source.Id, editRunId,
                     input.Content!, projected, replacementAttachments,
-                    cancellationToken);
+                    source.MutationRevision, cancellationToken)
+                };
                 stateChanged = true;
                 mutationStatus = "applied";
                 if (attachmentsChanged)
@@ -163,7 +172,7 @@ internal sealed class ChannelMessageMutationService(
                     {
                         if (await RequeueEditedSourceAsync(
                             connection, transaction, source.Id, editRunId,
-                            input.Content!, prefix, cancellationToken) != RequeueResult.Requeued)
+                            input.Content!, prefix, cleanupGeneration.Revision, cancellationToken) != RequeueResult.Requeued)
                             throw new InvalidOperationException(
                                 "Edited channel source could not be returned to its admission queue.");
                         disposition = source.RunStatus == "queued"
@@ -180,6 +189,7 @@ internal sealed class ChannelMessageMutationService(
                 {
                     disposition = "running_run_steered";
                     steeredRunId = editRunId;
+                    steeredGeneration = cleanupGeneration;
                     steeredReplacement = projected;
                 }
                 else
@@ -195,7 +205,7 @@ internal sealed class ChannelMessageMutationService(
                     {
                         if (await RequeueEditedSourceAsync(
                             connection, transaction, source.Id, editRunId,
-                            input.Content!, prefix, cancellationToken) != RequeueResult.Requeued)
+                            input.Content!, prefix, cleanupGeneration.Revision, cancellationToken) != RequeueResult.Requeued)
                             throw new InvalidOperationException(
                                 "Edited channel source could not be returned to its admission queue.");
                         disposition = "running_edit_requeued_unsteerable";
@@ -211,12 +221,16 @@ internal sealed class ChannelMessageMutationService(
                 UPDATE channel_inbound_events
                 SET status='ignored', disposition='message_deleted', content=NULL,
                     lease_until=NULL, updated_at=clock_timestamp()
-                WHERE id=@id AND status IN ('received','processing') AND run_id IS NULL;
+                WHERE id=@id AND status IN ('received','processing') AND run_id IS NULL
+                  AND source_mutation_revision=@revision
+                RETURNING source_mutation_revision;
                 """;
             await using var remove = new NpgsqlCommand(removeSql, connection, transaction);
             remove.Parameters.AddWithValue("id", source.Id);
-            if (await remove.ExecuteNonQueryAsync(cancellationToken) == 1)
+            remove.Parameters.AddWithValue("revision", source.MutationRevision);
+            if (await remove.ExecuteScalarAsync(cancellationToken) is long removedRevision)
             {
+                cleanupGeneration = cleanupGeneration with { Revision = removedRevision };
                 disposition = "queued_message_deleted";
                 mutationStatus = "applied";
                 discardAllAttachments = true;
@@ -252,7 +266,8 @@ internal sealed class ChannelMessageMutationService(
                     UPDATE channel_inbound_events
                     SET content='[Deleted channel message.]',
                         disposition='message_deleted', updated_at=clock_timestamp()
-                    WHERE id=@id;
+                    WHERE id=@id AND source_mutation_revision=@revision
+                    RETURNING source_mutation_revision;
 
                     UPDATE messages
                     SET content=@deleted_content
@@ -260,9 +275,14 @@ internal sealed class ChannelMessageMutationService(
                     """;
                 await using var mark = new NpgsqlCommand(markSql, connection, transaction);
                 mark.Parameters.AddWithValue("id", source.Id);
+                mark.Parameters.AddWithValue("revision", source.MutationRevision);
                 mark.Parameters.AddWithValue("run_id", deleteRunId);
                 mark.Parameters.AddWithValue("deleted_content", deletedContent);
-                await mark.ExecuteNonQueryAsync(cancellationToken);
+                cleanupGeneration = cleanupGeneration with
+                {
+                    Revision = (long)(await mark.ExecuteScalarAsync(cancellationToken)
+                        ?? throw new InvalidOperationException("Channel deletion source changed before publication."))
+                };
                 cancelledRunId = cancelled.StartedAt is null ? null : deleteRunId;
                 stateChanged = true;
                 disposition = source.RunStatus == "queued"
@@ -280,19 +300,20 @@ internal sealed class ChannelMessageMutationService(
             goalLedgerObserver?.NotifyEvidence(account.OwnerUserId, changedConversation, invalidatesProjection: true);
         if (cancelledRunId is { } cancelledId)
             cancellationCoordinator.Cancel(cancelledId);
-        if (steeredRunId is { } steeredId)
+        if (steeredRunId is { } steeredId && steeredGeneration is { } generation)
         {
             var accepted = false;
             using var steeringHandoff =
                 new CancellationTokenSource(TimeSpan.FromSeconds(15));
             try
             {
-                accepted = await steeringCoordinator.TrySteerAsync(
+                accepted = await IsCurrentGenerationAsync(generation, steeringHandoff.Token)
+                    && await steeringCoordinator.TrySteerSourceReplacementAsync(
                     steeredId, mutationId.ToString("N"),
                     "The user's original channel message was edited while this run was in progress. " +
                     "Treat the following text as the complete replacement for that original instruction " +
                     "and adjust the current work accordingly:\n\n" + steeredReplacement,
-                    steeringHandoff.Token);
+                    generation.EventId, generation.Revision, steeringHandoff.Token);
             }
             catch (Exception)
             {
@@ -304,18 +325,18 @@ internal sealed class ChannelMessageMutationService(
                 using var recoveryCommit =
                     new CancellationTokenSource(TimeSpan.FromSeconds(10));
                 await RequeueAfterMissedSteerAsync(
-                    account.OwnerUserId, source.Id, steeredId, mutationId,
+                    generation, steeredId, mutationId,
                     input.Content!, ProjectContent(input.Content!, source), recoveryCommit.Token);
             }
         }
         using var cleanupCommit = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         if (discardAllAttachments)
             await DiscardAttachmentsAsync(
-                account.OwnerUserId, source.Id,
+                cleanupGeneration,
                 Array.Empty<ChannelAttachmentReference>(), cleanupCommit.Token);
         else if (retainedAttachments is not null)
             await DiscardAttachmentsAsync(
-                account.OwnerUserId, source.Id, retainedAttachments, cleanupCommit.Token);
+                cleanupGeneration, retainedAttachments, cleanupCommit.Token);
         if (stateChanged && source.ConversationId is { } conversationId)
             broadcaster.NotifyDurableStateChanged(account.OwnerUserId, conversationId);
         runWakeSignal.Signal();
@@ -336,7 +357,7 @@ internal sealed class ChannelMessageMutationService(
                    e.native_reply_message_id, e.native_reply_user_id,
                    e.native_reply_content, e.conversation_id,
                    e.native_scope_id, e.native_conversation_id,
-                   e.native_thread_id, e.native_attachments::text
+                   e.native_thread_id, e.native_attachments::text, e.source_mutation_revision
             FROM channel_inbound_events e
             WHERE e.owner_user_id=@owner AND e.account_id=@account
               AND e.kind='message' AND e.native_message_id=@message_id
@@ -368,7 +389,7 @@ internal sealed class ChannelMessageMutationService(
                 reader.GetString(9),
                 reader.IsDBNull(10) ? null : reader.GetString(10),
                 reader.GetString(11),
-                null, null));
+                null, null, reader.GetInt64(12)));
         return result;
     }
 
@@ -399,12 +420,13 @@ internal sealed class ChannelMessageMutationService(
             : source;
     }
 
-    private static async Task UpdateSourceContentAsync(
+    private static async Task<long> UpdateSourceContentAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid sourceId,
         string content,
         IReadOnlyList<ChannelAttachmentReference> attachments,
+        long mutationRevision,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -413,19 +435,21 @@ internal sealed class ChannelMessageMutationService(
                 turn_revision=turn_revision + 1,
                 disposition='message_edited',
                 updated_at=clock_timestamp()
-            WHERE id=@id AND status IN ('received','processing') AND run_id IS NULL;
+            WHERE id=@id AND status IN ('received','processing') AND run_id IS NULL
+              AND source_mutation_revision=@revision
+            RETURNING source_mutation_revision;
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", sourceId);
         command.Parameters.AddWithValue("content", content);
+        command.Parameters.AddWithValue("revision", mutationRevision);
         command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
             JsonSerializer.Serialize(attachments);
-        if (await command.ExecuteNonQueryAsync(cancellationToken) != 1)
-            throw new InvalidOperationException(
-                "Channel source changed while its edit was being applied.");
+        return (long)(await command.ExecuteScalarAsync(cancellationToken)
+            ?? throw new InvalidOperationException("Channel source changed while its edit was being applied."));
     }
 
-    private static async Task UpdateAdmittedContentAsync(
+    private static async Task<long> UpdateAdmittedContentAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         Guid sourceId,
@@ -433,27 +457,32 @@ internal sealed class ChannelMessageMutationService(
         string sourceContent,
         string projectedContent,
         IReadOnlyList<ChannelAttachmentReference> attachments,
+        long mutationRevision,
         CancellationToken cancellationToken)
     {
         const string sql = """
-            UPDATE channel_inbound_events
+            WITH changed AS (UPDATE channel_inbound_events
             SET content=@source_content, native_attachments=@attachments,
                 disposition='message_edited',
                 updated_at=clock_timestamp()
-            WHERE id=@source_id AND status='admitted' AND run_id=@run_id;
-
-            UPDATE messages
+            WHERE id=@source_id AND status='admitted' AND run_id=@run_id
+              AND source_mutation_revision=@revision
+            RETURNING source_mutation_revision), projected AS (UPDATE messages
             SET content=@projected_content
-            WHERE run_id=@run_id AND role='user';
+            FROM changed WHERE run_id=@run_id AND role='user'
+            RETURNING id)
+            SELECT source_mutation_revision FROM changed WHERE EXISTS(SELECT 1 FROM projected);
             """;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("source_id", sourceId);
         command.Parameters.AddWithValue("run_id", runId);
         command.Parameters.AddWithValue("source_content", sourceContent);
         command.Parameters.AddWithValue("projected_content", projectedContent);
+        command.Parameters.AddWithValue("revision", mutationRevision);
         command.Parameters.Add("attachments", NpgsqlDbType.Jsonb).Value =
             JsonSerializer.Serialize(attachments);
-        await command.ExecuteNonQueryAsync(cancellationToken);
+        return (long)(await command.ExecuteScalarAsync(cancellationToken)
+            ?? throw new InvalidOperationException("Channel source changed while its admitted edit was being applied."));
     }
 
     private enum RequeueResult { Requeued, Superseded, CapacityExceeded }
@@ -465,6 +494,7 @@ internal sealed class ChannelMessageMutationService(
         Guid cancelledRunId,
         string replacementContent,
         string projectedPrefix,
+        long mutationRevision,
         CancellationToken cancellationToken)
     {
         // Recovery can race receipt acknowledgements after the provider handoff.
@@ -474,11 +504,12 @@ internal sealed class ChannelMessageMutationService(
             runLock.Parameters.AddWithValue("run", cancelledRunId);
             await runLock.ExecuteScalarAsync(cancellationToken);
         }
-        await using (var current = new NpgsqlCommand("SELECT 1 FROM channel_inbound_events WHERE id=@source AND status='admitted' AND run_id=@run AND content=@content", connection, transaction))
+        await using (var current = new NpgsqlCommand("SELECT 1 FROM channel_inbound_events WHERE id=@source AND status='admitted' AND run_id=@run AND content=@content AND source_mutation_revision=@revision", connection, transaction))
         {
             current.Parameters.AddWithValue("source", sourceId);
             current.Parameters.AddWithValue("run", cancelledRunId);
             current.Parameters.AddWithValue("content", replacementContent);
+            current.Parameters.AddWithValue("revision", mutationRevision);
             if (await current.ExecuteScalarAsync(cancellationToken) is null) return RequeueResult.Superseded;
         }
         var supersededContent = await ProjectWithinBudgetAsync(connection, transaction,
@@ -490,6 +521,7 @@ internal sealed class ChannelMessageMutationService(
                 FROM channel_inbound_events
                 WHERE id=@source_id AND status='admitted' AND run_id=@run_id
                   AND content=@content
+                  AND source_mutation_revision=@revision
                 FOR UPDATE
             ), unclaimed AS (
                 UPDATE message_attachments attachment
@@ -516,13 +548,13 @@ internal sealed class ChannelMessageMutationService(
         command.Parameters.AddWithValue("run_id", cancelledRunId);
         command.Parameters.AddWithValue("content", replacementContent);
         command.Parameters.AddWithValue("superseded_content", supersededContent);
+        command.Parameters.AddWithValue("revision", mutationRevision);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1
             ? RequeueResult.Requeued : RequeueResult.Superseded;
     }
 
     private async Task RequeueAfterMissedSteerAsync(
-        Guid ownerUserId,
-        Guid sourceId,
+        ChannelSourceGeneration generation,
         Guid completedRunId,
         Guid mutationId,
         string replacementContent,
@@ -535,18 +567,20 @@ internal sealed class ChannelMessageMutationService(
         await using (var ownerLock = new NpgsqlCommand(
             "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
         {
-            ownerLock.Parameters.AddWithValue("owner", ownerUserId);
+            ownerLock.Parameters.AddWithValue("owner", generation.OwnerUserId);
             await ownerLock.ExecuteScalarAsync(cancellationToken);
         }
-        var requeued = await RequeueEditedSourceAsync(
-            connection, transaction, sourceId, completedRunId,
-            replacementContent, projectedPrefix, cancellationToken);
+        var requeued = await generation.TryLockAsync(connection, transaction, cancellationToken)
+            ? await RequeueEditedSourceAsync(
+                connection, transaction, generation.EventId, completedRunId,
+                replacementContent, projectedPrefix, generation.Revision, cancellationToken)
+            : RequeueResult.Superseded;
         // A newer edit may have reached this source during provider handoff.
         // Cancel only while this exact replacement still owns the source, including
         // a capacity failure that prevented its re-admission after missed steering.
         var cancellation = requeued != RequeueResult.Superseded
             ? await RunCancellationPersistence.CancelInTransactionAsync(
-                connection, transaction, ownerUserId, completedRunId,
+                connection, transaction, generation.OwnerUserId, completedRunId,
                 cancellationToken)
             : null;
         const string auditSql = """
@@ -559,7 +593,7 @@ internal sealed class ChannelMessageMutationService(
         await using (var audit = new NpgsqlCommand(auditSql, connection, transaction))
         {
             audit.Parameters.AddWithValue("id", mutationId);
-            audit.Parameters.AddWithValue("owner", ownerUserId);
+            audit.Parameters.AddWithValue("owner", generation.OwnerUserId);
             audit.Parameters.AddWithValue("capacity_failed", requeued == RequeueResult.CapacityExceeded);
             audit.Parameters.AddWithValue("error", CapacityError);
             audit.Parameters.AddWithValue("disposition", requeued == RequeueResult.CapacityExceeded ? "supersession_capacity_exceeded" : requeued == RequeueResult.Requeued
@@ -621,22 +655,22 @@ internal sealed class ChannelMessageMutationService(
             "Stored channel attachment metadata could not be decoded.");
 
     private async Task DiscardAttachmentsAsync(
-        Guid ownerUserId,
-        Guid sourceEventId,
+        ChannelSourceGeneration generation,
         IReadOnlyList<ChannelAttachmentReference> retainedAttachments,
         CancellationToken cancellationToken)
     {
         try
         {
             await attachmentIngress.DiscardExceptAsync(
-                ownerUserId, sourceEventId, retainedAttachments, cancellationToken);
+                generation, retainedAttachments, cancellationToken);
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
             // Storage governance retains the final cleanup boundary.
-            logger.LogWarning(exception,
-                "Could not discard stale attachments after channel message mutation {EventId}",
-                sourceEventId);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Could not discard stale attachments after channel message mutation {EventId}",
+                    generation.EventId);
         }
     }
 
@@ -687,5 +721,16 @@ internal sealed class ChannelMessageMutationService(
         string? NativeThreadId,
         string AttachmentsJson,
         string? RunStatus,
-        string? ProviderType);
+        string? ProviderType,
+        long MutationRevision);
+
+    private async Task<bool> IsCurrentGenerationAsync(ChannelSourceGeneration generation, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        var current = await generation.TryLockAsync(connection, transaction, token);
+        await transaction.CommitAsync(token);
+        return current;
+    }
 }

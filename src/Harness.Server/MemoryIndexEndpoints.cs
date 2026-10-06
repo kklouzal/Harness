@@ -21,7 +21,7 @@ internal static class MemoryIndexEndpoints
             return result switch
             {
                 MemoryStore.IndexRetryResult.NotFound => Results.NotFound(new { error = "Memory index source not found." }),
-                MemoryStore.IndexRetryResult.Conflict => Results.Conflict(new { error = "Selected jobs are no longer quarantined." }),
+                MemoryStore.IndexRetryResult.Conflict => Results.Conflict(new { error = "Selected sources are neither retryable quarantined jobs nor current malformed Ready-state vector caches." }),
                 _ => Results.Ok(new { retried = ids.Count })
             };
         });
@@ -89,23 +89,140 @@ internal sealed partial class MemoryStore
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
-        var found = 0; var valid = true;
+        void AddScope(NpgsqlCommand command)
+        {
+            command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
+            command.Parameters.AddWithValue("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids.ToArray());
+        }
+        // Source writers lock source rows before their derived jobs. Keep that
+        // order, including attachments, before touching any retry/cache state.
+        var owned = new HashSet<Guid>();
+        await using (var sources = new NpgsqlCommand("""
+            SELECT message.id FROM messages message
+            JOIN conversations conversation ON conversation.id=message.conversation_id
+                AND conversation.owner_user_id=message.owner_user_id
+            WHERE message.owner_user_id=@owner AND conversation.agent_id=@agent
+                AND message.role IN ('user','assistant') AND message.id=ANY(@ids)
+            ORDER BY message.id FOR SHARE OF message;
+            """, connection, transaction))
+        {
+            AddScope(sources);
+            await using var reader = await sources.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) owned.Add(reader.GetGuid(0));
+        }
+        if (owned.Count != ids.Count) return IndexRetryResult.NotFound;
+        await using (var attachments = new NpgsqlCommand("""
+            SELECT id FROM message_attachments WHERE message_id=ANY(@ids)
+            ORDER BY id FOR SHARE;
+            """, connection, transaction))
+        {
+            attachments.Parameters.AddWithValue("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids.ToArray());
+            await using var reader = await attachments.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token)) { }
+        }
+        var valid = true;
+        var existing = new HashSet<Guid>();
         await using (var check = new NpgsqlCommand("""
-            SELECT job.quarantined_at IS NOT NULL AND job.locked_at IS NULL AND job.lease_id IS NULL AND job.attempts<@history_limit
+            SELECT job.source_message_id,
+                job.quarantined_at IS NOT NULL AND job.locked_at IS NULL AND job.lease_id IS NULL AND job.attempts<@history_limit
             FROM memory_index_jobs job JOIN messages message ON message.id=job.source_message_id
             JOIN conversations conversation ON conversation.id=message.conversation_id
             WHERE conversation.owner_user_id=@owner AND conversation.agent_id=@agent AND job.source_message_id=ANY(@ids)
             ORDER BY job.source_message_id FOR UPDATE OF job;
             """, connection, transaction))
         {
-            check.Parameters.AddWithValue("owner", owner); check.Parameters.AddWithValue("agent", agent);
-            check.Parameters.AddWithValue("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, ids.ToArray());
+            AddScope(check);
             check.Parameters.AddWithValue("history_limit", ProviderTelemetryContract.MaxJsonSafeInteger);
             await using var reader = await check.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token)) { found++; valid &= reader.GetBoolean(0); }
+            while (await reader.ReadAsync(token)) { existing.Add(reader.GetGuid(0)); valid &= reader.GetBoolean(1); }
         }
-        if (found != ids.Count) return IndexRetryResult.NotFound;
         if (!valid) return IndexRetryResult.Conflict;
+        var readyIds = ids.Where(id => !existing.Contains(id)).Order().ToArray();
+        var ready = new Dictionary<Guid, (Guid Memory, byte[] Fingerprint)>();
+        if (readyIds.Length > 0)
+        {
+            const string cachesSql = """
+                SELECT memory.source_message_id,memory.memory_id,memory.embedding_provider_fingerprint
+                FROM agent_memories memory JOIN messages message ON message.id=memory.source_message_id
+                JOIN conversations conversation ON conversation.id=message.conversation_id
+                    AND conversation.owner_user_id=message.owner_user_id
+                JOIN provider_defaults defaults ON defaults.owner_user_id=message.owner_user_id
+                JOIN providers provider ON provider.id=defaults.default_embedding_provider_id
+                    AND provider.owner_user_id=message.owner_user_id AND provider.enabled
+                WHERE memory.source_message_id=ANY(@ready) AND message.owner_user_id=@owner AND conversation.agent_id=@agent
+                    AND memory.owner_user_id=@owner AND memory.agent_id=@agent AND memory.conversation_id=message.conversation_id
+                    AND memory.role=message.role AND memory.index_version=@version
+                    AND memory.embedding_provider=provider.id::text AND memory.embedding_model=provider.model
+                    AND memory.embedding_dimensions=provider.embedding_dimensions
+                    AND memory.embedding_provider_fingerprint=harness_embedding_profile_fingerprint(provider)
+                    AND NOT EXISTS(SELECT 1 FROM memory_index_retirements retirement WHERE retirement.source_message_id=message.id)
+                    AND NOT EXISTS(SELECT 1 FROM agent_memory_recall_suppressions suppression
+                        WHERE suppression.owner_user_id=@owner AND suppression.agent_id=@agent
+                          AND suppression.memory_id IN(memory.memory_id,message.id))
+                    AND (memory.embedding OPERATOR(public.<=>) memory.embedding='NaN'::double precision
+                        OR EXISTS(SELECT 1 FROM agent_memory_embedding_chunks chunk
+                            WHERE chunk.source_message_id=memory.source_message_id
+                              AND chunk.embedding OPERATOR(public.<=>) chunk.embedding='NaN'::double precision))
+                ORDER BY memory.source_message_id
+                """;
+            await using (var caches = new NpgsqlCommand(cachesSql + ";", connection, transaction))
+            {
+                AddScope(caches);
+                caches.Parameters.AddWithValue("ready", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds);
+                caches.Parameters.AddWithValue("version", AttachmentIndexProjection.Version);
+                await using var reader = await caches.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token)) ready.Add(reader.GetGuid(0), (reader.GetGuid(1), reader.GetFieldValue<byte[]>(2)));
+            }
+            if (ready.Count != readyIds.Length) return IndexRetryResult.Conflict;
+            var fingerprint = ready.Values.First().Fingerprint;
+            if (ready.Values.Any(item => !item.Fingerprint.AsSpan().SequenceEqual(fingerprint)))
+                return IndexRetryResult.Conflict;
+            await using (var schedule = new NpgsqlCommand("""
+                INSERT INTO memory_index_jobs(source_message_id,memory_id,provider_fingerprint)
+                SELECT source,memory,@fingerprint FROM unnest(@ready::uuid[],@memories::uuid[]) AS entry(source,memory)
+                ON CONFLICT(source_message_id) DO NOTHING;
+                """, connection, transaction))
+            {
+                schedule.Parameters.AddWithValue("ready", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds);
+                schedule.Parameters.AddWithValue("memories", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds.Select(id => ready[id].Memory).ToArray());
+                schedule.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+                // A backfill/source change may have inserted a new job after
+                // the earlier read. Roll back the whole selection, never revoke it.
+                if (await schedule.ExecuteNonQueryAsync(token) != readyIds.Length) return IndexRetryResult.Conflict;
+            }
+            // Own all new job rows before cache locks, matching publication's
+            // job-before-cache order. Recheck after a concurrent publisher that
+            // completed/deleted its job while the initial selection was read.
+            var checkedCaches = 0;
+            await using (var caches = new NpgsqlCommand(cachesSql + " FOR UPDATE OF memory;", connection, transaction))
+            {
+                AddScope(caches);
+                caches.Parameters.AddWithValue("ready", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds);
+                caches.Parameters.AddWithValue("version", AttachmentIndexProjection.Version);
+                await using var reader = await caches.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token))
+                {
+                    if (!ready.TryGetValue(reader.GetGuid(0), out var expected) || reader.GetGuid(1) != expected.Memory
+                        || !reader.GetFieldValue<byte[]>(2).AsSpan().SequenceEqual(expected.Fingerprint))
+                        return IndexRetryResult.Conflict;
+                    checkedCaches++;
+                }
+            }
+            if (checkedCaches != readyIds.Length) return IndexRetryResult.Conflict;
+            var projected = await LoadSourcesAsync(readyIds, token, connection, transaction);
+            if (projected.Count != readyIds.Length || projected.Values.Any(source => source.OwnerUserId != owner
+                || source.AgentId != agent || source.Memory is not { ContentHash: { } hash } memory
+                || source.Content != memory.Content
+                || !System.Security.Cryptography.CryptographicOperations.FixedTimeEquals(hash,
+                    System.Security.Cryptography.SHA256.HashData(System.Text.Encoding.UTF8.GetBytes(source.Content)))))
+                return IndexRetryResult.Conflict;
+            if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, owner, fingerprint, token))
+                return IndexRetryResult.Conflict;
+            await using var remove = new NpgsqlCommand("DELETE FROM agent_memories WHERE source_message_id=ANY(@ready)", connection, transaction);
+            remove.Parameters.AddWithValue("ready", NpgsqlDbType.Array | NpgsqlDbType.Uuid, readyIds);
+            if (await remove.ExecuteNonQueryAsync(token) != readyIds.Length)
+                throw new InvalidOperationException("Memory recovery changed an inconsistent number of caches.");
+        }
         await using var update = new NpgsqlCommand("""
             UPDATE memory_index_jobs SET failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
                 last_error=NULL,available_at=clock_timestamp(),updated_at=clock_timestamp()

@@ -2,32 +2,40 @@ import { compareTimestamps } from './timestampOrder.ts'
 export class ApiError extends Error {
   readonly status: number
   readonly code: string | null
+  readonly details: unknown
 
   constructor(
     message: string,
     status: number,
     code: string | null = null,
+    details: unknown = null,
   ) {
     super(message)
     this.status = status
     this.code = code
+    this.details = details
   }
 }
 
-export async function api<T>(path: string, init?: RequestInit): Promise<T> {
+export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: () => void): Promise<T> {
   const response = await fetch(path, init)
   if (!response.ok) {
     let detail = `${response.status} ${response.statusText}`
     let code: string | null = null
+    let details: unknown = null
     try {
       const body = (await response.json()) as { error?: unknown; code?: unknown }
+      details = body
       if (typeof body.error === 'string') detail = body.error
       if (typeof body.code === 'string') code = body.code
     } catch {
       // Keep the HTTP status when the response has no JSON body.
     }
-    throw new ApiError(detail, response.status, code)
+    throw new ApiError(detail, response.status, code, details)
   }
+  // Local, nonthrowing receipt bookkeeping only: 2xx acknowledges the HTTP
+  // request, not parsed configuration, certificate readiness or another effect.
+  onAcknowledged?.()
   if (response.status === 204) return undefined as T
   return response.json() as Promise<T>
 }

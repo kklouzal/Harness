@@ -209,65 +209,6 @@ internal static class GoalLedgerContract
         ["constraint", "acceptance", "progress", "blocker", "question", "dependency"];
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
-    private static readonly JsonElement LedgerSchema = JsonDocument.Parse("""
-            {
-              "type": "object",
-              "additionalProperties": false,
-              "required": ["focus", "goals"],
-              "properties": {
-                "focus": { "type": "string", "minLength": 1, "maxLength": 500 },
-                "goals": {
-                  "type": "array",
-                  "minItems": 1,
-                  "maxItems": 32,
-                  "items": {
-                    "type": "object",
-                    "additionalProperties": false,
-                    "required": ["outcome", "state", "details"],
-                    "properties": {
-                      "outcome": { "type": "string", "minLength": 1, "maxLength": 500 },
-                      "state": { "type": "string", "enum": ["active", "paused", "satisfied", "cancelled"] },
-                      "details": {
-                        "type": "array",
-                        "maxItems": 8,
-                        "items": {
-                          "type": "object",
-                          "additionalProperties": false,
-                          "required": ["kind", "text"],
-                          "properties": {
-                            "kind": { "type": "string", "enum": ["constraint", "acceptance", "progress", "blocker", "question", "dependency"] },
-                            "text": { "type": "string", "minLength": 1, "maxLength": 500 }
-                          }
-                        }
-                      }
-                    }
-                  }
-                }
-              }
-            }
-            """).RootElement.Clone();
-
-    // A capacity refusal is deliberately not a replacement ledger: accepting a
-    // lossy replacement would also acknowledge evidence the observer could not keep.
-    internal static readonly HarnessJsonSchema JsonSchema = new(
-        "harness_goal_ledger", JsonSerializer.SerializeToElement(new
-        {
-            anyOf = new[]
-            {
-                LedgerSchema,
-                JsonSerializer.SerializeToElement(new
-                {
-                    type = "object",
-                    additionalProperties = false,
-                    required = new[] { "capacityExceeded" },
-                    properties = new
-                    {
-                        capacityExceeded = new { type = "boolean", @enum = new[] { true } }
-                    }
-                })
-            }
-        }));
-
     internal static GoalLedger Parse(string json) => Parse(json, GoalLedgerSettings.MaxLedgerBytes);
 
     internal static GoalLedger ParseStored(string json)
@@ -432,7 +373,7 @@ internal static class GoalLedgerContract
     }
 
     private static ProviderProtocolException Invalid(string field) => new(
-        $"Goal-ledger provider returned an invalid '{field}' value.");
+        $"Goal-ledger provider returned an invalid '{TextBounds.BoundDiagnostic(field, 100)}' value.");
 }
 
 internal static class TransientPromptEnvelope

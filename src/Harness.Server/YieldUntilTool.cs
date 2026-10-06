@@ -110,6 +110,7 @@ internal static class YieldUntilTool
             if (!root.TryGetProperty("reason", out var reasonValue)
                 || reasonValue.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(reasonValue.GetString())
+                || !TextBounds.IsPersistable(reasonValue.GetString())
                 || reasonValue.GetString()!.Length > MaximumReasonCharacters
                 || reasonValue.GetString() != reasonValue.GetString()!.Trim())
             {

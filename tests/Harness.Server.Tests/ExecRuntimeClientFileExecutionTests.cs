@@ -6,12 +6,119 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ExecRuntimeClientFileExecutionTests
+public sealed partial class ExecRuntimeClientFileExecutionTests
 {
     private static readonly Guid Instance = Guid.Parse("dc2d62a0-d1da-4f8a-80c2-071c341c39ca");
     private static readonly Guid Execution = Guid.Parse("e4c627f1-2061-4e9e-ae12-7d6aa9f17be4");
     private static readonly ExecFileFence Fence = new(Instance, 7);
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
+
+    [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"closed\":null}")]
+    [InlineData("{\"closed\":\"0\",\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}")]
+    [InlineData("{\"closed\":-1}")]
+    [InlineData("{\"closed\":2147483647}")]
+    public async Task InteractiveCleanupRejectsMissingOrInvalidReceiptWithoutReplay(string reply)
+    {
+        foreach (var closeAll in new[] { false, true })
+        {
+            using var fixture = new RuntimeFixture(request => JsonResponse(
+                request.Method == HttpMethod.Get ? "{}" : reply));
+            await Assert.ThrowsAsync<JsonException>(() => closeAll
+                ? fixture.Client.CloseAllInteractiveSessionsAsync(CancellationToken.None)
+                : fixture.Client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None));
+            Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+        }
+    }
+
+    [Theory]
+    [InlineData(0)]
+    [InlineData(1)]
+    [InlineData(ExecInteractiveTool.MaxTotalSessions)]
+    public async Task InteractiveCleanupAcceptsExplicitBoundedReceipt(int count)
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(
+            request.Method == HttpMethod.Get ? "{}" : $"{{\"closed\":{count},\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}}"));
+        await fixture.Client.CloseAllInteractiveSessionsAsync(CancellationToken.None);
+        await fixture.Client.CloseInteractiveSessionsAsync(Guid.NewGuid(), Guid.NewGuid(), CancellationToken.None);
+        Assert.Equal(2, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    [Theory]
+    [InlineData("{\"closed\":0}")]
+    [InlineData("{\"closed\":0,\"foregroundClosed\":0}")]
+    [InlineData("{\"closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":false}")]
+    [InlineData("{\"closed\":0,\"foregroundClosed\":-1,\"foregroundSettlementConfirmed\":true}")]
+    [InlineData("{\"closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":false,\"ForegroundSettlementConfirmed\":true}")]
+    [InlineData("{\"closed\":-1,\"Closed\":0,\"foregroundClosed\":0,\"foregroundSettlementConfirmed\":true}")]
+    public async Task OldOrUnconfirmedCleanupResponseIsNotForegroundSettlement(string reply)
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Method == HttpMethod.Get ? "{}" : reply));
+        await Assert.ThrowsAsync<JsonException>(() => fixture.Client.CloseAllInteractiveSessionsAsync(default));
+        Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task ForegroundUsesRunScopeAndCurrentFenceAndRequiresProtectedReceipt()
+    {
+        var scope = Guid.NewGuid();
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            "/v1/execute" => JsonSerializer.Serialize(new ExecTool.ExecResult("succeeded", "ok", "", 0, null,
+                ProcessSettlementConfirmed: true, Fence: Fence with { Generation = 8 }, ExecutionId: Execution), JsonSerializerOptions.Web),
+            _ => throw new Xunit.Sdk.XunitException("Unexpected foreground route")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        var result = await fixture.Client.ExecuteAsync(Guid.NewGuid(), scope, "echo fixture", TimeSpan.FromSeconds(1), Execution, default);
+        Assert.True(result.ProcessSettlementConfirmed);
+        Assert.Equal("ok", result.Stdout);
+        var request = Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/execute");
+        using var body = JsonDocument.Parse(request.Body!);
+        Assert.Equal(scope, body.RootElement.GetProperty("runId").GetGuid());
+        Assert.Equal(8, body.RootElement.GetProperty("fileFence").GetProperty("generation").GetInt64());
+    }
+
+    [Theory]
+    [InlineData("unconfirmed")]
+    [InlineData("missing_confirmation")]
+    [InlineData("wrong_execution")]
+    [InlineData("wrong_generation")]
+    [InlineData("numeric_string")]
+    [InlineData("lost_response")]
+    [InlineData("duplicate_confirmation")]
+    public async Task UncertainForegroundAcknowledgementStopsRunWithoutReplaying(string failure)
+    {
+        var json = JsonNode.Parse(JsonSerializer.Serialize(new ExecTool.ExecResult("succeeded", "ok", "", 0, null,
+            ProcessSettlementConfirmed: true, Fence: Fence with { Generation = 8 }, ExecutionId: Execution), JsonSerializerOptions.Web))!.AsObject();
+        switch (failure)
+        {
+            case "unconfirmed": json["processSettlementConfirmed"] = false; break;
+            case "missing_confirmation": json.Remove("processSettlementConfirmed"); break;
+            case "wrong_execution": json["executionId"] = Guid.NewGuid().ToString(); break;
+            case "wrong_generation": json["fence"]!["generation"] = 7; break;
+            case "numeric_string": json["exitCode"] = "0"; break;
+            case "duplicate_confirmation":
+                json["processSettlementConfirmed"] = false;
+                json["ProcessSettlementConfirmed"] = true;
+                break;
+        }
+        using var fixture = new RuntimeFixture(request => request.Path switch
+        {
+            "/v1/file-executions/state" => JsonResponse(State()),
+            "/v1/file-executions/reset" => JsonResponse(Proof(Fence with { Generation = 8 })),
+            "/health/live" => JsonResponse("{}"),
+            "/v1/execute" => failure == "lost_response" ? throw new HttpRequestException("owned fixture lost response") : JsonResponse(json.ToJsonString()),
+            _ => throw new Xunit.Sdk.XunitException("Unexpected foreground route")
+        });
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        await Assert.ThrowsAsync<ForegroundSettlementException>(() => fixture.Client.ExecuteAsync(
+            Guid.NewGuid(), Guid.NewGuid(), "echo fixture", TimeSpan.FromSeconds(1), Execution, default));
+        Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Path == "/v1/execute"));
+    }
 
     [Fact]
     public async Task RecoveryPublishesOnlyMatchingConfirmedGenerationAndNeverExecutesCommands()
@@ -51,6 +158,7 @@ public sealed class ExecRuntimeClientFileExecutionTests
     [InlineData(0, 0, 1)]
     [InlineData(1, 1, 1)]
     [InlineData(32, 65_536, 65_536)]
+    [InlineData(TrackedFileExecutionRegistry.MaximumOccupied, 65_536, 65_536)]
     public async Task ValidStateCounterBoundsRemainRecoverable(int occupied, int retained, int capacity)
     {
         var state = JsonSerializer.Serialize(new ExecFileRuntimeState(Fence, false, occupied, retained, capacity), JsonSerializerOptions.Web);
@@ -131,6 +239,7 @@ public sealed class ExecRuntimeClientFileExecutionTests
     [InlineData("negative_generation")]
     [InlineData("exhausted_generation")]
     [InlineData("fractional_generation")]
+    [InlineData("string_generation")]
     [InlineData("missing_occupied")]
     [InlineData("missing_resetting")]
     [InlineData("negative_occupied")]
@@ -410,10 +519,13 @@ public sealed class ExecRuntimeClientFileExecutionTests
             case "negative_generation": fence["generation"] = -1; break;
             case "exhausted_generation": fence["generation"] = long.MaxValue; break;
             case "fractional_generation": fence["generation"] = 7.1; break;
+            case "string_generation": fence["generation"] = "7"; break;
             case "missing_occupied": state.Remove("occupied"); break;
             case "missing_resetting": state.Remove("resetting"); break;
             case "negative_occupied": state["occupied"] = -1; break;
-            case "too_many_occupied": state["occupied"] = 33; state["retained"] = 33; break;
+            case "too_many_occupied":
+                state["occupied"] = TrackedFileExecutionRegistry.MaximumOccupied + 1;
+                state["retained"] = TrackedFileExecutionRegistry.MaximumOccupied + 1; break;
             case "occupied_above_retained": state["occupied"] = 1; break;
             case "negative_retained": state["retained"] = -1; break;
             case "retained_above_capacity": state["retained"] = 65_537; break;
@@ -468,7 +580,8 @@ public sealed class ExecRuntimeClientFileExecutionTests
         internal RuntimeFixture(Func<RecordedRequest, HttpResponseMessage> send)
             : this((request, _) => Task.FromResult(send(request))) { }
 
-        internal RuntimeFixture(Func<RecordedRequest, CancellationToken, Task<HttpResponseMessage>> send)
+        internal RuntimeFixture(Func<RecordedRequest, CancellationToken, Task<HttpResponseMessage>> send,
+            TimeProvider? clock = null)
         {
             _tokenPath = Path.GetTempFileName();
             File.WriteAllText(_tokenPath, new string('t', 32)); // Owned non-secret fixture token only.
@@ -478,7 +591,7 @@ public sealed class ExecRuntimeClientFileExecutionTests
                 BaseAddress = new Uri("http://fixture-runtime.invalid/"),
                 Timeout = Timeout.InfiniteTimeSpan,
                 MaxResponseContentBufferSize = 1_048_576
-            }, _tokenPath);
+            }, _tokenPath, clock);
         }
 
         public void Dispose()

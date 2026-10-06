@@ -30,10 +30,14 @@ internal interface ICodexVersionProbe
 
 internal sealed record CodexVersionProbeResult(int ExitCode, string StandardOutput, string StandardError);
 
-internal sealed class CodexVersionProbe : ICodexVersionProbe
+internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
 {
     private const int MaxOutputBytes = 4_096;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan CleanupTimeout = TimeSpan.FromSeconds(5);
+    private readonly SemaphoreSlim _gate = new(1, 1);
+    private ProbeOperation? _owned;
+    private bool _disposed;
 
     public async Task<CodexVersionProbeResult> ProbeAsync(
         string executablePath,
@@ -41,72 +45,278 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe
         string argument = "--version")
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var startInfo = new ProcessStartInfo
-        {
-            FileName = executablePath,
-            RedirectStandardOutput = true,
-            RedirectStandardError = true,
-            UseShellExecute = false
-        };
-        startInfo.ArgumentList.Add(argument);
-        startInfo.Environment.Clear();
-        startInfo.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin";
-
-        using var process = new Process { StartInfo = startInfo };
+        await _gate.WaitAsync(cancellationToken);
         try
         {
-            if (!process.Start())
-                throw new InvalidOperationException("Codex executable could not be started.");
-        }
-        catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
-        {
-            throw new CodexStartupAdmissionException("Codex executable is missing or cannot be started.", exception);
-        }
-
-        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        lifetime.CancelAfter(ProbeTimeout);
-        var stdoutTask = ReadBoundedAsync(process.StandardOutput, lifetime.Token);
-        var stderrTask = ReadBoundedAsync(process.StandardError, lifetime.Token);
-        var exitTask = process.WaitForExitAsync(lifetime.Token);
-        Task[] tasks = [stdoutTask, stderrTask, exitTask];
-        try
-        {
-            // Observe either pipe failure immediately, before a writer can block on
-            // the pipe that is no longer being drained.
-            var pending = tasks.ToList();
-            while (pending.Count != 0)
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (_owned is { } held)
             {
-                var completed = await Task.WhenAny(pending);
-                await completed;
-                pending.Remove(completed);
+                var recovered = await held.StopAsync();
+                if (recovered.Settled) _owned = null;
+                ThrowCleanupFailure(null, recovered);
             }
-            return new(process.ExitCode, await stdoutTask, await stderrTask);
-        }
-        catch (Exception failure)
-        {
-            await lifetime.CancelAsync();
+            var startInfo = new ProcessStartInfo
+            {
+                FileName = executablePath,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            startInfo.ArgumentList.Add(argument);
+            startInfo.Environment.Clear();
+            startInfo.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin";
+
+            var process = new Process { StartInfo = startInfo };
             try
             {
-                try
+                if (!process.Start())
+                    throw new InvalidOperationException("Codex executable could not be started.");
+            }
+            catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
+            {
+                process.Dispose();
+                throw new CodexStartupAdmissionException("Codex executable is missing or cannot be started.", exception);
+            }
+
+            var operation = new ProbeOperation(process, cancellationToken);
+            _owned = operation;
+            try
+            {
+                // Observe either pipe failure immediately, before a writer can block on
+                // the pipe that is no longer being drained.
+                var pending = operation.Tasks.ToList();
+                while (pending.Count != 0)
                 {
-                    if (!process.HasExited) process.Kill(entireProcessTree: true);
+                    var completed = await Task.WhenAny(pending);
+                    await completed;
+                    pending.Remove(completed);
                 }
-                catch (InvalidOperationException) when (process.HasExited) { }
-                await process.WaitForExitAsync(CancellationToken.None);
+                var result = new CodexVersionProbeResult(process.ExitCode,
+                    await operation.StandardOutput, await operation.StandardError);
+                await operation.ReleaseAsync();
+                _owned = null;
+                return result;
             }
-            catch (Exception cleanupFailure)
+            catch (Exception failure)
             {
-                throw new AggregateException("Codex version probe failed and its process could not be stopped.",
-                    failure, cleanupFailure);
+                operation.Failure = failure is OperationCanceledException && !cancellationToken.IsCancellationRequested
+                    ? new CodexStartupAdmissionException("Codex version probe exceeded its 10-second timeout.", failure)
+                    : failure;
+                var cleanup = await operation.StopAsync();
+                if (cleanup.Settled) _owned = null;
+                ThrowCleanupFailure(operation.Failure, cleanup);
+                throw; // The primary operation always fails, even after confirmed cleanup.
             }
-            finally
+        }
+        finally { _gate.Release(); }
+    }
+
+    public async ValueTask DisposeAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            _disposed = true;
+            if (_owned is not { } operation) return;
+            var cleanup = await operation.StopAsync();
+            if (cleanup.Settled) _owned = null;
+            // A previous operation failure was already returned. Disposal still
+            // reports real cleanup faults and unconfirmed retained ownership.
+            ThrowCleanupFailure(null, cleanup);
+        }
+        finally { _gate.Release(); }
+    }
+
+    private static void ThrowCleanupFailure(Exception? primary, CleanupResult result)
+    {
+        var failures = new List<Exception>();
+        if (primary is not null) failures.Add(primary);
+        foreach (var failure in result.Failures)
+        {
+            IEnumerable<Exception> actual = failure is AggregateException aggregate
+                ? aggregate.Flatten().InnerExceptions : [failure];
+            foreach (var item in actual)
+                if (!failures.Any(existing => ReferenceEquals(existing, item))) failures.Add(item);
+        }
+        if (!result.Settled)
+            throw new CodexStartupAdmissionException(
+                "Codex version probe cleanup remains unconfirmed; its process and tasks are retained and no new probe may start.",
+                failures.Count == 1 ? failures[0] : new AggregateException(failures));
+        if (failures.Count == 1)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failures[0]).Throw();
+        if (failures.Count > 1)
+            throw new AggregateException("Codex version probe and cleanup failed; all settled work was observed.", failures);
+    }
+
+    private sealed record CleanupResult(bool Settled, IReadOnlyList<Exception> Failures);
+
+    // One admission owner retains the process, readers, exit waiter, lifetime
+    // and cancellation join together. A timeout is never disposal/proof.
+    private sealed class ProbeOperation
+    {
+        private readonly Process _process;
+        private readonly CancellationTokenSource _lifetime;
+        private readonly object _cancellationGate = new();
+        private readonly CancellationTokenRegistration _parent;
+        private readonly ITimer _timer;
+        private TaskCompletionSource? _cancellation;
+        private Task? _cancellationObserver;
+        private Task? _controlRetirement;
+        private Task? _settlement;
+        private Exception? _killFailure;
+        private bool _released;
+
+        internal ProbeOperation(Process process, CancellationToken caller)
+        {
+            _process = process;
+            _lifetime = new CancellationTokenSource();
+            _parent = caller.UnsafeRegister(static state => ((ProbeOperation)state!).RequestCancellation(), this);
+            _timer = TimeProvider.System.CreateTimer(static state => ((ProbeOperation)state!).RequestCancellation(),
+                this, ProbeTimeout, Timeout.InfiniteTimeSpan);
+            StandardOutput = ReadBoundedAsync(process.StandardOutput, _lifetime.Token);
+            StandardError = ReadBoundedAsync(process.StandardError, _lifetime.Token);
+            Tasks = [StandardOutput, StandardError, process.WaitForExitAsync(_lifetime.Token)];
+        }
+
+        internal Task<string> StandardOutput { get; }
+        internal Task<string> StandardError { get; }
+        internal Task[] Tasks { get; }
+        internal Exception? Failure { get; set; }
+
+        internal async Task<CleanupResult> StopAsync()
+        {
+            var failures = new List<Exception>();
+            using var deadline = new CancellationTokenSource(CleanupTimeout);
+            // Kill is attempted independently BEFORE invoking fallible arbitrary
+            // cancellation callbacks. Cancellation cannot skip physical stop.
+            try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
+            catch (InvalidOperationException) when (_process.HasExited) { }
+            catch (Exception failure) { _killFailure ??= failure; }
+            if (_killFailure is not null) failures.Add(_killFailure);
+            RequestCancellation();
+            _settlement ??= SettleAfterControlRetirementAsync();
+            var observedSettlement = false;
+            try { await _settlement.WaitAsync(deadline.Token); }
+            catch (OperationCanceledException failure) when (deadline.IsCancellationRequested
+                && failure.CancellationToken == deadline.Token)
+            { }
+            catch (Exception failure) { observedSettlement = true; failures.Add(failure); }
+            if (!_process.HasExited)
             {
-                try { await Task.WhenAll(tasks); }
-                catch { /* All reader/exit failures are observed; preserve the original failure. */ }
+                // This waiter is itself bounded and awaited; cancellation of
+                // it is not physical exit proof. The process owner is retained.
+                try { await _process.WaitForExitAsync(deadline.Token); }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+                catch (Exception failure) { failures.Add(failure); }
             }
-            if (failure is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                throw new CodexStartupAdmissionException("Codex version probe exceeded its 10-second timeout.", failure);
-            throw;
+            if (_settlement.IsCompleted && !observedSettlement)
+            {
+                // Completion can race the cleanup deadline. Observe its actual
+                // failure rather than infer success from the completed flag.
+                try { await _settlement; }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            var settled = _process.HasExited && _settlement.IsCompleted
+                && _controlRetirement is { IsCompletedSuccessfully: true }
+                && Tasks.All(task => task.IsCompleted);
+            if (settled)
+            {
+                try { ReleaseResources(); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            return new(settled, failures);
+        }
+
+        private async Task ObserveOwnShutdownAsync(Task task)
+        {
+            try { await task; }
+            catch (OperationCanceledException failure) when (task.IsCanceled
+                && _lifetime.IsCancellationRequested && failure.CancellationToken == _lifetime.Token)
+            {
+                // These are the three known readers/exit tasks canceled by this
+                // owner's shutdown. Observe them, but never infer physical proof.
+            }
+        }
+
+        private void RequestCancellation()
+        {
+            TaskCompletionSource completion;
+            lock (_cancellationGate)
+            {
+                if (_cancellation is not null) return;
+                _cancellation = completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            }
+            // Journal the one owned task before calling the cancellation
+            // primitive, but never invoke arbitrary callbacks under this gate.
+            Task cancellation;
+            try { cancellation = _lifetime.CancelAsync(); }
+            catch (Exception failure) { completion.TrySetException(failure); return; }
+            var observer = ObserveCancellationAsync(cancellation, completion);
+            lock (_cancellationGate) _cancellationObserver = observer;
+        }
+
+        private static async Task ObserveCancellationAsync(Task cancellation, TaskCompletionSource completion)
+        {
+            try { await cancellation; completion.TrySetResult(); }
+            catch (Exception failure)
+            {
+                // The retained completion represents the whole native callback
+                // set; this observation task cannot escape with a hidden fault.
+                if (cancellation.Exception is { } aggregate)
+                    completion.TrySetException(aggregate.InnerExceptions);
+                else completion.TrySetException(failure);
+            }
+        }
+
+        private async Task RetireControlsAsync()
+        {
+            Task timer;
+            Task parent;
+            try { timer = _timer.DisposeAsync().AsTask(); }
+            catch (Exception failure) { timer = Task.FromException(failure); }
+            try { parent = _parent.DisposeAsync().AsTask(); }
+            catch (Exception failure) { parent = Task.FromException(failure); }
+            var joined = Task.WhenAll(timer, parent);
+            try { await joined; }
+            catch (Exception) when (joined.Exception is not null) { throw joined.Exception; }
+        }
+
+        private async Task SettleAfterControlRetirementAsync()
+        {
+            Exception? controlFailure = null;
+            _controlRetirement ??= RetireControlsAsync();
+            try { await _controlRetirement; }
+            catch (Exception failure) { controlFailure = failure; }
+            // Timer and caller registrations have now joined before capturing
+            // the final cancellation task; no later callback can create work.
+            Task[] cancellation;
+            lock (_cancellationGate) cancellation = [_cancellation?.Task ?? Task.CompletedTask,
+                _cancellationObserver ?? Task.CompletedTask];
+            await OwnedTaskSettlement.CancelAndJoinAsync(_lifetime,
+                Tasks.Select(ObserveOwnShutdownAsync).Concat(cancellation), controlFailure);
+        }
+
+        internal async Task ReleaseAsync()
+        {
+            _controlRetirement ??= RetireControlsAsync();
+            using var deadline = new CancellationTokenSource(CleanupTimeout);
+            await _controlRetirement.WaitAsync(deadline.Token);
+            Task[] cancellation;
+            lock (_cancellationGate) cancellation = [_cancellation?.Task ?? Task.CompletedTask,
+                _cancellationObserver ?? Task.CompletedTask];
+            await Task.WhenAll(cancellation).WaitAsync(deadline.Token);
+            ReleaseResources();
+        }
+
+        private void ReleaseResources()
+        {
+            if (_released) return;
+            if (!Tasks.All(task => task.IsCompleted) || !_process.HasExited
+                || _settlement is { IsCompleted: false })
+                throw new InvalidOperationException("Codex version probe resources are still owned by active work.");
+            _released = true;
+            try { _lifetime.Dispose(); }
+            finally { _process.Dispose(); }
         }
     }
 

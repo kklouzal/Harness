@@ -242,9 +242,8 @@ const decodeBindingKindPresentation = (
   }
   const subconversations = kind.subconversations === null
     ? null : object(kind.subconversations)
-  if (subconversations !== null
-      && (!string(subconversations.label, 100)
-          || !string(subconversations.helpText, 1_000))) {
+  if (kind.subconversations !== null && (subconversations === null
+      || !string(subconversations.label, 100) || !string(subconversations.helpText, 1_000))) {
     throw new Error('Channel adapter catalog is invalid.')
   }
   return {
@@ -289,6 +288,7 @@ export function decodeChannelPlugins(value: unknown): ChannelPluginDescriptor[] 
     if (!item || !string(item.type, 100) || !string(item.displayName, 100)
         || seen.has(item.type) || !Array.isArray(item.capabilityNames)
         || !Array.isArray(item.configurationFields)
+        || item.configurationFields.length > 100
         || !item.capabilityNames.every((name) => string(name, 100))) {
       throw new Error('Channel adapter catalog is invalid.')
     }
@@ -296,7 +296,8 @@ export function decodeChannelPlugins(value: unknown): ChannelPluginDescriptor[] 
     const fieldKeys = new Set<string>()
     const fields = item.configurationFields.map((candidateField) => {
       const field = object(candidateField)
-      if (!field || !string(field.key, 100) || fieldKeys.has(field.key)
+      if (!field || !string(field.key, 100) || field.key !== field.key.trim()
+          || !/^[a-z][A-Za-z0-9]{0,99}$/.test(field.key) || fieldKeys.has(field.key)
           || !string(field.label, 100)
           || !['string', 'httpUrl', 'integer', 'boolean', 'secret'].includes(String(field.kind))
           || typeof field.required !== 'boolean'

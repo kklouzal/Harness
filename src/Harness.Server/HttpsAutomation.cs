@@ -155,7 +155,7 @@ internal sealed class KubernetesHttpsAutomation(
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
         {
-            logger.LogWarning(exception, "Could not read Harness HTTPS automation state");
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not read Harness HTTPS automation state");
             throw new HttpsAutomationUnavailableException(
                 "Automatic HTTPS status is temporarily unavailable.", exception);
         }
@@ -189,7 +189,7 @@ internal sealed class KubernetesHttpsAutomation(
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
         {
-            logger.LogWarning(exception, "Could not configure Harness HTTPS for {Hostname}", normalizedHostname);
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not configure Harness HTTPS for {Hostname}", normalizedHostname);
             throw new HttpsAutomationUnavailableException(
                 "Automatic HTTPS was not fully reconciled. Refresh its status before retrying.",
                 exception);
@@ -213,7 +213,7 @@ internal sealed class KubernetesHttpsAutomation(
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
         {
-            logger.LogWarning(exception, "Could not disable Harness HTTPS automation");
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not disable Harness HTTPS automation");
             throw new HttpsAutomationUnavailableException(
                 "Automatic HTTPS could not be disabled. Refresh its status before retrying.", exception);
         }
@@ -246,7 +246,7 @@ internal sealed class KubernetesHttpsAutomation(
         }
         catch (Exception exception) when (IsExpectedFailure(exception, cancellationToken))
         {
-            logger.LogWarning(exception, "Could not read the Harness HTTPS certificate authority");
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Could not read the Harness HTTPS certificate authority");
             throw new HttpsAutomationUnavailableException(
                 "The Harness certificate authority is temporarily unavailable.", exception);
         }
@@ -384,7 +384,8 @@ internal sealed class KubernetesHttpsAutomation(
             labels = ManagedLabels(),
             annotations = new Dictionary<string, string>(StringComparer.Ordinal)
             {
-                ["nginx.ingress.kubernetes.io/proxy-body-size"] = "11m",
+                ["nginx.ingress.kubernetes.io/proxy-body-size"] =
+                    AttachmentLimits.MaxMultipartBytes.ToString(CultureInfo.InvariantCulture),
                 ["nginx.ingress.kubernetes.io/proxy-buffering"] = "off",
                 ["nginx.ingress.kubernetes.io/proxy-read-timeout"] = "75",
                 ["nginx.ingress.kubernetes.io/ssl-redirect"] = "true"

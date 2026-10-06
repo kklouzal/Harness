@@ -116,7 +116,12 @@ internal sealed class CodexAppServerRuntime(
     internal static readonly TimeSpan DefaultExecutionTimeout = TimeSpan.FromMinutes(5);
     internal const int MaxRetainedEventCount = 10_000;
     internal const int MaxComposingToolItems = 128;
-    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web) { MaxDepth = 64 };
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
+    {
+        MaxDepth = 64,
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
+    };
     private static readonly IReadOnlyDictionary<string, JsonElement> IsolatedThreadConfig =
         new Dictionary<string, JsonElement>(StringComparer.Ordinal)
         {
@@ -264,6 +269,7 @@ internal sealed class CodexAppServerRuntime(
                     }, CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously,
                     TaskScheduler.Default);
             CodexAppServerResult result;
+            Exception? collectionFailure = null;
             try
             {
                 result = await CollectAsync(
@@ -281,14 +287,16 @@ internal sealed class CodexAppServerRuntime(
             catch (OperationCanceledException) when (steeringFailure is not null)
             {
                 await TryInterruptAsync(connection, threadId, turnId);
-                throw new CodexAppServerProtocolException(
+                collectionFailure = new CodexAppServerProtocolException(
                     "Codex app-server could not apply an in-flight steering update.",
                     steeringFailure);
+                throw collectionFailure;
             }
+            catch (Exception exception) { collectionFailure = exception; throw; }
             finally
             {
-                await steeringLifetime.CancelAsync();
-                await steeringTask;
+                await OwnedTaskSettlement.CancelAndJoinAsync(
+                    steeringLifetime, [steeringTask], collectionFailure);
             }
             if (steeringFailure is not null)
             {
@@ -310,8 +318,19 @@ internal sealed class CodexAppServerRuntime(
             await TryInterruptAsync(connection, threadId, turnId);
             throw;
         }
-        catch (Exception) when (checkpointRequested)
+        catch (CodexAppServerProtocolException)
         {
+            // This invocation is no longer consuming native traffic. Reuse the
+            // existing bounded interrupt route; its acknowledgement is not proof
+            // of settlement and does not authorize killing unrelated shared turns.
+            await TryInterruptAsync(connection, threadId, turnId);
+            throw;
+        }
+        catch (Exception)
+        {
+            // Subscriber or joined-cleanup failures also stop consumption of
+            // this native turn. Interrupt only its identity; never kill another
+            // active lease, and retain the original failure/partial output.
             await TryInterruptAsync(connection, threadId, turnId);
             throw;
         }
@@ -527,20 +546,21 @@ internal sealed class CodexAppServerRuntime(
                                     var item = Deserialize<CodexAppServerProtocol.ItemStartedNotification>(
                                         notification.Params, notification.Method);
                                     ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
+                                    RequireObject(item.Item, "started item");
                                     await PublishSubagentActivityAsync(
                                         item.Item, onSubagentActivity);
                                     if (item.Item.TryGetProperty("type", out var compactingType)
-                                        && compactingType.ValueKind == JsonValueKind.String && compactingType.GetString() == "contextCompaction")
+                                        && compactingType.ValueKind == JsonValueKind.String && ReadText(compactingType) == "contextCompaction")
                                     {
                                         nativeCompacting = true;
                                         guidanceBoundary = false;
                                     }
                                     if (item.Item.TryGetProperty("type", out var agentType)
-                                        && agentType.ValueKind == JsonValueKind.String && agentType.GetString() == "agentMessage")
+                                        && agentType.ValueKind == JsonValueKind.String && ReadText(agentType) == "agentMessage")
                                     {
                                         assistantItemStarted = true;
                                         if (item.Item.TryGetProperty("phase", out var phase)
-                                            && phase.ValueKind == JsonValueKind.String && phase.GetString() == "final_answer")
+                                            && phase.ValueKind == JsonValueKind.String && ReadText(phase) == "final_answer")
                                         {
                                             finalAnswer = true;
                                             guidanceBoundary = false;
@@ -551,13 +571,13 @@ internal sealed class CodexAppServerRuntime(
                                     // or generic provider activity when it is absent.
                                     if (item.Item.TryGetProperty("type", out var startedType)
                                         && startedType.ValueKind == JsonValueKind.String
-                                        && startedType.GetString() == "dynamicToolCall")
+                                        && ReadText(startedType) == "dynamicToolCall")
                                     {
                                         if (!item.Item.TryGetProperty("id", out var startedId)
                                             || startedId.ValueKind != JsonValueKind.String)
                                             throw new CodexAppServerProtocolException(
                                                 "Codex app-server started dynamic tool omitted a valid item ID.");
-                                        var itemId = RequireId(startedId.GetString(), "dynamic tool item");
+                                        var itemId = RequireId(ReadText(startedId), "dynamic tool item");
                                         if (!composingTools.Contains(itemId))
                                         {
                                             if (composingTools.Count >= MaxComposingToolItems)
@@ -574,11 +594,12 @@ internal sealed class CodexAppServerRuntime(
                                 {
                                     var item = Deserialize<CodexAppServerProtocol.ItemCompletedNotification>(notification.Params, notification.Method);
                                     ValidateScope(item.ThreadId, item.TurnId, threadId, turnId);
+                                    RequireObject(item.Item, "completed item");
                                     await PublishSubagentActivityAsync(
                                         item.Item, onSubagentActivity);
                                     if (contextCheckpoint) break;
                                     if (item.Item.TryGetProperty("type", out var compactingType)
-                                        && compactingType.ValueKind == JsonValueKind.String && compactingType.GetString() == "contextCompaction")
+                                        && compactingType.ValueKind == JsonValueKind.String && ReadText(compactingType) == "contextCompaction")
                                     {
                                         nativeCompacting = false;
                                         if (goalGuidance is not null) await goalGuidance.Compacted(cancellationToken);
@@ -586,24 +607,24 @@ internal sealed class CodexAppServerRuntime(
                                     }
                                     if (!item.Item.TryGetProperty("id", out var idElement) || idElement.ValueKind != JsonValueKind.String)
                                         throw new CodexAppServerProtocolException("Codex app-server item/completed omitted a valid item ID.");
-                                    var itemId = RequireId(idElement.GetString(), "item");
+                                    var itemId = RequireId(ReadText(idElement), "item");
                                     if (item.Item.TryGetProperty("type", out var completedType)
                                         && completedType.ValueKind == JsonValueKind.String
-                                        && completedType.GetString() == "dynamicToolCall"
+                                        && ReadText(completedType) == "dynamicToolCall"
                                         && composingTools.Remove(itemId)
                                         && composingTools.Count == 0
                                         && onToolComposition is not null)
                                         await onToolComposition(false);
-                                    if (item.Item.TryGetProperty("type", out var type) && type.GetString() == "agentMessage")
+                                    if (item.Item.TryGetProperty("type", out var type) && ReadText(type) == "agentMessage")
                                     {
                                         assistantItemStarted = false;
                                         var phase = item.Item.TryGetProperty("phase", out var declaredPhase)
-                                            && declaredPhase.ValueKind == JsonValueKind.String ? declaredPhase.GetString() : null;
+                                            && declaredPhase.ValueKind == JsonValueKind.String ? ReadText(declaredPhase) : null;
                                         finalAnswer |= phase == "final_answer";
                                         guidanceBoundary = !finalAnswer && phase == "commentary";
                                         if (!item.Item.TryGetProperty("text", out var text) || text.ValueKind != JsonValueKind.String)
                                             throw new CodexAppServerProtocolException("Codex app-server completed agent message omitted valid text.");
-                                        var completedText = text.GetString();
+                                        var completedText = ReadText(text);
                                         if (activeAssistantItemId is null)
                                         {
                                             assistantBytes = BeginBoundedItem(
@@ -643,6 +664,8 @@ internal sealed class CodexAppServerRuntime(
                                     var updated = Deserialize<CodexAppServerProtocol.ThreadTokenUsageUpdatedNotification>(
                                         notification.Params, notification.Method);
                                     ValidateScope(updated.ThreadId, updated.TurnId, threadId, turnId);
+                                    if (updated.TokenUsage is null)
+                                        throw new CodexAppServerProtocolException("Codex app-server omitted required token-usage metadata.");
                                     ValidateTokenUsage(updated.TokenUsage.Total, "total");
                                     var latest = ValidateTokenUsage(updated.TokenUsage.Last, "last");
                                     if (updated.TokenUsage.ModelContextWindow is <= 0
@@ -658,6 +681,8 @@ internal sealed class CodexAppServerRuntime(
                             case CodexAppServerProtocol.TurnCompletedMethod:
                                 {
                                     var completedTurn = Deserialize<CodexAppServerProtocol.TurnCompletedNotification>(notification.Params, notification.Method);
+                                    if (completedTurn.Turn is null)
+                                        throw new CodexAppServerProtocolException("Codex app-server omitted the completed turn.");
                                     ValidateScope(completedTurn.ThreadId, completedTurn.Turn.Id, threadId, turnId);
                                     terminal = true;
                                     terminalSequence = sequencedNotification.Sequence;
@@ -940,7 +965,7 @@ internal sealed class CodexAppServerRuntime(
             || !item.TryGetProperty("type", out var type)
             || type.ValueKind != JsonValueKind.String) return;
 
-        if (type.GetString() == "subAgentActivity")
+        if (ReadText(type) == "subAgentActivity")
         {
             var id = RequireSubagentId(item, "agentThreadId");
             var kind = RequireString(item, "kind", "subagent activity kind");
@@ -955,7 +980,7 @@ internal sealed class CodexAppServerRuntime(
             return;
         }
 
-        if (type.GetString() != "collabAgentToolCall") return;
+        if (ReadText(type) != "collabAgentToolCall") return;
         var tool = RequireString(item, "tool", "collaboration tool");
         var status = RequireString(item, "status", "collaboration tool status");
         if (!item.TryGetProperty("receiverThreadIds", out var receivers)
@@ -978,7 +1003,7 @@ internal sealed class CodexAppServerRuntime(
                 || stateStatus.ValueKind != JsonValueKind.String)
                 throw new CodexAppServerProtocolException(
                     "Codex app-server returned invalid agent state.");
-            var activity = stateStatus.GetString() switch
+            var activity = ReadText(stateStatus) switch
             {
                 "pendingInit" or "running" => HarnessSubagentActivityKind.Started,
                 "interrupted" or "completed" or "errored" or "shutdown" or "notFound" =>
@@ -998,7 +1023,7 @@ internal sealed class CodexAppServerRuntime(
             if (receiver.ValueKind != JsonValueKind.String)
                 throw new CodexAppServerProtocolException(
                     "Codex app-server returned an invalid collaboration receiver.");
-            var id = ValidateSubagentId(receiver.GetString());
+            var id = ValidateSubagentId(ReadText(receiver));
             if (stateIds.Contains(id)) continue;
             if (tool == "spawnAgent" && status == "completed")
                 await callback(new(id, HarnessSubagentActivityKind.Started));
@@ -1009,12 +1034,13 @@ internal sealed class CodexAppServerRuntime(
 
     private static string RequireSubagentId(JsonElement value, string property) =>
         value.TryGetProperty(property, out var id) && id.ValueKind == JsonValueKind.String
-            ? ValidateSubagentId(id.GetString())
+            ? ValidateSubagentId(ReadText(id))
             : throw new CodexAppServerProtocolException(
                 "Codex app-server returned an invalid subagent identifier.");
 
     private static string ValidateSubagentId(string? value) =>
-        !string.IsNullOrWhiteSpace(value) && value == value.Trim() && value.Length <= 500
+        !string.IsNullOrWhiteSpace(value) && TextBounds.IsPersistable(value)
+            && value == value.Trim() && value.Length <= 500
             ? value
             : throw new CodexAppServerProtocolException(
                 "Codex app-server returned an invalid subagent identifier.");
@@ -1025,8 +1051,8 @@ internal sealed class CodexAppServerRuntime(
         string description) =>
         value.TryGetProperty(property, out var result)
         && result.ValueKind == JsonValueKind.String
-        && !string.IsNullOrWhiteSpace(result.GetString())
-            ? result.GetString()!
+        && !string.IsNullOrWhiteSpace(ReadText(result))
+            ? ReadText(result)
             : throw new CodexAppServerProtocolException(
                 $"Codex app-server returned an invalid {description}.");
 
@@ -1167,6 +1193,30 @@ internal sealed class CodexAppServerRuntime(
         }
     }
 
+    private static void RequireObject(JsonElement value, string label)
+    {
+        if (value.ValueKind != JsonValueKind.Object || !value.TryGetProperty("type", out var type)
+            || type.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(ReadText(type)))
+            throw new CodexAppServerProtocolException($"Codex app-server returned an invalid {label}.");
+    }
+
+    private static string ReadText(JsonElement value)
+    {
+        try
+        {
+            if (value.ValueKind != JsonValueKind.String)
+                throw new CodexAppServerProtocolException("Codex app-server returned an invalid text field.");
+            var text = value.GetString()!;
+            if (!TextBounds.IsPersistable(text))
+                throw new CodexAppServerProtocolException("Codex app-server returned invalid Unicode text.");
+            return text;
+        }
+        catch (InvalidOperationException exception) when (exception is not CodexAppServerProtocolException)
+        {
+            throw new CodexAppServerProtocolException("Codex app-server returned invalid Unicode text.", exception);
+        }
+    }
+
     private static CodexAppServerProtocol.TokenUsageBreakdown ValidateTokenUsage(
         CodexAppServerProtocol.TokenUsageBreakdown? usage,
         string label)
@@ -1244,7 +1294,7 @@ internal sealed class CodexAppServerRuntime(
 
     private static string RequireId(string? value, string label)
     {
-        if (string.IsNullOrWhiteSpace(value))
+        if (string.IsNullOrWhiteSpace(value) || !TextBounds.IsPersistable(value))
             throw new CodexAppServerProtocolException($"Codex app-server {label} ID is missing or invalid.");
         return value;
     }

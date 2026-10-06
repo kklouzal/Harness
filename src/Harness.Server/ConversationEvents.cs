@@ -646,7 +646,7 @@ internal static class ConversationEvents
         }
         catch (Exception exception)
         {
-            logger.LogWarning(
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                 exception,
                 "Could not read interactive session state for run {RunId}",
                 activeRun.Id);

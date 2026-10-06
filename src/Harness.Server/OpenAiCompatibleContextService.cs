@@ -36,8 +36,6 @@ internal sealed class OpenAiCompatibleContextService
     private const string RuntimeProbeLateInstruction =
         "[Harness runtime-system-message capability probe: late instruction]";
 
-    private const string MeasurementAnchorContent = "[Context measurement anchor.]";
-
     private const string RuntimeProbeToolInstruction =
         "[Harness runtime-system-message capability probe: completed-tool instruction]";
 
@@ -89,7 +87,7 @@ internal sealed class OpenAiCompatibleContextService
                     throw new ProviderContextDiagnosticException(
                         "vLLM returned invalid runtime-system-message capability data.");
                 }
-                return ContainsOrderedProbeInstructions(detokenizedPrompt.GetString()!);
+                return ContainsOrderedProbeInstructions(ReadText(detokenizedPrompt));
             }
 
             if (!document.RootElement.TryGetProperty("prompt", out var prompt)
@@ -98,7 +96,7 @@ internal sealed class OpenAiCompatibleContextService
                 throw new ProviderContextDiagnosticException(
                     "llama.cpp returned invalid runtime-system-message capability data.");
             }
-            return ContainsOrderedProbeInstructions(prompt.GetString()!);
+            return ContainsOrderedProbeInstructions(ReadText(prompt));
         }
         catch (ProviderContextUnavailableException)
         {
@@ -273,14 +271,12 @@ internal sealed class OpenAiCompatibleContextService
             if (result.Count >= 1_000
                 || item.ValueKind != JsonValueKind.Object
                 || !item.TryGetProperty("id", out var idElement)
-                || idElement.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(idElement.GetString())
-                || idElement.GetString()!.Length > ProviderConfig.MaxModelLength
-                || idElement.GetString() != idElement.GetString()!.Trim()
-                || !ids.Add(idElement.GetString()!))
+                || idElement.ValueKind != JsonValueKind.String)
                 throw new ProviderContextDiagnosticException("Provider returned invalid or oversized model catalog data.");
-
-            result.Add(new(idElement.GetString()!,
+            var identity = ReadText(idElement);
+            if (!ProviderResultContract.ValidText(identity, ProviderConfig.MaxModelLength) || !ids.Add(identity))
+                throw new ProviderContextDiagnosticException("Provider returned invalid or oversized model catalog data.");
+            result.Add(new(identity,
                 TryGetRuntimeContext(item, out var context) ? context : null));
         }
         return result;
@@ -435,7 +431,7 @@ internal sealed class OpenAiCompatibleContextService
                     4096, timeout.Token, "vLLM");
                 if (!version.RootElement.TryGetProperty("version", out var value)
                     || value.ValueKind != JsonValueKind.String
-                    || !SupportsVllmImageCounting(value.GetString()))
+                    || !SupportsVllmImageCounting(ReadText(value)))
                     throw new ProviderContextDiagnosticException(
                         "Visual tools require vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
             }
@@ -585,7 +581,7 @@ internal sealed class OpenAiCompatibleContextService
                     "llama.cpp template rendering was unavailable.");
             }
 
-            return await TokenizeAsync(provider, prompt.GetString()!, templateTimeout.Token);
+            return await TokenizeAsync(provider, ReadText(prompt), templateTimeout.Token);
         }
         catch (ProviderContextUnavailableException)
         {
@@ -688,7 +684,7 @@ internal sealed class OpenAiCompatibleContextService
                     if (item.ValueKind == JsonValueKind.Object
                         && item.TryGetProperty("id", out var id)
                         && id.ValueKind == JsonValueKind.String
-                        && string.Equals(id.GetString(), provider.Model, StringComparison.Ordinal))
+                        && string.Equals(ReadText(id), provider.Model, StringComparison.Ordinal))
                     {
                         matchedModel = true;
                         context = TryGetRuntimeContext(item, out var runtimeContext) ? runtimeContext : null;
@@ -720,7 +716,7 @@ internal sealed class OpenAiCompatibleContextService
                         && capabilities.ValueKind == JsonValueKind.Array
                         && capabilities.EnumerateArray().Any(capability =>
                             capability.ValueKind == JsonValueKind.String
-                            && capability.GetString() == "completion");
+                            && ReadText(capability) == "completion");
                     break;
                 }
             }
@@ -741,7 +737,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             if (item.TryGetProperty(propertyName, out var value)
                 && value.ValueKind == JsonValueKind.String
-                && value.GetString() == model)
+                && ReadText(value) == model)
                 return true;
         }
         return false;
@@ -759,7 +755,7 @@ internal sealed class OpenAiCompatibleContextService
         ThinkingControl? thinkingControl = null)
     {
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
-            EnsureTemplateMeasurementHasUserTurn(messages), toolChoice, tools, thinkingControl);
+            messages, toolChoice, tools, thinkingControl);
         using var document = await SendJsonAsync(
             provider,
             HttpMethod.Post,
@@ -774,21 +770,7 @@ internal sealed class OpenAiCompatibleContextService
             throw new ProviderContextDiagnosticException("llama.cpp template rendering was unavailable.");
         }
 
-        return prompt.GetString()!;
-    }
-
-    // Some llama.cpp templates reject empty and assistant-only transcripts during
-    // token measurement. The anchor is measurement-only; every affected baseline
-    // and group measurement includes it, preserving their subtraction contract.
-    private static IReadOnlyList<HarnessMessage> EnsureTemplateMeasurementHasUserTurn(
-        IReadOnlyList<HarnessMessage> messages)
-    {
-        if (messages.Any(message => message.Kind == HarnessMessageKind.User
-            || message.Kind == HarnessMessageKind.GoalGuidance && !message.GoalSystemRole)) return messages;
-        var anchored = new HarnessMessage[messages.Count + 1];
-        for (var index = 0; index < messages.Count; index++) anchored[index] = messages[index];
-        anchored[^1] = HarnessMessage.User(MeasurementAnchorContent);
-        return anchored;
+        return ReadText(prompt);
     }
 
     private async Task<int> TokenizeAsync(OpenAiCompatibleEndpoint provider, string content,
@@ -845,8 +827,7 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         string providerLabel = "llama.cpp",
         bool promptMeasurement = false,
-        bool visualInput = false,
-        bool allowDuplicateProperties = true)
+        bool visualInput = false)
     {
         using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
@@ -892,7 +873,7 @@ internal sealed class OpenAiCompatibleContextService
             var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
-                AllowDuplicateProperties = allowDuplicateProperties,
+                AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 32
             }, cancellationToken);
@@ -922,6 +903,21 @@ internal sealed class OpenAiCompatibleContextService
         && value > 0
             ? value
             : null;
+
+    private static string ReadText(JsonElement value)
+    {
+        try
+        {
+            var text = value.GetString()!;
+            if (!TextBounds.IsPersistable(text))
+                throw new ProviderContextDiagnosticException("Provider context data contains invalid Unicode text.");
+            return text;
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new ProviderContextDiagnosticException("Provider context data contains invalid Unicode text.", exception);
+        }
+    }
 
     private static bool TryGetTrue(JsonElement element, string name) =>
         element.TryGetProperty(name, out var value)

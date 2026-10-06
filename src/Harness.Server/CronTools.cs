@@ -169,6 +169,7 @@ internal static class CronTools
             {
                 if (promptValue.ValueKind != JsonValueKind.String
                     || string.IsNullOrWhiteSpace(promptValue.GetString())
+                    || !TextBounds.IsPersistable(promptValue.GetString())
                     || promptValue.GetString()!.Length > MaxPromptLength)
                 {
                     error = $"cron_edit prompt must contain 1 to {MaxPromptLength} characters.";
@@ -288,12 +289,12 @@ internal static class CronTools
                 var name = property.Name;
                 if (!allowed.Contains(name))
                 {
-                    error = $"{toolName} arguments contain unsupported property '{name}'.";
+                    error = $"{toolName} arguments contain unsupported property '{TextBounds.BoundDiagnostic(name, 100)}'.";
                     return false;
                 }
                 if (!seen.Add(name))
                 {
-                    error = $"{toolName} arguments contain duplicate property '{name}'.";
+                    error = $"{toolName} arguments contain duplicate property '{TextBounds.BoundDiagnostic(name, 100)}'.";
                     return false;
                 }
                 // JsonDocument defers escaped-surrogate validation until decoding.

@@ -116,16 +116,18 @@ internal static partial class ChannelConfiguration
             if (!Enum.IsDefined(field.Type))
                 throw new InvalidOperationException(
                     $"Channel plugin '{descriptor.Type}' has an unknown configuration field kind.");
-            if (!ConfigurationKey().IsMatch(field.Key) || !keys.Add(field.Key))
+            if (string.IsNullOrEmpty(field.Key) || !ConfigurationKey().IsMatch(field.Key) || !keys.Add(field.Key))
                 throw new InvalidOperationException(
                     $"Channel plugin '{descriptor.Type}' has an invalid or duplicate configuration key.");
             if (string.IsNullOrWhiteSpace(field.Label)
                 || field.Label != field.Label.Trim()
                 || field.Label.Length > 100
+                || !TextBounds.IsPersistable(field.Label)
                 || field.HelpText is { } helpText
                     && (string.IsNullOrWhiteSpace(helpText)
                         || helpText != helpText.Trim()
-                        || helpText.Length > 500))
+                        || helpText.Length > 500
+                        || !TextBounds.IsPersistable(helpText)))
                 throw new InvalidOperationException(
                     $"Channel plugin '{descriptor.Type}' has invalid configuration presentation metadata.");
 
@@ -165,7 +167,7 @@ internal static partial class ChannelConfiguration
         }
     }
 
-    [GeneratedRegex("^[a-z][A-Za-z0-9]{0,99}$", RegexOptions.CultureInvariant)]
+    [GeneratedRegex("^[a-z][A-Za-z0-9]{0,99}\\z", RegexOptions.CultureInvariant)]
     private static partial Regex ConfigurationKey();
 
     private static bool TryReadObject(

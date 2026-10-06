@@ -36,8 +36,10 @@ spec:
           image: harness-server:46b70eebc610
           imagePullPolicy: IfNotPresent
           command:
-            - /bin/sh
-            - -ec
+            - /bin/bash
+            - -euo
+            - pipefail
+            - -c
             - |
               chown 1654:1654 /var/lib/harness/workspaces
               chmod 0750 /var/lib/harness/workspaces

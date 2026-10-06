@@ -20,13 +20,14 @@ internal sealed class ExecJobCancellationCoordinator : IDisposable
 
     internal void Cancel(Guid id)
     {
+        Entry entry;
         lock (_gate)
         {
             ObjectDisposedException.ThrowIf(_disposed, this);
-            if (!_entries.TryGetValue(id, out var entry))
+            if (!_entries.TryGetValue(id, out entry!))
                 _entries[id] = entry = new Entry();
-            entry.Source.Cancel();
         }
+        entry.Source.Cancel();
     }
 
     internal void Complete(Guid id)
@@ -39,18 +40,20 @@ internal sealed class ExecJobCancellationCoordinator : IDisposable
 
     public void Dispose()
     {
+        Entry[] entries;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
-            foreach (var entry in _entries.Values) entry.Source.Dispose();
+            entries = [.. _entries.Values];
             _entries.Clear();
         }
+        foreach (var entry in entries) entry.Source.Dispose();
     }
 
     private sealed class Entry
     {
-        internal CancellationTokenSource Source { get; } = new();
+        internal OwnedCancellationSignal Source { get; } = new();
         internal bool Registered { get; set; }
     }
 }

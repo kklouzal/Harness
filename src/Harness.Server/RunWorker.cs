@@ -62,10 +62,12 @@ internal sealed class RunWorker(
                 _connectionString, stoppingToken, deltaBroadcaster);
             if (subagents is not null) await subagents.RecoverAsync(stoppingToken);
             runtimeRecoveryReadiness.MarkRunsRecovered();
+            await runtimeRecoveryReadiness.WaitAsync(stoppingToken);
             conversationWakeSignal.Signal();
             using var workersLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
             var workers = Enumerable.Range(0, _maxConcurrency)
                 .Select(_ => RunLoopAsync(workersLifetime.Token)).ToArray();
+            Exception? workerFailure = null;
             try
             {
                 var completed = await Task.WhenAny(workers);
@@ -76,10 +78,12 @@ internal sealed class RunWorker(
                         "A run worker exited before Harness shutdown was requested.");
                 }
             }
+            catch (Exception exception) { workerFailure = exception; }
             finally
             {
-                await workersLifetime.CancelAsync();
-                await Task.WhenAll(workers);
+                // Callback failures are observable, but cannot skip joining the
+                // owned workers or dispose their lifetime while work is active.
+                await OwnedTaskSettlement.CancelAndJoinAsync(workersLifetime, workers, workerFailure);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
@@ -182,7 +186,7 @@ internal sealed class RunWorker(
             }
             catch (Exception exception)
             {
-                logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
                 await MarkFailedAsync(
                     _connectionString, claim.Id, FailureText(exception, providerDisplayName),
                     stoppingToken, deltaBroadcaster);
@@ -206,9 +210,9 @@ internal sealed class RunWorker(
                 catch (Exception exception)
                 {
                     execution.RetainAfterCleanupFailure();
-                    logger.LogError(
+                    if (logger.IsEnabled(LogLevel.Error)) logger.LogError(
                         exception,
-                        "Could not confirm interactive session cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
+                        "Could not confirm foreground command/interactive cleanup for run {RunId}; conversation remains blocked until server restart and runtime recovery",
                         claim.Id);
                     using var diagnostic = new CancellationTokenSource(TimeSpan.FromSeconds(7));
                     if (await TryRecordCleanupFailureAsync(_connectionString, claim.Id, logger, diagnostic.Token))
@@ -498,8 +502,11 @@ internal sealed class RunWorker(
             ? new GoalLedgerRefreshSession(
                 token => ObserveGoalLedgerBoundaryAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, token),
                 cancellationToken,
-                exception => logger?.LogWarning(exception,
-                    "Background goal-ledger refresh failed for run {RunId}", claim.Id), timeProvider)
+                exception =>
+                {
+                    if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning(exception,
+                        "Background goal-ledger refresh failed for run {RunId}", claim.Id);
+                }, timeProvider)
             : null;
         using var ledgerListener = ledgerRefresh is null ? null
             : goalLedgerObserver!.Listen(claim.OwnerUserId, claim.ConversationId, invalidatesProjection =>
@@ -2253,6 +2260,7 @@ internal sealed class RunWorker(
                         executionId: call.ExecutionId)
                     : await context.ExecRuntime.ExecuteAsync(
                         context.AgentId,
+                        context.Claim.Id,
                         command,
                         timeout,
                         call.ExecutionId,
@@ -2557,7 +2565,7 @@ internal sealed class RunWorker(
                     }
                     catch (Exception exception) when (results.Count > 0)
                     {
-                        context.Logger?.LogWarning(
+                        if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
                             exception,
                             "Conversation-memory fallback failed for run {RunId}; returning {ResultCount} durable-memory results",
                             context.Claim.Id,
@@ -2747,6 +2755,12 @@ internal sealed class RunWorker(
             await TryPersistCancelledToolAsync(context, call.ExecutionId);
             throw;
         }
+        catch (ForegroundSettlementException)
+        {
+            // Do not give the provider another tool boundary while an owned
+            // command may still be live. Run-level cleanup fences and joins it.
+            throw;
+        }
         catch (ExecJobAdmissionException failure) when (call.Background && call.Command is not null)
         {
             var content = JsonSerializer.Serialize(failure.ProviderPayload());
@@ -2774,7 +2788,7 @@ internal sealed class RunWorker(
                 publicError = "Skill retrieval is unavailable; continue the task without procedural guidance.";
             else if (MemoryTools.IsKnown(call.Call.Name))
             {
-                context.Logger?.LogWarning(
+                if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
                     exception,
                     "Memory tool {MemoryTool} failed for run {RunId}",
                     call.Call.Name,
@@ -2783,7 +2797,7 @@ internal sealed class RunWorker(
             }
             else if (CronTools.IsKnown(call.Call.Name))
             {
-                context.Logger?.LogWarning(
+                if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
                     exception,
                     "Cron tool {CronTool} failed for run {RunId}",
                     call.Call.Name,
@@ -2792,7 +2806,7 @@ internal sealed class RunWorker(
             }
             else if (call.Call.Name == YieldUntilTool.Name)
             {
-                context.Logger?.LogWarning(
+                if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
                     exception,
                     "Conversation wake tool failed for run {RunId}",
                     context.Claim.Id);
@@ -2977,7 +2991,7 @@ internal sealed class RunWorker(
         {
             CronMutationStatus.NotFound => "Scheduled job was not found for this agent.",
             CronMutationStatus.Active =>
-                "A scheduled job cannot be changed while its run is queued or active. Cancel or wait for it to finish.",
+                "A scheduled job cannot be changed while its run is queued or active; deletion also requires delegated and background processes to settle. Wait or inspect execution status before retrying.",
             CronMutationStatus.Conflict =>
                 "The scheduled job changed since it was listed; call cron_list before retrying.",
             _ => "Scheduled job mutation failed."
@@ -3307,7 +3321,7 @@ internal sealed class RunWorker(
         }
         catch (Exception error) when (GoalAuxiliaryFailure(error, token))
         {
-            logger?.LogWarning("Goal guidance unavailable for run {RunId}: {FailureType}", claim.Id, error.GetType().Name);
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Goal guidance unavailable for run {RunId}: {FailureType}", claim.Id, error.GetType().Name);
             return null;
         }
     }
@@ -3327,7 +3341,7 @@ internal sealed class RunWorker(
         }
         catch (Exception error) when (GoalAuxiliaryFailure(error, token))
         {
-            logger?.LogWarning("Goal guidance preparation deferred for run {RunId}: {FailureType}", claim.Id, error.GetType().Name);
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Goal guidance preparation deferred for run {RunId}: {FailureType}", claim.Id, error.GetType().Name);
             return session.RestoreRetainedInput(messages, nativeInputOnly);
         }
     }
@@ -3341,7 +3355,7 @@ internal sealed class RunWorker(
         try { await session.SubmitAsync(messages, deadline.Token); return messages; }
         catch (Exception error) when (GoalAuxiliaryFailure(error, token))
         {
-            logger?.LogWarning("Goal guidance not submitted for run {RunId}: {FailureType}", run, error.GetType().Name);
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Goal guidance not submitted for run {RunId}: {FailureType}", run, error.GetType().Name);
             return session.WithoutUnsubmittedInput(messages);
         }
     }
@@ -3360,7 +3374,9 @@ internal sealed class RunWorker(
     {
         try { await operation(); }
         catch (Exception error) when (GoalAuxiliaryFailure(error, parent))
-        { logger?.LogWarning("Guidance receipt remains unconfirmed for run {RunId}: {FailureType}", run, error.GetType().Name); }
+        {
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Guidance receipt remains unconfirmed for run {RunId}: {FailureType}", run, error.GetType().Name);
+        }
     }
 
     private static async Task ReleaseSkillsAsync(SkillContextSession session, ILogger<RunWorker>? logger, Guid runId)
@@ -3370,7 +3386,7 @@ internal sealed class RunWorker(
         catch (Exception exception) when (exception is NpgsqlException or TimeoutException or OperationCanceledException)
         {
             // Run settlement/restart recovery also ends protection if storage is unavailable.
-            logger?.LogWarning("Skill dispatch protection will reconcile with run settlement for {RunId}", runId);
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Skill dispatch protection will reconcile with run settlement for {RunId}", runId);
         }
     }
 
@@ -3389,7 +3405,7 @@ internal sealed class RunWorker(
         {
             // The input may already be accepted. Do not discard model output or
             // retry the input over an auxiliary receipt failure.
-            logger?.LogWarning("Skill receipt remains unconfirmed for run {RunId}", runId);
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Skill receipt remains unconfirmed for run {RunId}", runId);
         }
     }
 
@@ -3400,7 +3416,7 @@ internal sealed class RunWorker(
         try { return await session.PrepareAsync(messages, goals?.Content, token, atBoundary, systemRole, nativeInputOnly); }
         catch (SkillSelectionUnavailableException exception)
         {
-            logger?.LogWarning("Skill selection unavailable for run {RunId}; retained guidance preserved", runId);
+            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Skill selection unavailable for run {RunId}; retained guidance preserved", runId);
             return exception.Messages;
         }
     }
@@ -3763,7 +3779,7 @@ internal sealed class RunWorker(
         }
         catch (Exception exception)
         {
-            logger.LogWarning(
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                 exception,
                 "Could not mark interrupted run {RunId} failed during shutdown; startup recovery will retry",
                 runId);
@@ -4757,6 +4773,7 @@ internal sealed class RunWorker(
             TimeoutException => "Provider call timed out.",
             OperationCanceledException => "Run was cancelled.",
             GoalLedgerUnavailableException => Bound(exception.Message, MaxErrorLength),
+            ForegroundSettlementException => Bound(exception.Message, MaxErrorLength),
             InvalidOperationException => Bound(exception.Message, MaxErrorLength),
             _ => "Run failed unexpectedly."
         };

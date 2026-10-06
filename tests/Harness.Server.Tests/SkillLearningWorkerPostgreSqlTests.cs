@@ -23,6 +23,10 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task ForegroundArrivalDuringCountingDefersWithoutConsumingGenerationRetry() => RunLearningAsync(false, 1, deferDuringCount: true);
 
     [PostgreSqlFact]
+    public Task ForegroundArrivalDuringRuntimePolicyReadDefersWithoutConsumingGenerationRetry() =>
+        RunLearningAsync(false, 1, deferDuringSettings: true);
+
+    [PostgreSqlFact]
     public Task IncompleteOutputPersistsBoundedFailureAndUsageWithoutRetry() => RunLearningAsync(false, 1, incomplete: true);
 
     [PostgreSqlFact]
@@ -60,7 +64,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task PreviouslySpentAttemptReducesCorrectionAllowance() => RunLearningAsync(false, 2,
         repairStage: "submit_skill_discovery", exhaustCorrections: true, initialAttempts: 1);
 
-    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false)
+    private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false, bool deferDuringSettings = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
         var config = PostgresTestSupport.Configuration(cs, $"skill-loop-{Guid.NewGuid():N}", "Skill loop test");
@@ -93,11 +97,16 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                 await transaction.CommitAsync(ct);
             }
             await store.RequestHistoryAsync(owner.Id, agent, ct);
-            var provider = new ProviderConfig(Guid.NewGuid(), owner.Id, "Mock learner", "skill-test", null, "mock", TimeSpan.FromSeconds(5), true, 0);
-            var plugin = new LearningPlugin(candidate, message, incomplete, nullOutput, missingCall, predecessor, capacityExceeded, repairStage, exhaustCorrections, rejectedFunction, emptyArguments);
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config)
+                .GetDefaultChatAsync(owner.Id, ct)) with
+            { RequestTimeout = TimeSpan.FromSeconds(5) };
+            var plugin = new LearningPlugin(provider.Type, candidate, message, incomplete, nullOutput, missingCall, predecessor, capacityExceeded, repairStage, exhaustCorrections, rejectedFunction, emptyArguments);
             var activity = new SkillProviderActivity();
+            IDisposable? foregroundDuringPreflight = null;
+            var runtime = deferDuringSettings ? new PreflightRuntimeSettings(
+                () => foregroundDuringPreflight = activity.BeginForeground(provider)) : null;
             using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
-                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance, runtime);
             using (var foreground = activity.BeginForeground(provider))
             {
                 Assert.True(await worker.ProcessOneAsync(ct));
@@ -105,10 +114,9 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             }
             await using (var available = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection))
             { available.Parameters.AddWithValue("conversation", conversation); await available.ExecuteNonQueryAsync(ct); }
-            if (deferDuringCount)
+            if (deferDuringCount || deferDuringSettings)
             {
-                IDisposable? foregroundDuringCount = null;
-                plugin.OnCount = () => foregroundDuringCount = activity.BeginForeground(provider);
+                if (deferDuringCount) plugin.OnCount = () => foregroundDuringPreflight = activity.BeginForeground(provider);
                 try
                 {
                     Assert.True(await worker.ProcessOneAsync(ct));
@@ -136,7 +144,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                     await store.DeferUndispatchedAsync(job, receipt, ct);
                     Assert.NotNull(await store.NextAsync(ct));
                 }
-                finally { plugin.OnCount = null; foregroundDuringCount?.Dispose(); }
+                finally { plugin.OnCount = null; runtime?.Disable(); foregroundDuringPreflight?.Dispose(); }
             }
             if (initialAttempts > 0)
             {
@@ -235,6 +243,20 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    private sealed class PreflightRuntimeSettings(Action callback) : IRuntimeSettingsAccessor
+    {
+        private Action? pending = callback;
+        internal void Disable() => pending = null;
+        public async Task<RuntimeSettings> GetAsync(CancellationToken cancellationToken = default)
+        {
+            // Model the independently awaited store boundary, not just a sync getter.
+            await Task.Yield();
+            cancellationToken.ThrowIfCancellationRequested();
+            pending?.Invoke();
+            return await new StaticRuntimeSettingsAccessor(16).GetAsync(cancellationToken);
+        }
+    }
+
     private sealed class Registry(ProviderConfig provider) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
@@ -244,9 +266,9 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => throw new InvalidOperationException("Skill learning must use the goal-ledger provider.");
         public Task<ProviderConfig?> GetDefaultSkillLearningAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
     }
-    private sealed class LearningPlugin(bool candidate, Guid source, bool incomplete, bool nullOutput, bool missingCall, StoredSkill? predecessor, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
+    private sealed class LearningPlugin(string providerType, bool candidate, Guid source, bool incomplete, bool nullOutput, bool missingCall, StoredSkill? predecessor, bool capacityExceeded, string? repairStage, bool exhaustCorrections, bool rejectedFunction, bool emptyArguments) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
     {
-        public ProviderPluginDescriptor Descriptor { get; } = new("skill-test", "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
+        public ProviderPluginDescriptor Descriptor { get; } = new(providerType, "Mock learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
         public int Calls { get; private set; }
         public Action? OnCount { get; set; }
         public string? ReviewedBody { get; private set; }

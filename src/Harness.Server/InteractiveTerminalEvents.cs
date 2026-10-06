@@ -58,7 +58,8 @@ internal static class InteractiveTerminalEvents
         }
         catch (Exception exception)
         {
-            loggerFactory.CreateLogger("InteractiveTerminalEvents").LogWarning(
+            var failureLogger = loggerFactory.CreateLogger("InteractiveTerminalEvents");
+            if (failureLogger.IsEnabled(LogLevel.Warning)) failureLogger.LogWarning(
                 exception,
                 "Could not attach terminal observer for run {RunId}",
                 runId);
@@ -151,7 +152,7 @@ internal static class InteractiveTerminalEvents
         }
         catch (Exception exception)
         {
-            logger.LogWarning(
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                 exception,
                 "Terminal output stream failed for run {RunId} and session {SessionId}",
                 runId,

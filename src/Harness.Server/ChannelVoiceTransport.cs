@@ -20,7 +20,8 @@ internal sealed record CloakVoiceUtterance(
             if (!item.TryGetProperty(name, out var property)
                 || property.ValueKind != JsonValueKind.String
                 || string.IsNullOrWhiteSpace(property.GetString())
-                || property.GetString()!.Length > maximum)
+                || property.GetString()!.Length > maximum
+                || !TextBounds.IsPersistable(property.GetString()!))
                 throw new ChannelProtocolException(
                     $"Cloak returned an invalid voice {name} field.");
             return property.GetString()!;
@@ -37,11 +38,17 @@ internal sealed record CloakVoiceUtterance(
                     "Cloak returned an invalid voice occurredAt field.");
             occurredAt = parsed.ToUniversalTime();
         }
-        var displayName = value.TryGetProperty("userDisplayName", out var display)
-                          && display.ValueKind == JsonValueKind.String
-                          && !string.IsNullOrWhiteSpace(display.GetString())
-                          && display.GetString()!.Length <= 500
-            ? display.GetString() : null;
+        string? displayName = null;
+        if (value.TryGetProperty("userDisplayName", out var display) && display.ValueKind != JsonValueKind.Null)
+        {
+            if (display.ValueKind != JsonValueKind.String)
+                throw new ChannelProtocolException("Cloak returned an invalid voice userDisplayName field.");
+            try { displayName = display.GetString(); }
+            catch (InvalidOperationException)
+            { throw new ChannelProtocolException("Cloak returned an invalid voice userDisplayName field."); }
+            if (string.IsNullOrWhiteSpace(displayName) || displayName.Length > 500 || !TextBounds.IsPersistable(displayName))
+                throw new ChannelProtocolException("Cloak returned an invalid voice userDisplayName field.");
+        }
         var mediaType = Required(value, "mediaType", 100);
         if (!mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
             throw new ChannelProtocolException(
@@ -55,16 +62,20 @@ internal sealed record CloakVoiceUtterance(
 
 internal sealed record ChannelVoiceIngressItem(
     ChannelAccountContext Account,
-    CloakVoiceUtterance Utterance);
+    CloakVoiceUtterance Utterance,
+    CloakSpoolOwnership.Lease Spool);
 
-internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
+internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings, CloakSpoolOwnership spools)
 {
+    private readonly object _cleanupGate = new();
+    private readonly Dictionary<string, CloakSpoolOwnership.Lease> _failedCleanup = new(StringComparer.Ordinal);
+    private readonly Queue<ChannelVoiceIngressItem> _retained = new();
     private const int Capacity = 32;
     private readonly Channel<ChannelVoiceIngressItem> _channel =
         Channel.CreateBounded<ChannelVoiceIngressItem>(new BoundedChannelOptions(Capacity)
         {
             FullMode = BoundedChannelFullMode.Wait,
-            SingleReader = true,
+            SingleReader = false,
             SingleWriter = false
         });
 
@@ -72,14 +83,45 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
         ChannelAccountContext account,
         CloakVoiceUtterance utterance)
     {
-        if (_channel.Writer.TryWrite(new(account, utterance))) return true;
-        DeleteIfOwned(account.Id, utterance.AudioPath);
+        // Reserve before the Node reader hands ownership to any queued consumer.
+        CloakSpoolOwnership.Lease lease;
+        try { lease = spools.Reserve(account.Id, utterance.AudioPath, ".wav", "D"); }
+        catch (ChannelAuthenticationUnavailableException)
+        {
+            // This native WAV is complete but never admitted. Confirm exact
+            // unowned unlink before reporting an ordinary bounded rejection.
+            spools.DeleteUnowned(account.Id, utterance.AudioPath, ".wav", "D");
+            return false;
+        }
+        return TryEnqueueOwned(new(account, utterance, lease));
+    }
+
+    internal bool TryEnqueueOwned(ChannelVoiceIngressItem item)
+    {
+        lock (_cleanupGate)
+            if (!item.Spool.Token.IsCancellationRequested && _channel.Writer.TryWrite(item)) return true;
+        Finish(item.Spool);
         return false;
     }
 
-    internal ValueTask<ChannelVoiceIngressItem> ReadAsync(
-        CancellationToken cancellationToken) =>
-        _channel.Reader.ReadAsync(cancellationToken);
+    internal async ValueTask<ChannelVoiceIngressItem> ReadAsync(CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            lock (_cleanupGate)
+            {
+                if (_retained.TryDequeue(out var retained)) return retained;
+                if (_channel.Reader.TryRead(out var item)) return item;
+            }
+            if (!await _channel.Reader.WaitToReadAsync(cancellationToken))
+            {
+                lock (_cleanupGate)
+                    if (_retained.TryDequeue(out var retained)) return retained;
+                throw new ChannelClosedException();
+            }
+        }
+    }
 
     internal string ValidateOwnedPath(Guid accountId, string path)
     {
@@ -96,10 +138,72 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
         // Cleanup intentionally checks ownership, not payload validity. A zero-length,
         // oversized, or symlink spool is invalid for admission but is still safe to
         // unlink when the directory itself proves that this account owns the entry.
-        try { File.Delete(ResolveOwnedPath(accountId, path)); }
-        catch (Exception exception) when (exception is IOException
-                or UnauthorizedAccessException or ChannelProtocolException)
-        { }
+        var owned = ResolveOwnedPath(accountId, path);
+        try { spools.DeleteUnowned(accountId, owned, ".wav", "D"); }
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        {
+            _channel.Writer.TryComplete();
+            throw new ChannelProtocolException("Cloak owned voice spool cleanup failed; its path remains retained.", exception);
+        }
+    }
+
+    internal void Finish(CloakSpoolOwnership.Lease lease)
+    {
+        try { lease.Finish(); }
+        catch
+        {
+            lock (_cleanupGate)
+            {
+                _channel.Writer.TryComplete();
+                _failedCleanup[lease.Path] = lease;
+            }
+            throw;
+        }
+        lock (_cleanupGate) _failedCleanup.Remove(lease.Path);
+    }
+
+    internal async Task ConsumeAsync(ChannelVoiceIngressItem item,
+        Func<CancellationToken, Task> consume, CancellationToken cancellationToken)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, item.Spool.Token);
+        Exception? primary = null;
+        try { await consume(lifetime.Token); }
+        catch (Exception exception) { primary = exception; throw; }
+        finally
+        {
+            try { Finish(item.Spool); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Cloak voice admission and owned utterance cleanup failed.", primary, cleanup); }
+        }
+    }
+
+    internal void CancelAccount(Guid accountId) => DiscardPending(accountId);
+    internal void CloseAndDiscardPending() => DiscardPending(null);
+
+    private void DiscardPending(Guid? accountId)
+    {
+        var discard = new List<CloakSpoolOwnership.Lease>();
+        lock (_cleanupGate)
+        {
+            if (accountId is null) _channel.Writer.TryComplete();
+            var keep = new List<ChannelVoiceIngressItem>();
+            while (_retained.TryDequeue(out var retained))
+                if (accountId is null || retained.Account.Id == accountId) discard.Add(retained.Spool);
+                else keep.Add(retained);
+            while (_channel.Reader.TryRead(out var item))
+                if (accountId is null || item.Account.Id == accountId) discard.Add(item.Spool);
+                else keep.Add(item);
+            foreach (var item in keep)
+                if (!_channel.Writer.TryWrite(item))
+                    _retained.Enqueue(item); // A closed writer cannot discard another account's FIFO.
+            discard.AddRange(_failedCleanup.Values.Where(item => accountId is null || item.Account == accountId));
+        }
+        var failures = new List<Exception>();
+        foreach (var lease in discard.Distinct())
+            try { Finish(lease); }
+            catch (Exception exception) { failures.Add(exception); }
+        if (failures.Count > 0)
+            throw new AggregateException("Cloak voice queue closed, but owned pending spool cleanup failed.", failures);
     }
 
     private string ResolveOwnedPath(Guid accountId, string path)
@@ -108,13 +212,7 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings)
         {
             var root = Path.GetFullPath(Path.Combine(settings.MediaRootPath,
                 accountId.ToString("N")));
-            var fullPath = Path.GetFullPath(path);
-            var comparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (!string.Equals(Path.GetDirectoryName(fullPath), root, comparison))
-                throw new ChannelProtocolException(
-                    "Cloak voice audio is outside its account spool.");
-            return fullPath;
+            return CloakSpoolOwnership.Validate(root, path, ".wav", "D");
         }
         catch (Exception exception) when (exception is ArgumentException
                 or NotSupportedException or IOException)
@@ -129,6 +227,7 @@ internal sealed class ChannelVoiceIngressWorker(
     IConfiguration configuration,
     ChannelVoiceIngressQueue queue,
     ProviderSpeechService speech,
+    CloakRuntimeHost cloak,
     ChannelInboxStore inbox,
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelVoiceIngressWorker> logger) : BackgroundService
@@ -139,9 +238,10 @@ internal sealed class ChannelVoiceIngressWorker(
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await readiness.WaitAsync(stoppingToken);
+        Exception? primary = null;
         try
         {
+            await readiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 var item = await queue.ReadAsync(stoppingToken);
@@ -149,21 +249,28 @@ internal sealed class ChannelVoiceIngressWorker(
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        catch (Exception exception) { primary = exception; throw; }
+        finally
+        {
+            try { queue.CloseAndDiscardPending(); }
+            catch (Exception cleanup) when (primary is not null) { throw new AggregateException("Cloak voice worker and queue cleanup failed.", primary, cleanup); }
+        }
     }
 
-    private async Task ProcessAsync(
-        ChannelVoiceIngressItem item,
-        CancellationToken cancellationToken)
+    private Task ProcessAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken) =>
+        queue.ConsumeAsync(item, token => ProcessCoreAsync(item, token), cancellationToken);
+
+    private async Task ProcessCoreAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken)
     {
-        string? path = null;
         try
         {
-            path = queue.ValidateOwnedPath(item.Account.Id, item.Utterance.AudioPath);
+            var path = queue.ValidateOwnedPath(item.Account.Id, item.Utterance.AudioPath);
             if (!await IsAuthorizedAsync(item, cancellationToken))
             {
-                logger.LogInformation(
-                    "Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
-                    item.Utterance.NativeUserId, item.Account.Id);
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation(
+                        "Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
+                        item.Utterance.NativeUserId, item.Account.Id);
                 return;
             }
             await using var audio = new FileStream(path, FileMode.Open, FileAccess.Read,
@@ -178,16 +285,20 @@ internal sealed class ChannelVoiceIngressWorker(
                 item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
                 item.Utterance.NativeMessageId, null, transcription.Text,
                 item.Utterance.OccurredAt, "voice"), cancellationToken);
+            await cloak.ReportVoiceIngressAsync(item.Account, succeeded: true);
+        }
+        catch (OperationCanceledException) when (item.Spool.Token.IsCancellationRequested)
+        {
+            // Account teardown, not global worker shutdown; cleanup below still
+            // joins the provider call/stream before retiring this exact lease.
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(exception,
-                "Cloak voice utterance for account {AccountId} could not be admitted",
-                item.Account.Id);
-        }
-        finally
-        {
-            queue.DeleteIfOwned(item.Account.Id, item.Utterance.AudioPath);
+            try { await cloak.ReportVoiceIngressAsync(item.Account, succeeded: false); }
+            catch (Exception persistence)
+            { throw new AggregateException("Cloak voice admission failed and its owned warning could not be recorded.", exception, persistence); }
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Cloak voice utterance could not be admitted for account {AccountId}", item.Account.Id);
         }
     }
 
@@ -381,8 +492,9 @@ internal sealed class ChannelVoiceOutboxWorker(
                 }
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
-                    logger.LogWarning(exception, "Voice delivery {DeliveryId} failed",
-                        item?.Id);
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Voice delivery {DeliveryId} failed",
+                            item?.Id);
                     if (item is not null)
                     {
                         try
@@ -392,9 +504,10 @@ internal sealed class ChannelVoiceOutboxWorker(
                         }
                         catch (Exception persistenceException)
                         {
-                            logger.LogWarning(persistenceException,
-                                "Voice delivery {DeliveryId} outcome could not be persisted",
-                                item.Id);
+                            if (logger.IsEnabled(LogLevel.Warning))
+                                logger.LogWarning(persistenceException,
+                                    "Voice delivery {DeliveryId} outcome could not be persisted",
+                                    item.Id);
                         }
                     }
                     else await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
@@ -415,46 +528,61 @@ internal sealed class ChannelVoiceOutboxWorker(
                 cancellationToken);
             return;
         }
-        var session = await cloak.ReadVoiceSessionAsync(item.AccountId, cancellationToken);
-        if (session.Status != "connected" || !session.CanSpeak
-            || session.ScopeId != item.Target.ScopeId
-            || session.ConversationId != item.Target.ConversationId)
-        {
-            await store.CompleteAsync(item, "skipped",
-                "The bot was not media-ready in the source voice channel when the response completed.",
-                cancellationToken);
-            return;
-        }
-
         foreach (var chunk in SpeechChunks(SpokenContent(item.Content)))
         {
             var directory = Path.Combine(settings.MediaRootPath,
                 item.AccountId.ToString("N"));
-            Directory.CreateDirectory(directory);
             var path = Path.Combine(directory, $"{Guid.NewGuid():N}.audio");
+            var spool = await cloak.ReserveOwnedAudioAsync(item.AccountId, path, cancellationToken);
+            if (spool is null)
+            {
+                await store.CompleteAsync(item, "skipped", "The bot was not media-ready in the source voice channel when the response completed.", cancellationToken);
+                return;
+            }
             var transferred = false;
+            Exception? primary = null;
             try
             {
-                await using (var destination = new FileStream(path, FileMode.CreateNew,
-                    FileAccess.Write, FileShare.None, 81_920,
-                    FileOptions.Asynchronous | FileOptions.SequentialScan))
-                    await speech.SynthesizeAsync(item.OwnerUserId,
-                        new(chunk), destination, cancellationToken);
+                using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, spool.Token);
+                var session = await cloak.ReadVoiceSessionAsync(item.AccountId, lifetime.Token);
+                if (session.Status != "connected" || !session.CanSpeak
+                    || session.ScopeId != item.Target.ScopeId || session.ConversationId != item.Target.ConversationId)
+                {
+                    await store.CompleteAsync(item, "skipped", "The bot was not media-ready in the source voice channel when the response completed.", lifetime.Token);
+                    return;
+                }
+                await WriteOwnedAudioAsync(spool, async (destination, token) =>
+                    await speech.SynthesizeAsync(item.OwnerUserId, new(chunk), destination, token), lifetime.Token);
                 transferred = true;
-                await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, path, cancellationToken);
+                await cloak.PlayOwnedAudioAsync(item.AccountId, item.Target, spool, lifetime.Token);
             }
+            catch (Exception exception) { primary = exception; throw; }
             finally
             {
-                try { if (!transferred) File.Delete(path); }
-                catch (Exception exception) when (
-                    exception is IOException or UnauthorizedAccessException)
+                try
                 {
-                    logger.LogWarning(exception,
-                        "Could not remove temporary voice audio {AudioPath}", path);
+                    if (!transferred)
+                        spool.Finish();
                 }
+                catch (Exception cleanup) when (primary is not null)
+                { throw new AggregateException("Voice synthesis and owned audio cleanup failed.", primary, cleanup); }
             }
         }
         await store.CompleteAsync(item, "played", null, cancellationToken);
+    }
+
+    // Caller already owns the account lease; it retains ownership across both
+    // this stream's actual close and subsequent native handoff/cleanup.
+    internal static async Task WriteOwnedAudioAsync(CloakSpoolOwnership.Lease spool,
+        Func<Stream, CancellationToken, Task> synthesize, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        spool.Token.ThrowIfCancellationRequested();
+        Directory.CreateDirectory(Path.GetDirectoryName(spool.Path)!);
+        await using var destination = new FileStream(spool.Path, FileMode.CreateNew,
+            FileAccess.Write, FileShare.None, 81_920,
+            FileOptions.Asynchronous | FileOptions.SequentialScan);
+        await synthesize(destination, cancellationToken);
     }
 
     internal static IReadOnlyList<string> SpeechChunks(string content)

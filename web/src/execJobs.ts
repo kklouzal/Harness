@@ -2,6 +2,8 @@ import { createElement, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
 import { execJobReadiness } from './execJobScheduling.ts'
+import { decodeExecJobScheduling } from './execJobScheduling.ts'
+import { isRecord } from './jsonValues.ts'
 
 export type { ExecJob, InteractiveSession } from './appTypes.ts'
 
@@ -10,6 +12,25 @@ export type ExecJobDetail = ExecJob & {
   stderrTail: string
   stdoutTruncated: boolean
   stderrTruncated: boolean
+  stdoutTailAvailable?: boolean | null
+  stderrTailAvailable?: boolean | null
+  stdoutTailError?: string | null
+  stderrTailError?: string | null
+}
+
+export function decodeExecJobDetail(value: unknown): ExecJobDetail {
+  decodeExecJobScheduling(value)
+  if (!isRecord(value) || typeof value.stdoutTail !== 'string' || typeof value.stderrTail !== 'string' ||
+      typeof value.stdoutTruncated !== 'boolean' || typeof value.stderrTruncated !== 'boolean')
+    throw new Error('Background job output metadata is invalid.')
+  for (const stream of ['stdout', 'stderr']) {
+    const available = `${stream}TailAvailable`, error = `${stream}TailError`
+    if (Object.hasOwn(value, available) && value[available] !== null && typeof value[available] !== 'boolean' ||
+        Object.hasOwn(value, error) && value[error] !== null && typeof value[error] !== 'string' ||
+        value[available] === true && typeof value[error] === 'string')
+      throw new Error('Background job output availability is invalid.')
+  }
+  return value as ExecJobDetail
 }
 
 export type ExecJobDetailRequest = {
@@ -92,13 +113,20 @@ function value(label: string, content: ReactNode) {
   return createElement('div', { key: label }, createElement('dt', null, label), createElement('dd', null, content))
 }
 
-function output(label: string, text: string, bytes: number, truncated: boolean) {
+function output(label: string, text: string, bytes: number, truncated: boolean,
+  available: boolean | null | undefined, error: string | null | undefined) {
   return createElement('section', { className: 'job-output', key: label },
     createElement('div', { className: 'job-output-heading' },
       createElement('strong', null, label),
       createElement('span', null, `${formatExecJobBytes(bytes)} recorded · ${truncated ? 'showing bounded tail' : 'no truncation reported'}`),
     ),
-    createElement('pre', null, text || `No ${label.toLowerCase()} output.`),
+    available === false
+      ? createElement('p', { role: 'alert', className: 'job-error' },
+        `${label} tail unavailable.${error ? ` ${error}` : ''} Recorded byte counts are unchanged; this is not proof of empty output.`)
+      : [available == null && createElement('p', { key: 'availability', className: 'muted' },
+        `${label} tail availability was not reported.${error ? ` ${error}` : ''}`),
+      createElement('pre', { key: 'tail' }, text || (available === true
+        ? `No ${label.toLowerCase()} output.` : `No ${label.toLowerCase()} tail text was returned.`))],
   )
 }
 
@@ -264,8 +292,8 @@ export function RuntimeInspector({
       selectedJob.error && createElement('p', { className: 'job-error', role: 'alert' }, selectedJob.error),
       detailLoading && createElement('p', { className: 'muted job-detail-loading', role: 'status' }, 'Loading output tails…'),
       !detailLoading && detail?.id === selectedJob.id && [
-        output('stdout', detail.stdoutTail, selectedJob.stdoutBytes, detail.stdoutTruncated),
-        output('stderr', detail.stderrTail, selectedJob.stderrBytes, detail.stderrTruncated),
+        output('stdout', detail.stdoutTail, selectedJob.stdoutBytes, detail.stdoutTruncated, detail.stdoutTailAvailable, detail.stdoutTailError),
+        output('stderr', detail.stderrTail, selectedJob.stderrBytes, detail.stderrTruncated, detail.stderrTailAvailable, detail.stderrTailError),
       ],
     ),
     ),

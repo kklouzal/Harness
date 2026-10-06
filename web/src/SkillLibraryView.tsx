@@ -9,7 +9,7 @@ import {
   type SkillLibraryRequest, type SkillSummary,
 } from './skillLibrary.ts'
 
-export function SkillLibraryView({ request: send = api }: { request?: SkillLibraryRequest }) {
+export function SkillLibraryView({ request: send = api, onContextChange }: { request?: SkillLibraryRequest; onContextChange?: () => void }) {
   const [mode, setMode] = useState<SkillMode | null>(null)
   const [skills, setSkills] = useState<SkillSummary[]>([])
   const [mining, setMining] = useState<MiningStatus | null>(null)
@@ -65,6 +65,7 @@ export function SkillLibraryView({ request: send = api }: { request?: SkillLibra
         <SkillModeControl mode={mode} disabled={busy} onChange={nextMode => {
           void perform(async signal => {
             const settings = await send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { ...jsonRequest({ mode: nextMode }, 'PUT'), signal })
+            onContextChange?.()
             const savedMode = decodeSkillMode(settings)
             if (!signal.aborted) setMode(savedMode)
           })
@@ -116,6 +117,7 @@ export function SkillLibraryView({ request: send = api }: { request?: SkillLibra
               })}>Read skill</button>
               {skill.status !== 'retired' && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
                 await send<void>(librarySkillPath(skill.id, 'retire'), { method: 'POST', signal })
+                onContextChange?.()
                 if (!signal.aborted) {
                   setSkills(items => items.map(item => item.id === skill.id ? { ...item, status: 'retired' } : item))
                   setDetail(null); setNotice('Skill retired from future selection across all your agents.')
@@ -126,6 +128,7 @@ export function SkillLibraryView({ request: send = api }: { request?: SkillLibra
                 if (!window.confirm(`Permanently delete “${skill.title}” from the shared library? Active runs using it will stop across all your agents.`)) return
                 void perform(async signal => {
                   await send<void>(librarySkillPath(skill.id), { method: 'DELETE', signal })
+                  onContextChange?.()
                   if (!signal.aborted) {
                     setRefreshNeeded(true)
                     setSkills(items => items.filter(item => item.id !== skill.id))
@@ -140,6 +143,7 @@ export function SkillLibraryView({ request: send = api }: { request?: SkillLibra
               <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{detail.body}</pre>
               {canActivateSkill(mode, detail) && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
                 await send<void>(librarySkillPath(skill.id, 'activate'), { ...jsonRequest({ expectedRevision: detail.revision }), signal })
+                onContextChange?.()
                 if (!signal.aborted) {
                   setSkills(items => items.map(item => item.id === skill.id ? { ...item, status: 'active', revision: detail.revision } : item))
                   setDetail(null); setNotice('Reviewed skill activated for use across all your agents.')

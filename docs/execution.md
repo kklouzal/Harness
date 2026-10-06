@@ -34,9 +34,60 @@ An `exec` success means the process exited successfully, not that every printed 
 
 Landlock confines persistent access to that workspace plus permitted immutable tools/configuration and standard devices. Other agents’ workspaces and server-control files remain denied. The sidecar still shares its network, PID/user environment and volatile filesystems among commands; this is not a hostile-tenant VM boundary.
 
+The trusted PID1 runtime and native supervisors disable their own dumpability so
+same-UID workspace commands cannot reopen their process descriptors or debug
+control/cleanup authority through `/proc`. Executed workspace programs retain
+normal dumpability and their supported debugging tools. Failure to establish the
+runtime-owner guard prevents startup, rather than weakening that boundary.
+
+After establishing a fresh PID1 container lifetime and before command admission,
+startup reclaims only the previous lifetime's validated protected proof cache
+(at most 65,536 lower-case GUID-named regular files, each 0 or 1 byte). Invalid entries,
+links, excess cache or cleanup failures stop startup; the control token and other
+control files are not cache and are not removed. Live-owner proofs are never
+reclaimed by a periodic scan or mistaken for persistent execution authority.
+
 ## Output and file operations
 
 Foreground stdout/stderr have separate 65,536-byte inline previews. Exact captured bytes that exceed the inline representation are spilled to `.harness/exec-output/<execution-id>/`; the result provides a deterministic marker/path and counts. UTF-8 replacement in a readable preview is not proof of original binary identity. Read the spill or use binary file modes when exact bytes matter. A spill failure is explicit rather than a successful truncated result.
+
+The isolated runtime tracks foreground commands by agent/run/tool ID and the
+recovered runtime generation, using the same protected native proof authority as
+background work. Closing a run fences late requests before joining its foreground
+commands and PTYs; detached background jobs remain separately owned. A disconnected
+request, supervisor exit, empty output, or terminal database status is not settlement
+proof. An uncertain foreground acknowledgement stops the run; failed cleanup keeps
+its conversation quarantined rather than continuing into another tool/model call.
+
+Foreground admission is bounded to 64 concurrently occupied commands (matching
+the declared maximum run-worker count), independently of the background allowance
+(at most 32). Parallel waves share this allowance; exhaustion rejects before any
+process starts. The registry retains at most 65,536 execution IDs and closed-run
+fences until confirmed generation recovery. Background and foreground recovery
+must both finish before workers dispatch new work. Physical confirmation does not
+prove task success or make repeating external effects safe.
+
+Private runtime replies have operation-specific deadlines covering headers and
+body reads. Foreground and finite background commands allow their rounded-up
+native timeout plus 20 seconds; explicitly unlimited background services remain
+caller-owned without a reply deadline. Interactive actions allow their requested
+wait plus 20 seconds, browser actions 75+20 seconds, PTY reads their requested wait
+plus 5 seconds, and PTY lists 5 seconds. Scoped/startup closure allows 35 seconds,
+file cancellation 25 seconds, and fenced startup recovery 40 seconds, derived
+from the native 20-second join and bounded availability/receipt allowances.
+An earlier caller deadline still wins. Expiry means the reply is unavailable,
+not that the action was unreceived or processes settled: mutating requests are
+never replayed, and existing scope cleanup or background lease quarantine applies.
+
+These private server/sidecar protocol changes require matching new server and
+execution images at an authorized cutover. Mixed-version cleanup responses are
+rejected, not interpreted as confirmation. Source development does not alter the
+currently deployed runtime or recover existing production work.
+
+Deleting a scheduled job also deletes its private conversation history. It is
+therefore blocked while that conversation or a delegated child has active work
+or an occupied background-process lease, even when the scheduled parent run is
+already terminal. Deletion fences admission before rechecking those guards.
 
 `file_list` and `file_search` report actual bounded traversal/search progress. Discovery is budgeted before collecting arbitrarily many directory entries; hidden/skipped/failed metadata work does not provide unlimited free scanning. Truncation and permission limitations must not be interpreted as “no file exists.”
 
@@ -45,6 +96,13 @@ Search bounds the read itself by the smaller of the per-file limit and the remai
 `file_read` supports `utf8`, `hex`, and `base64`. Binary modes use byte offsets and independently decodable chunks, reject line selectors, preserve whole-file hashing, and continue with `next_byte`; encoded data contains no prose truncation marker. Text interpretation must distinguish incomplete UTF-8 boundaries from invalid data.
 
 `file_edit` has its existing hash/provenance controls, including `require_sha256_match: true` for strict revision matching. Do not describe a stale edit as applied. Unique relocation/default behavior and source anchors are separate from strict matching. `file_create` and artifact paths reject escapes/symlinks according to their confined filesystem contracts.
+
+The 16MiB file-mutation ceiling applies to both the existing file and the edited
+UTF-8 result, not its character count. First-party edits of the same path are
+serialized and revalidated before atomic replacement. This is optimistic conflict
+detection, not a filesystem transaction with arbitrary `exec` processes or external
+writers; coordinate concurrent writers instead of relying on a revision hash as a
+cross-process lock.
 
 ## Background jobs and wakes
 
@@ -55,6 +113,13 @@ Logs live under `.harness/exec-jobs/<conversation-id>/<job-id>/`. Queued jobs su
 Use `exec_status` with `wait_until: "started"` to wait for dispatch, or its default `"terminal"` to wait for completion; neither establishes service readiness. Before opening a browser page, separately verify the server's HTTP endpoint. `service_ready` remains explicitly unknown. Successful cleanup acknowledgement remains successful if the subsequent read fails; refresh canonical state without replaying a command or mutation.
 
 `exec_status` can wait 0–30 seconds and return separate bounded stdout/stderr tails up to 32,768 bytes. `exec_history` lists bounded recent records with its explicit filters; `exec_cancel` acts on a particular job. History is evidence, not a trigger to execute it again. A successful terminal status/cancel observation acknowledges its pending completion notice atomically with the tool result; a failed save cannot consume the notice, and merely listing history does not acknowledge it.
+
+Tail availability is separate from an empty readable log. Missing/inaccessible
+logs produce explicit per-stream availability/error metadata in `exec_status` and
+the Runtime inspector; status reads do not recreate removed workspaces. Historical
+responses lacking those fields leave availability unknown. Stored byte counts
+and process-settlement status remain independent evidence; unavailable output
+never authorizes replaying the command.
 
 Completion wakes contain bounded status metadata rather than entire logs. `steer_on_complete: false` uses a safe provider-call boundary or an eligible later run; true permits the existing compatible native steering path. A provider lacking native steering is not cancelled to force delivery. Wakes retain originating scope, channel and authority so a late result cannot enter another scheduled occurrence.
 

@@ -532,12 +532,18 @@ static int command_exit_code(int status)
 // Ordinary commands own their descendants until the command exits. Keeping the
 // supervisor outside the command session also lets it clean up after cancellation.
 // Playwright intentionally has a separate, longer-lived daemon contract.
+static void protect_supervisor(void)
+{
+    // Same-UID commands must not reopen owner descriptors through /proc or
+    // ptrace cleanup authority. This also protects the interactive diagnostic
+    // pipe, not only tracked file proofs. exec restores child dumpability.
+    if (prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+        fail("could not protect execution supervisor");
+}
+
 static int run_supervised_command(const char *command_text)
 {
-    // The untrusted child must not ptrace this same-UID supervisor to write its
-    // already-open proof descriptor. exec restores the child's normal dumpability.
-    if (proof_fd >= 0 && proof_owner == getpid() && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
-        fail("could not protect process proof supervisor");
+    protect_supervisor();
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
         fail("could not configure command descendant cleanup");
     install_shutdown_handlers();
@@ -789,6 +795,7 @@ static int run_interactive(const char *workspace, const char *rows_text,
     const char *columns_text, const char *command_text)
 {
     interactive_owner = getpid();
+    protect_supervisor();
     int rows = parse_dimension(rows_text);
     int columns = parse_dimension(columns_text);
     int slave = -1;

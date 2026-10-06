@@ -6,8 +6,8 @@ using System.Threading.Channels;
 internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory processFactory)
 {
     internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
-    // A bounded 2 MiB image tool result expands to ~2.8 MiB as base64, and
-    // app-server may echo it in the completed dynamic-tool notification.
+    // Visual tool data has a separate encoded-frame allowance. The attachment
+    // file ceiling does not imply every raw file fits its Base64/frame envelope.
     internal const int MaxImageMessageBytes = HarnessProviderLimits.MaxVisualRequestBytes;
     internal const int MaxMessageBytes = 1_048_576;
     internal const int MaxStderrBytes = 8_192;
@@ -73,7 +73,9 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal string InstanceId { get; } = Guid.NewGuid().ToString("N");
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
-        MaxDepth = 64
+        MaxDepth = 64,
+        PropertyNameCaseInsensitive = false,
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
     };
     // JSON-RPC is not embedded in HTML. Avoid expanding '+' in base64 to six
     // characters, which could otherwise reject a valid image at the frame bound.
@@ -88,7 +90,10 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private readonly ICodexAppServerProcess _process;
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
-    private readonly CancellationTokenSource _lifetime = new();
+    private readonly OwnedCancellationSignal _lifetime = new();
+    private readonly CancellationToken _lifetimeToken;
+    private readonly TaskCompletionSource _cancellationCompleted =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _stateLock = new();
     private readonly TaskCompletionSource _writeCallsDrained =
         new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -121,6 +126,8 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private long _nextRequestId;
     private int _droppedObserverMessageCount;
     private Exception? _terminalFailure;
+    private Exception? _shutdownFailure;
+    private Task? _disposeTask;
     private int _activeWriteCalls;
     private int _activeWriteIo;
     private Task? _cleanupTask;
@@ -131,6 +138,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal CodexAppServerConnection(ICodexAppServerProcess process)
     {
         _process = process;
+        _lifetimeToken = _lifetime.Token;
         _observerTask = DispatchObserversAsync();
         _stdoutTask = ReadStdoutAsync();
         _stderrTask = ReadStderrAsync();
@@ -370,7 +378,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
         var writeStarted = false;
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(
-            cancellationToken, _lifetime.Token);
+            cancellationToken, _lifetimeToken);
         try
         {
             await _writeLock.WaitAsync(linked.Token);
@@ -392,7 +400,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         }
         catch (OperationCanceledException) when (writeStarted)
         {
-            if (_lifetime.IsCancellationRequested)
+            if (_lifetimeToken.IsCancellationRequested)
             {
                 var terminal = GetTerminalFailure();
                 if (terminal is ObjectDisposedException) throw terminal;
@@ -402,7 +410,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             FailConnection(failure);
             throw;
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested)
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
         {
             throw GetTerminalFailure();
         }
@@ -461,9 +469,9 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         try
         {
             var reader = new BoundedNewlineReader(_process.StandardOutput);
-            while (!_lifetime.IsCancellationRequested)
+            while (!_lifetimeToken.IsCancellationRequested)
             {
-                var line = await reader.ReadLineAsync(_lifetime.Token);
+                var line = await reader.ReadLineAsync(_lifetimeToken);
                 if (line is null)
                 {
                     FailConnection(ConnectionFailure("Codex app-server stdout closed."));
@@ -472,7 +480,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 Dispatch(line);
             }
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
             FailConnection(exception is CodexAppServerProtocolException
@@ -495,6 +503,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             document = JsonDocument.Parse(line, new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
+                AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 64
             });
@@ -514,9 +523,13 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             var hasId = root.TryGetProperty("id", out var idElement);
             if (hasMethod)
             {
+                if (root.TryGetProperty("result", out _) || root.TryGetProperty("error", out _))
+                    throw new CodexAppServerProtocolException("Codex app-server mixed request and response fields.");
                 if (methodElement.ValueKind != JsonValueKind.String || string.IsNullOrWhiteSpace(methodElement.GetString()))
                     throw new CodexAppServerProtocolException("Codex app-server returned an invalid method.");
-                var method = Bound(methodElement.GetString()!);
+                var method = methodElement.GetString()!;
+                if (!TextBounds.IsPersistable(method) || method.Length > CodexAppServerClient.MaxErrorLength)
+                    throw new CodexAppServerProtocolException("Codex app-server returned an invalid or oversized method.");
                 var parameters = root.TryGetProperty("params", out var paramsElement)
                     ? paramsElement.Clone()
                     : default;
@@ -568,6 +581,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 }
                 else
                 {
+                    ValidateRequiredNotificationScope(method, parameters);
                     var notification = new CodexAppServerNotification(method, parameters);
                     var sequenced = new SequencedNotification(
                         Interlocked.Increment(ref _inboundSequence), notification);
@@ -599,6 +613,8 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
             if (root.TryGetProperty("error", out var error))
             {
+                if (root.TryGetProperty("result", out _))
+                    throw new CodexAppServerProtocolException("Codex app-server returned an ambiguous response.");
                 completion.TrySetException(ParseError(error));
                 return;
             }
@@ -612,7 +628,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     {
         try
         {
-            await foreach (var inbound in _observerQueue.Reader.ReadAllAsync(_lifetime.Token))
+            await foreach (var inbound in _observerQueue.Reader.ReadAllAsync(_lifetimeToken))
             {
                 switch (inbound)
                 {
@@ -625,7 +641,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
     }
 
     private static CodexAppServerRemoteException ParseError(JsonElement error)
@@ -645,6 +661,23 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         && thread.ValueKind == JsonValueKind.String
         && !string.IsNullOrWhiteSpace(thread.GetString());
 
+    private static void ValidateRequiredNotificationScope(string method, JsonElement parameters)
+    {
+        // These pinned v2 notifications are turn data, not global observations.
+        // A missing/invalid required thread identity cannot be attributed safely
+        // to one collector and must not disappear before a later valid terminal.
+        if (method is not (CodexAppServerProtocol.AgentMessageDeltaMethod
+            or CodexAppServerProtocol.ReasoningTextDeltaMethod
+            or CodexAppServerProtocol.ReasoningSummaryTextDeltaMethod
+            or CodexAppServerProtocol.ItemStartedMethod
+            or CodexAppServerProtocol.ItemCompletedMethod
+            or CodexAppServerProtocol.ThreadTokenUsageUpdatedMethod
+            or CodexAppServerProtocol.TurnCompletedMethod)) return;
+        if (!HasThreadScope(parameters)
+            || !TextBounds.IsPersistable(parameters.GetProperty("threadId").GetString()!))
+            throw new CodexAppServerProtocolException("Codex app-server returned turn data without a valid thread identity.");
+    }
+
     private async Task ReadStderrAsync()
     {
         var buffer = new byte[4096];
@@ -652,7 +685,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         {
             while (true)
             {
-                var read = await _process.StandardError.ReadAsync(buffer, _lifetime.Token);
+                var read = await _process.StandardError.ReadAsync(buffer, _lifetimeToken);
                 if (read == 0) return;
                 lock (_stderrLock)
                 {
@@ -666,7 +699,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
     }
 
@@ -674,15 +707,15 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     {
         try
         {
-            await _process.WaitForExitAsync(_lifetime.Token);
-            if (!_lifetime.IsCancellationRequested)
+            await _process.WaitForExitAsync(_lifetimeToken);
+            if (!_lifetimeToken.IsCancellationRequested)
                 FailConnection(ConnectionFailure(
                     $"Codex app-server exited{(_process.ExitCode is int code ? $" with code {code}" : "")}."));
         }
-        catch (OperationCanceledException) when (_lifetime.IsCancellationRequested) { }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
         catch (Exception exception)
         {
-            if (!_lifetime.IsCancellationRequested)
+            if (!_lifetimeToken.IsCancellationRequested)
                 FailConnection(ConnectionFailure("Codex app-server exit watcher failed.", exception));
         }
     }
@@ -712,6 +745,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     private void FailConnection(Exception exception)
     {
+        CodexAppServerNotificationCollector[] collectors;
         lock (_stateLock)
         {
             if (_terminalFailure is not null) return;
@@ -720,19 +754,38 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 completion.TrySetException(exception);
             if (_activeWriteCalls == 0) _writeCallsDrained.TrySetResult();
             if (_activeWriteIo == 0) _writeIoDrained.TrySetResult();
-            _lifetime.Cancel();
+            collectors = _notificationCollectors.ToArray();
         }
-        _observerQueue.Writer.TryComplete(exception);
-        _serverRequests.Writer.TryComplete(exception);
-        CodexAppServerNotificationCollector[] collectors;
-        lock (_stateLock) collectors = _notificationCollectors.ToArray();
-        foreach (var collector in collectors) collector.Complete(exception);
-        try { _process.Kill(); } catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
+        // Cancellation invokes arbitrary process/stream callbacks. Keep both the
+        // signal and owned process alive until they return, outside the state gate.
+        try { _lifetime.Cancel(); }
+        catch (Exception cancellationFailure) { RecordShutdownFailure(cancellationFailure); }
+        try
+        {
+            _observerQueue.Writer.TryComplete(exception);
+            _serverRequests.Writer.TryComplete(exception);
+            foreach (var collector in collectors) collector.Complete(exception);
+            try { _process.Kill(); }
+            catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
+            catch (Exception killFailure) { RecordShutdownFailure(killFailure); }
+        }
+        finally { _cancellationCompleted.TrySetResult(); }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_stateLock)
+        {
+            if (_disposeTask is not null) return new(_disposeTask);
+            _disposed = 1;
+            return new(_disposeTask = DisposeCoreAsync());
+        }
+    }
+
+    private async Task DisposeCoreAsync()
+    {
+        // Publish the coalesced task before callbacks can reenter the connection.
+        await Task.Yield();
         FailConnection(new ObjectDisposedException(nameof(CodexAppServerConnection)));
         try { _process.Kill(); } catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException) { }
         var background = Task.WhenAll(_stdoutTask, _stderrTask, _exitTask, _observerTask);
@@ -742,10 +795,14 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         lock (_stateLock)
             cleanup = _cleanupTask ??= CleanupAsync(background);
         await ObserveBoundedAsync(cleanup);
+        if (_shutdownFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_shutdownFailure).Throw();
     }
 
     private async Task CleanupAsync(Task background)
     {
+        await Task.Yield();
+        await _cancellationCompleted.Task;
         await _writeCallsDrained.Task;
         await _writeIoDrained.Task;
         try { _process.StandardInput.Close(); }
@@ -754,11 +811,14 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         {
             await _process.DisposeAsync();
         }
-        catch (Exception) { /* Disposal failures are observed; the connection is already terminal. */ }
+        catch (Exception exception) { RecordShutdownFailure(exception); }
         await ObserveAsync(background);
         _writeLock.Dispose();
         _lifetime.Dispose();
     }
+
+    private void RecordShutdownFailure(Exception failure) =>
+        Interlocked.CompareExchange(ref _shutdownFailure, failure, null);
 
     private void BeginWriteCall()
     {

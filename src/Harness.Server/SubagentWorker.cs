@@ -14,7 +14,7 @@ internal sealed class SubagentWorker(SubagentStore store, DatabaseInitialization
                 try { await store.ReconcileAsync(stoppingToken); }
                 catch (Exception exception) when (exception is NpgsqlException { IsTransient: true } or TimeoutException)
                 {
-                    logger.LogWarning(exception, "Subagent reconciliation storage is unavailable; durable results remain pending");
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Subagent reconciliation storage is unavailable; durable results remain pending");
                 }
                 await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
             }

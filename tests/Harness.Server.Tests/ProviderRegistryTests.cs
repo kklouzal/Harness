@@ -11,6 +11,36 @@ namespace Harness.Server.Tests;
 
 public sealed class ProviderRegistryTests
 {
+    [PostgreSqlFact]
+    public async Task MissingEnabledIsRejectedForCreateAndUpdateWithoutChangingRegistry()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "provider-required-enabled");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var provider = await CreateProviderAsync(client, "Non-default", "https://required.invalid", "model", true, 1);
+            var before = await client.GetStringAsync("/api/providers");
+            var mutation = new
+            {
+                name = "Missing enabled",
+                type = provider.Type,
+                baseUrl = provider.BaseUrl,
+                model = provider.Model,
+                requestTimeoutSeconds = provider.RequestTimeoutSeconds,
+                displayOrder = provider.DisplayOrder
+            };
+            using var create = await client.PostAsJsonAsync("/api/providers", mutation);
+            Assert.Equal(HttpStatusCode.BadRequest, create.StatusCode);
+            Assert.Equal(before, await client.GetStringAsync("/api/providers"));
+            using var update = await client.PutAsJsonAsync($"/api/providers/{provider.Id}", mutation);
+            Assert.Equal(HttpStatusCode.BadRequest, update.StatusCode);
+            Assert.Equal(before, await client.GetStringAsync("/api/providers"));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     [Fact]
     public void ProviderConfig_NormalizesTransportByProviderType()
     {
@@ -652,6 +682,49 @@ public sealed class ProviderRegistryTests
         {
             await PostgresTestSupport.DeleteUsers(connectionString, users.ToArray());
         }
+    }
+
+    [PostgreSqlFact]
+    public async Task BootstrapNeverReusesMatchingTensorFoldChatForUnsupportedEmbeddings()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var identityKey = $"provider-tensorfold-no-embedding-reuse-{Guid.NewGuid():N}";
+        var owner = await DatabaseInitializer.InitializeAsync(Configuration(connectionString, identityKey,
+            "TensorFold reuse isolation", ("LlamaCpp:BaseUrl", "https://shared.invalid/root"),
+            ("LlamaCpp:Model", "shared-model"), ("LlamaCpp:RequestTimeoutSeconds", "20")));
+        try
+        {
+            Guid chatId;
+            await using (var connection = await OpenAsync(connectionString))
+            {
+                chatId = (await ReadDefaultsAsync(connection, owner.Id)).Chat;
+                await using var edit = new NpgsqlCommand(
+                    "UPDATE providers SET type='tensorfold', name='User-selected TensorFold' WHERE id=@id AND owner_user_id=@owner", connection);
+                edit.Parameters.AddWithValue("id", chatId);
+                edit.Parameters.AddWithValue("owner", owner.Id);
+                Assert.Equal(1, await edit.ExecuteNonQueryAsync());
+            }
+            var startup = Configuration(connectionString, identityKey, "TensorFold reuse isolation",
+                ("Embeddings:BaseUrl", "https://shared.invalid/root"), ("Embeddings:Model", "shared-model"),
+                ("Embeddings:RequestTimeoutSeconds", "20"), ("Embeddings:Dimensions", "3"));
+            await DatabaseInitializer.InitializeAsync(startup);
+            await DatabaseInitializer.InitializeAsync(startup);
+            await using var verified = await OpenAsync(connectionString);
+            var defaults = await ReadDefaultsAsync(verified, owner.Id);
+            var providers = await ReadProvidersAsync(verified, owner.Id);
+            Assert.Equal(2, providers.Count);
+            Assert.Equal(chatId, defaults.Chat);
+            Assert.NotEqual(chatId, defaults.Embedding);
+            var tensorFold = Assert.Single(providers, provider => provider.Id == chatId);
+            Assert.Equal("User-selected TensorFold", tensorFold.Name);
+            Assert.Null(tensorFold.EmbeddingDimensions);
+            Assert.Equal(3, Assert.Single(providers, provider => provider.Id == defaults.Embedding).EmbeddingDimensions);
+            await using var configuration = new NpgsqlCommand("SELECT configuration::text FROM providers WHERE id=@id", verified);
+            configuration.Parameters.AddWithValue("id", chatId);
+            using var document = JsonDocument.Parse((string)(await configuration.ExecuteScalarAsync())!);
+            Assert.False(document.RootElement.TryGetProperty("embeddingDimensions", out _));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
     [PostgreSqlFact]

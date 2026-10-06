@@ -24,9 +24,11 @@ The direct `playwright-cli` command remains available through exec for diagnosti
 
 Only fields belonging to the selected action are accepted. In particular, `submit` is for `fill`/`type`, `full_page` and `high_resolution` for `screenshot`, `boxes` for `snapshot`, `include_static` for `requests`, and `clear` for `console`/`requests`. These are action-specific flags, not global browser options. Targets use a current snapshot reference or a unique selector; ambiguous targets fail. HTTP(S) and `about:blank` are accepted; embedded credentials and `file:`, `data:` and `javascript:` URLs are not. Artifact/file paths are relative to the workspace and checked for escape/symlink violations. No provider string is interpolated into a shell command: the runtime uses fixed executable/argv translation.
 
-Typical snapshot depth is four, bounded 1–8. Result output is capped at 32 KiB and diagnostics at 4 KiB. Oversized discovery asks for a narrower view instead of flooding model context. Actions have a 75-second deadline; a failed script may already have changed the page or written files.
+Typical snapshot depth is four, bounded 1–8. Result output is capped at 32 KiB and diagnostics at 4 KiB. Oversized discovery asks for a narrower view instead of flooding model context. Actions have a 75-second deadline, including output draining; malformed UTF-8 is rejected. A failed script may already have changed the page or written files.
 
 A timed-out/cancelled ordinary action preserves its browser for recovery. Uncertain `open`/`close` lifecycle failures need exact-session cleanup. Do not close the supplied page/context/browser from `run_code`; use the supported `close` action so accounting remains coherent.
+
+Runtime shutdown closes admission, cancels and joins active/queued managed calls before disposing session locks, then confirms exact-session cleanup. Unconfirmed cleanup is an explicit failure and remains owned for a disposal retry; it is not a successful close receipt.
 
 ## Efficient workflow
 

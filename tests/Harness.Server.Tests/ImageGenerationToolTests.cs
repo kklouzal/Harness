@@ -111,6 +111,20 @@ public sealed class ImageGenerationToolTests
     }
 
     [Theory]
+    [InlineData(0)]
+    [InlineData(0xD800)]
+    [InlineData(0xDC00)]
+    public void ImagePromptsRejectInvalidScalarsBeforeSerialization(int scalar)
+    {
+        var invalid = "subject" + (char)scalar + "detail";
+        Assert.False(ProviderImageGenerationContract.ValidPrompt(invalid));
+        Assert.Throws<ArgumentException>(() => ProviderImageGenerationContract.Validate(new ProviderImageGenerationRequest(invalid, "blur")));
+        Assert.Throws<ArgumentException>(() => ProviderImageGenerationContract.Validate(new ProviderImageGenerationRequest("subject", invalid)));
+        const string valid = "subject 🌄 and literal \\u0000";
+        Assert.Equal(valid, ProviderImageGenerationContract.Validate(new ProviderImageGenerationRequest(valid, "blur")).Prompt);
+    }
+
+    [Theory]
     [InlineData("img2img")]
     public void ExplicitSourcesAreParsedBeforeWorkspaceResolution(string mode)
     {

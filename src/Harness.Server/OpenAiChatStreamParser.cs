@@ -69,9 +69,9 @@ internal static class OpenAiChatStreamParser
 
                 onResponseBytes?.Invoke(read);
 
-                totalBytes += read;
-                if (totalBytes > maxStreamBytes)
+                if (read > maxStreamBytes - totalBytes)
                     throw Protocol(providerLabel, $"response exceeded the {maxStreamBytes}-byte stream limit.");
+                totalBytes += read;
 
                 for (var index = 0; index < read; index++)
                 {
@@ -99,7 +99,7 @@ internal static class OpenAiChatStreamParser
 
             if (!state.SawDone) throw Protocol(providerLabel, "stream ended without [DONE].");
             if (!state.SawFinish) throw Protocol(providerLabel, "stream ended without a finish reason.");
-            if (frame.Length != 0) throw Protocol(providerLabel, "returned an unterminated SSE frame.");
+            if (state.HasFrameData) throw Protocol(providerLabel, "returned an unterminated SSE frame.");
 
             // llama.cpp reports cache hits in its native timings even when its OpenAI
             // usage details omit cached_tokens.  Normalize that provider extension before
@@ -196,9 +196,11 @@ internal static class OpenAiChatStreamParser
 
         if (line.Length == 0)
         {
-            if (frame.Length == 0) return;
+            if (!state.HasFrameData) return;
             var data = frame.ToString();
             frame.Clear();
+            state.HasFrameData = false;
+            state.FrameBytes = 0;
             if (data == "[DONE]")
             {
                 state.SawDone = true;
@@ -214,10 +216,17 @@ internal static class OpenAiChatStreamParser
         if (!line.StartsWith("data:", StringComparison.Ordinal))
             throw Protocol(providerLabel, "returned an unsupported SSE field.");
         var value = line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..];
-        if (frame.Length != 0) frame.Append('\n');
-        frame.Append(value);
-        if (Encoding.UTF8.GetByteCount(frame.ToString()) > MaxFrameBytes)
+        // Strict line decoding guarantees valid Unicode. Count only this value
+        // and the exact SSE inter-line newline, before growing the frame; never
+        // recopy/recount the accumulated payload on every data line.
+        var valueBytes = Encoding.UTF8.GetByteCount(value);
+        var separatorBytes = state.HasFrameData ? 1 : 0;
+        if (valueBytes > MaxFrameBytes - state.FrameBytes - separatorBytes)
             throw Protocol(providerLabel, $"SSE frame exceeded the {MaxFrameBytes}-byte limit.");
+        if (state.HasFrameData) frame.Append('\n');
+        frame.Append(value);
+        state.FrameBytes += valueBytes + separatorBytes;
+        state.HasFrameData = true;
     }
 
     private static async ValueTask ParseChunk(
@@ -241,6 +250,7 @@ internal static class OpenAiChatStreamParser
             document = JsonDocument.Parse(json, new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
+                AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 32
             });
@@ -772,6 +782,8 @@ internal static class OpenAiChatStreamParser
 
     private sealed class ParserState
     {
+        internal bool HasFrameData;
+        internal int FrameBytes;
         internal bool SawDone;
         internal bool SawFinish;
         internal bool SawRole;

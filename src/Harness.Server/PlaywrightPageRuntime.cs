@@ -91,8 +91,8 @@ internal static class PlaywrightPageRunner
                     process.StandardError.BaseStream, PlaywrightPageTool.MaxDiagnosticBytes,
                     readerShutdown.Token);
                 await process.WaitForExitAsync(linked.Token);
-                var stdout = await stdoutTask;
-                var stderr = await stderrTask;
+                var stdout = await stdoutTask.WaitAsync(linked.Token);
+                var stderr = await stderrTask.WaitAsync(linked.Token);
                 if (stdout.Truncated)
                     return Failure(
                         "output_limit_exceeded",
@@ -238,9 +238,10 @@ internal static class PlaywrightPageRunner
                 }
                 total += read;
             }
-            return new BoundedText(
-                Encoding.UTF8.GetString(retained.GetBuffer(), 0, checked((int)retained.Length)),
-                total > maximumBytes);
+            return total > maximumBytes
+                ? new BoundedText("", true)
+                : new BoundedText(new UTF8Encoding(false, true).GetString(
+                    retained.GetBuffer(), 0, checked((int)retained.Length)), false);
         }
         finally
         {
@@ -433,6 +434,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     private readonly Dictionary<SessionKey, SessionEntry> _sessions = [];
     private readonly CancellationTokenSource _shutdown = new();
     private readonly Task _sweeper;
+    private bool _stopping;
+    private int _activeOperations;
+    private TaskCompletionSource? _operationsDrained;
+    private Task? _disposeTask;
 
     internal PlaywrightSessionManager(
         WorkspaceSettings workspaces,
@@ -468,6 +473,9 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         PlaywrightPageTool.Arguments arguments,
         CancellationToken cancellationToken)
     {
+        using var operation = EnterOperation();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+        cancellationToken = linked.Token;
         var key = new SessionKey(agentId, conversationId, arguments.Session ?? "");
         SessionEntry? entry;
         var ephemeralClose = false;
@@ -615,18 +623,27 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         if (!terminated)
         {
             if (closeFailure is null)
-                _logger?.LogWarning(
-                    "Browser session cleanup failed; Harness will retain and retry the session");
+            {
+                if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                    _logger.LogWarning(
+                        "Browser session cleanup failed; Harness will retain and retry the session");
+            }
             else
-                _logger?.LogWarning(
-                    closeFailure,
-                    "Browser session cleanup failed; Harness will retain and retry the session");
+            {
+                if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                    _logger.LogWarning(
+                        closeFailure,
+                        "Browser session cleanup failed; Harness will retain and retry the session");
+            }
         }
         return terminated;
     }
 
     internal async Task SweepIdleAsync(DateTimeOffset now, CancellationToken cancellationToken)
     {
+        using var operation = EnterOperation();
+        using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+        cancellationToken = linked.Token;
         SessionKey[] candidates;
         lock (_sync)
         {
@@ -675,9 +692,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             }
             catch (Exception exception) when (IsOperationalFailure(exception))
             {
-                _logger?.LogWarning(
-                    exception,
-                    "Idle browser session cleanup failed; Harness will retry it");
+                if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                    _logger.LogWarning(
+                        exception,
+                        "Idle browser session cleanup failed; Harness will retry it");
             }
             finally
             {
@@ -710,9 +728,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         }
         catch (Exception exception) when (IsOperationalFailure(exception))
         {
-            _logger?.LogWarning(
-                exception,
-                "Playwright daemon reconciliation failed; Harness will retry it");
+            if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                _logger.LogWarning(
+                    exception,
+                    "Playwright daemon reconciliation failed; Harness will retry it");
             return;
         }
 
@@ -762,17 +781,21 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         {
             var terminated = await _terminateDaemon(daemon);
             if (!terminated)
-                _logger?.LogWarning(
-                    "Unmanaged Playwright session cleanup failed for process {ProcessId}; Harness will retry it",
-                    daemon.ProcessId);
+            {
+                if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                    _logger.LogWarning(
+                        "Unmanaged Playwright session cleanup failed for process {ProcessId}; Harness will retry it",
+                        daemon.ProcessId);
+            }
             return terminated;
         }
         catch (Exception exception) when (IsOperationalFailure(exception))
         {
-            _logger?.LogWarning(
-                exception,
-                "Unmanaged Playwright session cleanup failed for process {ProcessId}; Harness will retry it",
-                daemon.ProcessId);
+            if (_logger?.IsEnabled(LogLevel.Warning) == true)
+                _logger.LogWarning(
+                    exception,
+                    "Unmanaged Playwright session cleanup failed for process {ProcessId}; Harness will retry it",
+                    daemon.ProcessId);
             return false;
         }
     }
@@ -788,45 +811,91 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         catch (OperationCanceledException) when (_shutdown.IsCancellationRequested)
         {
         }
+        catch (ObjectDisposedException exception) when (exception.ObjectName == nameof(PlaywrightSessionManager))
+        {
+            // Admission is closed before shutdown cancellation is published.
+        }
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
-        _shutdown.Cancel();
+        TaskCompletionSource completion;
+        Task drained;
+        lock (_sync)
+        {
+            if (_disposeTask is not null) return new(_disposeTask);
+            _stopping = true;
+            completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completion.Task;
+            drained = _operationsDrained?.Task ?? Task.CompletedTask;
+        }
+        _ = DisposeOwnedAsync(drained, completion);
+        return new(completion.Task);
+    }
+
+    private async Task DisposeOwnedAsync(Task drained, TaskCompletionSource completion)
+    {
+        var failures = new List<Exception>();
+        try { _shutdown.Cancel(); }
+        catch (Exception exception) { failures.Add(exception); }
         try { await _sweeper; }
-        catch (OperationCanceledException) { }
+        catch (Exception exception) { failures.Add(exception); }
+        // Includes queued users and cancellation cleanup, not merely the original runner task.
+        await drained;
         SessionKey[] keys;
         lock (_sync) keys = _sessions.Keys.ToArray();
         using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
         foreach (var key in keys)
         {
-            var close = new PlaywrightPageTool.Arguments(
-                "close", Session: string.IsNullOrEmpty(key.Session) ? null : key.Session);
             try
             {
                 var workspace = _workspaces.EnsureAgentWorkspace(key.AgentId);
-                var result = await _runner(
-                    workspace, key.ConversationId, close, timeout.Token);
-                if (result.Status == "succeeded")
-                    ReportClosed(key, "runtime_shutdown");
+                if (!await CloseSessionBestEffortAsync(workspace, key.ConversationId,
+                        string.IsNullOrEmpty(key.Session) ? null : key.Session, timeout.Token))
+                    throw new InvalidOperationException("Browser session cleanup was not confirmed during runtime shutdown.");
+                SessionEntry? removed;
+                lock (_sync) _sessions.Remove(key, out removed);
+                removed?.Gate.Dispose();
+                ReportClosed(key, "runtime_shutdown");
             }
-            catch (OperationCanceledException)
+            catch (Exception exception)
             {
-                break;
-            }
-            catch (Exception exception) when (IsOperationalFailure(exception))
-            {
-                _logger?.LogWarning(
-                    exception,
-                    "Browser session cleanup failed during execution-runtime shutdown");
+                failures.Add(exception);
             }
         }
-        lock (_sync)
+        if (failures.Count > 0)
         {
-            foreach (var entry in _sessions.Values) entry.Gate.Dispose();
-            _sessions.Clear();
+            // Closed admission and unconfirmed entries remain owned for an explicit disposal retry.
+            lock (_sync) _disposeTask = null;
+            completion.TrySetException(new AggregateException("Browser runtime shutdown cleanup failed.", failures));
+            return;
         }
         _shutdown.Dispose();
+        completion.TrySetResult();
+    }
+
+    private OperationLease EnterOperation()
+    {
+        lock (_sync)
+        {
+            if (_stopping) throw new ObjectDisposedException(nameof(PlaywrightSessionManager));
+            if (_activeOperations++ == 0)
+                _operationsDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            return new(this);
+        }
+    }
+
+    private void FinishOperation()
+    {
+        lock (_sync)
+        {
+            if (--_activeOperations == 0) _operationsDrained!.TrySetResult();
+        }
+    }
+
+    private sealed class OperationLease(PlaywrightSessionManager owner) : IDisposable
+    {
+        public void Dispose() => owner.FinishOperation();
     }
 
     private void ReportClosed(SessionKey key, string reason) =>

@@ -178,7 +178,8 @@ internal sealed class SkillLearningWorker(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
             {
-                logger.LogWarning("Skill learning storage is unavailable; durable work remains pending.");
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Skill learning storage is unavailable; durable work remains pending.");
             }
             await Task.Delay(TimeSpan.FromSeconds(30), stoppingToken);
         }
@@ -342,7 +343,8 @@ internal sealed class SkillLearningWorker(
                 _ => "provider_unavailable"
             };
             await store.FailAsync(job, category, retry, token);
-            logger.LogWarning("Skill learning job {JobId} at stage {Stage} held with category {Category}.", job.Id, job.Stage, category);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("Skill learning job {JobId} at stage {Stage} held with category {Category}.", job.Id, job.Stage, category);
             return true;
         }
     }
@@ -438,6 +440,9 @@ internal sealed class SkillLearningWorker(
             var input = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPlainPromptTokensAsync(provider, messages, options, deadline));
             if ((long)input + SkillLearningContract.CompletionTokens > maximum)
                 throw new ProviderContextUnavailableException("Skill learning prompt leaves insufficient completion reserve.");
+            var promptCaching = runtimeSettings is null
+                ? HarnessPromptCaching.NoReuse
+                : RuntimePromptCaching.For(await runtimeSettings.GetAsync(deadline), HarnessBackgroundPromptWorkload.SkillLearning);
             // Preflight awaits can admit foreground work after the initial stage gate.
             // Recheck at generation dispatch; do not await between acceptance and invocation.
             if (!activity.CanDispatchLearning(provider))
@@ -448,9 +453,7 @@ internal sealed class SkillLearningWorker(
             usage = null;
             var result = await completion.CompleteNonStreamingAsync(provider, messages,
                 SkillLearningContract.CompletionTokens, 0, SkillLearningContract.MaxResponseBytes,
-                runtimeSettings is null
-                    ? HarnessPromptCaching.NoReuse
-                    : RuntimePromptCaching.For(await runtimeSettings.GetAsync(deadline), HarnessBackgroundPromptWorkload.SkillLearning),
+                promptCaching,
                 options, deadline);
             // Preserve actual usage even when the returned content or finish reason is invalid.
             if (result?.Usage is { } reported && (reported.PromptTokens < 0 || reported.CompletionTokens < 0
@@ -478,7 +481,8 @@ internal sealed class SkillLearningWorker(
             catch (Exception exception) when (failure is not null && exception is NpgsqlException or TimeoutException or OperationCanceledException)
             {
                 // The durable started receipt remains explicitly unknown; preserve the original provider failure.
-                logger.LogWarning("Skill learning call {CallId} usage could not be persisted; its existing receipt remains unknown.", callId);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Skill learning call {CallId} usage could not be persisted; its existing receipt remains unknown.", callId);
             }
         }
     }

@@ -1,13 +1,55 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
+using System.Diagnostics;
 using Xunit;
 
 namespace Harness.Server.Tests;
 
 public sealed class DeploymentConfigurationTests
 {
+    [Theory]
+    [InlineData("compose.yaml", "exec-init:", "command:")]
+    [InlineData("deploy/kubernetes/server.yaml", "name: initialize-workspace-permissions", "resources:")]
+    public async Task InitEntropyPipelineCannotMaskItsProducerFailure(string file, string start, string end)
+    {
+        var source = File.ReadAllText(Path.Combine(RepositoryRoot, file));
+        var section = source[(source.IndexOf(start, StringComparison.Ordinal) + start.Length)..];
+        section = section[..section.IndexOf(end, StringComparison.Ordinal)];
+        Assert.Matches(@"(?s)- /bin/bash\s+- -euo\s+- pipefail\s+- -c", section);
+        var arguments = new[] { "-euo", "pipefail", "-c", "false | base64; printf unexpected-success" };
+        var info = new ProcessStartInfo("/bin/bash") { RedirectStandardOutput = true, RedirectStandardError = true };
+        foreach (var argument in arguments) info.ArgumentList.Add(argument);
+        using var process = Process.Start(info)!;
+        var stdout = process.StandardOutput.ReadToEndAsync();
+        var stderr = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync(TestContext.Current.CancellationToken).WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.WhenAll(stdout, stderr);
+        Assert.NotEqual(0, process.ExitCode);
+        Assert.DoesNotContain("unexpected-success", await stdout, StringComparison.Ordinal);
+    }
+
     private static string RepositoryRoot => Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+
+    [Fact]
+    public void EveryOwnedUploadProxyUsesTheCanonicalMultipartBodyBound()
+    {
+        var config = File.ReadAllText(Path.Combine(RepositoryRoot, "deploy/nginx.conf"));
+        var limits = Regex.Matches(config, @"(?m)^\s*client_max_body_size\s+(\d+)\s*;");
+        var limit = Assert.Single(limits.Cast<Match>());
+        Assert.Equal(AttachmentLimits.MaxMultipartBytes,
+            long.Parse(limit.Groups[1].Value, System.Globalization.CultureInfo.InvariantCulture));
+        Assert.True(AttachmentLimits.MaxMultipartBytes > AttachmentLimits.MaxFileBytes);
+
+        var settings = HttpsAutomationSettings.FromConfiguration(
+            new Microsoft.Extensions.Configuration.ConfigurationBuilder().Build());
+        using var automation = new KubernetesHttpsAutomation(settings,
+            Microsoft.Extensions.Logging.Abstractions.NullLogger<KubernetesHttpsAutomation>.Instance);
+        using var ingress = JsonDocument.Parse(JsonSerializer.Serialize(automation.Ingress("harness.example.test")));
+        var annotations = ingress.RootElement.GetProperty("metadata").GetProperty("annotations");
+        Assert.Equal(AttachmentLimits.MaxMultipartBytes.ToString(System.Globalization.CultureInfo.InvariantCulture),
+            annotations.GetProperty("nginx.ingress.kubernetes.io/proxy-body-size").GetString());
+    }
 
     [Fact]
     public void ReviewArtifactsAreExcludedWithoutChangingApplicationBuildInputs()
@@ -89,7 +131,8 @@ public sealed class DeploymentConfigurationTests
 
         Assert.Contains("shm_size: 1gb", compose, StringComparison.Ordinal);
         Assert.Matches(
-            @"(?s)trap 'chown 1654:1654 /workspaces; chmod 0750 /workspaces' EXIT\s+chown 0:0 /workspaces\s+chmod 0700 /workspaces\s+if \[ -e /workspaces/\.harness-volume \] \|\| \[ -L /workspaces/\.harness-volume \]; then\s+test ! -L /workspaces/\.harness-volume\s+test -f /workspaces/\.harness-volume\s+else\s+install -m 0640 -o 1654 -g 1654 /dev/null /workspaces/\.harness-volume\s+fi\s+chown 1654:1654 /workspaces/\.harness-volume\s+chmod 0640 /workspaces/\.harness-volume\s+chown 1654:1654 /workspaces\s+chmod 0750 /workspaces\s+trap - EXIT",
+            "(?s)" + Regex.Escape("trap 'init_exit=$$?; chown 1654:1654 /workspaces || init_exit=1; chmod 0750 /workspaces || init_exit=1; exit \"$${init_exit}\"' EXIT")
+            + @"\s+chown 0:0 /workspaces\s+chmod 0700 /workspaces\s+if \[ -e /workspaces/\.harness-volume \] \|\| \[ -L /workspaces/\.harness-volume \]; then\s+test ! -L /workspaces/\.harness-volume\s+test -f /workspaces/\.harness-volume\s+else\s+install -m 0640 -o 1654 -g 1654 /dev/null /workspaces/\.harness-volume\s+fi\s+chown 1654:1654 /workspaces/\.harness-volume\s+chmod 0640 /workspaces/\.harness-volume\s+chown 1654:1654 /workspaces\s+chmod 0750 /workspaces\s+trap - EXIT",
             compose);
         Assert.Contains("curl --silent --fail --unix-socket /run/harness-exec/runtime.sock",
             compose, StringComparison.Ordinal);

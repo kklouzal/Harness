@@ -170,8 +170,9 @@ internal sealed class ChannelActivityWorker(
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)
                 {
-                    logger.LogWarning(exception,
-                        "Channel activity reconciliation storage failed; retrying");
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception,
+                            "Channel activity reconciliation storage failed; retrying");
                 }
                 await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
             }
@@ -232,9 +233,10 @@ internal sealed class ChannelActivityWorker(
                     await MarkCleanAsync(projection.EventId, cancellationToken);
                     _applied.Remove(projection.EventId);
                 }
-                logger.LogInformation(exception,
-                    "Channel activity for inbound event {EventId} cannot be recovered",
-                    projection.EventId);
+                if (logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation(exception,
+                        "Channel activity for inbound event {EventId} cannot be recovered",
+                        projection.EventId);
             }
             catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
             {
@@ -247,9 +249,10 @@ internal sealed class ChannelActivityWorker(
                     desired, failures, timeProvider.GetUtcNow() + retryDelay);
                 // Activity reactions are presentation only. They never change turn,
                 // tool, compaction, or delivery outcomes.
-                logger.LogWarning(exception,
-                    "Channel activity for inbound event {EventId} could not be updated",
-                    projection.EventId);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception,
+                        "Channel activity for inbound event {EventId} could not be updated",
+                        projection.EventId);
             }
         }
     }

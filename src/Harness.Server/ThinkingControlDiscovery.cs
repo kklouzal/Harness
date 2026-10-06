@@ -182,7 +182,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 entry.Efforts = efforts;
                 entry.Expires = clock.GetUtcNow().Add(efforts.Count == 0
                     ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10));
-                logger?.LogInformation(
+                if (logger?.IsEnabled(LogLevel.Information) == true) logger.LogInformation(
                     "Reasoning-effort discovery for provider {ProviderId}, model {Model}: {Efforts}",
                     provider.Id, provider.Model, efforts.Count == 0 ? "none" : string.Join(',', efforts));
                 return efforts;
@@ -262,7 +262,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                     || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
                 { result = ThinkingControl.Unknown; }
                 cancellationToken.ThrowIfCancellationRequested();
-                logger?.LogInformation("Thinking control discovery for provider {ProviderId}, model {Model}: {Keyword}, {Source}; unknown hidden requests use unverified legacy control",
+                if (logger?.IsEnabled(LogLevel.Information) == true) logger.LogInformation("Thinking control discovery for provider {ProviderId}, model {Model}: {Keyword}, {Source}; unknown hidden requests use unverified legacy control",
                     provider.Id, provider.Model, result.Keyword ?? "unknown", result.Source);
                 entry.Control = result;
                 entry.Expires = clock.GetUtcNow().Add(result.Keyword is null ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10));
@@ -331,8 +331,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     private static string? FindTemplate(JsonElement root)
     {
         if (root.ValueKind != JsonValueKind.Object) return null;
-        if (root.TryGetProperty("chat_template", out var template) && template.ValueKind == JsonValueKind.String)
-            return template.GetString();
+        if (root.TryGetProperty("chat_template", out var template) && ConfigurationJson.TryReadString(template, out var text))
+            return text;
         return root.TryGetProperty("tokenizer_config", out var config) ? FindTemplate(config) : null;
     }
 
@@ -358,8 +358,9 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 || tokens.GetArrayLength() == 0 || tokens.EnumerateArray().Any(token => token.ValueKind != JsonValueKind.Number || !token.TryGetInt64(out var id) || id < 0)) return null;
             return string.Join(',', tokens.EnumerateArray().Select(token => token.GetInt64()));
         }
-        return response.RootElement.TryGetProperty("prompt", out var prompt) && prompt.ValueKind == JsonValueKind.String
-            && prompt.GetString() is { } rendered && !string.IsNullOrWhiteSpace(rendered) ? rendered : null;
+        return response.RootElement.TryGetProperty("prompt", out var prompt)
+            && ConfigurationJson.TryReadString(prompt, out var rendered)
+            && !string.IsNullOrWhiteSpace(rendered) ? rendered : null;
     }
 
     private async Task<JsonDocument?> SendAsync(ProviderConfig provider, string endpoint, object? payload,
@@ -386,6 +387,12 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         await using var bounded = new BoundedReadStream(stream, OpenAiCompatibleContextService.MaxMetadataResponseBytes,
             static () => new IOException("Thinking capability response exceeded its byte limit."));
-        return await JsonDocument.ParseAsync(bounded, cancellationToken: cancellationToken);
+        return await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
+        {
+            AllowDuplicateProperties = false,
+            AllowTrailingCommas = false,
+            CommentHandling = JsonCommentHandling.Disallow,
+            MaxDepth = 32
+        }, cancellationToken);
     }
 }

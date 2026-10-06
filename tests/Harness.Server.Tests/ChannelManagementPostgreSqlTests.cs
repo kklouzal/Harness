@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ChannelManagementPostgreSqlTests
+public sealed partial class ChannelManagementPostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task AccountsBindingsAndAllowedUsersEnforceExactOwnerScopedRouting()
@@ -175,6 +175,9 @@ public sealed class ChannelManagementPostgreSqlTests
             Assert.Equal(owner.Id, allowed.OwnerUserId);
             Assert.Equal(firstAgent, allowed.AgentId);
             Assert.Equal(firstConversation, allowed.ConversationId);
+            Assert.Equal(allowed, await resolver.ResolveAsync(
+                accountId, new(" guild-1 ", " channel-9 ", " thread-4 "), " user-7 ",
+                CancellationToken.None));
             Assert.Null(await resolver.ResolveAsync(
                 accountId, new("guild-1", "channel-9", "thread-4"), "stranger",
                 CancellationToken.None));
@@ -547,8 +550,7 @@ public sealed class ChannelManagementPostgreSqlTests
                 await connection.OpenAsync();
                 await using var unavailable = new NpgsqlCommand("""
                     UPDATE channel_bindings
-                    SET native_available=FALSE,
-                        native_availability_reason='conversation_unavailable'
+                    SET native_conversation_available=FALSE
                     WHERE id=@id;
                     """, connection);
                 unavailable.Parameters.AddWithValue("id", voiceBindingId);
@@ -562,7 +564,7 @@ public sealed class ChannelManagementPostgreSqlTests
                 await connection.OpenAsync();
                 await using var available = new NpgsqlCommand("""
                     UPDATE channel_bindings
-                    SET native_available=TRUE, native_availability_reason=NULL
+                    SET native_conversation_available=TRUE
                     WHERE id=@id;
                     """, connection);
                 available.Parameters.AddWithValue("id", voiceBindingId);

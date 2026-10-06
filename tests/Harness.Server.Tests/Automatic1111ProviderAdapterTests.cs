@@ -402,6 +402,61 @@ public sealed class Automatic1111ProviderAdapterTests
         Assert.Equal(expected, result.MediaType);
     }
 
+    [Theory]
+    [InlineData("{\"images\":[\"/9j/\"],\"images\":[\"/9j/\"]}")]
+    [InlineData("{\"images\":[\"\\uD800\"]}")]
+    [InlineData("{\"images\":[\"/9j/\"],\"info\":\"\\uDC00\"}")]
+    [InlineData("{\"images\":[\"/9j/\"],\"info\":\"{\\\"width\\\":1024,\\\"width\\\":512}\"}")]
+    [InlineData("{\"images\":[\"/9j/\"],\"info\":\"{\\\"seed\\\":1,\\\"seed\\\":2}\"}")]
+    public void MalformedImageEnvelopeIsContainedBeforeItCanBeSaved(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        var failure = Assert.Throws<ProviderProtocolException>(() =>
+            Automatic1111Transport.ParseImage(document.RootElement, 1024, 1024));
+        Assert.True(TextBounds.IsPersistable(failure.Message));
+        Assert.DoesNotContain("/9j/", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{\"parameters\":{\"prompt\":\"subject\",\"prompt\":\"subject\"}}")]
+    [InlineData("{\"parameters\":{\"prompt\":\"\\uD800\"}}")]
+    public void MalformedPromptEchoIsAContainedProtocolFailure(string json)
+    {
+        using var document = JsonDocument.Parse(json);
+        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.ValidatePromptEcho(
+            document.RootElement, new("subject", "exclude")));
+    }
+
+    [Theory]
+    [InlineData("sampler_name")]
+    [InlineData("sd_model_checkpoint")]
+    public void MalformedSnapshotUnicodeIsAContainedProtocolFailure(string field)
+    {
+        var json = SnapshotNode().ToJsonString();
+        var original = field == "sampler_name" ? "\"sampler_name\":\"Euler\"" : "\"sd_model_checkpoint\":\"checkpoint.safetensors\"";
+        Assert.Contains(original, json, StringComparison.Ordinal);
+        json = json.Replace(original, "\"" + field + "\":\"\\uD800\"", StringComparison.Ordinal);
+        using var document = JsonDocument.Parse(json);
+        Assert.Throws<ProviderProtocolException>(() => Automatic1111Transport.PrepareReplay(
+            document.RootElement, new("subject", "exclude")));
+    }
+
+    [Theory]
+    [InlineData("[{\"title\":\"\\uD800\"}]")]
+    [InlineData("[{\"title\":\"one\",\"title\":\"two\"}]")]
+    public async Task MalformedCatalogIsContainedWithoutGeneration(string json)
+    {
+        var calls = 0;
+        var transport = new Automatic1111Transport(new StubFactory(new StubHandler((request, _) =>
+        {
+            calls++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return Task.FromResult(Json(json));
+        })));
+        await Assert.ThrowsAnyAsync<ProviderProtocolException>(() => transport.ListModelsAsync(Provider(), CancellationToken.None));
+        Assert.Equal(1, calls);
+    }
+
     [Fact]
     public void SnapshotReplayPreservesSamplingAndExtensionsButReplacesBothPromptsSeedAndSize()
     {

@@ -169,6 +169,19 @@ Continuation fingerprints include the relevant account, model, instructions, too
 
 Provider inactivity timeout pauses while Core owns a tool callback; caller cancellation still applies. Do not use this to infer an unlimited wall-clock runtime, guaranteed external cancellation, or exactly-once effects. Explicit `context_compact` uses the existing acknowledged checkpoint; ordinary skill/goal changes do not request a new thread or interrupt loop.
 
+Device-code login has a 15-minute automatic lifetime even when nobody polls. Its owned expiry
+task is joined on cleanup; cancellation callbacks run outside account/connection ownership
+locks, and transport/process resources remain alive until their callbacks and outstanding IO
+finish. Disposal is coalesced. Malformed turn metadata uses the existing bounded interrupt
+request without claiming that an acknowledgement proves native settlement or killing unrelated
+turns on the shared process.
+
+Native JSON-RPC fields use the pinned protocol's exact names and JSON types. Duplicate or mixed
+request/response envelopes fail closed; numeric strings are not token counts. Missing required
+authentication flags and usage counters are invalid, not invented false/zero values. The pinned
+optional `cacheWriteInputTokens` field retains its native zero default; absent optional context
+occupancy remains unknown.
+
 ## Thinking controls
 
 vLLM and llama.cpp discover thinking controls without generating responses. Harness can read
@@ -218,6 +231,11 @@ Stable agent instructions and tool definitions are kept ahead of evolving histor
 llama.cpp receives its native prefix-reuse preference. Harness discovers `total_slots` from `/props`; with at least two slots it pins main conversations to `id_slot: 0` and goal-ledger, compaction, memory, skill-learning, and subagent generation to `id_slot: 1`. `cache_prompt` controls reuse within the selected slot and never provides slot isolation. vLLM cache behavior is engine-owned; Harness does not invent llama.cpp fields for it. Codex owns Responses cache keys and native settings; the app-server protocol does not expose arbitrary cache TTL/breakpoint controls to Harness. Keep the actual provider’s cache settings and metrics consistent with its version. Instance-specific launch fixes are historical records, not universal client parameters.
 
 Cache-read/write and prompt/completion counts are recorded only where the provider reports them or the adapter has an exact documented translation. Cached tokens still occupy context. An absent metric is unknown, not zero. Prefix reuse is an optimization, not a correctness boundary or a reason to retain private/incorrect content indefinitely.
+
+Exact prompt counting does not append a fabricated user query to make an invalid transcript
+render. Native template rejection stays explicit. Maintenance's separately documented retained-user
+measurement envelopes are relative planning weights; finalized full-context admission counts the
+actual request unchanged.
 
 For vLLM, launch with `--enable-prompt-tokens-details` to include cached-token details in usage,
 and `--enable-per-request-metrics` for per-request timing metrics. The complete provider launch

@@ -4,7 +4,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class GoalLedgerStorePostgreSqlTests
+public sealed partial class GoalLedgerStorePostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task LedgerBudgetUsesRunSnapshotOrCurrentConversationModelWithinOwnerScope()
@@ -21,11 +21,11 @@ public sealed class GoalLedgerStorePostgreSqlTests
             {
                 await connection.OpenAsync();
                 await using var command = new NpgsqlCommand("""
-                    UPDATE conversations SET provider_id=@provider,selected_model='conversation-model'
+                    UPDATE conversations SET provider_id=@provider,selected_model='conversation-model',reasoning_effort='none'
                     WHERE id=@conversation;
                     UPDATE runs SET provider_id=p.id,provider_name=p.name,provider_type=p.type,
                         provider_base_url=p.base_url,provider_model='run-model',provider_configuration=p.configuration,
-                        provider_request_timeout_seconds=p.request_timeout_seconds
+                        provider_request_timeout_seconds=p.request_timeout_seconds,provider_reasoning_effort='high'
                     FROM providers p WHERE runs.id=@run AND p.id=@provider;
                     """, connection);
                 command.Parameters.AddWithValue("provider", provider.Id);
@@ -34,14 +34,16 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 await command.ExecuteNonQueryAsync();
             }
             var store = new GoalLedgerStore(configuration);
-            var snapshot = Assert.IsType<ProviderConfig>(await store.ReadMainProviderAsync(owner.Id, conversation, run, CancellationToken.None));
-            Assert.Equal(provider.Id, snapshot.Id);
-            Assert.Equal("run-model", snapshot.Model);
-            Assert.Equal(provider.ConfigurationJson, snapshot.ConfigurationJson);
-            var current = Assert.IsType<ProviderConfig>(await store.ReadMainProviderAsync(owner.Id, conversation, Guid.Empty, CancellationToken.None));
-            Assert.Equal("conversation-model", current.Model);
-            Assert.Null(await store.ReadMainProviderAsync(Guid.NewGuid(), conversation, run, CancellationToken.None));
-            Assert.Null(await store.ReadMainProviderAsync(owner.Id, Guid.NewGuid(), run, CancellationToken.None));
+            var snapshot = Assert.IsType<GoalLedgerMainRequest>(await store.ReadMainRequestAsync(owner.Id, conversation, run, CancellationToken.None));
+            Assert.Equal(provider.Id, snapshot.Provider.Id);
+            Assert.Equal("run-model", snapshot.Provider.Model);
+            Assert.Equal(provider.ConfigurationJson, snapshot.Provider.ConfigurationJson);
+            Assert.Equal("high", snapshot.MeasurementOptions.ReasoningEffort);
+            var current = Assert.IsType<GoalLedgerMainRequest>(await store.ReadMainRequestAsync(owner.Id, conversation, Guid.Empty, CancellationToken.None));
+            Assert.Equal("conversation-model", current.Provider.Model);
+            Assert.Equal("none", current.MeasurementOptions.ReasoningEffort);
+            Assert.Null(await store.ReadMainRequestAsync(Guid.NewGuid(), conversation, run, CancellationToken.None));
+            Assert.Null(await store.ReadMainRequestAsync(owner.Id, Guid.NewGuid(), run, CancellationToken.None));
             var source = await store.BeginAsync(owner.Id, conversation, run, false, provider, CancellationToken.None);
             Assert.Equal("Canonical user content", source.SourceUserContent);
         }
@@ -460,6 +462,15 @@ public sealed class GoalLedgerStorePostgreSqlTests
             {
                 var oldProvider = await registry.GetDefaultGoalLedgerAsync(owner.Id, token);
                 await Change(change);
+                if (oldProvider is not null && (!oldProvider.Enabled
+                    || (await registry.GetAsync(owner.Id, oldProvider.Id, token)) is not { Enabled: true }))
+                {
+                    // An unusable snapshot is rejected before a pending receipt,
+                    // rather than pretending provider IO failed after dispatch.
+                    await Assert.ThrowsAsync<ProviderUnavailableException>(() => store.BeginAsync(
+                        owner.Id, conversation, run, false, oldProvider, token));
+                    continue;
+                }
                 // Reproduce later catch-up (or a pre-Begin configuration race):
                 // the source sees the new generation but still carries the old provider.
                 var source = await store.BeginAsync(owner.Id, conversation, run, false, oldProvider, token);
@@ -476,6 +487,7 @@ public sealed class GoalLedgerStorePostgreSqlTests
                 Assert.Equal("failed", reader.GetString(1));
                 Assert.Equal(12, reader.GetInt32(2));
             }
+            await Change("UPDATE providers SET enabled=TRUE WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");
             var current = await registry.GetDefaultGoalLedgerAsync(owner.Id, token);
             var matched = await store.BeginAsync(owner.Id, conversation, run, false, current, token);
             await Change("UPDATE providers SET name=name||' renamed' WHERE id=(SELECT default_goal_ledger_provider_id FROM provider_defaults WHERE owner_user_id=@owner)");

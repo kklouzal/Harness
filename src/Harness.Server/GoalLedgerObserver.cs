@@ -30,8 +30,9 @@ internal sealed class GoalLedgerObserver(
         }
         catch (Exception exception)
         {
-            logger.LogWarning(exception,
-                "Could not resolve goal-guidance mode for conversation {ConversationId}", conversation);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Could not resolve goal-guidance mode for conversation {ConversationId}", conversation);
             return false;
         }
     }
@@ -188,7 +189,8 @@ internal sealed class GoalLedgerObserver(
             var completion = providerAdapters.ResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type);
             GoalSummarySession summaries;
-            var mainProvider = await store.ReadMainProviderAsync(ownerUserId, conversationId, runId, cancellationToken);
+            var mainRequest = await store.ReadMainRequestAsync(ownerUserId, conversationId, runId, cancellationToken);
+            var mainProvider = mainRequest?.Provider;
             IProviderPromptMetricsCapability? mainMetrics = null;
             if (mainProvider is not null)
                 providerAdapters.TryResolveCapability(mainProvider.Type, out mainMetrics);
@@ -197,7 +199,7 @@ internal sealed class GoalLedgerObserver(
             var useSystem = mainProvider is not null && mainMetrics is not null
                 && await GoalGuidance.UseSystemRoleAsync(mainProvider, providerAdapters, guidanceRole, cancellationToken);
             var budgetMeter = new GoalLedgerTokenBudget(mainProvider, mainMetrics, runtime.GoalLedgerMaxTokens,
-                logger, nativeBytePolicy, useSystem);
+                logger, nativeBytePolicy, useSystem, mainRequest?.MeasurementOptions);
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             timeout.CancelAfter(provider.RequestTimeout);
             var observationClock = System.Diagnostics.Stopwatch.StartNew();
@@ -403,10 +405,11 @@ internal sealed class GoalLedgerObserver(
                                     candidate?.Strategy, candidate is not null);
                                 await store.RecordRejectedProposalAsync(source, ownerUserId, conversationId,
                                     result.Content, rejected.Message, result.Usage, timeout.Token, audit);
-                                logger.LogInformation(
-                                    "Goal proposal rejected for conversation {ConversationId}: submission={Submission} repeated={Repeated} length_violations={ViolationCount} repair={RepairStrategy}",
-                                    conversationId, audit.Submission, repeatedProposal, violations.Count,
-                                    candidate?.Strategy ?? "none");
+                                if (logger.IsEnabled(LogLevel.Information))
+                                    logger.LogInformation(
+                                        "Goal proposal rejected for conversation {ConversationId}: submission={Submission} repeated={Repeated} length_violations={ViolationCount} repair={RepairStrategy}",
+                                        conversationId, audit.Submission, repeatedProposal, violations.Count,
+                                        candidate?.Strategy ?? "none");
                                 if (correctionsUsed >= GoalLedgerSettings.MaxProposalCorrections)
                                     throw repeatedProposal
                                         ? new GoalLedgerUnavailableException(
@@ -521,9 +524,10 @@ internal sealed class GoalLedgerObserver(
             var settled = source is { HasNewEvents: true }
                 && await TryFailAsync(source, ownerUserId, conversationId, FailureText(exception), failedUsage,
                     holdGeneration: shouldHold);
-            logger.LogWarning(exception,
-                "Goal-ledger observation failed for run {RunId} in rollout mode {Mode}",
-                runId, effectiveSettings.WireMode);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Goal-ledger observation failed for run {RunId} in rollout mode {Mode}",
+                    runId, effectiveSettings.WireMode);
             // The durable drain retries storage outages with backoff. Do not
             // turn a transient database failure into a held interpretation failure.
             if (runId == Guid.Empty && executionScopeId is not null
@@ -723,8 +727,9 @@ internal sealed class GoalLedgerObserver(
         }
         catch (Exception exception)
         {
-            logger.LogWarning(exception,
-                "Could not persist failure for goal-ledger update {UpdateId}", source.AttemptId);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Could not persist failure for goal-ledger update {UpdateId}", source.AttemptId);
             return false;
         }
     }

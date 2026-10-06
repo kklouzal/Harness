@@ -380,7 +380,7 @@ public sealed class OpenAiCompatibleContextServiceTests
     }
 
     [Fact]
-    public async Task ExactCount_AppendsMeasurementAnchorWhenTemplateHasNoUserTurn()
+    public async Task ExactCountPreservesNoUserCallerTranscriptWithoutFabricatingAnAnchor()
     {
         string? applyBody = null;
         var handler = new RecordingHandler(async (request, _) =>
@@ -399,8 +399,60 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.Equal(1, count);
         using var apply = JsonDocument.Parse(applyBody!);
         var messages = apply.RootElement.GetProperty("messages").EnumerateArray().ToArray();
-        Assert.Equal("user", messages[^1].GetProperty("role").GetString());
-        Assert.Equal("[Context measurement anchor.]", messages[^1].GetProperty("content").GetString());
+        Assert.Equal(new[] { ("system", "system"), ("assistant", "result") },
+            messages.Select(message => (Assert.IsType<string>(message.GetProperty("role").GetString()),
+                Assert.IsType<string>(message.GetProperty("content").GetString()))));
+    }
+
+    [Fact]
+    public async Task NoUserNativeTemplateRejectionStaysExplicitAndNeverRecountsAFabricatedQuery()
+    {
+        var handler = new RecordingHandler(request =>
+        {
+            Assert.EndsWith("/apply-template", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+            return new HttpResponseMessage(HttpStatusCode.BadRequest)
+            {
+                Content = new StringContent("private template rejection details")
+            };
+        });
+        var failure = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(handler).CountPromptTokensAsync(Provider(),
+                [HarnessMessage.Instruction("system"), HarnessMessage.Assistant("result")], CancellationToken.None));
+        Assert.Single(handler.Requests);
+        Assert.Contains("HTTP 400", failure.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("private", failure.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{\"count\":1,\"count\":2}")]
+    [InlineData("{\"count\":1,\"metadata\":{\"x\":1,\"x\":2}}")]
+    public async Task ExactVllmCountRejectsDuplicateResponseFields(string json)
+    {
+        var service = CreateService(new RecordingHandler(_ => Json(json)));
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountVllmPromptTokensAsync(
+            Provider(), [HarnessMessage.User("source")], "auto", CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData("{\"prompt\":\"\\uD800\"}")]
+    [InlineData("{\"prompt\":\"a\\u0000b\"}")]
+    [InlineData("{\"prompt\":\"one\",\"prompt\":\"two\"}")]
+    public async Task ExactLlamaTemplateRejectsAmbiguousOrMalformedTextWithoutTokenizing(string json)
+    {
+        var handler = new RecordingHandler(_ => Json(json));
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => CreateService(handler).CountPromptTokensAsync(
+            Provider(), [HarnessMessage.User("source")], CancellationToken.None));
+        Assert.Single(handler.Requests);
+    }
+
+    [Theory]
+    [InlineData("{\"data\":[{\"id\":\"\\uD800\"}]}")]
+    [InlineData("{\"data\":[{\"id\":\"a\\u0000b\"}]}")]
+    [InlineData("{\"data\":[{\"id\":\"one\",\"id\":\"two\"}]}")]
+    public async Task ModelCatalogRejectsAmbiguousOrMalformedIdentity(string json)
+    {
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => CreateService(
+            new RecordingHandler(_ => Json(json))).ListModelsAsync(Provider(), CancellationToken.None));
     }
 
     [Fact]

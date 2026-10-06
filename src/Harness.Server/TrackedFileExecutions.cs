@@ -2,6 +2,7 @@ using System.Diagnostics;
 
 internal sealed record ExecFileFence(Guid RuntimeInstanceId, long Generation);
 internal sealed record ExecFileRuntimeState(ExecFileFence Fence, bool Resetting, int Occupied, int Retained, int Capacity);
+internal sealed record ForegroundExecutionScope(Guid AgentId, Guid RunId);
 internal sealed record ExecFileControlRequest(ExecFileFence Fence, Guid? ExecutionId = null);
 internal sealed record ExecFileControlResult(ExecFileFence Fence, bool SettlementConfirmed, Guid? ExecutionId = null, string? Error = null);
 
@@ -10,13 +11,19 @@ internal sealed record ExecFileControlResult(ExecFileFence Fence, bool Settlemen
 // Reset fences old requests before cancellation/join and reopens only on proof.
 internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity = 65_536, int activeCapacity = 32) : IAsyncDisposable
 {
+    // The foreground allowance matches the declared maximum run-worker count;
+    // parallel waves share it and reject explicitly before any process starts.
+    internal const int ForegroundCapacity = 64;
+    internal const int MaximumOccupied = 32 + ForegroundCapacity;
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Entry> _entries = [];
+    private readonly HashSet<ForegroundExecutionScope> _closedForegroundScopes = [];
     private long _generation;
     private bool _resetting;
     private Task<ExecFileControlResult>? _reset;
     private bool _disposed;
     private int _occupied;
+    private int _foregroundOccupied;
     private readonly int _capacity = capacity is > 0 and <= 65_536 ? capacity
         : throw new ArgumentOutOfRangeException(nameof(capacity));
     private readonly int _activeCapacity = activeCapacity is > 0 and <= 32 && activeCapacity <= capacity ? activeCapacity
@@ -39,7 +46,8 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
     internal Task<ExecFileResult> DispatchAsync(
         ExecFileFence fence, Guid executionId,
         Func<FileProcessOwner, CancellationToken, Task<ExecFileResult>> execute,
-        CancellationToken runtimeLifetime)
+        CancellationToken runtimeLifetime, ForegroundExecutionScope? scope = null,
+        CancellationToken caller = default)
     {
         Entry entry;
         lock (_gate)
@@ -47,19 +55,27 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             Validate(fence);
             if (_resetting) throw new InvalidOperationException("Background execution recovery is in progress; dispatch is closed.");
             if (executionId == Guid.Empty) throw new ArgumentException("A background execution ID is required.");
+            if (scope is not null && (scope.AgentId == Guid.Empty || scope.RunId == Guid.Empty))
+                throw new ArgumentException("Foreground execution requires an agent/run scope.");
+            if (scope is not null && _closedForegroundScopes.Contains(scope))
+                throw new InvalidOperationException("Foreground execution scope is closed; no command was dispatched.");
             if (_entries.TryGetValue(executionId, out var previous))
             {
                 if (previous.CancelledBeforeDispatch) return previous.Completion.Task;
                 throw new InvalidOperationException("Background execution ID was already registered; command was not replayed.");
             }
-            if (_entries.Count >= _capacity || _occupied >= _activeCapacity)
+            if (_entries.Count >= _capacity || (scope is null
+                    ? _occupied - _foregroundOccupied >= _activeCapacity
+                    : _foregroundOccupied >= ForegroundCapacity))
                 throw new InvalidOperationException("Background execution tracking capacity is exhausted; no command was dispatched. A controlled fenced recovery is required.");
-            entry = new(executionId, fence.Generation, runtimeLifetime);
+            entry = new(executionId, fence.Generation, runtimeLifetime, scope, caller);
             _entries.Add(executionId, entry);
             _occupied++;
+            if (scope is not null) _foregroundOccupied++;
         }
         // The entry owns and joins this task through Completion, even if the HTTP
-        // caller disconnects. RequestAborted is deliberately not its lifetime.
+        // caller disconnects. Caller cancellation requests cleanup; it never
+        // releases the owned entry or substitutes for process-settlement proof.
         _ = RunOwnedAsync(entry, execute);
         return entry.Completion.Task;
     }
@@ -79,7 +95,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         var settled = entry.Process.ConfirmSettlement();
         lock (_gate)
         {
-            if (settled && !entry.Settled) { entry.Settled = true; _occupied--; }
+            if (settled && !entry.Settled) SettleLocked(entry);
         }
         if (settled)
         {
@@ -138,7 +154,7 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             { return new(fence, false, executionId, TextBounds.BoundDiagnostic(exception.Message, 1000)); }
             lock (_gate)
             {
-                if (!entry.Settled && entry.Process.ConfirmSettlement()) { entry.Settled = true; _occupied--; }
+                if (!entry.Settled && entry.Process.ConfirmSettlement()) SettleLocked(entry);
             }
         }
         if (entry.Settled)
@@ -160,6 +176,59 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                 ? new(fence, entry.Settled, executionId)
                 : new(fence, false, executionId, "Execution is not registered; absence alone is not settlement proof.");
         }
+    }
+
+    private void SettleLocked(Entry entry)
+    {
+        entry.Settled = true;
+        _occupied--;
+        if (entry.Scope is not null) _foregroundOccupied--;
+    }
+
+    internal async Task<int> CloseForegroundScopeAsync(Guid agentId, Guid runId, CancellationToken token)
+    {
+        var scope = new ForegroundExecutionScope(agentId, runId);
+        (Guid Id, ExecFileFence Fence)[] targets;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            if (agentId == Guid.Empty || runId == Guid.Empty) throw new ArgumentException("Foreground cleanup requires an agent/run scope.");
+            if (!_closedForegroundScopes.Contains(scope) && _closedForegroundScopes.Count >= _capacity)
+                throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
+            // Fence late RPC arrival BEFORE joining existing commands. The same
+            // lock orders registration and this irreversible run closure.
+            _closedForegroundScopes.Add(scope);
+            targets = _entries.Values.Where(entry => entry.Scope == scope)
+                .Select(entry => (entry.Id, new ExecFileFence(instanceId, entry.Generation))).ToArray();
+        }
+        await JoinForegroundAsync(targets, token);
+        return targets.Length;
+    }
+
+    internal async Task<int> CloseAllForegroundAsync(CancellationToken token)
+    {
+        (Guid Id, ExecFileFence Fence)[] targets;
+        lock (_gate)
+        {
+            ObjectDisposedException.ThrowIf(_disposed, this);
+            var scopes = _entries.Values.Where(entry => entry.Scope is not null).Select(entry => entry.Scope!).Distinct().ToArray();
+            if (scopes.Count(scope => !_closedForegroundScopes.Contains(scope)) > _capacity - _closedForegroundScopes.Count)
+                throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
+            foreach (var scope in scopes) _closedForegroundScopes.Add(scope);
+            targets = _entries.Values.Where(entry => entry.Scope is not null)
+                .Select(entry => (entry.Id, new ExecFileFence(instanceId, entry.Generation))).ToArray();
+        }
+        // Startup's generation reset additionally fences every old delayed RPC.
+        // Run/job dispatch waits for both recovery halves before starting work.
+        await JoinForegroundAsync(targets, token);
+        return targets.Length;
+    }
+
+    private async Task JoinForegroundAsync((Guid Id, ExecFileFence Fence)[] targets, CancellationToken token)
+    {
+        var joined = await Task.WhenAll(targets.Select(target => CancelAndJoinAsync(target.Fence, target.Id, token)));
+        if (joined.Any(result => !result.SettlementConfirmed || result.Error is not null))
+            throw new InvalidOperationException("Foreground process settlement is unconfirmed; run scope remains closed and quarantined. No command was replayed.");
     }
 
     internal Task<ExecFileControlResult> ResetAsync(ExecFileFence expected, CancellationToken token)
@@ -209,7 +278,9 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
                 return new(fence, false, Error: "Owned processes are settled, but runtime proof artifact cleanup failed; recovery remains closed and can be retried. No command was replayed.");
             }
             _entries.Clear();
+            _closedForegroundScopes.Clear();
             _occupied = 0;
+            _foregroundOccupied = 0;
             _resetting = false;
             _reset = null;
         }
@@ -231,16 +302,18 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         lock (_gate)
         {
             foreach (var entry in entries)
-                if (!entry.Settled) { entry.Settled = true; _occupied--; }
+                if (!entry.Settled) SettleLocked(entry);
         }
         foreach (var entry in entries) entry.Dispose();
     }
 
-    private sealed class Entry(Guid id, long generation, CancellationToken lifetime) : IDisposable
+    private sealed class Entry(Guid id, long generation, CancellationToken lifetime,
+        ForegroundExecutionScope? scope = null, CancellationToken caller = default) : IDisposable
     {
         internal readonly Guid Id = id;
         internal readonly long Generation = generation;
-        internal readonly CancellationTokenSource Cancellation = CancellationTokenSource.CreateLinkedTokenSource(lifetime);
+        internal readonly OwnedCancellationSignal Cancellation = new(lifetime, caller);
+        internal readonly ForegroundExecutionScope? Scope = scope;
         internal readonly TaskCompletionSource<ExecFileResult> Completion = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal readonly FileProcessOwner Process = new();
         internal volatile bool Settled;
@@ -263,6 +336,44 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
 internal sealed class FileProcessOwner : IDisposable
 {
     internal const string ProofRoot = "/run/harness-exec/process-proofs";
+    internal const int MaximumPreviousProofs = 65_536;
+
+    // Caller must establish a fresh PID1 namespace lifetime BEFORE this runs,
+    // and must not admit any new execution until it succeeds. These files are
+    // reconstructable prior-lifetime cache, never proof for a live owner.
+    internal static int InitializeProofRoot(string root = ProofRoot, int maximumPreviousProofs = MaximumPreviousProofs)
+    {
+        if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Native process proof initialization requires Linux.");
+        if (!Path.IsPathFullyQualified(root)) throw new ArgumentException("An absolute owned proof root is required.", nameof(root));
+        if (maximumPreviousProofs is < 1 or > MaximumPreviousProofs)
+            throw new ArgumentOutOfRangeException(nameof(maximumPreviousProofs));
+        var directory = new DirectoryInfo(root);
+        if (directory.LinkTarget is not null)
+            throw new IOException("Process proof root cannot be a symbolic link.");
+        Directory.CreateDirectory(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        using var descriptor = WorkspaceFileSystem.OpenDirectory(root, ".");
+        using var owned = new WorkspaceFileSystem.DirectoryHandle(descriptor, ".");
+        var descriptorPath = $"/proc/self/fd/{descriptor.DangerousGetHandle().ToInt32()}";
+        File.SetUnixFileMode(descriptorPath, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        var names = new List<string>();
+        // Validate the whole bounded set BEFORE removing anything. All later
+        // reads/unlinks stay fd-relative to this verified, pinned directory.
+        foreach (var entry in new DirectoryInfo(descriptorPath).EnumerateFileSystemInfos())
+        {
+            if (names.Count >= maximumPreviousProofs)
+                throw new IOException("Prior process proof cache exceeds its startup bound; inspect the isolated control volume.");
+            if (entry.Name.Length != 32 || entry.Name.Any(value => value is not (>= '0' and <= '9') and not (>= 'a' and <= 'f'))
+                || (entry.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) != 0)
+                throw new IOException("Prior process proof cache contains an unexpected entry; no cache files were removed.");
+            using var file = owned.OpenFileForRead(entry.Name);
+            if (file.Length is < 0 or > 1 || file.Length == 1 && file.ReadByte() is not (0 or 1))
+                throw new IOException("Prior process proof cache contains invalid proof data; no cache files were removed.");
+            names.Add(entry.Name);
+        }
+        foreach (var name in names) owned.TryDeleteFile(name);
+        return names.Count;
+    }
+
     private readonly object _gate = new();
     private Process? _process;
     private string? _proofPath;
@@ -283,8 +394,6 @@ internal sealed class FileProcessOwner : IDisposable
             _trusted = trusted;
             if (!trusted) return null;
             if (!OperatingSystem.IsLinux()) throw new InvalidOperationException("Tracked native execution requires Linux.");
-            Directory.CreateDirectory(ProofRoot);
-            File.SetUnixFileMode(ProofRoot, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
             return _proofPath = $"{ProofRoot}/{Guid.NewGuid():N}";
         }
     }

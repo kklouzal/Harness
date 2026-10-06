@@ -1,10 +1,12 @@
 import { fileURLToPath } from 'node:url'
 import { createHash, randomUUID } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
+import { spawn } from 'node:child_process'
 import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
-import { loadHarnessVoiceEngine } from './voice-engine.mjs'
+import { createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure } from './voice-engine.mjs'
+import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakSendTimeoutError,
   Op, VoiceMediaSession,
@@ -20,6 +22,7 @@ const MAX_CONTROL_ARGUMENT_CHARS = 500
 const MAX_VOICE_PARTICIPANTS = 10_000
 const MAX_VOICE_AUDIO_BYTES = 25 * 1024 * 1024
 const MAX_VOICE_PCM_BYTES = MAX_VOICE_AUDIO_BYTES - 44
+export const MAX_AGGREGATE_PCM_BYTES = 64 * 1024 * 1024
 const PCM_ACCUMULATION_CHUNK_BYTES = 64 * 1_024
 const MAX_ATTACHMENT_BYTES = 10 * 1024 * 1024
 const MAX_SEND_CHUNK_BYTES = 524_288
@@ -75,14 +78,23 @@ export const REQUIRED_PERMISSIONS = Object.freeze([
 ])
 
 let client = null
+let checkedKeystore = null
 let stopping = false
 let terminalFailure = false
 let inputStarted = false
 const sendQueue = createBoundedSerialQueue(64)
-let voiceChain = Promise.resolve()
+const voiceQueue = createBoundedSerialQueue(16)
+const voiceStatusQueue = createBoundedSerialQueue(16)
+let quiescing = null
+let shutdownTask = null
 let credentialToRedact = null
 let mediaRoot = null
 let voiceMedia = null
+let voiceNativeOwner = null
+let voiceInputOwner = null
+let voiceReceiveTask = null
+let voiceReceiveError = null
+let voiceDecoder = null
 let configureForumTargets = null
 let bindingRuntime = null
 let voiceRuntime = null
@@ -91,7 +103,9 @@ let activityReactionIds = null
 const forumParentKeys = new Set()
 const recentMessages = new Map()
 let topologySequence = 0
-let nativeObservedAt = 0
+const MIN_NATIVE_OBSERVED_AT = -62_135_596_800_000
+const MAX_NATIVE_OBSERVED_AT = 253_402_300_799_999
+let nativeObservedAt = MIN_NATIVE_OBSERVED_AT - 1
 let outputStream = null
 
 const OUTPUT_LIMIT_FATAL_LINE = `${JSON.stringify({
@@ -164,23 +178,36 @@ const emit = createOutboundEmitter(
 
 function safeError(reason) {
   let message = reason instanceof Error ? reason.message : String(reason ?? 'Unknown Cloak error')
+  if (typeof message !== 'string' || !message.isWellFormed() || message.includes('\0'))
+    return 'Cloak error contained invalid text.'
   if (credentialToRedact) message = message.replaceAll(credentialToRedact, '[credential]')
-  return message
+  message = message
     .replace(/\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g, '[credential]')
     .replace(/(?:[0-9a-f-]{8,}\.){2}[A-Za-z0-9_-]{8,}/gi, '[credential]')
     .slice(0, 1_000)
+  const last = message.charCodeAt(message.length - 1)
+  return last >= 0xD800 && last <= 0xDBFF ? message.slice(0, -1) : message
 }
 
 function nextNativeObservedAt(value) {
-  if (!Number.isSafeInteger(value) || value < 0
-      || value > 8_640_000_000_000_000) {
+  if (!Number.isSafeInteger(value) || value < MIN_NATIVE_OBSERVED_AT
+      || value > MAX_NATIVE_OBSERVED_AT) {
     throw new Error('Invalid Cloak native observation timestamp.')
   }
   const observedAt = Math.max(value, nativeObservedAt + 1)
-  if (observedAt > 8_640_000_000_000_000)
-    throw new Error('Invalid Cloak native observation timestamp.')
+  if (observedAt > MAX_NATIVE_OBSERVED_AT)
+    throw new Error('Cloak native observation clock is exhausted.')
   nativeObservedAt = observedAt
   return observedAt
+}
+
+export function seedNativeObservedAt(floor) {
+  if (floor == null) return
+  if (!Number.isSafeInteger(floor) || floor < MIN_NATIVE_OBSERVED_AT || floor > MAX_NATIVE_OBSERVED_AT)
+    throw new Error('Invalid Cloak native observation timestamp floor.')
+  if (floor === MAX_NATIVE_OBSERVED_AT)
+    throw new Error('Cloak native observation clock is exhausted.')
+  nativeObservedAt = Math.max(nativeObservedAt, floor)
 }
 
 export function fatalEnvelope(reason) {
@@ -232,7 +259,7 @@ export async function publishRuntimePresence(activeClient, mode) {
   }
 }
 
-export function permissionsEnvelope(permissions) {
+export function permissionsEnvelope(permissions, observedAt = null) {
   if (!permissions || typeof permissions !== 'object'
       || !trimStableString(permissions.serverId, 500)) {
     throw new Error('Cloak returned an invalid permissions server identity.')
@@ -240,9 +267,13 @@ export function permissionsEnvelope(permissions) {
   if (['administrator', ...REQUIRED_PERMISSIONS]
     .some((name) => typeof permissions[name] !== 'boolean'))
     throw new Error('Cloak returned invalid permissions metadata.')
+  if (observedAt !== null && (typeof observedAt !== 'string'
+      || !Number.isFinite(Date.parse(observedAt)) || new Date(observedAt).toISOString() !== observedAt))
+    throw new Error('Cloak returned an invalid permissions observation time.')
   const granted = (value) => permissions.administrator === true || value === true
   return {
     type: 'permissions',
+    ...(observedAt === null ? {} : { observedAt }),
     serverId: permissions.serverId,
     viewText: granted(permissions.view_text),
     messageSend: granted(permissions.message_send),
@@ -260,6 +291,7 @@ export function permissionsEnvelope(permissions) {
 
 function validString(value, maximum = 500) {
   return typeof value === 'string' && value.length > 0 && value.length <= maximum
+    && !value.includes('\0') && value.isWellFormed()
 }
 
 export function safeCorrelationId(value) {
@@ -415,14 +447,20 @@ function inboundError(message, dropReason = 'invalid_inbound') {
 }
 
 export function parseStartup(value) {
-  const tokenParts = typeof value?.token === 'string' ? value.token.split('.') : []
+  const tokenParts = validString(value?.token, 8_192) ? value.token.split('.') : []
   if (!value || typeof value !== 'object' || !['runtime', 'verify'].includes(value.mode)
       || !validString(value.token, 8_192) || tokenParts.length !== 3
       || tokenParts.some((part) => !validString(part, 4_096))
       || /\s/.test(value.token) || !validString(value.keystorePath, 4_096)
+      || Object.hasOwn(value, 'requireExistingIdentity') && typeof value.requireExistingIdentity !== 'boolean'
+      || Object.hasOwn(value, 'nativeObservedAtFloor') && value.nativeObservedAtFloor !== null
+        && (!Number.isSafeInteger(value.nativeObservedAtFloor) || value.nativeObservedAtFloor < MIN_NATIVE_OBSERVED_AT
+          || value.nativeObservedAtFloor > MAX_NATIVE_OBSERVED_AT)
       || !validString(value.mediaRoot, 4_096)) {
     throw new Error('Invalid Cloak bridge startup message.')
   }
+  if (value.nativeObservedAtFloor === MAX_NATIVE_OBSERVED_AT)
+    throw new Error('Cloak native observation clock is exhausted.')
   const endpoint = (
     raw, label, secureProtocol, insecureProtocol, insecureAllowed, rejectQuery = false,
   ) => {
@@ -452,6 +490,8 @@ export function parseStartup(value) {
   return {
     mode: value.mode,
     token: value.token,
+    requireExistingIdentity: value.requireExistingIdentity === true,
+    nativeObservedAtFloor: value.nativeObservedAtFloor ?? null,
     keystorePath: value.keystorePath,
     mediaRoot: resolve(value.mediaRoot),
     gatewayUrl,
@@ -1561,7 +1601,8 @@ export function voiceSessionEnvelope(activeClient) {
       throw new Error('Cloak returned an invalid voice participant.')
     participantIds.add(participant.userId)
   }
-  const canListen = voiceMedia?.scope === 'room'
+  const mediaReady = voiceMedia !== null && voiceReceiveError === null
+  const canListen = mediaReady && voiceMedia?.scope === 'room'
   const session = {
     status: 'connected',
     scopeId: connection.serverId,
@@ -1575,11 +1616,11 @@ export function voiceSessionEnvelope(activeClient) {
       serverDeafened: participant.serverDeafened,
       reconnecting: participant.reconnecting,
     })),
-    mediaReady: voiceMedia !== null,
-    mediaState: voiceMedia === null ? 'unavailable'
+    mediaReady,
+    mediaState: !mediaReady ? 'unavailable'
       : canListen ? 'duplexReady' : 'publishReady',
     canListen,
-    canSpeak: voiceMedia !== null,
+    canSpeak: mediaReady,
   }
   try {
     // Reserve the largest valid operation-id wrapper used by handleVoice so an
@@ -1599,12 +1640,38 @@ export function voiceSessionEnvelope(activeClient) {
 
 async function detachVoiceMedia() {
   const session = voiceMedia
+  interruptVoicePlayback()
+  const failures = []
+  if (session) {
+    try { await session.detach() } catch (reason) { failures.push(reason) }
+  }
+  // SDK detach sets its boolean before fallible native cleanup and suppresses
+  // source-close failures. Only these independently retained owners prove release.
+  try { await voiceNativeOwner?.cleanup() }
+  catch (reason) {
+    voiceReceiveError = reason
+    throw new AggregateError([...failures, reason], 'Cloak voice cleanup is unconfirmed; the session remains owned.')
+  }
+  try { await voiceReceiveTask } catch (reason) { failures.push(reason) }
+  try { await voiceInputOwner?.cleanup() }
+  catch (reason) {
+    voiceReceiveError = reason
+    throw new AggregateError([...failures, reason], 'Cloak native input cleanup is unconfirmed; owners remain retained.')
+  }
+  voiceInputOwner?.releaseJoinedFrames()
+  try { await voiceDecoder?.settled() } catch (reason) { failures.push(reason) }
   voiceMedia = null
-  if (session) await session.detach()
+  voiceNativeOwner = null
+  voiceInputOwner = null
+  voiceReceiveTask = null
+  voiceReceiveError = null
+  voiceDecoder = null
+  if (failures.length) throw new AggregateError(failures, 'Cloak voice detach completed with an operation failure.')
 }
 
 function interruptVoicePlayback() {
   voicePlaybackInterlock.interrupt(voiceMedia)
+  voiceDecoder?.stop()
 }
 
 async function attachVoiceMedia(connection) {
@@ -1612,8 +1679,13 @@ async function attachVoiceMedia(connection) {
   const runtime = await probeVoiceRuntime()
   if (!runtime?.available) throw new Error(runtime?.error ?? 'Cloak voice runtime is unavailable.')
   const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
-  const session = await VoiceMediaSession.attach({
-    engine: await loadHarnessVoiceEngine(),
+  const owner = createVoiceResourceOwner()
+  const bufferBudget = new PcmBufferBudget()
+  voiceNativeOwner = owner
+  let session
+  try { session = await VoiceMediaSession.attach({
+    engine: await loadHarnessVoiceEngine({ ownResource: owner.ownResource, bufferBudget,
+      onInputOwner: input => { voiceInputOwner = input } }),
     url: connection.url,
     token: connection.token,
     botId: client.user.id,
@@ -1626,7 +1698,17 @@ async function attachVoiceMedia(connection) {
     channels: 1,
     receiveSampleRate: VOICE_RECEIVE_SAMPLE_RATE,
     receiveChannels: VOICE_RECEIVE_CHANNELS,
-  })
+  }) } catch (reason) {
+    try {
+      await owner.cleanup()
+      await voiceInputOwner?.cleanup()
+      voiceInputOwner?.releaseJoinedFrames()
+      voiceNativeOwner = null
+      voiceInputOwner = null
+    }
+    catch (cleanup) { throw new AggregateError([reason, cleanup], 'Cloak voice attach and native cleanup failed.') }
+    throw reason
+  }
   voiceMedia = session
   if (session.scope === 'room') {
     const speakerAllowed = (identity) => session === voiceMedia
@@ -1636,10 +1718,17 @@ async function attachVoiceMedia(connection) {
     // listener here can miss those already-live tracks because SDK events are
     // not replayed to listeners added after attach() returns.
     try { await refreshAllowedVoiceSubscriptions(session, speakerAllowed) }
-    catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
-    void consumeVoiceFrames(session.audio(), speakerAllowed,
-      (identity, pcm) => spoolVoiceUtterance(session, connection, identity, pcm))
-      .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
+    catch (reason) { await detachVoiceMedia(); throw reason }
+    const inputOwner = voiceInputOwner
+    voiceReceiveTask = consumeVoiceFrames(observeVoiceInputFailure(session.audio(), inputOwner.failure), speakerAllowed,
+      (identity, pcm) => spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget), { bufferBudget, inputOwner })
+      .catch((reason) => {
+        voiceReceiveError = reason
+        interruptVoicePlayback()
+        emit({ type: 'error', error: safeError(reason) })
+        // The failed stream has returned/cleared its owned buffers. Do not
+        // advertise duplex readiness; native owners remain until explicit detach.
+      })
   }
 }
 
@@ -1715,17 +1804,44 @@ function frameIsSpeech(frame, threshold) {
 // growth to 64 KiB, then fixed-size blocks. The linear ingest copy bounds
 // long-utterance object count and replaces the equally large temporary map;
 // final WAV construction still needs one copy.
+export class PcmBufferBudget {
+  #maximum
+  #retained = 0
+  #peak = 0
+  constructor(maximum = MAX_AGGREGATE_PCM_BYTES) {
+    if (!Number.isSafeInteger(maximum) || maximum < 1 || maximum > MAX_AGGREGATE_PCM_BYTES)
+      throw new Error('Invalid Cloak aggregate PCM budget.')
+    this.#maximum = maximum
+  }
+  get retainedBytes() { return this.#retained }
+  get peakBytes() { return this.#peak }
+  reserve(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0) throw new Error('Invalid Cloak PCM reservation.')
+    if (bytes > this.#maximum - this.#retained)
+      throw Object.assign(new Error('Cloak voice aggregate PCM resource limit exceeded; the receive stream failed, not completed.'), { resourceLimit: true })
+    this.#retained += bytes
+    this.#peak = Math.max(this.#peak, this.#retained)
+  }
+  release(bytes) {
+    if (!Number.isSafeInteger(bytes) || bytes < 0 || bytes > this.#retained)
+      throw new Error('Invalid Cloak PCM release.')
+    this.#retained -= bytes
+  }
+}
+
 class PcmByteAccumulator {
   #chunks = []
   #headOffset = 0
   #tailLength = 0
   #length = 0
   #maximum
+  #budget
 
-  constructor(maximum = MAX_VOICE_PCM_BYTES) {
+  constructor(maximum = MAX_VOICE_PCM_BYTES, budget = null) {
     if (!Number.isSafeInteger(maximum) || maximum < 0 || maximum > MAX_VOICE_PCM_BYTES)
       throw new Error('Invalid Cloak PCM accumulation limit.')
     this.#maximum = maximum
+    this.#budget = budget
   }
 
   get byteLength() { return this.#length }
@@ -1747,7 +1863,9 @@ class PcmByteAccumulator {
           PCM_ACCUMULATION_CHUNK_BYTES, this.#maximum - this.#length, Math.max(
           bytes.length - offset,
           previousCapacity === 0 ? bytes.length - offset : previousCapacity * 2))
-        tail = Buffer.allocUnsafe(capacity)
+        this.#budget?.reserve(capacity)
+        try { tail = Buffer.allocUnsafe(capacity) }
+        catch (error) { this.#budget?.release(capacity); throw error }
         this.#chunks.push(tail)
         this.#tailLength = 0
       }
@@ -1772,14 +1890,18 @@ class PcmByteAccumulator {
         return
       }
       length -= available
-      this.#chunks.shift()
+      const removed = this.#chunks.shift()
+      this.#budget?.release(removed.length)
       this.#headOffset = 0
       if (this.#chunks.length === 0) this.#tailLength = 0
     }
   }
 
   toBuffer() {
-    const result = Buffer.allocUnsafe(this.#length)
+    this.#budget?.reserve(this.#length)
+    let result
+    try { result = Buffer.allocUnsafe(this.#length) }
+    catch (error) { this.#budget?.release(this.#length); throw error }
     let offset = 0
     for (let index = 0; index < this.#chunks.length; index++) {
       const chunk = this.#chunks[index]
@@ -1789,6 +1911,11 @@ class PcmByteAccumulator {
       offset += end - start
     }
     return result
+  }
+  dispose() {
+    for (const chunk of this.#chunks) this.#budget?.release(chunk.length)
+    this.#chunks = []
+    this.#headOffset = this.#tailLength = this.#length = 0
   }
 }
 
@@ -1800,12 +1927,14 @@ class PcmPreRollBuffer {
   #start = 0
   #length = 0
   #maximum
+  #budget
 
-  constructor(maximum) {
+  constructor(maximum, budget = null) {
     if (!Number.isSafeInteger(maximum) || maximum < 0
         || maximum > MAX_VOICE_PCM_BYTES)
       throw new Error('Invalid Cloak PCM pre-roll limit.')
     this.#maximum = maximum
+    this.#budget = budget
   }
 
   get byteLength() { return this.#length }
@@ -1817,8 +1946,12 @@ class PcmPreRollBuffer {
     let capacity = Math.max(1, this.#buffer.length)
     while (capacity < required)
       capacity = Math.min(this.#maximum, capacity * 2)
-    const replacement = Buffer.allocUnsafe(capacity)
+    this.#budget?.reserve(capacity)
+    let replacement
+    try { replacement = Buffer.allocUnsafe(capacity) }
+    catch (error) { this.#budget?.release(capacity); throw error }
     this.appendToBuffer(replacement)
+    this.#budget?.release(this.#buffer.length)
     this.#buffer = replacement
     this.#start = 0
   }
@@ -1880,6 +2013,11 @@ class PcmPreRollBuffer {
     if (first < this.#length)
       accumulator.append(this.#buffer.subarray(0, this.#length - first))
   }
+  dispose() {
+    this.#budget?.release(this.#buffer.length)
+    this.#buffer = Buffer.alloc(0)
+    this.#start = this.#length = 0
+  }
 }
 
 export class PcmUtteranceSegmenter {
@@ -1891,13 +2029,17 @@ export class PcmUtteranceSegmenter {
     minimumSpeechMs = VOICE_MIN_SPEECH_MS,
     trailingSilenceMs = VOICE_TRAILING_SILENCE_MS,
     maximumUtteranceMs = VOICE_MAX_UTTERANCE_MS,
+    bufferBudget = null,
+    sourceFramesReserved = false,
   } = {}) {
     if (!Number.isSafeInteger(sampleRate) || sampleRate < 8_000 || sampleRate > 192_000
         || !Number.isSafeInteger(channels) || channels < 1 || channels > 8
         || !Number.isFinite(threshold) || threshold < 0
         || [preRollMs, minimumSpeechMs, trailingSilenceMs, maximumUtteranceMs]
           .some((value) => !Number.isFinite(value) || value < 0)
-        || maximumUtteranceMs <= 0) {
+        || maximumUtteranceMs <= 0
+        || bufferBudget !== null && !(bufferBudget instanceof PcmBufferBudget)
+        || typeof sourceFramesReserved !== 'boolean') {
       throw new Error('Invalid Cloak voice segmentation settings.')
     }
     const preRollSamples = millisecondsToSamples(preRollMs, sampleRate)
@@ -1922,7 +2064,9 @@ export class PcmUtteranceSegmenter {
     this.maximumUtteranceSamples = maximumUtteranceSamples
     this.bytesPerSample = channels * 2
     this.maximumPreRollBytes = preRollSamples * this.bytesPerSample
-    this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes)
+    this.bufferBudget = bufferBudget
+    this.sourceFramesReserved = sourceFramesReserved
+    this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes, bufferBudget)
     this.active = null
     this.continuingSpeech = false
   }
@@ -1944,6 +2088,10 @@ export class PcmUtteranceSegmenter {
         || frame.data.byteLength > MAX_VOICE_PCM_BYTES) {
       throw new Error('Cloak voice delivered an invalid PCM frame.')
     }
+    // Include the borrowed native frame and its little-endian conversion while this iterator owns them.
+    const borrowedBytes = frame.data.byteLength * (this.sourceFramesReserved ? 1 : 2)
+    this.bufferBudget?.reserve(borrowedBytes)
+    try {
     const bytes = pcmFrameBytes(frame)
     const speech = frameIsSpeech(frame, this.threshold)
     let sampleOffset = 0
@@ -1966,7 +2114,8 @@ export class PcmUtteranceSegmenter {
         acceptedSamples = Math.min(
           remainingSamples, this.maximumUtteranceSamples - retainedSamples)
         const acceptedBytes = acceptedSamples * this.bytesPerSample
-        const pcm = new PcmByteAccumulator(MAX_VOICE_PCM_BYTES)
+        const pcm = new PcmByteAccumulator(MAX_VOICE_PCM_BYTES, this.bufferBudget)
+        this.active = { pcm, totalSamples: 0, speechSamples: 0, silenceSamples: 0, admitted: this.continuingSpeech }
         this.preRoll.appendTo(pcm)
         pcm.append(bytes.subarray(
           sampleOffset * this.bytesPerSample,
@@ -1979,7 +2128,8 @@ export class PcmUtteranceSegmenter {
           admitted: this.continuingSpeech,
         }
         this.continuingSpeech = false
-        this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes)
+        this.preRoll.dispose()
+        this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes, this.bufferBudget)
       } else {
         acceptedSamples = Math.min(
           remainingSamples, this.maximumUtteranceSamples - this.active.totalSamples)
@@ -2009,21 +2159,25 @@ export class PcmUtteranceSegmenter {
         if (completed) yield completed
       }
     }
+    } finally { this.bufferBudget?.release(borrowedBytes) }
   }
 
   finish() {
     const completed = this.active
-    this.discard()
-    if (!completed || !completed.admitted
-        && completed.speechSamples < this.minimumSpeechSamples) return null
-    if (completed.pcm.byteLength > MAX_VOICE_PCM_BYTES)
-      throw new Error('Cloak PCM utterance exceeds the media limit.')
-    return completed.pcm.toBuffer()
+    try {
+      if (!completed || !completed.admitted
+          && completed.speechSamples < this.minimumSpeechSamples) return null
+      if (completed.pcm.byteLength > MAX_VOICE_PCM_BYTES)
+        throw new Error('Cloak PCM utterance exceeds the media limit.')
+      return completed.pcm.toBuffer()
+    } finally { this.discard() }
   }
 
   discard() {
+    this.active?.pcm.dispose()
+    this.preRoll.dispose()
     this.active = null
-    this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes)
+    this.preRoll = new PcmPreRollBuffer(this.maximumPreRollBytes, this.bufferBudget)
     this.continuingSpeech = false
   }
 }
@@ -2053,15 +2207,25 @@ export function pcm16Wave(pcm, sampleRate = VOICE_RECEIVE_SAMPLE_RATE,
   return wave
 }
 
-export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance) {
+export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
+  bufferBudget = new PcmBufferBudget(),
+  inputOwner = null,
+} = {}) {
   if (!frames || typeof frames[Symbol.asyncIterator] !== 'function'
-      || typeof speakerAllowed !== 'function' || typeof onUtterance !== 'function') {
+      || typeof speakerAllowed !== 'function' || typeof onUtterance !== 'function'
+      || !(bufferBudget instanceof PcmBufferBudget)) {
     throw new Error('Invalid Cloak voice frame consumer.')
   }
   // Only allowed identities receive state, so this map is bounded by the
   // binding's configured speaker allowlist rather than the room population.
   const segmenters = new Map()
+  const consume = async (identity, pcm) => {
+    try { await onUtterance(identity, pcm) }
+    finally { bufferBudget.release(pcm.byteLength) }
+  }
+  try {
   for await (const item of frames) {
+    try {
     const identity = item?.identity
     if (!validString(identity)) throw new Error('Cloak voice delivered an invalid identity.')
     if (!speakerAllowed(identity)) {
@@ -2071,17 +2235,22 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance) {
     }
     let segmenter = segmenters.get(identity)
     if (!segmenter) {
-      segmenter = new PcmUtteranceSegmenter()
+      segmenter = new PcmUtteranceSegmenter({ bufferBudget, sourceFramesReserved: inputOwner !== null })
       segmenters.set(identity, segmenter)
     }
     for (const pcm of segmenter.push(item.frame))
-      await onUtterance(identity, pcm)
+      await consume(identity, pcm)
+    } finally { inputOwner?.releaseFrame(item?.frame?.data) }
   }
   for (const [identity, segmenter] of segmenters) {
     if (speakerAllowed(identity)) {
       const pcm = segmenter.finish()
-      if (pcm) await onUtterance(identity, pcm)
+      if (pcm) await consume(identity, pcm)
     } else segmenter.discard()
+  }
+  } finally {
+    for (const segmenter of segmenters.values()) segmenter.discard()
+    segmenters.clear()
   }
 }
 
@@ -2106,7 +2275,7 @@ export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed) 
     throw new AggregateError(failures, 'Cloak could not refresh an allowed voice track.')
 }
 
-async function spoolVoiceUtterance(session, connection, identity, pcm) {
+async function spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget) {
   if (!pcm || session !== voiceMedia) return
   const id = randomUUID()
   // Preserve the actual container in the multipart filename. Some otherwise
@@ -2114,9 +2283,11 @@ async function spoolVoiceUtterance(session, connection, identity, pcm) {
   // format validation even when the media type is audio/wav.
   const path = resolve(mediaRoot, `${id}.wav`)
   const occurredAt = new Date()
-  await writeFile(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 })
+  bufferBudget.reserve(pcm.length + 44)
+  try { await writeFile(path, pcm16Wave(pcm), { flag: 'wx', mode: 0o600 }) }
+  finally { bufferBudget.release(pcm.length + 44) }
   if (session !== voiceMedia) {
-    await unlink(path).catch(() => {})
+    await unlink(path)
     return
   }
   emit(voiceUtteranceEnvelope({
@@ -2985,9 +3156,15 @@ export function createBoundedSerialQueue(maximum) {
     throw new Error('Invalid Cloak command queue limit.')
   let chain = Promise.resolve()
   let pending = 0
+  let closed = false
   const latest = new Map()
   return {
     run(work, coalesce = null) {
+      if (closed) {
+        const reason = new Error('Cloak command queue is closed; this operation was not dispatched.')
+        reason.retryable = true
+        return Promise.reject(reason)
+      }
       if (pending >= maximum) {
         const reason = new Error('Cloak command queue is full; this operation was not dispatched.')
         reason.retryable = true
@@ -2996,8 +3173,15 @@ export function createBoundedSerialQueue(maximum) {
       pending++
       const ticket = coalesce ? {} : null
       if (coalesce) latest.set(coalesce.key, ticket)
-      const result = chain.then(() => coalesce && latest.get(coalesce.key) !== ticket
-        ? coalesce.superseded() : work()).finally(() => {
+      const result = chain.then(() => {
+        if (closed) {
+          const reason = new Error('Cloak command queue closed before this operation was dispatched.')
+          reason.retryable = true
+          throw reason
+        }
+        return coalesce && latest.get(coalesce.key) !== ticket
+          ? coalesce.superseded() : work()
+      }).finally(() => {
         pending--
         if (coalesce && latest.get(coalesce.key) === ticket) latest.delete(coalesce.key)
       })
@@ -3005,6 +3189,8 @@ export function createBoundedSerialQueue(maximum) {
       chain = result.catch(() => {})
       return result
     },
+    close() { closed = true },
+    async settled() { await chain },
   }
 }
 
@@ -3033,7 +3219,7 @@ export function classifySendError(reason, mayHaveDispatched = true) {
     return { outcome: 'rejected', error, rejectionCode: reason.code }
   if (Number.isInteger(reason?.status)
       && (reason.status === 0 || reason.status === 429 || reason.status >= 500))
-    return { outcome: 'retryable', error }
+    return { outcome: mayHaveDispatched ? 'indeterminate' : 'retryable', error }
   // A raw transport.send rejection does not prove zero bytes were written.
   return { outcome: mayHaveDispatched ? 'indeterminate' : 'failed', error }
 }
@@ -3901,16 +4087,22 @@ async function handleVoice(command) {
       voiceRuntime?.manualLeave()
       await leaveVoiceSession(client)
     } else if (command.type === 'voice_play') {
-      if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
+      if (!voiceMedia || voiceReceiveError) throw new Error('Cloak voice media is unavailable or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
       // Synthesis and spool validation can outlive a manual move or auto-follow.
       // Bind playback to its source room with no await before starting the player.
       validateVoicePlaybackTarget(command, client.voiceConnection())
       if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
       const generation = voicePlaybackInterlock.begin()
-      await voiceMedia.player.play(ffmpegResource(audioPath, {
-        sampleRate: 48_000, channels: 1,
-      }))
+      const decoder = createOwnedFfmpegResource(audioPath)
+      voiceDecoder = decoder
+      let playbackError = null
+      try { await voiceMedia.player.play(decoder.resource) }
+      catch (reason) { playbackError = reason }
+      try { decoder.stop(); await decoder.settled() }
+      catch (cleanup) { throw new AggregateError(playbackError ? [playbackError, cleanup] : [cleanup], 'Cloak playback cleanup is unconfirmed.') }
+      if (voiceDecoder === decoder) voiceDecoder = null
+      if (playbackError) throw playbackError
       if (voicePlaybackInterlock.interrupted(generation))
         throw new Error('Cloak voice playback was interrupted by a session change.')
     }
@@ -3922,68 +4114,92 @@ async function handleVoice(command) {
   }
 }
 
-async function shutdown(exitCode = 0) {
-  if (stopping) return
-  stopping = true
-  bindingRuntime?.stop()
-  bindingRuntime = null
-  voiceRuntime?.stop()
-  voiceRuntime = null
-  forumRuntime?.stop()
-  forumRuntime = null
-  configureForumTargets = null
-  forumParentKeys.clear()
-  const activeClient = client
-  interruptVoicePlayback()
-  client = null
-  activityReactionIds = null
-  try { await detachVoiceMedia() } catch (reason) {
-    emit({ type: 'error', error: safeError(reason) }); exitCode = 1
+// The pinned SDK spawn seam lets Harness join its actual ordinary child. The
+// SDK resource's synchronous close() alone only sends a signal, not a join.
+export function createOwnedFfmpegResource(audioPath, { spawnChild = spawn } = {}) {
+  let child = null
+  let joined = null
+  const resource = ffmpegResource(audioPath, { sampleRate: 48_000, channels: 1,
+    internals: { spawn(executable, args) {
+      child = spawnChild(executable, args, { stdio: ['ignore', 'pipe', 'pipe'], detached: false })
+      joined = new Promise(resolve => child.once('close', resolve))
+      return child
+    } },
+  })
+  return {
+    resource,
+    stop() { resource.close() },
+    async settled() { await joined },
   }
-  if (activeClient?.voiceConnection()) {
-    try { await activeClient.leaveVoice() } catch (reason) {
-      emit({ type: 'error', error: safeError(reason) }); exitCode = 1
-    }
-  }
-  try { if (activeClient) await activeClient.destroy() } catch (reason) {
-    emit({ type: 'error', error: safeError(reason) }); exitCode = 1
-  }
-  process.exitCode = exitCode
-  if (outputStream && !outputStream.destroyed && !outputStream.writableEnded)
-    outputStream.end()
-  // stdin is intentionally kept open by the supervising Harness process. Close
-  // our side after flushing SDK keys so verify/fatal/stop modes can actually exit.
-  process.stdin.destroy()
 }
 
-async function quiesce() {
-  bindingRuntime?.stop()
-  bindingRuntime = null
-  voiceRuntime?.stop()
-  voiceRuntime = null
-  forumRuntime?.stop()
-  forumRuntime = null
-  configureForumTargets = null
-  forumParentKeys.clear()
+function shutdown(exitCode = 0) {
+  if (shutdownTask) return shutdownTask
+  stopping = true
+  shutdownTask = (async () => {
+    try { await quiesce() }
+    catch (reason) { emit({ type: 'error', error: safeError(reason) }); exitCode = 1 }
+    process.exitCode = exitCode
+    if (outputStream && !outputStream.destroyed && !outputStream.writableEnded)
+      outputStream.end()
+    // The supervisor bounds shutdown and owns any forced group cleanup. Normal
+    // exit follows joined work and SDK key flush, never just a stop request.
+    process.stdin.destroy()
+  })()
+  return shutdownTask
+}
+
+function quiesce() {
+  if (quiescing) return quiescing
+  const runtimes = [bindingRuntime, voiceRuntime, forumRuntime].filter(Boolean)
+  for (const runtime of runtimes) runtime.stop()
+  for (const queue of [sendQueue, voiceQueue, voiceStatusQueue]) queue.close()
   const activeClient = client
   interruptVoicePlayback()
-  client = null
-  activityReactionIds = null
-  try { await detachVoiceMedia() } catch (reason) {
-    emit({ type: 'error', error: safeError(reason) })
-  }
-  try { if (activeClient) await activeClient.destroy() } catch (reason) {
-    emit({ type: 'error', error: safeError(reason) })
-  }
+  quiescing = (async () => {
+    const failures = []
+    // Admission is closed first. Existing native work retains its client and
+    // keystore through completion; queued work is explicitly not dispatched.
+    const joined = await Promise.allSettled([
+      ...runtimes.map(runtime => runtime.settled()),
+      sendQueue.settled(), voiceQueue.settled(), voiceStatusQueue.settled(),
+    ])
+    for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
+    try { await detachVoiceMedia() } catch (reason) { failures.push(reason) }
+    if (activeClient?.voiceConnection()) {
+      try { await activeClient.leaveVoice() } catch (reason) { failures.push(reason) }
+    }
+    try { if (activeClient) await activeClient.destroy() } catch (reason) { failures.push(reason) }
+    try { checkedKeystore?.assertHealthy() } catch (reason) { failures.push(reason) }
+    if (failures.length) throw new AggregateError(failures, 'Cloak shutdown did not complete cleanly.')
+    bindingRuntime = null
+    voiceRuntime = null
+    forumRuntime = null
+    configureForumTargets = null
+    forumParentKeys.clear()
+    client = null
+    checkedKeystore = null
+    activityReactionIds = null
+  })().catch(reason => { quiescing = null; throw reason })
+  return quiescing
 }
 
 async function start(raw) {
   const config = parseStartup(raw)
+  seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
   activityReactionIds = null
+  const keystore = createCheckedKeystore(createDurableFileKeystore(config.keystorePath),
+    config.token.split('.')[0], config.requireExistingIdentity, () => {
+      terminalFailure = true
+      emit({ type: 'fatal', category: 'keystore_persistence_failed',
+        error: 'Cloak canonical keystore persistence failed; authentication/readiness is unconfirmed. Failed work will not be replayed.' })
+      void shutdown(1)
+    })
+  checkedKeystore = keystore
   const activeClient = new Client({
-    token: config.token, keystorePath: config.keystorePath,
+    token: config.token, keystore,
     ...(config.gatewayUrl ? { url: config.gatewayUrl } : {}),
     ...(config.restUrl ? { restUrl: config.restUrl } : {}),
     ...(config.livekitUrl ? { livekitUrl: config.livekitUrl } : {}),
@@ -3999,11 +4215,7 @@ async function start(raw) {
     },
   })
   voiceRuntime = createVoiceRuntime(activeClient, {
-    enqueue: (operation) => {
-      const work = voiceChain.then(operation, operation)
-      voiceChain = work.catch(() => {})
-      return work
-    },
+    enqueue: (operation) => voiceQueue.run(operation),
   })
   const emitControl = (msg, kind, argument = null) => {
     if (msg.authorId === activeClient.user?.id) return
@@ -4056,7 +4268,7 @@ async function start(raw) {
   activeClient.on('reconnected', () => {
     const hadMediaSession = voiceMedia !== null
     interruptVoicePlayback()
-    voiceChain = voiceChain.then(async () => {
+    void voiceQueue.run(async () => {
       await restoreVoiceMediaAfterReconnect(
         activeClient, hadMediaSession, detachVoiceMedia, attachVoiceMedia)
       const connection = activeClient.voiceConnection()
@@ -4073,7 +4285,7 @@ async function start(raw) {
     if (terminal) {
       terminalFailure = true
       emit(terminal)
-      void quiesce()
+      void quiesce().catch(reason => emit({ type: 'error', error: safeError(reason) }))
     } else {
       bindingRuntime?.disconnected()
       voiceRuntime?.disconnected()
@@ -4092,7 +4304,10 @@ async function start(raw) {
       bindingRuntime?.permissionVerdict(String(frame[1]), signature)
     }
   })
-  activeClient.on('permissionsUpdate', (permissions) => emit(permissionsEnvelope(permissions)))
+  activeClient.on('permissionsUpdate', (permissions) => {
+    if (stopping || client !== activeClient || terminalFailure) return
+    emit(permissionsEnvelope(permissions, new Date(nextNativeObservedAt(Date.now())).toISOString()))
+  })
   const emitTopology = (kind, value, refreshBinding = false) => {
     try {
       const envelope = topologyEnvelope(kind, value)
@@ -4126,7 +4341,7 @@ async function start(raw) {
   const releaseDisconnectedVoiceMedia = () => {
     voiceRuntime?.moderatorDisconnect()
     interruptVoicePlayback()
-    voiceChain = voiceChain.then(() =>
+    void voiceQueue.run(() =>
       releaseVoiceMediaAfterDisconnect(activeClient, detachVoiceMedia))
       .catch((reason) => emit({ type: 'error', error: safeError(reason) }))
   }
@@ -4141,7 +4356,7 @@ async function start(raw) {
     const observed = activeClient.voiceConnection()
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
     interruptVoicePlayback()
-    voiceChain = voiceChain.then(async () => {
+    void voiceQueue.run(async () => {
       const connection = activeClient.voiceConnection()
       if (!voiceMedia || !connection || connection.serverId !== serverId) return
       try { await voiceMedia.setVoiceKey(activeClient.voiceKeys.getVoiceKey(serverId)) }
@@ -4525,7 +4740,8 @@ async function start(raw) {
     forumRuntime?.configurationChanged()
     return true
   }
-  await activeClient.login()
+  await loginWithCanonicalKeystore(activeClient, keystore)
+  keystore.assertHealthy()
   // Publish once for the initial runtime login. The SDK persists the base
   // status, and its reconnect loop retains the same live session semantics.
   await publishRuntimePresence(activeClient, config.mode)
@@ -4571,7 +4787,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         // Runtime mode intentionally stays alive after a terminal login refusal.
         // The supervisor can expose the durable error without spinning a process-
         // restart loop; reauthentication or a redeploy stops this sentinel.
-        if (terminalFailure) void quiesce()
+        if (terminalFailure) void quiesce().catch(reason => emit({ type: 'error', error: safeError(reason) }))
         else void shutdown(1)
       })
     } else if (value?.type === 'stop') void shutdown(0)
@@ -4612,9 +4828,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
     } else if (value?.type === 'voice_status') {
       // Roster refresh uses the SDK's own serialized cursor but does not touch
       // the audio pump, so status remains inspectable during a long track. A
-      // media repair does mutate the session and therefore stays on voiceChain.
-      if (voiceMedia) void handleVoice(value)
-      else voiceChain = voiceChain.then(() => handleVoice(value)).catch((reason) => emit({
+      // Media repair is serialized; read-only status stays bounded independently
+      // so it remains inspectable while an admitted track is playing.
+      void (voiceMedia ? voiceStatusQueue : voiceQueue).run(() => handleVoice(value)).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))
@@ -4628,7 +4844,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
             && (connection.serverId !== value.scopeId
               || connection.channelId !== value.conversationId))
         interruptVoicePlayback()
-      voiceChain = voiceChain.then(() => handleVoice(value)).catch((reason) => emit({
+      void voiceQueue.run(() => handleVoice(value)).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))

@@ -507,6 +507,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
                         WHERE p.owner_user_id = o.id
                           AND p.id IN (d.default_chat_provider_id, d.default_compaction_provider_id)
                           AND p.enabled
+                          AND p.type IN ('llama.cpp', 'vllm')
                           AND p.base_url = @base_url
                           AND p.model = @model
                           AND p.request_timeout_seconds = @timeout

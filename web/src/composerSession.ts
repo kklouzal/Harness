@@ -22,6 +22,10 @@ type KnownComposerConversation = { id: string; agentId: string; title: string }
 
 const emptyComposerSession = (): ComposerSessionState => ({ drafts: {}, queues: {}, conversations: {} })
 
+function setOwnEntry<T>(record: Record<string, T>, key: string, value: T): void {
+  Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true })
+}
+
 let fallbackQueueIdSequence = 0
 type QueueIdDependencies = { crypto?: { randomUUID?: () => string } | null; now?: () => number; random?: () => number }
 export function createQueueItemId(dependencies: QueueIdDependencies = {}): string {
@@ -57,7 +61,8 @@ function hasComposerUnsentWork(
   state: Pick<ComposerSessionState, 'drafts' | 'queues'>,
   conversationId: string,
 ): boolean {
-  return Boolean(state.drafts[conversationId]?.trim()) || (state.queues[conversationId]?.length ?? 0) > 0
+  return (Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim()))
+    || (Object.hasOwn(state.queues, conversationId) && (state.queues[conversationId]?.length ?? 0) > 0)
 }
 
 export function normalizeComposerSession(
@@ -72,8 +77,8 @@ export function normalizeComposerSession(
     const current = known.get(conversationId)
     const metadata = current
       ? { agentId: current.agentId, title: current.title }
-      : state.conversations[conversationId]
-    if (metadata) conversations[conversationId] = metadata
+      : Object.hasOwn(state.conversations, conversationId) ? state.conversations[conversationId] : undefined
+    if (metadata) setOwnEntry(conversations, conversationId, metadata)
   }
   return { drafts: state.drafts, queues: state.queues, conversations }
 }
@@ -86,7 +91,7 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
   const record = value as { drafts?: unknown; queues?: unknown; conversations?: unknown }
   const drafts: Record<string, string> = {}
   if (record.drafts && typeof record.drafts === 'object' && !Array.isArray(record.drafts))
-    for (const [id, content] of Object.entries(record.drafts)) if (validKey(id) && typeof content === 'string' && content.length <= MAX_CONTENT_LENGTH) drafts[id] = content
+    for (const [id, content] of Object.entries(record.drafts)) if (validKey(id) && typeof content === 'string' && content.length <= MAX_CONTENT_LENGTH) setOwnEntry(drafts, id, content)
   const queues: Record<string, QueuedTurn[]> = {}
   let editingTurnRecovered = false
   if (record.queues && typeof record.queues === 'object' && !Array.isArray(record.queues)) for (const [id, candidate] of Object.entries(record.queues)) {
@@ -114,14 +119,14 @@ export function decodeComposerSession(raw: string | null): ComposerSessionState 
       }
       queue.push({ id: turn.id, content: turn.content, ...(typeof turn.resumeRunId === 'string' ? { resumeRunId: turn.resumeRunId } : {}), ...(attachmentIds.length ? { attachmentIds } : {}), ...(answerToQuestionId !== undefined ? { answerToQuestionId } : {}), phase, ...(retryAfterRunId !== undefined ? { retryAfterRunId } : {}), ...(steerRunId !== undefined ? { steerRunId } : {}), ...(turn.waitForInternalWake === true && (phase === 'editing' || phase === 'waiting-for-terminal') ? { waitForInternalWake: true } : {}), ...(error !== undefined ? { error } : {}) })
     }
-    if (queue.length) queues[id] = queue
+    if (queue.length) setOwnEntry(queues, id, queue)
   }
   const conversations: Record<string, ComposerConversationMetadata> = {}
   if (record.conversations && typeof record.conversations === 'object' && !Array.isArray(record.conversations)) for (const [id, candidate] of Object.entries(record.conversations)) {
     if (!validKey(id) || !candidate || typeof candidate !== 'object') continue
     const metadata = candidate as Record<string, unknown>
     if (validKey(metadata.agentId) && typeof metadata.title === 'string' && metadata.title.trim() && metadata.title.length <= MAX_TITLE_LENGTH)
-      conversations[id] = { agentId: metadata.agentId, title: metadata.title }
+      setOwnEntry(conversations, id, { agentId: metadata.agentId, title: metadata.title })
   }
   return normalizeComposerSession({ drafts, queues, conversations })
 }

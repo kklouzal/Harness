@@ -1070,7 +1070,7 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Fact]
-    public async Task ExpiringLoginSerializesLifetimeCleanupWithServiceDisposal()
+    public async Task LoginExpiryCleanupIsJoinedOutsideAdmissionGateDuringDisposal()
     {
         var finishLogin = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var factory = InitializedFactory(async process =>
@@ -1093,24 +1093,31 @@ public sealed partial class CodexAppServerClientTests
         });
         using var clock = new ExpiringLoginTimeProvider();
         var service = CreateAccountService(factory, clock);
+        Task? disposal = null;
         try
         {
-            _ = await service.StartDeviceCodeLoginAsync();
+            var started = await service.StartDeviceCodeLoginAsync();
+            await clock.TimerCreated.Task.WaitAsync(TimeSpan.FromSeconds(5));
             finishLogin.SetResult();
+            Assert.Equal(CodexLoginCompletionState.Failed,
+                (await service.PollLoginCompletionAsync(started.LoginId, TimeSpan.FromSeconds(5))).State);
+            disposal = service.DisposeAsync().AsTask();
             await clock.TimerDisposalStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-            // Pause precisely inside lifetime cleanup. A disposal snapshot must not
-            // pass this boundary and miss the observer or cancel a disposed lifetime.
+            // Pause precisely inside the expiry task's timer cleanup. Arbitrary
+            // callback work cannot inherit the login ownership gate; disposal
+            // still joins that owned work before releasing session resources.
             var gate = typeof(CodexAccountService).GetField("_loginAdmissionGate",
                 System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!
                 .GetValue(service)!;
             var entered = Monitor.TryEnter(gate);
             if (entered) Monitor.Exit(gate);
-            Assert.False(entered);
+            Assert.True(entered);
+            Assert.False(disposal.IsCompleted);
         }
         finally
         {
             clock.ReleaseTimerDisposal.Set();
-            await service.DisposeAsync().AsTask().WaitAsync(TimeSpan.FromSeconds(5));
+            await (disposal ?? service.DisposeAsync().AsTask()).WaitAsync(TimeSpan.FromSeconds(5));
         }
         Assert.True(factory.Process!.Disposed);
     }
@@ -1118,16 +1125,20 @@ public sealed partial class CodexAppServerClientTests
     private sealed class ExpiringLoginTimeProvider : TimeProvider, IDisposable
     {
         private readonly DateTimeOffset _now = DateTimeOffset.UtcNow;
-        private int _clockReads;
+        internal TaskCompletionSource TimerCreated { get; } =
+            new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal TaskCompletionSource TimerDisposalStarted { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal ManualResetEventSlim ReleaseTimerDisposal { get; } = new();
 
-        public override DateTimeOffset GetUtcNow() =>
-            Interlocked.Increment(ref _clockReads) == 1 ? _now : _now.AddMinutes(16);
+        public override DateTimeOffset GetUtcNow() => _now;
 
         public override ITimer CreateTimer(TimerCallback callback, object? state,
-            TimeSpan dueTime, TimeSpan period) => new PausedTimer(this);
+            TimeSpan dueTime, TimeSpan period)
+        {
+            TimerCreated.TrySetResult();
+            return new PausedTimer(this);
+        }
 
         public void Dispose() => ReleaseTimerDisposal.Dispose();
 

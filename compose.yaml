@@ -95,8 +95,10 @@ services:
       dockerfile: src/Harness.Server/Dockerfile
       target: exec-runtime
     entrypoint:
-      - /bin/sh
-      - -ec
+      - /bin/bash
+      - -euo
+      - pipefail
+      - -c
     command:
       - |
         # An empty named volume can be repopulated from the image on a later
@@ -104,7 +106,7 @@ services:
         # Reclaim only the volume root long enough to create or validate the
         # inert anchor. Root has no DAC override capability, so this ordering
         # is required when a prior init already made the root private to 1654.
-        trap 'chown 1654:1654 /workspaces; chmod 0750 /workspaces' EXIT
+        trap 'init_exit=$$?; chown 1654:1654 /workspaces || init_exit=1; chmod 0750 /workspaces || init_exit=1; exit "$${init_exit}"' EXIT
         chown 0:0 /workspaces
         chmod 0700 /workspaces
         if [ -e /workspaces/.harness-volume ] || [ -L /workspaces/.harness-volume ]; then

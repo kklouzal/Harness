@@ -53,6 +53,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        if (provider is not null)
+        {
+            // Deletion holds the owner's UPDATE gate while checking pending
+            // work. Acquire this before the conversation lock to keep lock order.
+            // No provider lock/check is needed for an already observed replay.
+            await using var owner = new NpgsqlCommand("SELECT id FROM users WHERE id=@owner FOR KEY SHARE", connection, transaction);
+            owner.Parameters.AddWithValue("owner", ownerUserId);
+            if (await owner.ExecuteScalarAsync(cancellationToken) is not Guid)
+                return new(Guid.Empty, 0, Guid.Empty, default, null, [], false) { HasNewEvents = false };
+        }
         if (!await LockAsync(connection, transaction, ownerUserId, conversationId, cancellationToken, allowMissing: true))
             return new(Guid.Empty, 0, Guid.Empty, default, null, [], false) { HasNewEvents = false };
         await using (var admission = new NpgsqlCommand($$"""
@@ -237,6 +247,16 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
             revision = (long)(await command.ExecuteScalarAsync(cancellationToken))!;
         }
         var attemptId = Guid.NewGuid();
+        if (provider is not null)
+        {
+            await using var dispatch = new NpgsqlCommand("""
+                SELECT id FROM providers WHERE id=@provider AND owner_user_id=@owner AND enabled FOR KEY SHARE;
+                """, connection, transaction);
+            dispatch.Parameters.AddWithValue("provider", provider.Id); dispatch.Parameters.AddWithValue("owner", ownerUserId);
+            if (provider.OwnerUserId != ownerUserId || !provider.Enabled
+                || await dispatch.ExecuteScalarAsync(cancellationToken) is not Guid)
+                throw new ProviderUnavailableException("Goal provider changed before dispatch; no generation was requested.");
+        }
         await using (var command = new NpgsqlCommand("""
             INSERT INTO conversation_goal_ledger_updates (id,owner_user_id,conversation_id,run_id,
               revision,status,isolated,source_message_id,source_message_created_at,source_content_sha256,
@@ -286,18 +306,18 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         };
     }
 
-    internal async Task<ProviderConfig?> ReadMainProviderAsync(
+    internal async Task<GoalLedgerMainRequest?> ReadMainRequestAsync(
         Guid owner, Guid conversation, Guid run, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             SELECT provider_id,provider_name,provider_type,provider_base_url,provider_model,
-                provider_request_timeout_seconds,COALESCE(provider_configuration::text,'{}'),TRUE
+                provider_request_timeout_seconds,COALESCE(provider_configuration::text,'{}'),TRUE,provider_reasoning_effort
             FROM runs WHERE id=@run AND owner_user_id=@owner AND conversation_id=@conversation
             UNION ALL
             SELECT p.id,p.name,p.type,p.base_url,COALESCE(c.selected_model,p.model),
-                p.request_timeout_seconds,p.configuration::text,p.enabled
+                p.request_timeout_seconds,p.configuration::text,p.enabled,c.reasoning_effort
             FROM conversations c JOIN providers p ON p.id=c.provider_id AND p.owner_user_id=c.owner_user_id
             WHERE @run='00000000-0000-0000-0000-000000000000'::uuid
                 AND c.id=@conversation AND c.owner_user_id=@owner;
@@ -306,10 +326,11 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         command.Parameters.AddWithValue("run", run);
         await using var reader = await command.ExecuteReaderAsync(token);
         if (!await reader.ReadAsync(token) || reader.IsDBNull(0)) return null;
-        return new(reader.GetGuid(0), owner, reader.GetString(1), reader.GetString(2),
+        var provider = new ProviderConfig(reader.GetGuid(0), owner, reader.GetString(1), reader.GetString(2),
             reader.IsDBNull(3) ? null : new Uri(reader.GetString(3)), reader.GetString(4),
             TimeSpan.FromSeconds(reader.GetInt32(5)), reader.GetBoolean(7), 0,
             ConfigurationJson: reader.GetString(6));
+        return new(provider, new(reader.IsDBNull(8) ? null : reader.GetString(8)));
     }
 
     internal async Task<GoalLedgerObservationSource> ResizeAsync(GoalLedgerObservationSource source,

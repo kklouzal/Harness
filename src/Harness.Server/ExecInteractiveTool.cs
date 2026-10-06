@@ -133,7 +133,7 @@ internal static class ExecInteractiveTool
             foreach (var property in document.RootElement.EnumerateObject())
             {
                 if (!seen.Add(property.Name))
-                    return Invalid($"Interactive exec arguments contain duplicate property '{property.Name}'.");
+                    return Invalid($"Interactive exec arguments contain duplicate property '{Bound(property.Name)}'.");
                 switch (property.Name)
                 {
                     case "action":
@@ -285,7 +285,7 @@ internal static class ExecInteractiveTool
         value is >= '0' and <= '9' or >= 'A' and <= 'F' or >= 'a' and <= 'f';
 
     private static string Bound(string value) =>
-        TextBounds.Truncate(value, 100);
+        TextBounds.BoundDiagnostic(value, 100);
 
     internal sealed record Arguments(
         string Action,

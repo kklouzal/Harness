@@ -51,7 +51,8 @@ internal sealed class GoalLedgerPendingWorker(
                 }
                 catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
                 {
-                    logger.LogWarning(exception, "Goal ledger pending observation storage is unavailable; durable work remains pending");
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Goal ledger pending observation storage is unavailable; durable work remains pending");
                     await Task.Delay(failureDelay, timeProvider, stoppingToken);
                     failureDelay = TimeSpan.FromSeconds(Math.Min(30, failureDelay.TotalSeconds * 2));
                 }

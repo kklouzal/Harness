@@ -195,10 +195,22 @@ internal static class ProviderResultContract
         int expectedDimensions)
     {
         ValidateEmbeddingDimensions(expectedDimensions);
-        if (embedding is null || embedding.Length != expectedDimensions
-            || embedding.Any(component => !float.IsFinite(component)))
+        if (embedding is null || embedding.Length != expectedDimensions)
             throw new ProviderProtocolException(
                 "Provider returned an invalid embedding vector.");
+        // Semantic consumers use pgvector cosine, whose squared norms accumulate
+        // in float32. Finite components alone permit zero, underflowed and
+        // overflowing norms, which cannot represent a usable cosine direction.
+        // This is a usability guard, not normalization or a score-quality claim.
+        var squaredNorm = 0f;
+        foreach (var component in embedding)
+        {
+            if (!float.IsFinite(component))
+                throw new ProviderProtocolException("Provider returned an invalid embedding vector.");
+            squaredNorm += component * component;
+        }
+        if (!(squaredNorm > 0) || !float.IsFinite(squaredNorm))
+            throw new ProviderProtocolException("Provider returned an embedding vector without a usable float32 cosine norm.");
         return embedding;
     }
 

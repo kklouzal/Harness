@@ -4,8 +4,13 @@ set -euo pipefail
 launcher_repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 launcher_test_dir=$(mktemp -d)
 launcher_proof_dir=''
-trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
+trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir/workspace-file-type-layout" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
 launcher_proof_dir=$(mktemp -d "$launcher_repository/.launcher-proof-XXXXXX")
+gcc -O2 -Wall -Wextra -Werror \
+  -o "$launcher_test_dir/workspace-file-type-layout" \
+  "$launcher_repository/tests/Harness.ExecLauncher.Tests/workspace-file-type-layout.c"
+"$launcher_test_dir/workspace-file-type-layout"
+echo 'Workspace native file-type layout verified.'
 gcc -O2 -Wall -Wextra -Werror \
   -o "$launcher_test_dir/relay-lifecycle" \
   "$launcher_repository/tests/Harness.ExecLauncher.Tests/relay-lifecycle.c"
@@ -21,3 +26,8 @@ gcc -O2 -Wall -Wextra -Werror \
   "$launcher_repository/tests/Harness.ExecLauncher.Tests/proof-lifecycle.c"
 "$launcher_test_dir/proof-lifecycle" "$launcher_proof_dir" "$launcher_test_dir"
 echo 'Launcher protected settlement proof passed.'
+gcc -O2 -Wall -Wextra -Werror \
+  -o "$launcher_test_dir/supervisor-boundary" \
+  "$launcher_repository/tests/Harness.ExecLauncher.Tests/supervisor-boundary.c"
+"$launcher_test_dir/supervisor-boundary" "$launcher_test_dir"
+echo 'Launcher foreground/interactive supervisor boundary passed.'

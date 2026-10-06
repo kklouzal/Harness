@@ -55,17 +55,16 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Equal(plugin.CompletionSources.Count * 6, result.CompletionTokens);
             Assert.Equal(prepared.Chunks.Count, plugin.CompletionSources.Count);
 
-            // Every fragment is retained, bounded at its allocated slot share,
-            // and no recursive consolidation pass can discard one.
+            // Oversized output cannot silently discard a material fragment tail,
+            // nor can a partial chunk result be returned as a complete summary.
             plugin.SummaryContent = new string('x', 2_000);
             var expanding = await service.TryPrepareChunkedRecentConversationAsync(provider, source, admission,
                 4096, CancellationToken.None);
             Assert.NotNull(expanding);
-            var expandingChunks = Assert.IsAssignableFrom<IReadOnlyList<PreparedConversationSummary>>(expanding.Chunks);
-            var expanded = await service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None);
-            Assert.Equal(string.Join("\n\n", Enumerable.Repeat(
-                new string('x', ProviderCompactionService.SpillCeilingCharacters(
-                    expandingChunks[0].TargetCharacters)), expandingChunks.Count)), expanded.Content);
+            Assert.NotNull(expanding.Chunks);
+            var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+                service.SummarizePreparedConversationAsync(provider, expanding, CancellationToken.None));
+            Assert.Contains("character spill limit", error.Message, StringComparison.Ordinal);
         }
         var impossible = await service.TryPrepareChunkedRecentConversationAsync(provider, source,
             new ConversationSummaryAdmission(20), 512, CancellationToken.None);
@@ -1247,6 +1246,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal List<string> CompletionSources { get; } = [];
         internal List<(int PromptTokens, int RequestedTokens)> CompletionBudgets { get; } = [];
         internal List<int> PromptCounts { get; } = [];
+        internal List<(Guid ProviderId, HarnessPromptMeasurementOptions Options)> MeasurementOptions { get; } = [];
         internal string SummaryContent { get; set; } = Summary;
         internal Func<Task>? BeforeCompletion { get; set; }
         internal bool RequireUser { get; set; }
@@ -1290,6 +1290,19 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var count = Count(messages);
             PromptCounts.Add(count);
             return Task.FromResult(count);
+        }
+
+        public Task<int> CountPromptTokensAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice toolChoice,
+            IReadOnlyList<HarnessToolDefinition> tools,
+            HarnessPromptMeasurementOptions options,
+            CancellationToken cancellationToken)
+        {
+            Assert.Same(HarnessToolCatalog.All, tools);
+            MeasurementOptions.Add((provider.Id, options));
+            return CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
         }
 
         public Task<int> CountPlainPromptTokensAsync(

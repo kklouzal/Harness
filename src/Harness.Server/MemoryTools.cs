@@ -369,7 +369,7 @@ internal static class MemoryTools
     }
 
     private static string Bound(string value, int length) =>
-        TextBounds.Truncate(value, length);
+        TextBounds.BoundDiagnostic(value, length);
 
     internal static string StableId(Guid id) => $"memory:{id:D}";
 
@@ -452,7 +452,7 @@ internal sealed partial class MemoryStore
             LIMIT 32
         ),
         candidates AS (
-            SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at,
+            SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at, am.source_message_id,
                    GREATEST(1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector),
                        COALESCE((SELECT max(1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector))
                            FROM agent_memory_embedding_chunks chunk WHERE chunk.source_message_id=am.source_message_id),
@@ -509,7 +509,7 @@ internal sealed partial class MemoryStore
         SELECT memory_id, conversation_id, role, content, created_at,
                semantic_score, lexical_score, recency_score,
                semantic_score + (0.08 * lexical_score) + (0.02 * recency_score) AS score,
-               matched_terms
+               matched_terms, source_message_id
         FROM scored
         ORDER BY score DESC, semantic_score DESC, created_at DESC, memory_id
         LIMIT @candidate_limit;
@@ -581,13 +581,15 @@ internal sealed partial class MemoryStore
         var candidates = new List<MemorySearchResult>();
         while (await reader.ReadAsync(cancellationToken))
         {
+            var semanticScore = reader.GetDouble(5);
+            MemorySemanticScore.RequireFinite(semanticScore, reader.GetGuid(10), "message");
             candidates.Add(new MemorySearchResult(
                 reader.GetGuid(0),
                 reader.GetGuid(1),
                 reader.GetString(2),
                 reader.GetString(3),
                 reader.GetDateTime(4),
-                reader.GetDouble(5),
+                semanticScore,
                 reader.GetDouble(6),
                 reader.GetDouble(7),
                 reader.GetDouble(8),
@@ -917,8 +919,17 @@ internal sealed partial class MemoryStore
             : null;
     }
 
-    private async Task<IndexSource?> LoadSourceAsync(Guid sourceMessageId, CancellationToken cancellationToken)
+    private async Task<IndexSource?> LoadSourceAsync(Guid sourceMessageId, CancellationToken cancellationToken) =>
+        (await LoadSourcesAsync([sourceMessageId], cancellationToken)).GetValueOrDefault(sourceMessageId);
+
+    // One coherent, batched source projection for indexing and deliberate recovery.
+    // The recovery caller holds the sorted owned source/attachment locks already.
+    private async Task<IReadOnlyDictionary<Guid, IndexSource>> LoadSourcesAsync(
+        IReadOnlyList<Guid> sourceMessageIds, CancellationToken cancellationToken,
+        NpgsqlConnection? existingConnection = null, NpgsqlTransaction? transaction = null)
     {
+        if (sourceMessageIds.Count is < 1 or > 100)
+            throw new ArgumentException("Memory source projection selection exceeds its bound.", nameof(sourceMessageIds));
         const string sql = $"""
             SELECT m.id, m.owner_user_id, c.agent_id, m.conversation_id, m.role, m.content, m.created_at,
                    am.content_hash, am.embedding_provider, am.embedding_model,
@@ -928,49 +939,57 @@ internal sealed partial class MemoryStore
               ON c.id = m.conversation_id
              AND c.owner_user_id = m.owner_user_id
             LEFT JOIN agent_memories am ON am.source_message_id = m.id
-            WHERE m.id = @source_message_id
+            WHERE m.id = ANY(@source_message_ids)
               AND m.role IN ('user', 'assistant');
 
-            SELECT original_file_name, kind, media_type, byte_length,
+            SELECT message_id, original_file_name, kind, media_type, byte_length,
                    encode(sha256, 'hex'),
                    {AttachmentSql.TextPrefix},
                    octet_length(content) > @text_prefix_bytes
             FROM message_attachments
-            WHERE message_id = @source_message_id
-            ORDER BY ordinal, id;
+            WHERE message_id = ANY(@source_message_ids)
+            ORDER BY message_id, ordinal, id;
             """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("source_message_id", sourceMessageId);
+        await using var ownedConnection = existingConnection is null ? new NpgsqlConnection(_connectionString) : null;
+        var connection = existingConnection ?? ownedConnection!;
+        if (ownedConnection is not null) await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("source_message_ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, sourceMessageIds.ToArray());
         command.Parameters.AddWithValue("text_prefix_bytes",
             AttachmentIndexProjection.MaxTextBytesPerAttachment);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
-        var id = reader.GetGuid(0);
-        var ownerUserId = reader.GetGuid(1);
-        var agentId = reader.GetGuid(2);
-        var conversationId = reader.GetGuid(3);
-        var role = reader.GetString(4);
-        var messageContent = reader.GetString(5);
-        var createdAt = reader.GetDateTime(6);
-        ExistingMemory? memory = null;
-        if (!reader.IsDBNull(8))
-        {
-            memory = new ExistingMemory(
-                reader.IsDBNull(7) ? null : reader.GetFieldValue<byte[]>(7),
-                reader.GetString(8), reader.GetString(9), reader.GetInt32(10),
-                reader.GetInt32(11), reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13));
-        }
-        await reader.NextResultAsync(cancellationToken);
-        var attachments = new List<AttachmentIndexSource>();
+        var sources = new Dictionary<Guid, IndexSource>();
         while (await reader.ReadAsync(cancellationToken))
         {
-            attachments.Add(AttachmentIndexSource.Read(reader, 0));
+            var id = reader.GetGuid(0);
+            var ownerUserId = reader.GetGuid(1);
+            var agentId = reader.GetGuid(2);
+            var conversationId = reader.GetGuid(3);
+            var role = reader.GetString(4);
+            var messageContent = reader.GetString(5);
+            var createdAt = reader.GetDateTime(6);
+            ExistingMemory? memory = null;
+            if (!reader.IsDBNull(8))
+            {
+                memory = new ExistingMemory(
+                    reader.IsDBNull(7) ? null : reader.GetFieldValue<byte[]>(7),
+                    reader.GetString(8), reader.GetString(9), reader.GetInt32(10),
+                    reader.GetInt32(11), reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13));
+            }
+            sources.Add(id, new IndexSource(id, ownerUserId, agentId, conversationId, role,
+                messageContent, createdAt, memory));
         }
-        return new IndexSource(
-            id, ownerUserId, agentId, conversationId, role,
-            AttachmentIndexProjection.Build(messageContent, attachments), createdAt, memory);
+        await reader.NextResultAsync(cancellationToken);
+        var attachments = new Dictionary<Guid, List<AttachmentIndexSource>>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var messageId = reader.GetGuid(0);
+            if (!attachments.TryGetValue(messageId, out var attached))
+                attachments.Add(messageId, attached = []);
+            attached.Add(AttachmentIndexSource.Read(reader, 1));
+        }
+        return sources.ToDictionary(item => item.Key, item => item.Value with
+        { Content = AttachmentIndexProjection.Build(item.Value.Content, attachments.GetValueOrDefault(item.Key) ?? []) });
     }
 
     private async Task UpsertMemoryAsync(
@@ -1247,7 +1266,8 @@ internal sealed class MemoryIndexWorker(
             }
             catch (Exception exception)
             {
-                logger.LogWarning(exception, "Memory indexing pass failed; it will be retried");
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Memory indexing pass failed; it will be retried");
                 await Task.Delay(ErrorDelay, stoppingToken);
             }
         }

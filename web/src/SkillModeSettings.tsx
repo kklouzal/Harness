@@ -27,7 +27,7 @@ export function SkillModeControl({ mode, disabled, onChange }: {
 }
 
 /** Per-owner setting saved independently of the enclosing runtime settings form. */
-export function SkillModeSettings() {
+export function SkillModeSettings({ onContextChange }: { onContextChange?: () => void } = {}) {
   const [mode, setMode] = useState<SkillMode | null>(null)
   const [busy, setBusy] = useState(true)
   const [error, setError] = useState<string | null>(null)
@@ -46,6 +46,7 @@ export function SkillModeSettings() {
         ...(nextMode === undefined ? {} : jsonRequest({ mode: nextMode }, 'PUT')),
         signal: controller.signal,
       })
+      if (nextMode !== undefined) onContextChange?.()
       const result = readMode(response)
       if (controller.signal.aborted || request.current !== controller) return
       setMode(result)

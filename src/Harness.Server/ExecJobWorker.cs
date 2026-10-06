@@ -28,6 +28,7 @@ internal sealed class ExecJobWorker(
     {
         var active = new HashSet<Task>();
         using var jobsLifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
+        Exception? operationFailure = null;
         try
         {
             await readiness.WaitAsync(stoppingToken);
@@ -39,6 +40,8 @@ internal sealed class ExecJobWorker(
                 throw new InvalidOperationException(recovery.Error ?? "Background runtime recovery did not confirm process settlement.");
             var recoveryBoundary = await InterruptRunningAsync(stoppingToken, recovery, recoveryCutoff);
             runtimeRecoveryReadiness?.MarkJobsRecovered();
+            if (runtimeRecoveryReadiness is not null)
+                await runtimeRecoveryReadiness.WaitAsync(stoppingToken);
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
@@ -63,7 +66,7 @@ internal sealed class ExecJobWorker(
                     catch (Exception exception) when (!stoppingToken.IsCancellationRequested &&
                         exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
                     {
-                        logger.LogWarning("Background job evidence capture is unavailable; eligible observations remain pending.");
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Background job evidence capture is unavailable; eligible observations remain pending.");
                     }
                 }
                 if (active.Count == 0) await wakeSignal.WaitAsync(PollInterval, stoppingToken);
@@ -74,14 +77,14 @@ internal sealed class ExecJobWorker(
         catch (Exception exception)
         {
             runtimeRecoveryReadiness?.MarkFailed(exception);
-            throw;
+            operationFailure = exception;
         }
         finally
         {
             // A polling or claim failure must stop owned jobs before this service
             // can finish faulting; the host token is not cancelled until it sees that fault.
-            await jobsLifetime.CancelAsync();
-            await Task.WhenAll(active);
+            // Join every owned job even when a cancellation callback faults.
+            await OwnedTaskSettlement.CancelAndJoinAsync(jobsLifetime, active, operationFailure);
         }
     }
 
@@ -98,7 +101,7 @@ internal sealed class ExecJobWorker(
                 or UnauthorizedAccessException or OperationCanceledException))
         {
             if (!lifecycleUnavailable)
-                logger.LogWarning("Execution runtime lifecycle metadata is unavailable; notices will retry when it recovers.");
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Execution runtime lifecycle metadata is unavailable; notices will retry when it recovers.");
             lifecycleUnavailable = true;
             return;
         }
@@ -121,7 +124,7 @@ internal sealed class ExecJobWorker(
             catch (Exception exception) when (!token.IsCancellationRequested &&
                 exception is HttpRequestException or IOException or OperationCanceledException)
             {
-                logger.LogDebug("Runtime event acknowledgement failed after durable persistence; the next poll will retry safely.");
+                if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug("Runtime event acknowledgement failed after durable persistence; the next poll will retry safely.");
             }
         }
     }
@@ -328,7 +331,7 @@ internal sealed class ExecJobWorker(
         catch (Exception exception)
         {
             if (logger.IsEnabled(LogLevel.Warning))
-                logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
             status = "execution_failed"; error = Bound(exception.Message, 1000);
         }
 
@@ -406,7 +409,7 @@ internal sealed class ExecJobWorker(
         catch (Exception exception)
         {
             if (logger.IsEnabled(LogLevel.Error))
-                logger.LogError(exception, "Background exec worker task for job {JobId} failed unexpectedly", claim.Id);
+                if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception, "Background exec worker task for job {JobId} failed unexpectedly", claim.Id);
             throw;
         }
     }
@@ -469,7 +472,7 @@ internal sealed class ExecJobWorker(
                 exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
             {
                 if (logger.IsEnabled(LogLevel.Warning))
-                    logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
             }
         }
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);

@@ -9,6 +9,44 @@ namespace Harness.Server.Tests;
 public sealed class CronJobEndpointPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task InvalidTextIsRejectedBeforeProviderLookupOrScheduleMutation()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(
+            connectionString, $"cron-text-{Guid.NewGuid():N}", "Cron Text Boundary User");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            foreach (var field in new[] { "prompt", "model", "reasoningEffort" })
+            {
+                var body = new Dictionary<string, object?>
+                {
+                    ["prompt"] = "Inspect workspace",
+                    ["intervalSeconds"] = 60,
+                    ["maxRunDurationSeconds"] = 60,
+                    ["isolated"] = true,
+                    ["oneShot"] = false,
+                    ["providerId"] = Guid.NewGuid(),
+                    ["model"] = "test-model",
+                    ["reasoningEffort"] = null,
+                    [field] = "invalid\0text"
+                };
+                using var response = await client.PostAsJsonAsync(
+                    $"/api/agents/{Guid.NewGuid()}/cron-jobs", body);
+                // Unknown resource/provider would be 404 if validation let the
+                // malformed durable text reach the read/mutation boundary.
+                Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+            }
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task CrudIsOwnerScopedValidatedAndDoesNotExposeHiddenSchedulePhase()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

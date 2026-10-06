@@ -73,6 +73,8 @@ export type StorageGovernanceStatus = {
   channelPayloadBytes: number
   eligibleChannelPayloadCount: number
   canonicalHistoryAutomaticDeletion: boolean
+  pendingManagedCopyRetirements?: number
+  blockedManagedCopyRetirements?: number
 }
 
 export type Agent = {

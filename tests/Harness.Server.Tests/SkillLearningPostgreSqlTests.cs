@@ -29,6 +29,7 @@ public sealed class SkillLearningPostgreSqlTests
             }
             var catalog = new SkillStore(cs);
             var store = new SkillLearningStore(config, catalog);
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct));
             Assert.Equal(0, await store.RequestHistoryAsync(owner.Id, agent, ct));
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
             Assert.Equal(1, await store.RequestHistoryAsync(owner.Id, agent, ct));
@@ -39,9 +40,9 @@ public sealed class SkillLearningPostgreSqlTests
             Assert.Equal(message, Assert.Single(job.State.Sources).Id);
             Assert.Single((await store.LoadEvidenceAsync(job, ct))!);
             await catalog.SetModeAsync(owner.Id, SkillMode.Disabled, ct);
-            Assert.Null(await store.BeginCallAsync(job, Guid.NewGuid(), ct));
+            Assert.Null(await store.BeginCallAsync(job, provider.Id, ct));
             await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
-            var call = await store.BeginCallAsync(job, Guid.NewGuid(), ct);
+            var call = await store.BeginCallAsync(job, provider.Id, ct);
             Assert.NotNull(call);
             await store.RecordCallAsync(call.Value, new(20, 10, 30), true, ct);
             var state = job.State with { Routines = [new("Inspect archive", "Unsafe paths", [message.ToString("D")], "")] };
@@ -57,7 +58,7 @@ public sealed class SkillLearningPostgreSqlTests
                 await correction.ExecuteNonQueryAsync(ct);
             }
             Assert.Null(await store.LoadEvidenceAsync(resumed, ct));
-            Assert.Null(await store.BeginCallAsync(resumed, Guid.NewGuid(), ct));
+            Assert.Null(await store.BeginCallAsync(resumed, provider.Id, ct));
             await store.SaveAsync(resumed, "review", state with { Candidate = SkillContractTests.Example }, ct);
             var status = await store.GetStatusAsync(owner.Id, agent, ct);
             Assert.Equal(0, status.Pending);
@@ -214,7 +215,8 @@ public sealed class SkillLearningPostgreSqlTests
             Assert.NotNull(job);
             for (var attempt = 0; attempt < SkillLearningContract.MaxAttempts; attempt++)
             {
-                var call = await store.BeginCallAsync(job, Guid.NewGuid(), ct);
+                var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct));
+                var call = await store.BeginCallAsync(job, provider.Id, ct);
                 Assert.NotNull(call);
                 if (attempt < SkillLearningContract.MaxAttempts - 1)
                     await store.RecordCallAsync(call.Value, new(100, 30, 130), true, ct);

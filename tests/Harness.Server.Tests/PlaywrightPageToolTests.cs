@@ -581,17 +581,93 @@ public sealed class PlaywrightPageToolTests : IDisposable
                 arguments.Action == "close" && !closeSucceeds ? "failed" : "succeeded",
                 arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
         var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
-            startSweeper: false, runner: Run, sessionClosed: closed.Add);
+            startSweeper: false, runner: Run, sessionClosed: closed.Add,
+            terminateSession: (_, _) => Task.FromResult(false));
         await manager.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(),
             Parse("{\"action\":\"open\",\"session\":\"work\"}"), default);
-        await manager.DisposeAsync();
         if (closeSucceeds)
         {
+            await manager.DisposeAsync();
             Assert.Equal("runtime_shutdown", Assert.Single(closed).Reason);
             Assert.Equal("work", closed[0].Session);
         }
         else
+        {
+            await Assert.ThrowsAsync<AggregateException>(() => manager.DisposeAsync().AsTask());
             Assert.Empty(closed);
+        }
+    }
+
+    [Fact]
+    public async Task ShutdownCancelsAndJoinsActiveAndQueuedCallsBeforeDisposingSessionGates()
+    {
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelled = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var calls = new List<string>();
+        async Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken cancellationToken)
+        {
+            lock (calls) calls.Add(arguments.Action);
+            if (arguments.Action == "goto")
+            {
+                using var registration = cancellationToken.Register(() => cancelled.TrySetResult());
+                entered.TrySetResult();
+                await release.Task;
+                cancellationToken.ThrowIfCancellationRequested();
+            }
+            return new("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null);
+        }
+        var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot),
+            startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        await manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default);
+        var active = manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"goto\",\"url\":\"https://example.com\"}"), default);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var queued = manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"status\"}"), default);
+        var disposal = manager.DisposeAsync().AsTask();
+        var secondDisposal = manager.DisposeAsync().AsTask();
+        Assert.Same(disposal, secondDisposal);
+        await cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.False(disposal.IsCompleted);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default));
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.SweepIdleAsync(DateTimeOffset.UtcNow, default));
+        release.TrySetResult();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => active);
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => queued);
+        await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.Equal(["open", "goto", "close"], calls);
+        await manager.DisposeAsync();
+    }
+
+    [Fact]
+    public async Task ShutdownRetainsUnconfirmedSessionForExplicitCleanupRetryWithoutReplayingCommands()
+    {
+        var allowCleanup = false;
+        var closeCalls = 0;
+        var closed = new List<PlaywrightSessionClosed>();
+        Task<PlaywrightPageResult> Run(string _, Guid __, PlaywrightPageTool.Arguments arguments,
+            CancellationToken ___)
+        {
+            if (arguments.Action == "close") closeCalls++;
+            return Task.FromResult(new PlaywrightPageResult(
+                arguments.Action == "close" && !allowCleanup ? "failed" : "succeeded",
+                arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null));
+        }
+        var manager = new PlaywrightSessionManager(new WorkspaceSettings(_workspaceRoot), startSweeper: false,
+            runner: Run, terminateSession: (_, _) => Task.FromResult(false), sessionClosed: closed.Add);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        await manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default);
+        await Assert.ThrowsAsync<AggregateException>(() => manager.DisposeAsync().AsTask());
+        Assert.Equal(1, closeCalls);
+        Assert.Empty(closed);
+        await Assert.ThrowsAsync<ObjectDisposedException>(() => manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default));
+        allowCleanup = true;
+        await manager.DisposeAsync();
+        Assert.Equal(2, closeCalls);
+        Assert.Equal("runtime_shutdown", Assert.Single(closed).Reason);
     }
 
     [Theory]
@@ -1201,6 +1277,20 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.True(PlaywrightPageTool.TryParseArguments(
             json, out var arguments, out var error), error);
         return arguments!;
+    }
+
+    [Fact]
+    public void NativeAliasesRequireExactAsciiAndPathListsRejectBeforeMaterialization()
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(
+            "{\"action\":\"open\",\"session\":\"name\\n\"}", out _, out var error));
+        Assert.Contains("contain only", error, StringComparison.Ordinal);
+        foreach (var invalid in new[] { "\\u0000", "\\ud800", "\\udfff" })
+            Assert.False(PlaywrightPageTool.TryParseArguments(
+                "{\"action\":\"type\",\"text\":\"" + invalid + "\"}", out _, out _));
+        var payload = JsonSerializer.Serialize(new { action = "upload", paths = Enumerable.Repeat("file.txt", 10_000) });
+        Assert.False(PlaywrightPageTool.TryParseArguments(payload, out _, out error));
+        Assert.Contains("1 to 8", error, StringComparison.Ordinal);
     }
 
     public void Dispose()

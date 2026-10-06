@@ -146,8 +146,7 @@ public sealed class RuntimeLifecyclePostgreSqlTests
             if (OnAck is not null) await OnAck();
             Acknowledgements++;
         }
-        public Task<ExecTool.ExecResult> ExecuteAsync(Guid a, string c, TimeSpan t, Guid e, CancellationToken token) => throw new NotSupportedException();
-        public Task<ExecFileResult> ExecuteToFilesAsync(Guid a, string c, string o, string e, TimeSpan? t, CancellationToken token) => throw new NotSupportedException();
+        public Task<ExecTool.ExecResult> ExecuteAsync(Guid a, Guid runId, string c, TimeSpan t, Guid e, CancellationToken token) => throw new NotSupportedException();
         public Task<InteractiveResult> ExecuteInteractiveAsync(Guid a, Guid r, ExecInteractiveTool.Arguments args, int? limit, CancellationToken token) => throw new NotSupportedException();
         public Task<PlaywrightPageResult> ExecutePlaywrightAsync(Guid a, Guid c, PlaywrightPageTool.Arguments args, CancellationToken token) => throw new NotSupportedException();
         public Task<InteractiveResult> ReadInteractiveAsync(Guid a, Guid r, Guid s, long o, int w, CancellationToken token) => throw new NotSupportedException();

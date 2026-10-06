@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { loadCompactionPage, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { CompactionSnapshotProtocolError, loadCompactionPage, loadRecentCompactions, loadSuccessfulCompaction, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import type { ConversationCompaction } from './appTypes.ts'
 import { insertCompactionBoundaries } from './transcript.ts'
 
@@ -59,6 +59,41 @@ test('an unknown active value cannot invent an orphan transcript boundary', () =
   assert.deepEqual(insertCompactionBoundaries([], [{ ...old, activeKnown: false }]), [])
 })
 
+for (const status of ['succeeded', 'failed'] as const)
+  test(`a deferred pending SSE cannot replace known ${status} receipt and cannot attest its current activity`, () => {
+    const terminal = { ...compaction(1, status), active: status === 'succeeded' }
+    const pending = { ...compaction(1), status: 'pending' as const, archiveContent: null, recentContent: null,
+      error: null, completedAt: null, contextUsageAfter: null, active: false }
+    const retained = reconcileCompactionSnapshot([terminal], [pending])[0]!
+    assert.deepEqual(retained, { ...terminal, activeKnown: false })
+    const fresh = { ...terminal, active: false }
+    assert.deepEqual(reconcileCompactionSnapshot([retained], [fresh]), [{ ...fresh, activeKnown: true }])
+  })
+
+test('same terminal phase still accepts privacy/pruning and real pointer membership changes', () => {
+  const original = { ...compaction(1), active: true }
+  const pruned = { ...original, archiveContent: '', recentContent: '', active: false }
+  assert.deepEqual(reconcileCompactionSnapshot([original], [pruned]), [{ ...pruned, activeKnown: true }])
+  assert.deepEqual(reconcileCompactionSnapshot([pruned], [original]), [{ ...original, activeKnown: true }])
+})
+
+test('contradictory terminal states are surfaced without overwriting either known receipt', () => {
+  const known = compaction(1)
+  assert.throws(() => reconcileCompactionSnapshot([known], [compaction(1, 'failed')]), CompactionSnapshotProtocolError)
+  assert.throws(() => reconcileCompactionSnapshot([compaction(1, 'failed')], [known]), CompactionSnapshotProtocolError)
+  assert.equal(known.status, 'succeeded')
+})
+
+test('terminal containment preserves the complete-versus-fifty-active omission distinction', () => {
+  const known = { ...compaction(0), active: true }
+  const stale = { ...compaction(0), status: 'pending' as const, archiveContent: null, recentContent: null,
+    error: null, completedAt: null, contextUsageAfter: null, active: false }
+  const active = Array.from({ length: 50 }, (_, index) => ({ ...compaction(index + 1), active: true }))
+  const result = reconcileCompactionSnapshot([known], [stale, ...active])
+  assert.deepEqual(result[0], { ...known, activeKnown: false })
+  assert.equal(result.slice(1).every(row => row.activeKnown === true), true)
+})
+
 test('loads chronological history with encoded cursor and forwards cancellation signal', async (t) => {
   const signal = new AbortController().signal
   const requests: string[] = []
@@ -89,29 +124,75 @@ test('rejects malformed, oversized, duplicate, foreign, nonchronological and cur
   for (let i = 0; i < 7; i++) await assert.rejects(loadCompactionPage('conversation-a', 'compaction-3', new AbortController().signal))
 })
 
-test('loads beyond fifty failed attempts until a success, retaining chronological order', async (t) => {
+test('fifty failed recent attempts need exactly one latest-success lookup, not a failed-tail scan', async (t) => {
   const requests: string[] = []
-  const pages = [Array.from({ length: 50 }, (_, i) => compaction(i + 50, 'failed')), [compaction(1)]]
-  t.mock.method(globalThis, 'fetch', async (url: string) => { requests.push(url); return Response.json(pages.shift()) })
+  const attempts = Array.from({ length: 50 }, (_, i) => compaction(i + 50, 'failed'))
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    requests.push(url)
+    return Response.json(url.includes('succeededOnly=true') ? [compaction(1)] : attempts)
+  })
   const result = await loadRecentCompactions('conversation-a', new AbortController().signal)
   assert.equal(result.items.length, 51)
   assert.equal(result.items[0]!.id, 'compaction-1')
-  assert.equal(result.beforeId, 'compaction-1')
-  assert.equal(result.hasMore, false)
-  assert.equal(requests[1], '/api/conversations/conversation-a/compactions?beforeId=compaction-50')
+  assert.equal(result.attempts.beforeId, 'compaction-50')
+  assert.equal(result.attempts.hasMore, true)
+  assert.equal(result.boundary?.id, 'compaction-1')
+  assert.deepEqual(requests, ['/api/conversations/conversation-a/compactions?history=true',
+    '/api/conversations/conversation-a/compactions?succeededOnly=true&limit=1'])
 })
 
-test('stops at one success even with more pages; stops on exhaustion; rejects backward cursor progress', async (t) => {
-  let page: ConversationCompaction[] = Array.from({ length: 50 }, (_, i) => compaction(i, i === 25 ? 'succeeded' : 'failed'))
+test('empty successful lookup proves no boundary without claiming all attempt metadata was loaded', async (t) => {
+  const attempts = Array.from({ length: 50 }, (_, i) => compaction(i + 50, 'failed'))
   let calls = 0
-  t.mock.method(globalThis, 'fetch', async () => { calls++; return Response.json(page) })
-  assert.equal((await loadRecentCompactions('conversation-a', new AbortController().signal)).hasMore, true)
-  assert.equal(calls, 1)
-  page = []
-  assert.deepEqual(await loadRecentCompactions('conversation-a', new AbortController().signal), { items: [], beforeId: null, hasMore: false })
-  const pages = [Array.from({ length: 50 }, (_, i) => compaction(i + 50, 'failed')), [compaction(100)]]
-  t.mock.method(globalThis, 'fetch', async () => Response.json(pages.shift()))
-  await assert.rejects(loadRecentCompactions('conversation-a', new AbortController().signal), /cursor did not advance/)
+  t.mock.method(globalThis, 'fetch', async (url: string) => {
+    calls++
+    return Response.json(url.includes('succeededOnly=true') ? [] : attempts)
+  })
+  const result = await loadRecentCompactions('conversation-a', new AbortController().signal)
+  assert.equal(calls, 2)
+  assert.equal(result.boundary, null)
+  assert.equal(result.items.length, 50)
+  assert.equal(result.attempts.hasMore, true)
+})
+
+test('a previous successful lookup has one encoded cursor and rejects false, duplicate or reversed boundaries', async (t) => {
+  const requests: string[] = []
+  let result: unknown = [compaction(1)]
+  t.mock.method(globalThis, 'fetch', async (url: string, init: RequestInit) => {
+    requests.push(url)
+    assert.equal(init.signal, signal)
+    return Response.json(result)
+  })
+  const signal = new AbortController().signal
+  const before = compaction(50)
+  assert.equal((await loadSuccessfulCompaction('conversation-a', before, signal))?.id, 'compaction-1')
+  assert.equal(requests[0], '/api/conversations/conversation-a/compactions?succeededOnly=true&limit=1&beforeId=compaction-50')
+  for (const invalid of [{}, [compaction(1), compaction(2)], [compaction(1, 'failed')], [before],
+    [compaction(100)], [{ ...compaction(1), conversationId: 'foreign' }]]) {
+    result = invalid
+    await assert.rejects(loadSuccessfulCompaction('conversation-a', before, signal))
+  }
+  result = []
+  assert.equal(await loadSuccessfulCompaction('conversation-a', before, signal), null)
+})
+
+test('concurrent active-pointer changes do not fabricate current membership for a duplicate initial boundary', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (url: string) => Response.json([
+    { ...compaction(1), active: url.includes('succeededOnly=true') },
+  ]))
+  const result = await loadRecentCompactions('conversation-a', new AbortController().signal)
+  assert.equal(result.items.length, 1)
+  assert.equal(result.items[0]!.activeKnown, false)
+})
+
+test('completion between initial reads preserves the successful receipt instead of stale pending fields', async (t) => {
+  const completed = compaction(1)
+  const pending = { ...completed, status: 'pending', archiveContent: null, recentContent: null,
+    error: null, completedAt: null, contextUsageAfter: null }
+  t.mock.method(globalThis, 'fetch', async (url: string) => Response.json([url.includes('succeededOnly=true') ? completed : pending]))
+  const result = await loadRecentCompactions('conversation-a', new AbortController().signal)
+  assert.equal(result.items[0]!.status, 'succeeded')
+  assert.equal(result.items[0]!.archiveContent, completed.archiveContent)
 })
 
 test('propagates HTTP failures and aborts without issuing another page', async (t) => {
@@ -122,7 +203,7 @@ test('propagates HTTP failures and aborts without issuing another page', async (
     controller.abort()
     return Response.json(Array.from({ length: 50 }, (_, i) => compaction(i, 'failed')))
   })
-  await assert.rejects(loadRecentCompactions('conversation-a', controller.signal), { name: 'AbortError' })
+  await assert.rejects(loadSuccessfulCompaction('conversation-a', null, controller.signal), { name: 'AbortError' })
   assert.equal(calls, 1)
   t.mock.method(globalThis, 'fetch', async () => Response.json({ error: 'Unavailable' }, { status: 503 }))
   await assert.rejects(loadCompactionPage('conversation-a', null, new AbortController().signal), /Unavailable/)

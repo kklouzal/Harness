@@ -6,7 +6,7 @@ const FFI_VERSION = '0.12.60'
 // Upstream's pinned setKey omits its required key argument. Use Cloak's engine
 // injection seam, never modify vendor files/prototypes. roomHandle is a known
 // TypeScript-private runtime field: exact pins and guards make drift fail closed.
-export function createHarnessVoiceEngine(rtc, ffi) {
+export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inputOwner = null } = {}) {
   if (typeof rtc?.Room !== 'function'
       || !['FfiRequest', 'FfiResponse', 'E2eeRequest', 'SetKeyRequest']
         .every(name => typeof ffi?.[name] === 'function')
@@ -16,6 +16,9 @@ export function createHarnessVoiceEngine(rtc, ffi) {
   class HarnessVoiceRoom {
     #room = new rtc.Room()
     #provider = null
+    #disconnecting = null
+    #disconnected = false
+    constructor() { ownResource(this, 'room') }
     get localParticipant() { return this.#room.localParticipant }
     get remoteParticipants() { return this.#room.remoteParticipants }
     get e2eeManager() {
@@ -24,6 +27,8 @@ export function createHarnessVoiceEngine(rtc, ffi) {
     on(...args) { this.#room.on(...args) }
     off(...args) { this.#room.off(...args) }
     async connect(...args) {
+      if (this.#disconnecting) throw new Error('Cloak voice room cleanup is still in progress.')
+      this.#disconnected = false
       try {
         // Native connect can fail after allocating/connecting the room (for
         // example while acknowledging readiness). Cleanup owns that path too.
@@ -56,20 +61,193 @@ export function createHarnessVoiceEngine(rtc, ffi) {
         this.#provider = adapted
       } catch (error) {
         this.#provider = null
-        try { await this.#room.disconnect() }
+        try { await this.disconnect() }
         catch (cleanup) { throw new AggregateError([error, cleanup], 'Cloak voice setup and cleanup failed.') }
         throw error
       }
     }
-    async disconnect() {
+    disconnect() {
       this.#provider = null
-      await this.#room.disconnect()
+      if (this.#disconnected) return Promise.resolve()
+      if (this.#disconnecting) return this.#disconnecting
+      this.#disconnecting = Promise.resolve().then(() => this.#room.disconnect()).then(() => {
+        this.#disconnected = true
+      }).finally(() => { this.#disconnecting = null })
+      return this.#disconnecting
     }
   }
-  return { ...rtc, Room: HarnessVoiceRoom }
+  // SDK 0.5.0 swallows AudioSource.close failures during detach. Retain the
+  // actual injected native owner, not the SDK's already-detached boolean.
+  const AudioSource = typeof rtc.AudioSource === 'function' ? class extends rtc.AudioSource {
+    #closing = null
+    #closed = false
+    constructor(...args) { super(...args); ownResource(this, 'source') }
+    close() {
+      if (this.#closed) return Promise.resolve()
+      if (this.#closing) return this.#closing
+      this.#closing = Promise.resolve().then(() => super.close()).then(() => {
+        this.#closed = true
+      }).finally(() => { this.#closing = null })
+      return this.#closing
+    }
+  } : rtc.AudioSource
+  return { ...rtc, Room: HarnessVoiceRoom, AudioSource,
+    ...(inputOwner ? { AudioStream: inputOwner.AudioStream } : {}),
+  }
 }
 
-export async function loadHarnessVoiceEngine() {
+// rtc-node's push source does not observe ReadableStream backpressure. Compose
+// its pinned source/controller seam rather than mutating vendor code. A frame
+// is one bounded native allocation before admission; queued/borrowed copies are
+// charged until the Harness consumer releases them or joined detach completes.
+export function createVoiceInputOwner(Source, budget, maximumReaders = 64) {
+  if (typeof Source !== 'function' || typeof budget?.reserve !== 'function'
+      || typeof budget?.release !== 'function' || !Number.isSafeInteger(maximumReaders)
+      || maximumReaders < 1 || maximumReaders > 64)
+    throw new Error('Unsupported Cloak bounded native-input contract.')
+  const streams = new Set()
+  const frames = new Map()
+  let closing = false, failureReason = null, rejectFailure
+  const failure = new Promise((_, reject) => { rejectFailure = reject })
+  // Attach may fail before a consumer exists. The owner still retains the
+  // original rejected promise for the later consumer/cleanup result.
+  void failure.catch(() => {})
+  const fail = reason => {
+    if (failureReason) return
+    failureReason = reason instanceof Error ? reason : new Error('Cloak native input failed.')
+    closing = true
+    rejectFailure(failureReason)
+    for (const stream of streams) void stream.cancel().catch(() => {})
+  }
+  class AudioStream {
+    #stream
+    constructor(track, options) {
+      if (closing || streams.size >= maximumReaders) {
+        const reason = new Error('Cloak native-reader admission exhausted or closed; the whole receive stream failed.')
+        fail(reason)
+        throw reason
+      }
+      if (options?.sampleRate !== 16_000 || options?.numChannels !== 1)
+        throw new Error('Cloak bounded native input requires16kHz mono.')
+      let source
+      try { source = new Source(track, { ...options, frameSizeMs: 20 }) }
+      catch (reason) { fail(reason); throw reason }
+      let canceling = null, canceled = false, controllerClosed = false, cancellationFailure = null
+      const owned = {
+        cancel() {
+          if (canceled) return Promise.resolve()
+          if (canceling) return canceling
+          if (cancellationFailure) return Promise.reject(cancellationFailure)
+          canceling = Promise.resolve().then(() => source.cancel()).then(() => {
+            canceled = true
+            streams.delete(owned)
+          }).catch(reason => {
+            // The pinned native source sets disposed before fallible handle
+            // disposal. Its later no-op cancel cannot independently prove a
+            // failed first disposal completed: retain until bridge settlement.
+            cancellationFailure = new Error('Cloak native reader cleanup is unconfirmed; bridge restart is required.', { cause: reason })
+            fail(cancellationFailure)
+            throw cancellationFailure
+          })
+            .finally(() => { canceling = null })
+          return canceling
+        },
+      }
+      streams.add(owned)
+      this.#stream = new ReadableStream({
+        start(controller) {
+          source.start({
+            enqueue(frame) {
+              if (controllerClosed || canceled) return
+              try {
+                if (!(frame?.data instanceof Int16Array) || frame.sampleRate !== 16_000
+                    || frame.channels !== 1 || !Number.isSafeInteger(frame.samplesPerChannel)
+                    || frame.samplesPerChannel < 1 || frame.samplesPerChannel > 320
+                    || frame.data.length !== frame.samplesPerChannel || frames.has(frame.data))
+                  throw new Error('Cloak native input returned an invalid or oversized20ms frame; the whole receive stream failed.')
+                budget.reserve(frame.data.byteLength)
+                frames.set(frame.data, frame.data.byteLength)
+                controller.enqueue(frame)
+              } catch (reason) {
+                controllerClosed = true
+                controller.error(reason)
+                fail(reason)
+              }
+            },
+            close() {
+              if (!controllerClosed) { controllerClosed = true; controller.close() }
+            },
+            error(reason) {
+              if (!controllerClosed) { controllerClosed = true; controller.error(reason) }
+              fail(reason)
+            },
+          })
+        },
+        cancel() { controllerClosed = true; return owned.cancel() },
+      })
+    }
+    getReader() { return this.#stream.getReader() }
+  }
+  return {
+    AudioStream, failure,
+    releaseFrame(data) {
+      const bytes = frames.get(data)
+      if (bytes !== undefined) { frames.delete(data); budget.release(bytes) }
+    },
+    async cleanup() {
+      closing = true
+      const results = await Promise.allSettled([...streams].map(stream => stream.cancel()))
+      const errors = results.filter(result => result.status === 'rejected').map(result => result.reason)
+      if (errors.length) throw new AggregateError(errors, 'Cloak native-reader cleanup is unconfirmed; owners remain retained.')
+    },
+    releaseJoinedFrames() {
+      if (streams.size !== 0) throw new Error('Cloak input cannot release frames before native-reader cleanup settles.')
+      for (const bytes of frames.values()) budget.release(bytes)
+      frames.clear()
+    },
+  }
+}
+
+export async function* observeVoiceInputFailure(frames, failure) {
+  const iterator = frames[Symbol.asyncIterator]()
+  try {
+    while (true) {
+      const item = await Promise.race([iterator.next(), failure])
+      if (item.done) return
+      yield item.value
+    }
+  } finally { await iterator.return?.() }
+}
+
+export function createVoiceResourceOwner() {
+  const resources = new Map()
+  let cleanup = null
+  let closing = false
+  return {
+    ownResource(resource, kind) {
+      if (closing || !['room', 'source'].includes(kind) || resources.has(kind))
+        throw new Error('Cloak voice native-resource admission is closed or exhausted.')
+      resources.set(kind, resource)
+    },
+    cleanup() {
+      closing = true
+      if (cleanup) return cleanup
+      cleanup = (async () => {
+        const failures = []
+        for (const [kind, resource] of [...resources].reverse()) {
+          try {
+            await (kind === 'room' ? resource.disconnect() : resource.close())
+            resources.delete(kind)
+          } catch (reason) { failures.push(reason) }
+        }
+        if (failures.length) throw new AggregateError(failures, 'Cloak voice native cleanup is unconfirmed; resources remain owned.')
+      })().finally(() => { cleanup = null })
+      return cleanup
+    },
+  }
+}
+
+export async function loadHarnessVoiceEngine(options = {}) {
   const rtcUrl = import.meta.resolve('@livekit/rtc-node')
   const ffiUrl = import.meta.resolve('@livekit/rtc-ffi-bindings')
   const [rtcPackage, ffiPackage] = await Promise.all([
@@ -79,8 +257,11 @@ export async function loadHarnessVoiceEngine() {
   if (JSON.parse(rtcPackage).version !== RTC_VERSION
       || JSON.parse(ffiPackage).version !== FFI_VERSION)
     throw new Error('Cloak voice compatibility requires rtc-node 0.13.31 and rtc-ffi-bindings 0.12.60.')
-  const [rtc, ffi] = await Promise.all([
+  const [rtc, ffi, sourceModule] = await Promise.all([
     import('@livekit/rtc-node'), import('@livekit/rtc-ffi-bindings'),
+    import(new URL('./audio_stream.js', rtcUrl).href),
   ])
-  return createHarnessVoiceEngine(rtc, ffi)
+  const inputOwner = options.bufferBudget ? createVoiceInputOwner(sourceModule.AudioStreamSource, options.bufferBudget) : null
+  options.onInputOwner?.(inputOwner)
+  return createHarnessVoiceEngine(rtc, ffi, { ...options, inputOwner })
 }

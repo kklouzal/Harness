@@ -6,6 +6,54 @@ public sealed class TrackedFileExecutionRegistryTests
 {
     private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task ResetOrDisposalDoesNotRetireAnInFlightCancellationCallback(bool dispose)
+    {
+        await using var registry = new TrackedFileExecutionRegistry(Guid.NewGuid(), 4, 2);
+        var fence = registry.State().Fence;
+        var id = Guid.NewGuid();
+        var entered = NewSignal();
+        var releaseCancellation = NewSignal();
+        var finishExecution = NewSignal();
+        var otherCallbackRan = false;
+        CancellationTokenRegistration first = default;
+        CancellationTokenRegistration held = default;
+        var execution = registry.DispatchAsync(fence, id, async (_, token) =>
+        {
+            first = token.Register(() => otherCallbackRan = true);
+            held = token.Register(() =>
+            {
+                entered.TrySetResult();
+                releaseCancellation.Task.WaitAsync(Deadline).GetAwaiter().GetResult();
+            });
+            await finishExecution.Task;
+            return Succeeded();
+        }, CancellationToken.None);
+        var cancellation = Task.Run(() => registry.CancelAndJoinAsync(fence, id, CancellationToken.None));
+        try
+        {
+            await entered.Task.WaitAsync(Deadline);
+            finishExecution.TrySetResult();
+            Assert.True((await execution.WaitAsync(Deadline)).ProcessSettlementConfirmed);
+            if (dispose)
+                await registry.DisposeAsync().AsTask().WaitAsync(Deadline);
+            else
+                Assert.True((await registry.ResetAsync(fence, CancellationToken.None).WaitAsync(Deadline)).SettlementConfirmed);
+            Assert.False(otherCallbackRan);
+        }
+        finally
+        {
+            finishExecution.TrySetResult();
+            releaseCancellation.TrySetResult();
+            await cancellation.WaitAsync(Deadline);
+            held.Dispose();
+            first.Dispose();
+        }
+        Assert.True(otherCallbackRan);
+    }
+
     [Fact]
     public async Task CancellationBeforeRegistrationFencesDelayedDispatchWithoutExecuting()
     {

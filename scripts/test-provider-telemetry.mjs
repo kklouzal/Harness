@@ -43,6 +43,7 @@ try {
   let jobCancellationCount = 0
   let jobSettlementCount = 0
   let failJobRefresh = false
+  let jobOutputAvailability = {}
   let indexRecoveryCount = 0
   let failIndexRefresh = false
   let indexStatus = { pending: 0, running: 0, retrying: 0, quarantined: 1, maxAttempts: 8,
@@ -103,6 +104,7 @@ try {
       return route.fulfill({ status: 503, json: { error: 'Controlled process state refresh failure' } })
     if (pathname === `/api/conversations/${conversationId}/exec-jobs/job-fixture`) return route.fulfill({ json: {
       ...execJobs[0], stdoutTail: '', stderrTail: '', stdoutTruncated: false, stderrTruncated: false,
+      ...jobOutputAvailability,
     } })
     if (pathname === `/api/agents/${agentId}/memory-index/retry`) {
       assert.equal(request.method(), 'POST')
@@ -158,7 +160,7 @@ try {
       contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
       candidateMessageTokens: 0, availableTokens: 262044,
     } })
-    if (pathname === `/api/conversations/${conversationId}/compactions`) return route.fulfill({ json: { items: [], hasMore: false, beforeId: null } })
+    if (pathname === `/api/conversations/${conversationId}/compactions`) return route.fulfill({ json: [] })
     if (['reasoning-messages', 'tool-executions', 'exec-jobs', 'attachments'].some(endpoint => pathname === `/api/conversations/${conversationId}/${endpoint}`)) return route.fulfill({ json: [] })
     if (pathname === '/api/settings') return route.fulfill({ json: settings })
     if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: {
@@ -289,6 +291,16 @@ try {
   await inspector.getByText(/Queued; not started/).waitFor()
   assert.match(await inspector.innerText(), /2 \/ 2 running/)
   checks.push('Actual App shows pre-summary maintenance failure and honest queued/readiness/capacity metadata')
+  await inspector.getByText('stdout tail availability was not reported.', { exact: true }).waitFor()
+  assert.equal(await inspector.getByText('No stdout output.', { exact: true }).count(), 0)
+  jobOutputAvailability = { stdoutTailAvailable: false, stderrTailAvailable: true,
+    stdoutTailError: 'Owned output file could not be read.', stderrTailError: null }
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
+  await inspector.getByRole('alert').filter({ hasText: 'stdout tail unavailable.' }).waitFor()
+  assert.equal(await inspector.getByText('No stdout output.', { exact: true }).count(), 0)
+  await inspector.getByText('No stderr output.', { exact: true }).waitFor()
+  checks.push('Unreadable output tails warn without fabricating empty output; legacy availability stays unknown')
   await inspector.getByRole('button', { name: 'Cancel', exact: true }).click()
   await inspector.getByRole('status').filter({ hasText: 'Cancellation was acknowledged' }).waitFor()
   assert.equal(jobCancellationCount, 1)
@@ -332,6 +344,17 @@ try {
   assert.equal(jobSettlementCount, 1)
   assert.equal(await page.getByRole('button', { name: 'Confirm stopped processes', exact: true }).count(), 0)
   checks.push('Process cleanup acknowledgment survives a failed canonical refresh; reload confirms released lease without command or POST replay')
+  await page.evaluate(({ conversationId }) => {
+    const recovered = JSON.parse('{"version":2,"drafts":{},"queues":{"constructor":[{"id":"orphan-a","content":"Retain first orphan","phase":"failed"}],"__proto__":[{"id":"orphan-b","content":"Retain second orphan","phase":"failed"}]},"conversations":{}}')
+    recovered.drafts[conversationId] = 'Preserved sibling draft after recovery'
+    sessionStorage.setItem('harness.composer-session.v1', JSON.stringify(recovered))
+  }, { conversationId })
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.getByRole('navigation', { name: 'Unsent work in other conversations' }).waitFor()
+  assert.equal(await page.locator('#message').inputValue(), 'Preserved sibling draft after recovery')
+  assert.equal(await page.getByRole('button', { name: 'Remove orphaned unsent work for Unavailable conversation', exact: true }).count(), 2)
+  assert.equal(turnCount, 1)
+  checks.push('Prototype-named recovered orphan queues render without losing sibling draft or replaying a turn')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ environment: { node: process.version, chromium: browser.version(),
     productionBuild: true, mockedHttp: true }, checks }, null, 2))

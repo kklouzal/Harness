@@ -1,4 +1,5 @@
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Logging;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -79,6 +80,46 @@ public sealed class GoalLedgerTokenBudgetTests
         Assert.Single(metrics.Requests);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MeasurementFailureDiagnosticHonorsEnabledLevelWithoutChangingFailureState(bool enabled)
+    {
+        var metrics = new Metrics { Fail = true };
+        var logger = new MeasurementLogger(enabled);
+        var meter = new GoalLedgerTokenBudget(Provider, metrics, 100, logger);
+        var failed = await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken);
+        Assert.Null(failed.CurrentTokens);
+        Assert.Equal("main provider token measurement failed", failed.Status);
+        Assert.Null((await meter.MeasureAsync("changed", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Single(metrics.Requests);
+        Assert.Equal(enabled ? 1 : 0, logger.Calls);
+        Assert.True(logger.EnabledChecks > 0);
+        if (enabled)
+            Assert.Contains(nameof(ProviderUnavailableException), logger.LastMessage, StringComparison.Ordinal);
+    }
+
+    private sealed class MeasurementLogger(bool enabled) : ILogger
+    {
+        internal int Calls;
+        internal int EnabledChecks;
+        internal string LastMessage = "";
+        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
+        public bool IsEnabled(LogLevel logLevel)
+        {
+            EnabledChecks++;
+            return enabled && logLevel == LogLevel.Warning;
+        }
+        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state,
+            Exception? exception, Func<TState, Exception?, string> formatter)
+        {
+            Assert.True(enabled); // Extension calls themselves must be skipped when disabled.
+            Assert.Equal(LogLevel.Warning, logLevel);
+            Calls++;
+            LastMessage = formatter(state, exception);
+        }
+    }
+
     [Fact]
     public async Task CallerCancellationIsNotTurnedIntoAnUnknownSuccess()
     {
@@ -156,9 +197,21 @@ public sealed class GoalLedgerTokenBudgetTests
         Assert.Contains("utf8_bytes", error.Message);
     }
 
+    [Fact]
+    public async Task BaselineAndCandidateIncludeSelectedInteractiveTemplateControls()
+    {
+        var metrics = new Metrics(); var options = new HarnessPromptMeasurementOptions("high");
+        var meter = new GoalLedgerTokenBudget(Provider, metrics, 100, NullLogger.Instance, measurementOptions: options);
+        Assert.Equal(38, (await meter.MeasureAsync("ledger", "user", TestContext.Current.CancellationToken)).CurrentTokens);
+        Assert.Equal(2, metrics.Options.Count); Assert.All(metrics.Options, item => Assert.Same(options, item));
+        await meter.MeasureAsync("updated", "user", TestContext.Current.CancellationToken);
+        Assert.Equal(3, metrics.Options.Count); Assert.All(metrics.Options, item => Assert.Equal("high", item.ReasoningEffort));
+    }
+
     private sealed class Metrics : IProviderPromptMetricsCapability
     {
         internal readonly List<(ProviderConfig Provider, string Content)> Requests = [];
+        internal readonly List<HarnessPromptMeasurementOptions> Options = [];
         internal bool Fail;
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken token)
             => throw new InvalidOperationException("Ledger injection must use main-conversation counting.");
@@ -173,6 +226,13 @@ public sealed class GoalLedgerTokenBudgetTests
             Requests.Add((provider, content));
             if (Fail) throw new ProviderUnavailableException("Fixture unavailable");
             return Task.FromResult(10 + content.Length);
+        }
+        public async Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, HarnessPromptMeasurementOptions options, CancellationToken token)
+        {
+            Options.Add(options);
+            var count = await CountPromptTokensAsync(provider, messages, choice, tools, token);
+            return count + (options.ReasoningEffort == "high" && messages.Any(message => message.Kind == HarnessMessageKind.GoalGuidance) ? 30 : 0);
         }
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             HarnessToolChoice choice, CancellationToken token) => throw new NotSupportedException();

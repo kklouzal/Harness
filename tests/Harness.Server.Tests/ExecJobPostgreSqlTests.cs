@@ -11,6 +11,64 @@ namespace Harness.Server.Tests;
 public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
 {
     [PostgreSqlFact]
+    public async Task MissingJobOutputIsUnavailableInProviderAndHttpViewsWithoutRecreatingWorkspace()
+    {
+        var fixture = await CreateFixture();
+        var workspace = Workspace(fixture);
+        try
+        {
+            var job = await InsertJob(fixture, "Synthetic missing-output fixture; never executed");
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var update = new NpgsqlCommand("""
+                    UPDATE exec_jobs SET status='interrupted',started_at=clock_timestamp(),
+                        completed_at=clock_timestamp(),stdout_bytes=9,stderr_bytes=4,
+                        stdout_path=@stdout,stderr_path=@stderr
+                    WHERE id=@job;
+                    """, connection);
+                update.Parameters.AddWithValue("job", job);
+                update.Parameters.AddWithValue("stdout", ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stdout.log"));
+                update.Parameters.AddWithValue("stderr", ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stderr.log"));
+                await update.ExecuteNonQueryAsync();
+            }
+            var agentPath = Path.Combine(workspace.RootPath, fixture.AgentId.ToString("D"));
+            Assert.False(Directory.Exists(agentPath));
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            var store = Store(fixture, workspace, new ExecJobWakeSignal(), broadcaster, cancellations);
+            var payload = JsonSerializer.SerializeToElement(await store.GetProviderPayloadAsync(
+                fixture.UserId, fixture.ConversationId, job, default));
+            Assert.False(payload.GetProperty("stdout_tail_available").GetBoolean());
+            Assert.False(payload.GetProperty("stderr_tail_available").GetBoolean());
+            Assert.Equal(9, payload.GetProperty("stdout_bytes").GetInt64());
+            Assert.Equal(4, payload.GetProperty("stderr_bytes").GetInt64());
+            Assert.Equal("", payload.GetProperty("stdout_tail").GetString());
+            Assert.NotNull(payload.GetProperty("stdout_tail_error").GetString());
+            Assert.False(Directory.Exists(agentPath));
+
+            await using var application = new DatabaseApplicationFactory(fixture.ConnectionString,
+                new CurrentUser(fixture.UserId, "Output observer"), workspace.RootPath);
+            using var client = application.CreateClient();
+            using var response = await client.GetAsync($"/api/conversations/{fixture.ConversationId}/exec-jobs/{job}");
+            Assert.Equal(System.Net.HttpStatusCode.OK, response.StatusCode);
+            using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+            Assert.False(body.RootElement.GetProperty("stdoutTailAvailable").GetBoolean());
+            Assert.False(body.RootElement.GetProperty("stderrTailAvailable").GetBoolean());
+            Assert.NotNull(body.RootElement.GetProperty("stdoutTailError").GetString());
+            Assert.Equal(9, body.RootElement.GetProperty("stdoutBytes").GetInt64());
+            Assert.Equal("interrupted", body.RootElement.GetProperty("status").GetString());
+            Assert.True(body.RootElement.GetProperty("scheduling").GetProperty("leaseHeld").GetBoolean());
+            Assert.False(Directory.Exists(agentPath));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            if (Directory.Exists(workspace.RootPath)) Directory.Delete(workspace.RootPath, recursive: true);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ClaimPlanBoundsWaitingAndUsesIndexedDispatchHistoryWithoutExecutingCommands()
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
@@ -1100,6 +1158,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
         {
             Assert.Equal("owner-output", ExecJobStore.ReadTail(
                 owningAgent, conversationId, jobId, relativePath, "stdout.log").Text);
+            Assert.True(ExecJobStore.ReadTail(owningAgent, conversationId, jobId, relativePath, "stdout.log").Available);
             var shortTail = ExecJobStore.ReadTail(
                 owningAgent, conversationId, jobId, relativePath, "stdout.log", 6);
             Assert.Equal(("output", true, 12L),
@@ -1113,6 +1172,17 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 ExecJobStore.TailBytes + 1));
             Assert.Equal("other-output", ExecJobStore.ReadTail(
                 otherAgent, conversationId, jobId, relativePath, "stdout.log").Text);
+            File.Delete(owningPath);
+            var missing = ExecJobStore.ReadTail(owningAgent, conversationId, jobId, relativePath, "stdout.log");
+            Assert.False(missing.Available);
+            Assert.NotNull(missing.Error);
+            Assert.DoesNotContain(owningAgent, missing.Error, StringComparison.Ordinal);
+            await File.WriteAllBytesAsync(owningPath, []);
+            var empty = ExecJobStore.ReadTail(owningAgent, conversationId, jobId, relativePath, "stdout.log");
+            Assert.True(empty.Available);
+            Assert.Equal("", empty.Text);
+            Assert.Equal(0, empty.Bytes);
+            Assert.Null(empty.Error);
             File.Delete(owningPath);
             Assert.Equal("", ExecJobStore.ReadTail(
                 owningAgent, conversationId, jobId, relativePath, "stdout.log").Text);
@@ -1284,6 +1354,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
             Guid agentId,
+            Guid runId,
             string command,
             TimeSpan timeout,
             Guid executionId,
@@ -1294,22 +1365,6 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 timeout,
                 cancellationToken,
                 executionId);
-
-        public Task<ExecFileResult> ExecuteToFilesAsync(
-            Guid agentId,
-            string command,
-            string stdoutRelativePath,
-            string stderrRelativePath,
-            TimeSpan? timeout,
-            CancellationToken cancellationToken) =>
-            fileExecution?.Invoke(cancellationToken) ?? ExecFileExecution.ExecuteAsync(
-                command,
-                workspaces.EnsureAgentWorkspace(agentId),
-                stdoutRelativePath,
-                stderrRelativePath,
-                timeout,
-                cancellationToken,
-                useTrustedLauncher: false);
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,

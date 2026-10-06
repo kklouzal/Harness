@@ -55,7 +55,6 @@ button {
 }
 button:where(:hover:not(:disabled)) { border-color: #397f72; color: var(--color-text); background: var(--color-surface-hover); }
 button:disabled { cursor: not-allowed; opacity: 0.55; }
-@media (prefers-reduced-motion: reduce) { button, .ask-user-choice { transition: none; } }
 button:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible, summary:focus-visible {
   outline: 2px solid var(--color-accent-soft);
   outline-offset: 2px;
@@ -91,7 +90,7 @@ main { display: flex; min-height: 0; overflow: hidden; flex: 1 1 0; flex-directi
   gap: 0.55rem;
   margin: 0 0 0.5rem;
   padding: 0.25rem 0.35rem;
-  overflow-x: auto;
+  overflow: visible;
   flex: none;
   border-bottom: 1px solid var(--color-border);
 }
@@ -104,7 +103,7 @@ h3 { margin: 0; color: #c7d5d1; font-size: 0.78rem; letter-spacing: 0.08em; text
 .eyebrow { margin: 0 0 0.2rem; color: var(--color-accent); font-size: 0.64rem; font-weight: 800; letter-spacing: 0.12em; text-transform: uppercase; }
 .muted { color: var(--color-muted); line-height: 1.5; }
 
-.primary-navigation { display: flex; gap: 0.2rem; flex: none; }
+.primary-navigation { display: flex; min-width: 0; gap: 0.2rem; overflow-x: auto; flex: 0 1 auto; }
 .primary-navigation button, .icon-button {
   min-height: 2.25rem;
   padding: 0.35rem 0.7rem;
@@ -477,7 +476,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .settings-navigation { display: grid; gap: 0.3rem; padding: 0.55rem; border-bottom: 1px solid var(--color-border); }
 .settings-navigation button { display: flex; align-items: center; justify-content: space-between; min-height: 3.15rem; gap: var(--space-3); padding: 0.5rem 0.6rem; border: 1px solid transparent; border-radius: var(--radius-control); color: var(--color-text-soft); text-align: left; background: transparent; }
 .settings-navigation button:hover { color: var(--color-text); background: var(--color-surface-hover); }
-.settings-navigation button[aria-current="true"] { border-color: var(--color-accent-border); color: var(--color-text); background: var(--color-accent-wash); box-shadow: inset 3px 0 var(--color-accent); }
+.settings-navigation button[aria-current="true"] { border-color: var(--color-accent-border); color: var(--color-text); background: var(--color-surface-selected); box-shadow: inset 3px 0 var(--color-accent); }
 .settings-navigation button > span:first-child { min-width: 0; }
 .settings-navigation strong, .settings-navigation small { display: block; }
 .settings-navigation strong { font-size: 0.76rem; }
@@ -485,7 +484,7 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .settings-registry-tabs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.3rem; padding: 0.65rem 0.55rem 0.15rem; }
 .settings-registry-tabs button { min-height: 2.15rem; padding: 0.4rem; border: 1px solid var(--color-border); border-radius: var(--radius-control); color: var(--color-muted-strong); background: var(--color-frame); font-size: 0.65rem; font-weight: 800; letter-spacing: 0.06em; text-transform: uppercase; }
 .settings-registry-tabs button:hover { color: var(--color-text); border-color: var(--color-border-strong); background: var(--color-surface-hover); }
-.settings-registry-tabs button[aria-current="true"] { color: var(--color-accent-soft); border-color: var(--color-accent-border); background: var(--color-accent-wash); box-shadow: inset 0 -2px var(--color-accent); }
+.settings-registry-tabs button[aria-current="true"] { color: var(--color-accent-soft); border-color: var(--color-accent-border); background: var(--color-surface-selected); box-shadow: inset 0 -2px var(--color-accent); }
 .provider-rail-list { min-height: 0; padding: 0 0.5rem 0.5rem; overflow-y: auto; flex: 1 1 0; }
 .provider-rail-card { margin-bottom: 0.45rem; overflow: hidden; border: 1px solid var(--color-border); border-radius: 0.5rem; background: var(--color-frame); }
 .provider-rail-card.selected { border-color: var(--color-accent-border); box-shadow: inset 3px 0 var(--color-accent); }
@@ -917,3 +916,10 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .wiki-link-inspection { display: grid; gap: 0.5rem; margin-top: 1.2rem; border-top: 1px solid currentColor; padding-top: 0.7rem; }
 .wiki-link-inspection button { text-align: left; }
 .wiki-curation-status { display: grid; gap: 0.3rem; margin: 0.5rem 0; }
+
+/* Keep the preference after interactive rules so later cascade entries cannot
+   restore animation/smooth scrolling for motion-sensitive users. */
+@media (prefers-reduced-motion: reduce) {
+  button, .ask-user-choice { transition: none; }
+  .help-content { scroll-behavior: auto; }
+}

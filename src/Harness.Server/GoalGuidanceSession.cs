@@ -13,6 +13,7 @@ internal sealed class GoalGuidanceSession
     private readonly IProviderPromptMetricsCapability? metrics;
     private readonly TimeProvider time;
     private readonly ILogger logger;
+    private readonly HarnessPromptMeasurementOptions measurementOptions;
     private GoalGuidanceState state;
     private long version;
     private bool stopped;
@@ -32,10 +33,12 @@ internal sealed class GoalGuidanceSession
 
     private GoalGuidanceSession(GoalGuidanceStore store, Guid owner, Guid run, ProviderConfig provider,
         IProviderPromptMetricsCapability? metrics, TimeProvider time, ILogger logger,
-        GoalGuidanceLoad loaded, string key, string projectionKey, bool native, string? continuationId, bool reset)
+        GoalGuidanceLoad loaded, string key, string projectionKey, bool native, string? continuationId, bool reset,
+        string? reasoningEffort)
     {
         this.store = store; this.owner = owner; this.run = run; this.provider = provider;
         this.metrics = metrics; this.time = time; this.logger = logger;
+        measurementOptions = new(reasoningEffort);
         scope = loaded.ScopeId; version = loaded.Version;
         state = !reset && loaded.State is { } retained && retained.Key == key && retained.Epoch == loaded.Epoch
             && (!native || retained.NativeThreadId == continuationId && continuationId is not null)
@@ -58,7 +61,8 @@ internal sealed class GoalGuidanceSession
         var effectiveEffort = native ? null : reasoningEffort;
         var key = GoalGuidance.Key(provider, effectiveEffort, instructions, compaction, continuationScope);
         return new(store, owner, run, provider, metrics, time ?? TimeProvider.System, logger,
-            loaded, key, GoalGuidance.Key(provider, effectiveEffort, instructions, compaction, null), native, continuationId, reset);
+            loaded, key, GoalGuidance.Key(provider, effectiveEffort, instructions, compaction, null), native, continuationId, reset,
+            effectiveEffort);
     }
 
     internal async Task<List<HarnessMessage>> PrepareAsync(IReadOnlyList<HarnessMessage> messages,
@@ -112,7 +116,8 @@ internal sealed class GoalGuidanceSession
             || exception is OperationCanceledException && !token.IsCancellationRequested && countDeadline.IsCancellationRequested)
         {
             failedCount = (change.Content, now);
-            logger.LogWarning("Goal guidance count unavailable for run {RunId}: {FailureType}", run, exception.GetType().Name);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("Goal guidance count unavailable for run {RunId}: {FailureType}", run, exception.GetType().Name);
             await SetStatusAsync("counting_unavailable", token);
             return output;
         }
@@ -164,13 +169,13 @@ internal sealed class GoalGuidanceSession
         if (!baselineCosts.TryGetValue(before, out var baseline))
         {
             baseline = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPromptTokensAsync(
-                provider, basis, HarnessToolChoice.Auto, [], token));
+                provider, basis, HarnessToolChoice.Auto, [], measurementOptions, token));
             baselineCosts[before] = baseline;
         }
         var withNotice = basis.ToList();
         withNotice.Insert(before ? 0 : withNotice.Count, HarnessMessage.GoalGuidance(text, systemRole));
         var full = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPromptTokensAsync(
-            provider, withNotice, HarnessToolChoice.Auto, [], token));
+            provider, withNotice, HarnessToolChoice.Auto, [], measurementOptions, token));
         if (full < baseline) throw new ProviderProtocolException("Goal-guidance token delta was negative.");
         counted = (text, before, systemRole, full - baseline);
         return full - baseline;

@@ -1,0 +1,397 @@
+// Production App DOM authority gates, with localhost-only HTTP/EventSource
+// fixtures. Run: node scripts/test-app-authority.mjs (Node/package toolchain).
+// Does not call a provider or persist server data. Owns/join-cleans its temporary
+// Vite preview, browser and build directory; nonzero on assertion/cleanup failure.
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { isConversationState } from '../web/src/appState.ts'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { build, preview } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-app-authority-'))
+const failures = [], checks = []
+let browser, server
+try {
+  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 }, locale: 'en-US' })
+  page.setDefaultTimeout(15000)
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+  const errors = [], counts = [], steering = [], httpsWrites = [], compactionRequests = []
+  page.on('pageerror', error => errors.push(error.message))
+  // Exercise authority even if an independently owned transport ignores abort.
+  await page.addInitScript(() => {
+    const nativeFetch = window.fetch.bind(window)
+    window.fetch = (input, init) => {
+      const url = typeof input === 'string' ? input : input.url
+      return nativeFetch(input, /\/context-estimate$|\/model-catalog$|\/api\/https$|\/api\/storage$/.test(url)
+        ? { ...init, signal: undefined } : init)
+    }
+    const sources = []
+    window.EventSource = class extends EventTarget {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
+      constructor(url) { super(); this.url = url; this.readyState = 1; sources.push(this); queueMicrotask(() => { this.onopen?.(new Event('open')); this.dispatchEvent(new Event('open')) }) }
+      close() { this.readyState = 2 }
+    }
+    window.__emitConversation = value => {
+      let delivered = 0
+      for (const source of sources)
+        if (source.readyState === 1 && source.url.includes('/conversations/')) {
+          source.dispatchEvent(new MessageEvent('conversation-state', { data: JSON.stringify(value) }))
+          delivered++
+        }
+      return delivered
+    }
+  })
+  const owner = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', agentId = '11111111-1111-4111-8111-111111111111'
+  const conversationId = '22222222-2222-4222-8222-222222222222', providerId = '33333333-3333-4333-8333-333333333333'
+  const codexProviderId = '44444444-4444-4444-8444-444444444444'
+  const stamp = '2026-10-06T00:00:00Z'
+  let agent = { id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: 'Original prompt' }
+  let conversation = { id: conversationId, ownerUserId: owner, agentId, title: 'Fixture conversation', providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null }
+  let runStatus = 'succeeded', currentRunId = 'run-a', storedCount = 100, turnCount = 0
+  let messages = [{ id: 'message-a', conversationId, runId: null, runSequence: null, role: 'user', content: 'Original durable text', createdAt: stamp }]
+  const tool = { id: 'tool-a', ownerUserId: owner, agentId, conversationId, runId: 'run-a', sequence: 0, runSequence: 0,
+    providerCallId: 'call-a', providerTurnId: 'turn-a', providerToolName: 'exec', command: 'fixture', status: 'succeeded', stdout: 'Original output', stderr: '', error: null,
+    exitCode: 0, requestedAt: stamp, startedAt: stamp, completedAt: stamp, question: null }
+  let tools = [tool]
+  const run = (id = currentRunId, status = runStatus) => ({ id, ownerUserId: owner, conversationId, status, createdAt: id === 'run-a' ? stamp : '2026-10-06T00:00:02Z', startedAt: id === 'run-a' ? stamp : '2026-10-06T00:00:02Z',
+    completedAt: status === 'running' ? null : id === 'run-a' ? stamp : '2026-10-06T00:00:03Z', error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+    totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+    providerId: id === 'run-a' ? providerId : codexProviderId, providerName: id === 'run-a' ? 'Fixture provider' : 'Fixture Codex', providerModel: 'fixture-model', providerReasoningEffort: null })
+  const currentRuns = () => currentRunId === 'run-a' ? [run()] : [run('run-a', 'succeeded'), run()]
+  let maintenanceFailures = [], attempts = [], boundaries = [], liveCompactions = []
+  const snapshot = () => ({ conversationId, agentId, messages, runs: currentRuns(), reasoningMessages: [], toolExecutions: tools,
+    execJobs: [], interactiveSessions: [], compactions: liveCompactions, goalLedger: null, maintenanceFailures })
+  const emit = async () => {
+    const value = snapshot()
+    assert.equal(isConversationState(value, conversationId), true, 'Every emitted fixture uses the actual strict conversation-state decoder')
+    assert.ok(await page.evaluate(value => window.__emitConversation(value), value) > 0, 'A live conversation source handled this emission')
+  }
+  const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4,
+    archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false,
+    compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  const plugin = { type: 'tensorfold', displayName: 'TensorFold', capabilities: 1, capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [
+    { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null, minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' },
+  ] }
+  const provider = { id: providerId, name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model', requestTimeoutSeconds: 60,
+    enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' }, isDefaultChat: true, isDefaultCompaction: false,
+    isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+  const codexPlugin = { type: 'codex', displayName: 'Codex', configurationFields: [], supportedPurposes: ['chat'],
+    capabilities: [0, 1, 2, 4, 5, 9, 10, 11, 13, 14, 15, 18].reduce((mask, bit) => mask | 1 << bit, 0),
+    capabilityNames: ['chat', 'streaming', 'tools', 'reasoningEffortSelection', 'nativeContinuation', 'modelCatalog', 'health', 'authentication', 'inlineToolExecution', 'interactiveAuthentication', 'promptCaching', 'runSteering'] }
+  const codexProvider = { ...provider, id: codexProviderId, name: 'Fixture Codex', type: 'codex', baseUrl: null, configuration: {}, displayOrder: 1, isDefaultChat: false }
+  const modelCatalog = (model, id = providerId, type = 'tensorfold') => ({ providerId: id, providerType: type, availability: 'available', error: null, connectionStatus: 'reachable', models: [
+    { id: model, name: null, displayName: null, description: null, contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true },
+  ] })
+  let httpsStatus = { supported: true, configured: true, hostname: 'old.example', state: 'ready', message: null, httpsUrl: 'https://old.example/', externalAddress: null,
+    notBefore: null, notAfter: null, renewAt: null, caCertificateAvailable: false, caNotAfter: null, certificateDurationDays: 825, certificateRenewBeforeDays: 95 }
+  let holdCount = false, heldCount, holdCatalog = false, heldCatalog, holdHttps = false, heldHttps, malformedHttps = false
+  let holdAttemptPage = false, heldAttemptPage
+  let holdStorage = false, heldStorage, invalidStorage = false, retirementConfirmed = false, attachmentDeletes = 0
+  const storage = { minimumAgeDays: 120, eligibleBefore: stamp, databaseBytes: 1024, messageCount: 4, messageBytes: 20,
+    attachedFileCount: 0, attachedFileBytes: 0, stagedFileCount: 0, stagedFileBytes: 0, eligibleStagedFileCount: 0, eligibleStagedFileBytes: 0,
+    semanticIndexCount: 0, semanticIndexBytes: 0, eligibleSemanticIndexCount: 0, retiredSemanticIndexCount: 0,
+    wikiPageCount: 0, wikiBytes: 0, dreamBacklog: 0, channelPayloadCount: 0, channelPayloadBytes: 0,
+    eligibleChannelPayloadCount: 0, canonicalHistoryAutomaticDeletion: false, pendingManagedCopyRetirements: 2, blockedManagedCopyRetirements: 1 }
+  const attachment = { id: '55555555-5555-4555-8555-555555555555', fileName: 'retirement-fixture.txt', kind: 'file',
+    mediaType: 'text/plain', previewable: false, byteLength: 1, sha256: '0'.repeat(64),
+    workspacePath: 'inbox/55555555-5555-4555-8555-555555555555/retirement-fixture.txt', createdAt: stamp }
+  let staged = []
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url()), pathname = url.pathname
+    if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
+    if (!pathname.startsWith('/api/')) return route.continue()
+    if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
+    if (pathname === `/api/agents/${agentId}` && request.method() === 'PUT') {
+      agent = { ...agent, ...request.postDataJSON() }; storedCount = 500
+      return route.fulfill({ json: agent })
+    }
+    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation] })
+    if (pathname === `/api/conversations/${conversationId}/messages`) return route.fulfill({ json: messages })
+    if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill({ json: currentRuns() })
+    if (pathname === '/api/runs/run-a' || pathname === '/api/runs/run-b') return route.fulfill({ json: run(pathname.endsWith('run-a') ? 'run-a' : 'run-b', pathname.endsWith('run-a') ? 'succeeded' : runStatus) })
+    if (pathname === `/api/conversations/${conversationId}/tool-executions`) return route.fulfill({ json: tools })
+    if (pathname === `/api/conversations/${conversationId}/compactions`) {
+      compactionRequests.push(url.search)
+      if (url.searchParams.get('succeededOnly') === 'true') {
+        assert.equal(url.searchParams.get('limit'), '1')
+        const beforeId = url.searchParams.get('beforeId')
+        const before = beforeId === null ? boundaries.length : boundaries.findIndex(item => item.id === beforeId)
+        assert.ok(before >= 0, 'Owned boundary cursor is known')
+        return route.fulfill({ json: before > 0 ? [boundaries[before - 1]] : [] })
+      }
+      assert.equal(url.searchParams.get('history'), 'true')
+      if (holdAttemptPage) { holdAttemptPage = false; heldAttemptPage = route; return }
+      return route.fulfill({ json: attempts })
+    }
+    if (pathname === `/api/conversations/${conversationId}/provider-selection`) {
+      const selected = request.postDataJSON()
+      conversation = { ...conversation, providerId: selected.providerId, providerName: selected.providerId === codexProviderId ? 'Fixture Codex' : 'Fixture provider', selectedModel: selected.model, reasoningEffort: selected.reasoningEffort }
+      return route.fulfill({ json: conversation })
+    }
+    if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [{ resumeRunId: 'run-a', kind: 'ordinary', createdAt: stamp }] } })
+    if (pathname === `/api/conversations/${conversationId}/context-estimate`) {
+      counts.push(request.postDataJSON())
+      if (conversation.providerId === codexProviderId) return route.fulfill({ status: 503, json: { error: 'Native Codex exact counting is unavailable' } })
+      if (holdCount) { holdCount = false; heldCount = route; return }
+      const candidate = request.postDataJSON().candidateMessage === null ? 0 : 10
+      return route.fulfill({ json: { contextMaximum: 8192, currentPromptTokens: storedCount, promptTokens: storedCount + candidate, candidateMessageTokens: candidate, availableTokens: 8192 - storedCount - candidate } })
+    }
+    if (pathname === '/api/runs/run-b/steer') { assert.ok(codexPlugin.capabilityNames.includes('runSteering')); steering.push(request.postDataJSON()); return route.fulfill({ json: { disposition: 'unknown' } }) }
+    if (pathname === `/api/conversations/${conversationId}/turns`) { turnCount++; return route.fulfill({ status: 409, json: { error: 'Unexpected automatic replay', code: 'run_active' } }) }
+    if (pathname === '/api/providers/model-catalog') {
+      if (holdCatalog) { holdCatalog = false; heldCatalog = route; return }
+      return route.fulfill({ json: modelCatalog('new-catalog-model') })
+    }
+    if (pathname === `/api/providers/${providerId}/models`) return route.fulfill({ json: modelCatalog('fixture-model') })
+    if (pathname === `/api/providers/${codexProviderId}/models`) return route.fulfill({ json: modelCatalog('fixture-model', codexProviderId, 'codex') })
+    if (pathname === '/api/provider-plugins/codex/authentication') return route.fulfill({ json: { authenticated: false, accountType: null, displayIdentifier: null, planType: null } })
+    if (pathname === '/api/providers') return route.fulfill({ json: [provider, codexProvider] })
+    if (pathname === '/api/provider-plugins') return route.fulfill({ json: [plugin, codexPlugin] })
+    if (pathname === '/api/https') {
+      if (request.method() === 'GET') {
+        if (holdHttps) { holdHttps = false; heldHttps = route; return }
+        return route.fulfill({ json: httpsStatus })
+      }
+      httpsWrites.push(request.method())
+      if (malformedHttps) return route.fulfill({ status: 200, contentType: 'application/json', body: '{invalid' })
+      httpsStatus = { ...httpsStatus, hostname: request.postDataJSON().hostname, httpsUrl: `https://${request.postDataJSON().hostname}/` }
+      return route.fulfill({ json: httpsStatus })
+    }
+    if (pathname === '/api/settings') return route.fulfill({ json: settings })
+    if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: { mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null } })
+    if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'supported' } })
+    if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
+    if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
+    if (pathname === '/api/me') return route.fulfill({ json: { id: owner, displayName: 'Fixture user' } })
+    if (pathname === '/api/push/configuration') return route.fulfill({ json: { enabled: false, publicKey: null } })
+    if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
+    if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
+    if (pathname === '/api/storage') {
+      if (holdStorage) { holdStorage = false; heldStorage = route; return }
+      return route.fulfill({ json: invalidStorage ? { ...storage, canonicalHistoryAutomaticDeletion: true } : storage })
+    }
+    if (pathname === `/api/conversations/${conversationId}/attachments`) {
+      if (request.method() === 'POST') { staged = [attachment]; return route.fulfill({ status: 201, json: attachment }) }
+      return route.fulfill({ json: staged })
+    }
+    if (pathname === `/api/conversations/${conversationId}/attachments/${attachment.id}` && request.method() === 'DELETE') {
+      attachmentDeletes++
+      if (retirementConfirmed) staged = []
+      return route.fulfill({ status: 503, json: { error: retirementConfirmed ? 'Fixture retirement committed; physical cleanup pending.' : 'Fixture retirement acknowledgement unavailable.',
+        attachmentId: attachment.id, stagedRetired: retirementConfirmed, retirementUnconfirmed: !retirementConfirmed, cleanupPending: true, workspacePath: attachment.workspacePath } })
+    }
+    if (['reasoning-messages', 'exec-jobs'].some(endpoint => pathname === `/api/conversations/${conversationId}/${endpoint}`)
+      || ['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
+    errors.push('Unexpected API request: ' + request.method() + ' ' + pathname)
+    return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
+  })
+  await page.goto(origin)
+  const context = page.locator('.composer-status-text')
+  await context.filter({ hasText: 'snapshot 100' }).waitFor()
+  const before = counts.length
+  maintenanceFailures = [{ executionScopeId: 'fixture-scope', kind: 'conversation', state: 'failed', phase: 'measurement',
+    providerId: null, providerName: null, providerModel: null, diagnostic: 'Fixture SSE was handled', firstFailedAt: stamp, lastFailedAt: stamp, failureCount: 1, resolvedAt: null }]
+  await emit()
+  await page.getByText('Fixture SSE was handled', { exact: true }).waitFor()
+  await page.waitForTimeout(750)
+  assert.equal(counts.length, before)
+  checks.push('Identical durable SSE snapshots do not cancel or repeat exact counting')
+  await page.locator('.attachment-controls input[type="file"]').setInputFiles({ name: attachment.fileName, mimeType: 'text/plain', buffer: Buffer.from('a') })
+  await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'retirement acknowledgement unavailable' }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).count(), 1)
+  await page.waitForTimeout(100)
+  assert.equal(attachmentDeletes, 1)
+  retirementConfirmed = true
+  await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'retirement committed; physical cleanup pending' }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).count(), 0)
+  assert.equal(attachmentDeletes, 2)
+  checks.push('Unknown retirement retains staged item; confirmed canonical retirement removes it while preserving cleanup warning and never replaying automatically')
+  holdCount = true
+  await page.locator('#message').fill('old draft')
+  await assertEventually(() => Boolean(heldCount))
+  storedCount = 400
+  messages = [{ ...messages[0], content: 'Changed text with unchanged ID' }]
+  tools = [{ ...tool, stdout: 'Changed receipt with unchanged ID' }]
+  await page.locator('#message').fill('new draft'); await emit()
+  await page.getByText('Changed text with unchanged ID', { exact: true }).waitFor()
+  assert.match(await page.locator('.tool-bubble pre').textContent(), /Changed receipt with unchanged ID/)
+  assert.doesNotMatch(await context.innerText(), /snapshot 100/)
+  await context.filter({ hasText: 'snapshot 400' }).waitFor()
+  await heldCount.fulfill({ json: { contextMaximum: 8192, currentPromptTokens: 200, promptTokens: 220, candidateMessageTokens: 20, availableTokens: 7972 } })
+  await page.waitForTimeout(100)
+  assert.match(await context.innerText(), /snapshot 400/)
+  assert.equal(await page.locator('label[for="message"]').innerText(), 'New user message (10 tokens)')
+  checks.push('Changed content/tool receipt and new draft reject a delayed old count even when fetch ignores abort')
+  await page.getByRole('button', { name: 'Agents', exact: true }).click()
+  await page.locator('#edit-agent-prompt').fill('Changed system prompt')
+  await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+  await page.getByRole('button', { name: 'Chat', exact: true }).click()
+  await context.filter({ hasText: 'snapshot 500' }).waitFor()
+  checks.push('Acknowledged system prompt change invalidates context measurement without message ID changes')
+  await page.locator('#message').fill('')
+  await page.locator('#conversation-provider').selectOption(codexProviderId)
+  await page.waitForFunction(id => document.querySelector('#conversation-provider')?.value === id && !document.querySelector('#conversation-provider')?.disabled, codexProviderId)
+  currentRunId = 'run-b'; runStatus = 'running'; await emit()
+  await page.getByRole('button', { name: 'Cancel run', exact: true }).waitFor()
+  await page.locator('#message').fill('one ambiguous steering request')
+  await page.getByRole('button', { name: 'Queue', exact: true }).click()
+  await page.getByRole('button', { name: 'Steer active run with first queued turn' }).click()
+  await page.locator('.queued-turn-phase').filter({ hasText: 'Failed' }).waitFor()
+  assert.equal(steering.length, 1)
+  runStatus = 'succeeded'; await emit(); await page.waitForTimeout(750)
+  assert.equal(turnCount, 0)
+  assert.equal(steering.length, 1)
+  checks.push('Malformed steering 2xx retains failed original request rather than automatically sending a normal turn')
+  holdStorage = true
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await assertEventually(() => Boolean(heldStorage))
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await page.getByRole('button', { name: /^Storage/ }).click()
+  const storageView = page.locator('.storage-governance')
+  await storageView.getByText('4 messages', { exact: false }).waitFor()
+  await heldStorage.fulfill({ json: { ...storage, messageCount: 999 } })
+  await page.waitForTimeout(100)
+  assert.match(await storageView.innerText(), /4 messages/)
+  assert.doesNotMatch(await storageView.innerText(), /999 messages/)
+  assert.match(await storageView.innerText(), /2 pending cleanup · 1 blocked/)
+  invalidStorage = true
+  await page.getByRole('button', { name: 'Settings', exact: true }).click()
+  await storageView.getByRole('alert').filter({ hasText: 'invalid or unsupported retention metadata' }).waitFor()
+  assert.equal(await storageView.locator('.storage-metrics').count(), 0)
+  checks.push('Actual storage view fences an abort-ignoring stale response, reports committed retirement separately, and rejects an unsupported retention policy without old/zero metrics')
+  await page.evaluate(() => {
+    const native = window.requestAnimationFrame.bind(window), held = []
+    window.requestAnimationFrame = callback => { held.push(callback); return -held.length }
+    window.__releaseEditorFrames = () => {
+      window.requestAnimationFrame = native
+      for (const callback of held.splice(0)) callback(performance.now())
+    }
+  })
+  await page.getByRole('button', { name: /Add provider/ }).click()
+  await page.locator('#provider-configuration-baseUrl').focus()
+  await page.evaluate(() => window.__releaseEditorFrames())
+  assert.equal(await page.evaluate(() => document.activeElement.id), 'provider-configuration-baseUrl')
+  checks.push('Delayed editor autofocus cannot steal an explicit user focus change and redirect typed input')
+  await page.locator('#provider-name').fill('Discovery fixture')
+  assert.equal(await page.locator('#provider-name').inputValue(), 'Discovery fixture')
+  await page.locator('#provider-configuration-baseUrl').fill('http://old-fixture/v1')
+  assert.equal(await page.locator('#provider-configuration-baseUrl').inputValue(), 'http://old-fixture/v1')
+  await page.locator('#provider-model').fill('manual-model')
+  assert.equal(await page.locator('#provider-model').inputValue(), 'manual-model')
+  assert.deepEqual(await page.locator('form[aria-labelledby="provider-form-title"]').evaluate(form => ({
+    name: form.querySelector('#provider-name').value, baseUrl: form.querySelector('#provider-configuration-baseUrl').value,
+    model: form.querySelector('#provider-model').value, timeout: form.querySelector('#provider-timeout').value,
+  })), { name: 'Discovery fixture', baseUrl: 'http://old-fixture/v1', model: 'manual-model', timeout: '120' }, 'Discovery is exercised with the intended valid draft')
+  holdCatalog = true
+  await page.getByRole('button', { name: 'Discover models', exact: true }).click()
+  await assertEventually(() => Boolean(heldCatalog)).catch(async failure => {
+    throw new Error(failure.message + '; isolated form diagnostic: ' + await page.locator('form[aria-labelledby="provider-form-title"]').innerText())
+  })
+  await page.locator('#provider-configuration-baseUrl').fill('http://new-fixture/v1')
+  await page.getByRole('button', { name: 'Discover models', exact: true }).click()
+  await page.locator('#provider-model option[value="new-catalog-model"]').waitFor({ state: 'attached' })
+  await heldCatalog.fulfill({ json: modelCatalog('stale-catalog-model') })
+  await page.waitForTimeout(100)
+  assert.equal(await page.locator('#provider-model').inputValue(), 'new-catalog-model')
+  assert.equal(await page.getByRole('button', { name: 'Discover models', exact: true }).isEnabled(), true)
+  checks.push('Same-type changed endpoint and newer discovery fence stale catalog/model/loading completion')
+  await page.getByRole('button', { name: 'Close provider form', exact: true }).click()
+  await page.getByRole('button', { name: /^Connections/ }).click()
+  const https = page.locator('.https-settings')
+  await https.locator('#settings-https-hostname').fill('new.example')
+  holdHttps = true
+  // Two committed DOM handlers in one turn exercise the old-read/write race
+  // before rendering hides loading controls; refs must arbitrate admission.
+  await https.evaluate(form => { [...form.querySelectorAll('button')].find(button => button.textContent === 'Refresh status').click(); form.requestSubmit() })
+  await assertEventually(() => Boolean(heldHttps))
+  await https.getByRole('status').filter({ hasText: 'Managed HTTPS is ready' }).waitFor()
+  await heldHttps.fulfill({ json: { ...httpsStatus, hostname: 'stale.example', httpsUrl: 'https://stale.example/' } })
+  await page.waitForTimeout(100)
+  assert.equal(await https.locator('#settings-https-hostname').inputValue(), 'new.example')
+  assert.equal(httpsWrites.length, 1)
+  malformedHttps = true
+  await https.locator('#settings-https-hostname').fill('unverified.example')
+  await https.getByRole('button', { name: 'Update hostname', exact: true }).click()
+  await https.getByRole('alert').filter({ hasText: 'request was acknowledged' }).waitFor()
+  assert.match(await https.getByRole('status').innerText(), /acknowledged.*unverified/)
+  await page.waitForTimeout(750)
+  assert.equal(httpsWrites.length, 2)
+  assert.equal(await https.locator('#settings-https-hostname').count(), 0)
+  checks.push('Held HTTPS GET cannot overwrite write acknowledgement; malformed 2xx stays acknowledged/status-unverified with no replay')
+
+  // A long failed-attempt tail must neither scan nor hide the latest success;
+  // an old active SSE outlier must not skip the missing middle boundary.
+  const compaction = (index, status = 'succeeded') => ({ id: `00000000-0000-4000-8000-${String(index).padStart(12, '0')}`,
+    conversationId, parentCompactionId: null, triggerRunId: null, status, cutoffKind: 'ordinary_turn', cutoffSourceId: 'boundary-message-' + index,
+    sourceUnitCount: 2, sourceUsage: 1000, outputUsage: status === 'succeeded' ? 100 : null,
+    contextUsageBefore: 1000, contextUsageAfter: status === 'succeeded' ? 100 : null, contextUsageMaximum: 8192, contextUsageUnit: 'tokens',
+    archiveContent: status === 'succeeded' ? 'Bounded fixture archive ' + index : null, recentContent: status === 'succeeded' ? 'Bounded fixture recent ' + index : null,
+    error: status === 'failed' ? 'Controlled failed attempt' : null,
+    createdAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index)).toISOString(), completedAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index + 1)).toISOString(),
+    providerName: 'Fixture provider', providerModel: 'fixture-model', active: index === 0 })
+  boundaries = [0, 20, 30].map(index => compaction(index))
+  attempts = Array.from({ length: 50 }, (_, index) => compaction(index + 60, 'failed'))
+  messages = [{ ...messages[0], id: 'raw-before-boundary', content: 'Raw oldest transcript is preserved', createdAt: '2026-10-05T23:59:59Z' },
+    ...[0, 20, 30, 31].map(index => ({ ...messages[0], id: 'boundary-message-' + index, content: 'Boundary fixture message ' + index, createdAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index)).toISOString() }))]
+  currentRunId = 'run-a'; runStatus = 'succeeded'
+  conversation = { ...conversation, providerId, providerName: 'Fixture provider' }
+  liveCompactions = []; maintenanceFailures = []
+  compactionRequests.length = 0
+  holdAttemptPage = true
+  await page.evaluate(() => { sessionStorage.clear(); localStorage.clear() })
+  await page.reload()
+  await assertEventually(() => Boolean(heldAttemptPage))
+  liveCompactions = [boundaries[0], { ...boundaries[2], status: 'pending', archiveContent: null, recentContent: null,
+    outputUsage: null, contextUsageAfter: null, completedAt: null, active: false }]
+  await emit()
+  await heldAttemptPage.fulfill({ json: attempts })
+  const firstRow = () => page.locator('[data-transcript-key]').first().getAttribute('data-transcript-key')
+  await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[2].id)
+  assert.match(await page.locator('[data-transcript-key]').first().innerText(), /current status unavailable/)
+  assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).count(), 0)
+  checks.push('Deferred initial pending SSE cannot replace later REST successful receipt; activation remains explicitly unknown')
+  assert.equal(compactionRequests.length, 2)
+  assert.match(await page.locator('.history-loader small').innerText(), /attempt.*outside the loaded window/)
+  liveCompactions = [boundaries[0], boundaries[2]]
+  await emit()
+  assert.equal(await firstRow(), 'compaction:' + boundaries[2].id)
+  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[1].id)
+  assert.equal(compactionRequests.length, 3)
+  assert.ok(compactionRequests[2].includes('succeededOnly=true') && compactionRequests[2].includes('beforeId=' + boundaries[2].id))
+  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await page.waitForFunction(id => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'compaction:' + id, boundaries[0].id)
+  assert.equal(compactionRequests.length, 4)
+  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await page.waitForFunction(() => document.querySelector('[data-transcript-key]')?.getAttribute('data-transcript-key') === 'message:raw-before-boundary')
+  assert.equal(compactionRequests.length, 5)
+  assert.equal(compactionRequests.filter(query => query.includes('history=true')).length, 1)
+  checks.push('Initial failed tail uses two bounded reads; each explicit earlier boundary uses one lookup, old active outlier cannot skip middle success, empty lookup safely reveals raw transcript')
+  assert.deepEqual(errors, [])
+  console.log(JSON.stringify({ environment: { node: process.version, chromium: browser.version(), productionBuild: true, mockedHttp: true, abortIgnoringReadFixtures: true }, checks }, null, 2))
+} catch (error) { failures.push(error) }
+finally {
+  try { await browser?.close() } catch (error) { failures.push(error) }
+  try { if (server) await new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve())) } catch (error) { failures.push(error) }
+  try { await fs.rm(output, { recursive: true, force: true }) } catch (error) { failures.push(error) }
+}
+if (failures.length) throw new AggregateError(failures, 'App authority browser verification failed')
+
+async function assertEventually(predicate) {
+  const deadline = Date.now() + 15000
+  while (!predicate()) {
+    if (Date.now() >= deadline) throw new Error('Controlled request was not observed before its deadline')
+    await new Promise(resolve => setTimeout(resolve, 10))
+  }
+}

@@ -219,6 +219,7 @@ internal sealed class ToolPairCompactionMaintenance(
                     // exception need not identify its selected provider snapshot.
                     diagnosticProvider = null;
                     summary = await compactionService.SummarizeToolPairAsync(
+                        ownerUserId,
                         new ToolPairSummarySource(
                             tool.ToolName,
                             tool.Status,
@@ -351,7 +352,12 @@ internal sealed class ToolPairCompactionMaintenance(
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, gl.revision, gl.ledger::text, scope.id, c.reasoning_effort, c.agent_id
+                   cc.context_usage_unit, gl.revision, gl.ledger::text, scope.id,
+                   CASE WHEN @scope_run IS NULL THEN c.reasoning_effort ELSE (
+                       SELECT provider_reasoning_effort FROM runs selected_run
+                       WHERE selected_run.id=@scope_run AND selected_run.owner_user_id=c.owner_user_id
+                         AND selected_run.conversation_id=c.id AND selected_run.execution_scope_id=scope.id
+                   ) END, c.agent_id
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'

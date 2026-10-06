@@ -27,7 +27,9 @@ internal sealed record ChannelInboundReceipt(
     IReadOnlyList<ChannelAttachmentReference> Attachments,
     int AttemptCount,
     int TurnRevision,
-    Guid? QuestionId = null);
+    Guid? QuestionId = null,
+    long SourceMutationRevision = 0,
+    bool AttachmentCleanupPending = false);
 
 internal sealed class ChannelInboxStore(
     IConfiguration configuration,
@@ -97,7 +99,7 @@ internal sealed class ChannelInboxStore(
     {
         const string sql = """
             WITH candidate AS (
-                SELECT current.id
+                SELECT current.id,COALESCE(current.disposition='attachment_cleanup_pending',FALSE) AS attachment_cleanup_pending
                 FROM channel_inbound_events current
                 WHERE current.available_at <= clock_timestamp()
                   AND (current.status = 'received'
@@ -135,7 +137,7 @@ internal sealed class ChannelInboxStore(
                       e.native_reply_message_id, e.native_reply_user_id,
                       e.native_reply_occurred_at, e.native_reply_content,
                       e.native_mentions::text, e.native_attachments::text,
-                      e.attempt_count, e.turn_revision, e.question_id;
+                      e.attempt_count, e.turn_revision, e.question_id, e.source_mutation_revision,candidate.attachment_cleanup_pending;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -157,7 +159,8 @@ internal sealed class ChannelInboxStore(
                 reader.IsDBNull(19) ? null : reader.GetString(19)),
             DeserializeList<ChannelMentionTarget>(reader.GetString(20)),
             DeserializeList<ChannelAttachmentReference>(reader.GetString(21)),
-            reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24));
+            reader.GetInt32(22), reader.GetInt32(23), reader.IsDBNull(24) ? null : reader.GetGuid(24),
+            reader.GetInt64(25), reader.GetBoolean(26));
     }
 
     internal async Task<bool> FinishAsync(
@@ -169,10 +172,12 @@ internal sealed class ChannelInboxStore(
     {
         const string sql = """
             UPDATE channel_inbound_events
-            SET status = CASE WHEN turn_revision=@revision THEN @status ELSE 'received' END,
-                disposition = CASE WHEN turn_revision=@revision THEN @disposition ELSE 'source_changed' END,
-                error = CASE WHEN turn_revision=@revision THEN @error ELSE NULL END,
-                available_at = CASE WHEN turn_revision=@revision THEN available_at ELSE clock_timestamp() END,
+            SET status = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @status ELSE 'received' END,
+                disposition = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @disposition
+                    WHEN disposition='attachment_cleanup_pending' THEN disposition ELSE 'source_changed' END,
+                error = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @error
+                    WHEN disposition='attachment_cleanup_pending' THEN error ELSE NULL END,
+                available_at = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN available_at ELSE clock_timestamp() END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt
@@ -200,10 +205,12 @@ internal sealed class ChannelInboxStore(
         const string sql = """
             WITH finished AS (
                 UPDATE channel_inbound_events
-                SET status = CASE WHEN turn_revision=@revision THEN @status ELSE 'received' END,
-                    disposition = CASE WHEN turn_revision=@revision THEN @disposition ELSE 'source_changed' END,
-                    error = NULL,
-                    available_at = CASE WHEN turn_revision=@revision THEN available_at ELSE clock_timestamp() END,
+                SET status = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @status ELSE 'received' END,
+                    disposition = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @disposition
+                        WHEN disposition='attachment_cleanup_pending' THEN disposition ELSE 'source_changed' END,
+                    error = CASE WHEN (turn_revision<>@revision OR source_mutation_revision<>@source_revision)
+                        AND disposition='attachment_cleanup_pending' THEN error ELSE NULL END,
+                    available_at = CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN available_at ELSE clock_timestamp() END,
                     lease_until = NULL, updated_at = clock_timestamp()
                 WHERE id=@id AND owner_user_id=@owner AND status='processing'
                   AND attempt_count=@attempt
@@ -248,8 +255,9 @@ internal sealed class ChannelInboxStore(
         const string sql = """
             UPDATE channel_inbound_events
             SET status = 'received',
-                disposition = CASE WHEN turn_revision=@revision THEN @disposition ELSE 'source_changed' END,
-                available_at = clock_timestamp() + CASE WHEN turn_revision=@revision THEN @delay ELSE interval '0' END,
+                disposition = CASE WHEN disposition='attachment_cleanup_pending' THEN disposition
+                    WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @disposition ELSE 'source_changed' END,
+                available_at = clock_timestamp() + CASE WHEN turn_revision=@revision AND source_mutation_revision=@source_revision THEN @delay ELSE interval '0' END,
                 lease_until = NULL, updated_at = clock_timestamp()
             WHERE id=@id AND owner_user_id=@owner AND status='processing'
               AND attempt_count=@attempt;
@@ -263,12 +271,54 @@ internal sealed class ChannelInboxStore(
         if (await command.ExecuteNonQueryAsync(cancellationToken) == 1) wakeSignal.Signal();
     }
 
+    internal async Task RecordAttachmentCleanupFailureAsync(ChannelInboundReceipt receipt, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            UPDATE channel_inbound_events SET disposition='attachment_cleanup_pending',
+                error='Managed attachment retirement could not be confirmed. The processing claim remains retained for lease recovery; inspect its staged copies and retirement receipts before retrying.',
+                updated_at=clock_timestamp()
+            WHERE id=@id AND owner_user_id=@owner AND status='processing' AND attempt_count=@attempt
+                AND turn_revision=@revision AND source_mutation_revision=@source_revision;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        AddReceiptParameters(command, receipt);
+        await command.ExecuteNonQueryAsync(cancellationToken);
+    }
+
+    // NULL generation is retained only for historical channel-discard receipts.
+    // The caller's durable marker supplies the conservative legacy containment;
+    // independent user deletion/abandonment must not block an inbound payload.
+    internal const string PendingAttachmentCleanupSql = """
+            SELECT EXISTS(SELECT 1 FROM channel_inbound_events source
+                WHERE source.id=@id AND source.owner_user_id=@owner AND source.account_id=@account
+                    AND source.status='processing' AND source.attempt_count=@attempt
+                    AND source.turn_revision=@revision AND source.source_mutation_revision=@source_revision
+                    AND source.disposition='attachment_cleanup_pending'
+                    AND EXISTS(SELECT 1 FROM managed_attachment_retirements retirement
+                        WHERE retirement.owner_user_id=source.owner_user_id AND retirement.source_channel_event_id=source.id
+                            AND retirement.completed_at IS NULL AND retirement.reason='channel_discarded'
+                            AND (retirement.channel_source_mutation_revision=@source_revision
+                                OR retirement.channel_source_mutation_revision IS NULL)));
+            """;
+    internal async Task<bool> HasPendingCurrentAttachmentCleanupAsync(ChannelInboundReceipt receipt, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(PendingAttachmentCleanupSql, connection);
+        AddReceiptParameters(command, receipt);
+        command.Parameters.AddWithValue("account", receipt.AccountId);
+        return (bool)(await command.ExecuteScalarAsync(cancellationToken))!;
+    }
+
     private static void AddReceiptParameters(NpgsqlCommand command, ChannelInboundReceipt receipt)
     {
         command.Parameters.AddWithValue("id", receipt.Id);
         command.Parameters.AddWithValue("owner", receipt.OwnerUserId);
         command.Parameters.AddWithValue("attempt", receipt.AttemptCount);
         command.Parameters.AddWithValue("revision", receipt.TurnRevision);
+        command.Parameters.AddWithValue("source_revision", receipt.SourceMutationRevision);
     }
 
     internal string ConnectionString => _connectionString;
@@ -284,6 +334,9 @@ internal sealed class ChannelInboxStore(
         ?? throw new ChannelProtocolException(
             "Stored channel metadata could not be decoded.");
 }
+
+internal sealed class ChannelInboxAttachmentCleanupException(Exception failure)
+    : Exception("Channel attachment cleanup remains unconfirmed; its processing claim was not completed.", failure);
 
 internal sealed class ChannelInboxWorker(
     ChannelInboxStore store,
@@ -312,7 +365,8 @@ internal sealed class ChannelInboxWorker(
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)
                 {
-                    logger.LogWarning(exception, "Channel inbox claim failed; retrying");
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Channel inbox claim failed; retrying");
                     await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
                     continue;
                 }
@@ -322,12 +376,17 @@ internal sealed class ChannelInboxWorker(
                     continue;
                 }
                 try { await ProcessAsync(receipt, stoppingToken); }
+                catch (ChannelInboxAttachmentCleanupException exception) when (!stoppingToken.IsCancellationRequested)
+                {
+                    await RecordCleanupFailureAsync(receipt, exception, stoppingToken);
+                }
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)
                 {
-                    logger.LogWarning(exception,
-                        "Channel inbound event {EventId} hit a transient storage failure",
-                        receipt.Id);
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception,
+                            "Channel inbound event {EventId} hit a transient storage failure",
+                            receipt.Id);
                     try
                     {
                         await store.RequeueAsync(receipt, TimeSpan.FromSeconds(2),
@@ -337,17 +396,26 @@ internal sealed class ChannelInboxWorker(
                         requeueException is NpgsqlException or TimeoutException)
                     {
                         // The lease is the final recovery boundary if the database is down.
-                        logger.LogWarning(requeueException,
-                            "Channel inbound event {EventId} could not be requeued; its lease will recover it",
-                            receipt.Id);
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(requeueException,
+                                "Channel inbound event {EventId} could not be requeued; its lease will recover it",
+                                receipt.Id);
                     }
                 }
                 catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
                 {
-                    logger.LogWarning(exception,
-                        "Channel inbound event {EventId} failed", receipt.Id);
-                    await store.FinishAsync(receipt, "failed", "processing_error",
-                        exception.Message, stoppingToken);
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception,
+                            "Channel inbound event {EventId} failed", receipt.Id);
+                    try
+                    {
+                        await DiscardAttachmentsAsync(receipt, stoppingToken, exception);
+                        await store.FinishAsync(receipt, "failed", "processing_error", exception.Message, stoppingToken);
+                    }
+                    catch (ChannelInboxAttachmentCleanupException cleanup)
+                    {
+                        await RecordCleanupFailureAsync(receipt, cleanup, stoppingToken);
+                    }
                 }
             }
         }
@@ -358,15 +426,31 @@ internal sealed class ChannelInboxWorker(
         ChannelInboundReceipt receipt,
         CancellationToken cancellationToken)
     {
+        if (receipt.AttachmentCleanupPending && await store.HasPendingCurrentAttachmentCleanupAsync(receipt, cancellationToken))
+            throw new ChannelInboxAttachmentCleanupException(new IOException(
+                "The current source still has a pending managed-copy retirement; only its independent bounded cleanup or explicit reconciliation can settle it."));
         var prepared = await subconversationRouter.EnsureAsync(receipt, cancellationToken);
+        if (prepared.Status == ChannelRoutePreparationStatus.NativeVisibilityPending)
+        {
+            await store.RequeueAsync(receipt, TimeSpan.FromSeconds(5), "native_visibility_pending", cancellationToken);
+            return;
+        }
+        if (prepared.Status == ChannelRoutePreparationStatus.NativeUnavailable)
+        {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
+            await store.FinishAsync(receipt, "ignored", "native_target_unavailable", null, cancellationToken);
+            return;
+        }
         if (prepared.Status == ChannelRoutePreparationStatus.DeniedOrNotFound)
         {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
             await store.FinishAsync(receipt, "ignored", "not_authorized",
                 null, cancellationToken);
             return;
         }
         if (prepared.Status == ChannelRoutePreparationStatus.ProviderUnavailable)
         {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
             await store.FinishWithResponseAsync(receipt, "failed",
                 "provider_unavailable",
                 "Harness could not create this sub-conversation because the binding's chat provider is unavailable.",
@@ -376,6 +460,7 @@ internal sealed class ChannelInboxWorker(
 
         if (receipt.Kind == "start_fresh")
         {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
             var outcome = await conversationControl.StartFreshFromChannelAsync(new(
                 receipt.AccountId, receipt.Address, receipt.NativeUserId,
                 receipt.EventKey), cancellationToken);
@@ -417,6 +502,7 @@ internal sealed class ChannelInboxWorker(
 
         if (receipt.Kind != "message")
         {
+            await DiscardAttachmentsAsync(receipt, cancellationToken);
             var outcome = await commandService.ExecuteAsync(receipt, cancellationToken);
             if (!outcome.Authorized)
             {
@@ -436,6 +522,13 @@ internal sealed class ChannelInboxWorker(
                 receipt, prepared.ConversationId!.Value, prepared.AgentId!.Value,
                 cancellationToken);
         }
+        catch (Exception exception) when (exception is AttachmentRetirementCleanupException
+            or AttachmentRetirementUnconfirmedException)
+        {
+            // Initial conflicting-copy retirement is already durable or
+            // unconfirmed. An empty later discard is not physical settlement.
+            throw new ChannelInboxAttachmentCleanupException(exception);
+        }
         catch (ChannelAttachmentUnavailableException exception)
         {
             if (exception.Retryable && receipt.AttemptCount < 5)
@@ -448,23 +541,23 @@ internal sealed class ChannelInboxWorker(
             await FailWithResponseAsync(receipt,
                 "attachment_unavailable",
                 "Harness could not securely download one or more attached files.",
-                cancellationToken);
+                cancellationToken, exception);
             return;
         }
-        catch (ChannelAttachmentLimitException)
+        catch (ChannelAttachmentLimitException exception)
         {
             await FailWithResponseAsync(receipt,
                 "attachment_limit",
                 $"Harness accepts at most {AttachmentLimits.TurnLimitDescription}.",
-                cancellationToken);
+                cancellationToken, exception);
             return;
         }
-        catch (ChannelProtocolException)
+        catch (ChannelProtocolException exception)
         {
             await FailWithResponseAsync(receipt,
                 "attachment_unavailable",
                 "Harness could not securely download one or more attached files.",
-                cancellationToken);
+                cancellationToken, exception);
             return;
         }
         catch (Exception exception) when (
@@ -474,7 +567,7 @@ internal sealed class ChannelInboxWorker(
             await FailWithResponseAsync(receipt,
                 "provider_unavailable",
                 "Harness could not accept the attached files because their channel adapter is unavailable.",
-                cancellationToken);
+                cancellationToken, exception);
             return;
         }
         var admission = await AdmitTurnAsync(receipt, attachmentIds, cancellationToken);
@@ -502,9 +595,9 @@ internal sealed class ChannelInboxWorker(
                     cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.StaleQuestion:
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
                 await store.FinishWithResponseAsync(receipt, "ignored", "stale_question",
                     "That Harness question is no longer pending. Please use the current conversation instead.", cancellationToken);
-                await DiscardAttachmentsAsync(receipt, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.WakePending:
                 await store.RequeueAsync(receipt, TimeSpan.FromSeconds(1),
@@ -515,9 +608,8 @@ internal sealed class ChannelInboxWorker(
                     "Continue this delegated task through its parent conversation.", cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.NotFound:
-                if (await store.FinishAsync(receipt, "ignored", "not_authorized",
-                        null, cancellationToken))
-                    await DiscardAttachmentsAsync(receipt, cancellationToken);
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
+                await store.FinishAsync(receipt, "ignored", "not_authorized", null, cancellationToken);
                 break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
@@ -608,7 +700,7 @@ internal sealed class ChannelInboxWorker(
             await ownerLock.ExecuteScalarAsync(cancellationToken);
         }
         const string sourceSql = """
-            SELECT status, content, turn_revision
+            SELECT status, content, turn_revision, source_mutation_revision, attempt_count
             FROM channel_inbound_events
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -624,7 +716,9 @@ internal sealed class ChannelInboxWorker(
                 || reader.IsDBNull(1))
                 return new(ConversationTurnAdmissionStatus.SourceRemoved);
             turnRevision = reader.GetInt32(2);
-            if (turnRevision != receipt.TurnRevision)
+            if (reader.GetInt32(4) != receipt.AttemptCount)
+                return new(ConversationTurnAdmissionStatus.SourceChanged);
+            if (turnRevision != receipt.TurnRevision || reader.GetInt64(3) != receipt.SourceMutationRevision)
             {
                 await reader.DisposeAsync();
                 await using var requeue = new NpgsqlCommand("""
@@ -684,31 +778,48 @@ internal sealed class ChannelInboxWorker(
         ChannelInboundReceipt receipt,
         string disposition,
         string content,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Exception? primaryFailure = null)
     {
-        // Finish atomically checks the claim and source revision. A native edit
-        // observed during download must retry its new content, not inherit this
-        // receipt's failure or lose its staged attachments.
-        if (await store.FinishWithResponseAsync(
-                receipt, "failed", disposition, content, cancellationToken))
-            await DiscardAttachmentsAsync(receipt, cancellationToken);
+        // Retire under the exact still-processing claim before completing it.
+        // Finish then CAS-checks the same identity, so a concurrent native edit
+        // retries its own content instead of inheriting this receipt's failure.
+        await DiscardAttachmentsAsync(receipt, cancellationToken, primaryFailure);
+        await store.FinishWithResponseAsync(receipt, "failed", disposition, content, cancellationToken);
     }
 
     private async Task DiscardAttachmentsAsync(
         ChannelInboundReceipt receipt,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Exception? primaryFailure = null)
     {
         try
         {
             await attachmentIngress.DiscardAsync(receipt, cancellationToken);
         }
-        catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (primaryFailure is null && cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception exception)
         {
-            // Staged rows remain visible to the storage-governance fallback if
-            // immediate cleanup cannot complete.
-            logger.LogWarning(exception,
-                "Could not discard staged attachments for channel event {EventId}",
-                receipt.Id);
+            throw new ChannelInboxAttachmentCleanupException(primaryFailure is null ? exception
+                : new AggregateException("Channel processing and current-claim attachment cleanup failed.", primaryFailure, exception));
+        }
+    }
+
+    private async Task RecordCleanupFailureAsync(ChannelInboundReceipt receipt,
+        ChannelInboxAttachmentCleanupException failure, CancellationToken cancellationToken)
+    {
+        // The finite existing lease, not a failed/cancelled cleanup task, is the
+        // recovery owner. No terminal receipt or public reply is published.
+        if (logger.IsEnabled(LogLevel.Warning))
+            logger.LogWarning(failure, "Channel inbound event {EventId} retains unconfirmed attachment cleanup", receipt.Id);
+        try { await store.RecordAttachmentCleanupFailureAsync(receipt, cancellationToken); }
+        catch (Exception persistence) when (persistence is NpgsqlException or TimeoutException)
+        {
+            // An unavailable DB cannot erase the already durable processing
+            // lease. Preserve both faults and let its bounded expiry recover.
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(new AggregateException("Channel cleanup and its diagnostic persistence failed.", failure, persistence),
+                    "Channel inbound event {EventId} retains its lease while storage is unavailable", receipt.Id);
         }
     }
 
@@ -734,6 +845,7 @@ internal sealed class ChannelTypingWorker(
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelTypingWorker> logger) : BackgroundService
 {
+    internal const int MaximumInFlightUpdates = 4;
     private static readonly TimeSpan RefreshInterval = TimeSpan.FromSeconds(4);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -751,8 +863,9 @@ internal sealed class ChannelTypingWorker(
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)
                 {
-                    logger.LogWarning(exception,
-                        "Channel typing reconciliation storage failed; retrying");
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception,
+                            "Channel typing reconciliation storage failed; retrying");
                 }
                 await wakeSignal.WaitAsync(RefreshInterval, stoppingToken);
             }
@@ -766,13 +879,49 @@ internal sealed class ChannelTypingWorker(
 
         // Clear completed work first. If one external conversation finished while
         // another began, the final provider-visible state must remain "typing".
-        await Task.WhenAll(_active
+        await ApplyTransitionsAsync(_active
             .Where(item => !current.ContainsKey(item.Key))
-            .Select(item => TrySetTypingAsync(item.Value, false, cancellationToken)));
-        await Task.WhenAll(current.Values.Select(
-            target => TrySetTypingAsync(target, true, cancellationToken)));
+            .Select(item => item.Value), current.Values, TrySetTypingAsync, cancellationToken);
 
         _active = current;
+    }
+
+    // All durable targets remain eligible. FIFO admission/backpressure bounds
+    // native RPCs without truncating the database set; every stop is joined
+    // before any start. Cancellation/failure still joins admitted updates.
+    internal static async Task ApplyTransitionsAsync(
+        IEnumerable<ChannelTypingTarget> stopped, IEnumerable<ChannelTypingTarget> active,
+        Func<ChannelTypingTarget, bool, CancellationToken, Task> update,
+        CancellationToken cancellationToken)
+    {
+        using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var pending = new List<Task>(MaximumInFlightUpdates);
+        Exception? primary = null;
+        try
+        {
+            await ApplyPhaseAsync(stopped, false);
+            await ApplyPhaseAsync(active, true);
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally { await OwnedTaskSettlement.CancelAndJoinAsync(lifetime, pending, primary); }
+
+        async Task ApplyPhaseAsync(IEnumerable<ChannelTypingTarget> targets, bool isTyping)
+        {
+            foreach (var target in targets)
+            {
+                lifetime.Token.ThrowIfCancellationRequested();
+                if (pending.Count == MaximumInFlightUpdates)
+                {
+                    var completed = await Task.WhenAny(pending);
+                    await completed;
+                    pending.Remove(completed);
+                    lifetime.Token.ThrowIfCancellationRequested();
+                }
+                pending.Add(update(target, isTyping, lifetime.Token));
+            }
+            await Task.WhenAll(pending);
+            pending.Clear();
+        }
     }
 
     private async Task<Dictionary<Guid, ChannelTypingTarget>> ReadActiveAsync(
@@ -835,9 +984,10 @@ internal sealed class ChannelTypingWorker(
         {
             // Typing is deliberately best-effort and never changes durable turn or
             // delivery outcomes. The next reconciliation retries active indicators.
-            logger.LogWarning(exception,
-                "Channel typing indicator {IndicatorId} could not be updated",
-                target.Indicator.Id);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Channel typing indicator {IndicatorId} could not be updated",
+                    target.Indicator.Id);
         }
     }
 }
@@ -1225,9 +1375,10 @@ internal sealed class ChannelOutboxStore(
         var argumentsJson = reader.GetString(2);
         if (AskUserTool.TryParseArguments(argumentsJson, out var arguments, out _))
             return AskUserTool.ToQuestion(executionId, arguments!);
-        logger.LogWarning(
-            "Run {RunId} contained invalid durable ask_user arguments; using its plain response",
-            runId);
+        if (logger.IsEnabled(LogLevel.Warning))
+            logger.LogWarning(
+                "Run {RunId} contained invalid durable ask_user arguments; using its plain response",
+                runId);
         return null;
     }
 
@@ -1278,13 +1429,15 @@ internal sealed class ChannelOutboxStore(
         }
         catch (OperationCanceledException) when (!cancellationToken.IsCancellationRequested)
         {
-            logger.LogDebug("Context utilization timed out for channel run {RunId}", runId);
+            if (logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug("Context utilization timed out for channel run {RunId}", runId);
             return new([], "Context utilization unavailable");
         }
         catch (Exception exception) when (exception is not NpgsqlException)
         {
-            logger.LogDebug(exception,
-                "Context utilization was unavailable for channel run {RunId}", runId);
+            if (logger.IsEnabled(LogLevel.Debug))
+                logger.LogDebug(exception,
+                    "Context utilization was unavailable for channel run {RunId}", runId);
             return new([], "Context utilization unavailable");
         }
     }
@@ -1676,6 +1829,7 @@ internal sealed class ChannelOutboxWorker(
         await readiness.WaitAsync(stoppingToken);
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(stoppingToken);
         var inFlight = new HashSet<Task>();
+        Exception? operationFailure = null;
         try
         {
             while (!stoppingToken.IsCancellationRequested)
@@ -1701,7 +1855,8 @@ internal sealed class ChannelOutboxWorker(
                 catch (Exception exception) when (
                     exception is NpgsqlException or TimeoutException)
                 {
-                    logger.LogWarning(exception, "Channel outbox storage failed; retrying");
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(exception, "Channel outbox storage failed; retrying");
                     await Task.Delay(TimeSpan.FromSeconds(2), stoppingToken);
                     continue;
                 }
@@ -1714,12 +1869,12 @@ internal sealed class ChannelOutboxWorker(
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }
+        catch (Exception exception) { operationFailure = exception; }
         finally
         {
             // No unclaimed work is buffered. Stop and join every claimed send
-            // before disposing its cancellation lifetime or exiting the worker.
-            await lifetime.CancelAsync();
-            await Task.WhenAll(inFlight);
+            // even if cancellation callbacks fail, before retiring their lifetime.
+            await OwnedTaskSettlement.CancelAndJoinAsync(lifetime, inFlight, operationFailure);
         }
     }
 
@@ -1752,8 +1907,9 @@ internal sealed class ChannelOutboxWorker(
             }
             catch (Exception exception) when (!stoppingToken.IsCancellationRequested)
             {
-                logger.LogWarning(exception,
-                    "Channel delivery {DeliveryId} failed locally", item.Id);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception,
+                        "Channel delivery {DeliveryId} failed locally", item.Id);
                 // A transport must explicitly return Retryable only when it knows
                 // nothing crossed the wire. An exception provides no such proof.
                 result = new(ChannelSendOutcome.Indeterminate, exception.Message);
@@ -1764,9 +1920,10 @@ internal sealed class ChannelOutboxWorker(
             {
                 // Never redispatch an expired "sending" row: recovery marks it
                 // indeterminate because the frame may already be on the wire.
-                logger.LogWarning(exception,
-                    "Channel delivery {DeliveryId} outcome could not be persisted; its lease will recover it as indeterminate",
-                    item.Id);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception,
+                        "Channel delivery {DeliveryId} outcome could not be persisted; its lease will recover it as indeterminate",
+                        item.Id);
             }
         }
         catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { }

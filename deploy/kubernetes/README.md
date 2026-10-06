@@ -93,15 +93,22 @@ kubectl -n data-services get secret harness-postgres-client -o json \
   | kubectl apply -f -
 ```
 
-Generate an opaque stable identity key and choose a display name. Save the key in an approved secret store before running this command; changing it later creates a different Harness user identity:
+Generate an opaque stable identity key and choose a display name. Save the key in an approved secret store before running this command; changing it later creates a different Harness user identity. Keep the key on standard input, not a `--from-literal` process argument:
 
 ```bash
 read -rsp 'Harness identity key: ' HARNESS_IDENTITY_KEY && printf '\n'
 read -rp 'Harness display name: ' HARNESS_DISPLAY_NAME
-kubectl -n harness create secret generic harness-identity \
-  --from-literal=identity-key="$HARNESS_IDENTITY_KEY" \
-  --from-literal=display-name="$HARNESS_DISPLAY_NAME" \
-  --dry-run=client -o yaml | kubectl apply -f -
+(
+  set -o pipefail
+  printf '%s\0%s' "$HARNESS_IDENTITY_KEY" "$HARNESS_DISPLAY_NAME" \
+    | jq -Rs 'split("\u0000") | {
+        apiVersion: "v1", kind: "Secret",
+        metadata: { name: "harness-identity", namespace: "harness" },
+        type: "Opaque",
+        stringData: { "identity-key": .[0], "display-name": .[1] }
+      }' \
+    | kubectl apply -f -
+)
 unset HARNESS_IDENTITY_KEY HARNESS_DISPLAY_NAME
 ```
 

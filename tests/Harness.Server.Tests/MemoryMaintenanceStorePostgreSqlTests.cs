@@ -9,7 +9,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class MemoryMaintenanceStorePostgreSqlTests
+public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 {
     [PostgreSqlFact]
     public async Task CoordinatorDreamsThroughExactProviderContractAndPersistsEvidence()
@@ -2006,6 +2006,30 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(first.Id, neighborhood.Target.Page.Id);
             Assert.Contains(neighborhood.Candidates,
                 candidate => candidate.Page.Id == duplicate.Id);
+            // A legacy unusable child must not turn NaN into a high-ranked
+            // neighbor or unsupported curation evidence through native max().
+            await using (var invalid = new NpgsqlConnection(connectionString))
+            {
+                await invalid.OpenAsync();
+                await using var corrupt = new NpgsqlCommand(
+                    "UPDATE memory_consolidation_embedding_chunks SET embedding='[0,0]'::public.vector WHERE page_id=@page", invalid);
+                corrupt.Parameters.AddWithValue("page", duplicate.Id);
+                Assert.Equal(1, await corrupt.ExecuteNonQueryAsync());
+            }
+            var corruption = await Assert.ThrowsAsync<WikiEmbeddingCorruptionException>(() => store.LoadConsolidationNeighborhoodAsync(run));
+            Assert.True(await store.RepairMalformedConsolidationCacheAsync(run, corruption.Proofs));
+            run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync());
+            var rebuild = await store.LoadConsolidationEmbeddingBatchAsync(run, providerIdentity, "embedding-model", 2, providerFingerprint);
+            Assert.Equal(duplicate.Id, Assert.Single(rebuild).PageId);
+            // The innocent target's set and every authoritative page remain intact.
+            Assert.Equal(first.Revision, (await wiki.GetByIdAsync(owner.Id, agent, first.Id))!.Revision);
+            Assert.Equal(duplicate.Markdown, (await wiki.GetByIdAsync(owner.Id, agent, duplicate.Id))!.Markdown);
+            registered = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.RegisterProviderCallAsync(run));
+            Assert.True(await store.ApplyConsolidationEmbeddingsAsync(registered, rebuild,
+                rebuild.Select(_ => (IReadOnlyList<float[]>)new[] { new[] { 0.25f, 0.75f }, new[] { 0.75f, 0.25f } }).ToArray(),
+                providerIdentity, "embedding-model", 2, providerFingerprint));
+            run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync());
+            Assert.Contains((await store.LoadConsolidationNeighborhoodAsync(run))!.Candidates, candidate => candidate.Page.Id == duplicate.Id);
             Assert.True(await store.ReleaseAsync(run));
 
             await using var connection = new NpgsqlConnection(connectionString);
@@ -2484,8 +2508,10 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
         }
     }
 
-    [PostgreSqlFact]
-    public async Task OptionalEmbeddingFailureFallsBackToLexicalConsolidationForTheWindow()
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OptionalEmbeddingFailureFallsBackToLexicalConsolidationForTheWindow(bool protocolFailure)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
@@ -2502,6 +2528,23 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                 "Vim", "The preferred editor is Vim.");
             var embeddingCalls = 0;
             var completionCalls = 0;
+            var configuration = PostgresTestSupport.Configuration(connectionString,
+                "embedding-registry-unused", "Unused identity");
+            var embeddingSnapshot = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
+                .GetDefaultEmbeddingAsync(owner.Id, CancellationToken.None));
+            await using (var embeddingConfigurationConnection = new NpgsqlConnection(connectionString))
+            {
+                await embeddingConfigurationConnection.OpenAsync();
+                await using var configure = new NpgsqlCommand("""
+                    UPDATE providers SET type='vllm',base_url='http://provider.invalid/',model='maintenance-model',
+                        embedding_dimensions=2,configuration=@configuration::jsonb WHERE id=@provider;
+                    """, embeddingConfigurationConnection);
+                configure.Parameters.AddWithValue("provider", embeddingSnapshot.Id);
+                configure.Parameters.AddWithValue("configuration", ThinkingTestConfiguration.Boolean);
+                await configure.ExecuteNonQueryAsync();
+            }
+            embeddingSnapshot = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
+                .GetDefaultEmbeddingAsync(owner.Id, CancellationToken.None));
             var coordinator = Coordinator(owner.Id, async request =>
             {
                 var path = request.RequestUri!.AbsolutePath;
@@ -2513,7 +2556,8 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                     Assert.Equal("maintenance-model",
                         body.RootElement.GetProperty("model").GetString());
                     Assert.Equal(2, body.RootElement.GetProperty("input").GetArrayLength());
-                    return new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
+                    return protocolFailure ? Json("{\"data\":[]}")
+                        : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable);
                 }
                 if (path.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
                 {
@@ -2532,7 +2576,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
                     });
                 }
                 return Admission(request);
-            }, useEmbeddingProvider: true);
+            }, useEmbeddingProvider: true, embeddingSnapshot: embeddingSnapshot);
 
             for (var unit = 0; unit < 12
                 && await wiki.GetByIdAsync(owner.Id, agent, remove.Id) is not null; unit++)
@@ -2678,7 +2722,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
     private static MemoryMaintenanceCoordinator Coordinator(
         Guid ownerId,
         Func<HttpRequestMessage, Task<HttpResponseMessage>> response,
-        bool useEmbeddingProvider = false)
+        bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Maintenance", ProviderTypes.Vllm,
@@ -2694,7 +2738,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
         ]);
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!),
-            new TestProviderRegistry(provider, useEmbeddingProvider), adapters,
+            new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
             NullLogger<MemoryMaintenanceCoordinator>.Instance);
     }
 
@@ -2811,14 +2855,14 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
 
     private sealed class TestProviderRegistry(
         ProviderConfig provider,
-        bool useEmbeddingProvider = false) : IProviderRegistryReader
+        bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultChatAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultMemoryCuratorAsync(Guid ownerUserId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);
         public Task<ProviderConfig?> GetDefaultEmbeddingAsync(Guid ownerUserId, CancellationToken cancellationToken) =>
-            Task.FromResult<ProviderConfig?>(useEmbeddingProvider ? provider : null);
+            Task.FromResult<ProviderConfig?>(useEmbeddingProvider ? embeddingSnapshot ?? provider : null);
     }
 
     private sealed class TestHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory

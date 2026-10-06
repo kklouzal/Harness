@@ -85,10 +85,12 @@ internal sealed class MemoryMaintenanceCoordinator(
         catch (Exception exception)
         {
             var category = FailureCategory(exception);
-            logger.LogWarning(
-                "Memory maintenance run {RunId} ({Kind}) failed with category {FailureCategory}",
-                run.Id, run.Kind, category);
-            if (!await store.FailOrRetryAsync(run, category, cancellationToken))
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(
+                    "Memory maintenance run {RunId} ({Kind}) failed with category {FailureCategory}",
+                    run.Id, run.Kind, category);
+            if (!await store.FailOrRetryAsync(run, category, cancellationToken)
+                && logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("Memory maintenance failure transition was stale for run {RunId}", run.Id);
             return new MaintenanceWorkResult(true, false);
         }
@@ -354,19 +356,48 @@ internal sealed class MemoryMaintenanceCoordinator(
                     or HttpRequestException or TimeoutException
                     or OperationCanceledException && !cancellationToken.IsCancellationRequested)
                 {
-                    logger.LogWarning(
-                        "Optional consolidation embeddings for run {RunId} were disabled for this window with category {FailureCategory}",
-                        run.Id, FailureCategory(exception));
-                    await RequireTransitionAsync(
-                        store.DisableConsolidationEmbeddingsForRunAsync(
+                    if (logger.IsEnabled(LogLevel.Warning))
+                        logger.LogWarning(
+                            "Optional consolidation embeddings for run {RunId} were disabled for this window with category {FailureCategory}",
+                            run.Id, FailureCategory(exception));
+                    try
+                    {
+                        await RequireTransitionAsync(store.DisableConsolidationEmbeddingsForRunAsync(
+                            registered, embeddingPages, embeddingProvider.Provider, cancellationToken), run.Id);
+                    }
+                    catch (ConsolidationProjectionChangedException)
+                    {
+                        await RequireTransitionAsync(store.ResetFailureStreakAfterBenignConsolidationRaceAsync(
                             registered, cancellationToken), run.Id);
+                        await RequireTransitionAsync(store.ReleaseAsync(registered, cancellationToken), run.Id);
+                    }
                 }
                 return false;
             }
         }
 
-        var neighborhood = await store.LoadConsolidationNeighborhoodAsync(
-            run, cancellationToken);
+        MemoryMaintenanceStore.ConsolidationNeighborhood? neighborhood;
+        try { neighborhood = await store.LoadConsolidationNeighborhoodAsync(run, cancellationToken); }
+        catch (WikiEmbeddingCorruptionException corrupted)
+        {
+            // No review result was produced. Only a proven malformed current
+            // source set is evicted; the ordinary next quantum rebuilds it.
+            try
+            {
+                await RequireTransitionAsync(store.RepairMalformedConsolidationCacheAsync(
+                    run, corrupted.Proofs, cancellationToken), run.Id);
+            }
+            catch (ConsolidationProjectionChangedException)
+            {
+                await RequireTransitionAsync(store.ResetFailureStreakAfterBenignConsolidationRaceAsync(run, cancellationToken), run.Id);
+                await RequireTransitionAsync(store.ReleaseAsync(run, cancellationToken), run.Id);
+                return false;
+            }
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("Malformed Wiki embedding cache requeued for run {RunId}; supplied page IDs {PageIds}",
+                    run.Id, corrupted.Proofs.Select(proof => proof.PageId).ToArray());
+            return false;
+        }
         if (neighborhood is null)
         {
             await RequireTransitionAsync(store.CompleteAsync(run, cancellationToken), run.Id);
@@ -557,9 +588,10 @@ internal sealed class MemoryMaintenanceCoordinator(
         catch (Exception exception) when (exception is InvalidOperationException
             or ProviderProtocolException)
         {
-            logger.LogWarning(
-                "Optional consolidation embeddings were unavailable for owner {OwnerUserId} with category {FailureCategory}",
-                ownerUserId, FailureCategory(exception));
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(
+                    "Optional consolidation embeddings were unavailable for owner {OwnerUserId} with category {FailureCategory}",
+                    ownerUserId, FailureCategory(exception));
             return null;
         }
     }

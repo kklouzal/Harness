@@ -290,10 +290,11 @@ internal static class ChannelMessageMutationContract
         var normalized = new List<ChannelMessageMutationAttachment>(attachments.Count);
         foreach (var attachment in attachments)
         {
-            if (!Valid(attachment.NativeId, 500) || !ids.Add(attachment.NativeId)
+            if (attachment is null || !Valid(attachment.NativeId, 500) || !ids.Add(attachment.NativeId)
                 || !AttachmentEndpoints.TryFileName(attachment.FileName, out var fileName)
                 || attachment.Kind is not ("file" or "image" or "video" or "audio")
                 || attachment.MediaType is { Length: > 200 }
+                || attachment.MediaType is not null && !TextBounds.IsPersistable(attachment.MediaType)
                 || attachment.MediaType?.Any(char.IsControl) == true)
                 throw new ChannelProtocolException(
                     "Channel adapter returned invalid edited-message attachments.");
@@ -303,7 +304,7 @@ internal static class ChannelMessageMutationContract
     }
 
     private static bool Valid(string? value, int maximum) =>
-        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum;
+        !string.IsNullOrWhiteSpace(value) && value.Length <= maximum && TextBounds.IsPersistable(value);
 }
 internal interface IChannelInboundReadReceiptsCapability;
 internal interface IChannelOutboundReadReceiptsCapability;
@@ -437,6 +438,14 @@ internal interface IChannelVoiceControlCapability
         ChannelAccountContext account,
         CancellationToken cancellationToken);
 }
+// The endpoint keeps this optional ownership lease through the canonical
+// authentication status write; adapter completion alone is not the commit.
+internal interface IChannelAuthenticationSuspensionCapability
+{
+    Task<IAsyncDisposable> BeginAuthenticationSuspensionAsync(
+        ChannelAccountContext account, CancellationToken cancellationToken);
+}
+
 internal interface IChannelAuthenticationCapability
 {
     Task<ChannelAuthenticationStatus> GetAuthenticationStatusAsync(
@@ -502,6 +511,8 @@ internal static class ChannelInboundContract
         if (input.ConversationKind is not ("direct" or "group"))
             throw new ChannelProtocolException(
                 "Channel adapter returned an unknown conversation kind.");
+        if (input.Address is null)
+            throw new ChannelProtocolException("Channel adapter returned an invalid native address.");
         if (input.ChannelMode is not ("text" or "voice")
             || input.ChannelMode == "voice" && (input.Kind != "message"
                 || input.ConversationKind != "group" || input.Address.ScopeId is null
@@ -518,7 +529,8 @@ internal static class ChannelInboundContract
         var groupId = ChannelManagementValidation.ValidateOptionalText(
             input.NativeGroupId, "Native group ID", 500);
         var acceptsArgument = input.Kind is "model" or "think";
-        if (input.Kind == "message"
+        if (input.Content is not null && !TextBounds.IsPersistable(input.Content)
+            || input.Kind == "message"
             && (string.IsNullOrWhiteSpace(input.Content) || input.Content.Length > 20_000)
             || !acceptsArgument && input.Kind != "message" && input.Content is not null
             || acceptsArgument && input.Content is { Length: > 500 }
@@ -574,7 +586,7 @@ internal static class ChannelInboundContract
         var result = new List<ChannelMentionTarget>(values.Count);
         foreach (var value in values)
         {
-            if (value.Kind is not ("user" or "role" or "everyone" or "here"))
+            if (value is null || value.Kind is not ("user" or "role" or "everyone" or "here"))
                 throw new ChannelProtocolException(
                     "Channel adapter returned an unknown mention kind.");
             var needsId = value.Kind is "user" or "role";
@@ -601,6 +613,8 @@ internal static class ChannelInboundContract
         var ids = new HashSet<string>(StringComparer.Ordinal);
         foreach (var value in values)
         {
+            if (value is null || value.Address is null)
+                throw new ChannelProtocolException("Channel adapter returned invalid attachment metadata.");
             var nativeId = ChannelManagementValidation.ValidateNativeIdentifier(
                 value.NativeId, "Native attachment ID");
             if (!ids.Add(nativeId))
@@ -609,6 +623,7 @@ internal static class ChannelInboundContract
             if (!AttachmentEndpoints.TryFileName(value.FileName, out var fileName)
                 || value.Kind is not ("file" or "image" or "video" or "audio")
                 || value.MediaType is { Length: > 200 }
+                || value.MediaType is not null && !TextBounds.IsPersistable(value.MediaType)
                 || value.MediaType?.Any(char.IsControl) == true
                 || value.ByteLength is < 0 or > AttachmentLimits.MaxFileBytes
                 || ChannelManagementValidation.ValidateNativeAddress(value.Address) != address)
@@ -651,9 +666,11 @@ internal sealed record ChannelSendResult(
     internal void Validate()
     {
         if (!Enum.IsDefined(Outcome)
+            || Error is not null && !TextBounds.IsPersistable(Error)
             || Outcome == ChannelSendOutcome.Sent &&
                 (string.IsNullOrWhiteSpace(ExternalMessageId) || ExternalMessageId.Length > 500
                  || ExternalMessageId != ExternalMessageId.Trim() || ExternalMessageId.Any(char.IsControl)
+                 || !TextBounds.IsPersistable(ExternalMessageId)
                  || Error is not null || RejectionCode is not null)
             || Outcome != ChannelSendOutcome.Sent && ExternalMessageId is not null)
             throw new ChannelProtocolException("Channel adapter returned an invalid delivery receipt.");
@@ -738,12 +755,14 @@ internal sealed class ChannelPluginDescriptorCatalog
         ArgumentNullException.ThrowIfNull(descriptor);
         if (string.IsNullOrWhiteSpace(descriptor.Type)
             || descriptor.Type != descriptor.Type.Trim()
-            || descriptor.Type.Length > 100)
+            || descriptor.Type.Length > 100
+            || !TextBounds.IsPersistable(descriptor.Type))
             throw new InvalidOperationException(
                 "Channel plugin type must contain 1 to 100 trim-stable characters.");
         if (string.IsNullOrWhiteSpace(descriptor.DisplayName)
             || descriptor.DisplayName != descriptor.DisplayName.Trim()
-            || descriptor.DisplayName.Length > 100)
+            || descriptor.DisplayName.Length > 100
+            || !TextBounds.IsPersistable(descriptor.DisplayName))
             throw new InvalidOperationException(
                 $"Channel plugin '{descriptor.Type}' display name must contain 1 to 100 trim-stable characters.");
         if ((descriptor.Capabilities & ~ChannelPluginDescriptor.KnownCapabilities) != 0)
@@ -880,7 +899,8 @@ internal sealed class ChannelPluginDescriptorCatalog
         string name,
         int maximum)
     {
-        if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > maximum)
+        if (string.IsNullOrWhiteSpace(value) || value != value.Trim() || value.Length > maximum
+            || !TextBounds.IsPersistable(value))
             throw new InvalidOperationException(
                 $"Channel plugin '{descriptor.Type}' {name} must contain 1 to {maximum} trim-stable characters.");
     }

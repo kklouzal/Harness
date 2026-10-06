@@ -6,7 +6,7 @@
 
 **Provider registry state** in PostgreSQL owns providers, role defaults and conversation selections after import. Complete legacy sections import once per owner; markers prevent restart from overwriting later edits. A section absent earlier can be imported later when complete. Use Settings/API to change an already imported record.
 
-**Runtime Settings and feature controls** also persist independently. A settings save is a full validated replacement with its current revision, not a partial JSON patch. Goal rollout uses the deployment mode until explicitly saved in Settings → Runtime; the saved mode then overrides it across the installation. Skills mode is a separate owner-scoped database setting, also available in Settings → Runtime. Never assume a mode or provider fallback from an older implementation plan.
+**Runtime Settings and feature controls** also persist independently. A settings save supplies the required core fields and current revision, not an arbitrary JSON patch. Omitted or null optional control fields retain their saved values; they do not reset a saved goal mode to deployment defaults. Goal rollout uses the deployment mode until explicitly saved in Settings → Runtime; the saved mode then overrides it across the installation. Skills mode is a separate owner-scoped database setting, also available in Settings → Runtime. Never assume a mode or provider fallback from an older implementation plan.
 
 ## Server keys and Compose overrides
 

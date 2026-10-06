@@ -84,12 +84,12 @@ internal static class ExecHistoryTool
             {
                 if (!allowed.Contains(property.Name))
                 {
-                    error = $"exec_history arguments contain unsupported property '{property.Name}'.";
+                    error = $"exec_history arguments contain unsupported property '{TextBounds.BoundDiagnostic(property.Name, 100)}'.";
                     return false;
                 }
                 if (!seen.Add(property.Name))
                 {
-                    error = $"exec_history arguments contain duplicate property '{property.Name}'.";
+                    error = $"exec_history arguments contain duplicate property '{TextBounds.BoundDiagnostic(property.Name, 100)}'.";
                     return false;
                 }
             }
@@ -138,7 +138,8 @@ internal static class ExecHistoryTool
                 contains = containsValue.ValueKind == JsonValueKind.String
                     ? containsValue.GetString()
                     : null;
-                if (string.IsNullOrEmpty(contains) || contains.Length > MaxContainsLength)
+                if (string.IsNullOrEmpty(contains) || !TextBounds.IsPersistable(contains)
+                    || contains.Length > MaxContainsLength)
                 {
                     error = $"exec_history contains must have 1 to {MaxContainsLength} characters.";
                     return false;

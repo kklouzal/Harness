@@ -1,7 +1,7 @@
 import { WikiTopicTree } from './WikiTopicTree.tsx'
 import { decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, type WikiDirectoryPage, type WikiLinks } from './wikiNavigation.ts'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
-import { goalDeliveryContextKey, goalDeliveryLabel } from './goalGuidance.ts'
+import { goalDeliveryLabel } from './goalGuidance.ts'
 import { TurnTimer } from './TurnTimer.tsx'
 import {
   ClipboardEvent,
@@ -22,11 +22,13 @@ import {
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
-import { compareCompactions, loadCompactionPage, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MemoryIndexPanel } from './MemoryIndexPanel.tsx'
 import { decodeExecJobScheduling, decodeExecJobsScheduling, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
 import { isRecord } from './jsonValues.ts'
+import { readStorageGovernanceStatus } from './storageGovernance.ts'
+import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
 import {
   appendQueuedTurn,
   composerActionLabel,
@@ -78,17 +80,22 @@ import {
 } from './unsentWork.ts'
 import {
   candidateMessageLabel,
+  captureContextEstimateSource,
   composerContextStatus,
   contextEstimateDurableSubjectMatches,
   contextEstimateIdentityMatches,
   contextEstimateSubjectMatches,
+  contextEstimateSourcesEqual,
+  decodeContextEstimate,
   normalizeCandidateMessage,
   type ContextEstimate,
   type ContextEstimateIdentity,
 } from './contextEstimate.ts'
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { providerDeletionBlocker, providerDeletionConfirmation, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
+import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import { MessageBody } from './messageBody.ts'
+import { decodeHttpsAutomationStatus } from './httpsAutomation.ts'
 import { CronJobsView } from './CronJobsView.tsx'
 import { ChannelSettings } from './ChannelsView.tsx'
 import {
@@ -136,6 +143,7 @@ import {
 } from './runtimeSettings.ts'
 import {
   RuntimeInspector,
+  decodeExecJobDetail,
   execJobDetailRequestMatches,
   execJobDetailPath,
   execJobDetailRevision,
@@ -263,6 +271,7 @@ import {
   conversationSelectionMatches,
   decodeRunProviderMetrics,
   decodeRunsProviderMetrics,
+  decodeSteerRunResponse,
   emptyErrors,
   initialConversationLoad,
   isConversationState,
@@ -289,7 +298,6 @@ import {
 
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
-type SteerRunResponse = { disposition: 'steered' | 'restart' }
 type SettingsSection = SettingsSectionId
 type SettingsRegistry = SettingsRegistryId
 
@@ -390,6 +398,10 @@ export function App() {
   const [httpsSaving, setHttpsSaving] = useState(false)
   const [httpsError, setHttpsError] = useState<string | null>(null)
   const [httpsNotice, setHttpsNotice] = useState<string | null>(null)
+  const httpsReadGenerationRef = useRef(0)
+  const httpsReadAbortRef = useRef<AbortController | null>(null)
+  const httpsWritePendingRef = useRef(false)
+  const httpsMountedRef = useRef(true)
   const [pendingQuestions, setPendingQuestions] = useState<PendingUserQuestion[]>([])
   const [toasts, setToasts] = useState<HarnessNotification[]>([])
   const [pushConfiguration, setPushConfiguration] = useState<PushConfiguration | null>(null)
@@ -402,6 +414,8 @@ export function App() {
   const [storageStatus, setStorageStatus] = useState<StorageGovernanceStatus | null>(null)
   const [storageLoading, setStorageLoading] = useState(false)
   const [storageError, setStorageError] = useState<string | null>(null)
+  const storageRequestGenerationRef = useRef(0)
+  const storageAbortRef = useRef<AbortController | null>(null)
   const [providerAccount, setProviderAccount] = useState<ProviderAccount | null>(null)
   const [providerAccountLoading, setProviderAccountLoading] = useState(false)
   const [providerAccountError, setProviderAccountError] = useState<string | null>(null)
@@ -429,6 +443,9 @@ export function App() {
   const [providerFormMode, setProviderFormMode] = useState<'closed' | 'add' | 'edit'>('closed')
   const [editingProviderId, setEditingProviderId] = useState<string | null>(null)
   const [providerForm, setProviderForm] = useState<ProviderDraft>(() => providerDraft(undefined, []))
+  const providerFormRef = useRef(providerForm)
+  const providerDiscoveryRequestRef = useRef<{ generation: number; source: ProviderDiscoverySource } | null>(null)
+  const providerDiscoveryAbortRef = useRef<AbortController | null>(null)
   const [providerFormErrors, setProviderFormErrors] = useState<ProviderDraftErrors>({})
   const [providerModelCatalog, setProviderModelCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerModelCatalogLoading, setProviderModelCatalogLoading] = useState(false)
@@ -471,7 +488,15 @@ export function App() {
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
-  const [compactions, setCompactions] = useState<ConversationCompaction[]>([])
+  const [compactions, setCompactionState] = useState<ConversationCompaction[]>([])
+  const compactionsRef = useRef<ConversationCompaction[]>([])
+  // Observed receipt authority advances synchronously before React publication,
+  // so deferred first SSE can be checked against the just-loaded REST receipt.
+  const setCompactions = (update: ConversationCompaction[] | ((current: ConversationCompaction[]) => ConversationCompaction[])) => {
+    const next = typeof update === 'function' ? update(compactionsRef.current) : update
+    compactionsRef.current = next
+    setCompactionState(next)
+  }
   const [maintenanceFailures, setMaintenanceFailures] = useState<MaintenanceFailure[]>([])
   const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
   const [goalLedgerDeployment, setGoalLedgerDeployment] = useState<GoalLedgerDeploymentStatus | null>(null)
@@ -553,6 +578,7 @@ export function App() {
     () => composerRecovery.session.drafts,
   )
   const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
+  const [contextControlRevision, setContextControlRevision] = useState(0)
   const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
   const [contextEstimateStatus, setContextEstimateStatus] = useState<'pending' | 'loading' | 'unavailable'>('pending')
   const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
@@ -560,6 +586,8 @@ export function App() {
   const [clearingContext, setClearingContext] = useState(false)
   const contextEstimateSequenceRef = useRef(0)
   const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
+  const contextEstimateWorkRef = useRef<{ controller: AbortController; timer: number } | null>(null)
+  const contextEstimateQueueCountRef = useRef(-1)
   const [loadingAgents, setLoadingAgents] = useState(true)
   const [loadingConversations, setLoadingConversations] = useState(false)
   const [loadingMessages, setLoadingMessages] = useState(false)
@@ -572,7 +600,8 @@ export function App() {
   const agentsRef = useRef(agents)
   const explicitNavigationGenerationRef = useRef(0)
   const conversationSelectionVersionRef = useRef(0)
-  const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; hasMore: boolean } | null>(null)
+  const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; coverage: 'unknown' | 'exhausted' } | null>(null)
+  const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
   const compactionSnapshotRef = useRef<ConversationCompaction[] | null>(null)
   const composerSession = useMemo(() => normalizeComposerSession({
@@ -663,8 +692,8 @@ export function App() {
   const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
   const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
   const successfulCompactions = useMemo(() => {
-    // SSE may include an old active summary outside the chronological REST page.
-    // Do not use that outlier to skip boundaries whose metadata is not loaded yet.
+    // Only an explicit latest/previous-success lookup advances this floor.
+    // An old active SSE outlier must not skip unloaded successful boundaries.
     const floor = hasEarlierCompactions
       ? compactions.find((item) => item.id === compactionPagingRef.current?.beforeId) : undefined
     return compactions.filter((item) => item.status === 'succeeded'
@@ -764,9 +793,14 @@ export function App() {
     : null
   const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
   const messageContent = composerDraft(composerDrafts, selectedConversationId)
-  const durableContextRevision = useMemo(
-    () => `${messages.map((message) => message.id).join(',')}|${runs.map((run) => `${run.id}:${run.status}`).join(',')}|${compactions.map((compaction) => `${compaction.id}:${compaction.status}:${compaction.active}`).join(',')}|${goalDeliveryContextKey(goalLedger)}`,
-    [compactions, goalLedger, messages, runs],
+  const contextSource = useMemo(
+    () => captureContextEstimateSource({
+      agent: selectedAgent, conversation: selectedConversation,
+      provider: providers.find((provider) => provider.id === selectedConversation?.providerId) ?? null,
+      settings: runtimeSettings, messages, tools: toolExecutions, runs, compactions, goals: goalLedger,
+      acknowledgedControlRevision: contextControlRevision,
+    }),
+    [selectedAgent, selectedConversation, providers, runtimeSettings, messages, toolExecutions, runs, compactions, goalLedger, contextControlRevision],
   )
   const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
   const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
@@ -774,13 +808,13 @@ export function App() {
     contextEstimateIdentity,
     selectedConversationId,
     normalizedCandidateMessage,
-    durableContextRevision,
+    contextSource,
     contextResumeRunId,
   )
   const contextEstimateDurableIsCurrent = contextEstimateDurableSubjectMatches(
     contextEstimateIdentity,
     selectedConversationId,
-    durableContextRevision,
+    contextSource,
     contextResumeRunId,
   )
   const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 && contextEstimateIsCurrent
@@ -798,7 +832,7 @@ export function App() {
     contextEstimateDurableIsCurrent,
     contextEstimateStatusIdentity
       && contextEstimateStatusIdentity.conversationId === selectedConversationId
-      && contextEstimateStatusIdentity.durableRevision === durableContextRevision
+      && contextEstimateSourcesEqual(contextEstimateStatusIdentity.source, contextSource)
       && contextEstimateStatusIdentity.resumeRunId === contextResumeRunId
       ? contextEstimateStatus
       : 'pending',
@@ -864,7 +898,10 @@ export function App() {
     error === null ? null : { message: error, ...(scope ? { scope } : {}) },
   ))
 
+  const acknowledgeContextControlChange = () => setContextControlRevision((current) => current + 1)
+
   useLayoutEffect(() => {
+    providerFormRef.current = providerForm
     activeViewRef.current = activeView
     selectedSettingsProviderIdRef.current = selectedSettingsProviderId
     selectedConversationIdRef.current = selectedConversationId
@@ -872,6 +909,23 @@ export function App() {
     agentsRef.current = agents
     composerSessionRef.current = composerSession
   })
+
+  useEffect(() => {
+    const request = providerDiscoveryRequestRef.current
+    if (request && (providerFormMode === 'closed' || request.generation !== providerEditorGenerationRef.current
+        || !providerDiscoverySourceMatches(request.source, providerForm))) {
+      providerDiscoveryAbortRef.current?.abort()
+      providerDiscoveryAbortRef.current = null
+      providerDiscoveryRequestRef.current = null
+      setProviderModelCatalogLoading(false)
+    }
+  }, [providerForm, providerFormMode])
+
+  useEffect(() => () => {
+    providerDiscoveryAbortRef.current?.abort()
+    providerDiscoveryRequestRef.current = null
+    storageAbortRef.current?.abort()
+  }, [])
 
   useEffect(() => {
     try {
@@ -945,19 +999,18 @@ export function App() {
     hasEarlierCompactions,
     async (signal) => {
       const paging = compactionPagingRef.current
-      if (!paging?.hasMore || !paging.beforeId || paging.conversationId !== selectedConversationId)
+      if (!paging || paging.coverage !== 'unknown' || !paging.beforeId || paging.conversationId !== selectedConversationId)
         throw new Error('Older history is no longer available. Reload the conversation.')
       const cursor = compactions.find((item) => item.id === paging.beforeId)
       if (!cursor) throw new Error('The history boundary changed. Reload the conversation.')
-      const page = await loadCompactionPage(paging.conversationId, paging.beforeId, signal)
-      if (page.items.length && compareCompactions(page.items[page.items.length - 1]!, cursor) >= 0)
-        throw new Error('Older history did not advance. Try reloading the conversation.')
+      const boundary = await loadSuccessfulCompaction(paging.conversationId, cursor, signal)
       if (signal.aborted || compactionPagingRef.current !== paging
         || selectedConversationIdRef.current !== paging.conversationId) return
-      compactionPagingRef.current = { conversationId: paging.conversationId, beforeId: page.beforeId, hasMore: page.hasMore }
+      compactionPagingRef.current = { conversationId: paging.conversationId,
+        beforeId: boundary?.id ?? paging.beforeId, coverage: boundary ? 'unknown' : 'exhausted' }
       const snapshot = compactionSnapshotRef.current
-      setCompactions((current) => mergeHistoricalCompactions(current, page.items, snapshot))
-      setHasEarlierCompactions(page.hasMore)
+      setCompactions((current) => mergeHistoricalCompactions(current, boundary ? [boundary] : [], snapshot))
+      setHasEarlierCompactions(boundary !== null)
     },
     retainedQuestionRowKey,
   )
@@ -1607,6 +1660,7 @@ export function App() {
     setToolExecutions([])
     setCompactions([])
     compactionPagingRef.current = null
+    setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
     setMaintenanceFailures([])
     setHasEarlierCompactions(false)
@@ -1692,6 +1746,7 @@ export function App() {
     setToolExecutions([])
     setCompactions([])
     compactionPagingRef.current = null
+    setCompactionAttemptPage(null)
     compactionSnapshotRef.current = null
     setMaintenanceFailures([])
     setHasEarlierCompactions(false)
@@ -1723,6 +1778,10 @@ export function App() {
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
     const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
+      // Validate receipt transitions before committing any fields from this
+      // snapshot. A conflicting terminal result is a protocol failure, not a
+      // React updater exception after partially applying the foreign response.
+      const nextCompactions = reconcileCompactionSnapshot(merge ? compactionsRef.current : [], snapshot.compactions)
       setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
       setReasoningMessages((current) => merge
         ? mergeOrdered(current, snapshot.reasoningMessages)
@@ -1732,7 +1791,7 @@ export function App() {
         ? reconcileToolExecutions(current, snapshot.toolExecutions)
         : snapshot.toolExecutions)
       compactionSnapshotRef.current = snapshot.compactions
-      setCompactions((current) => reconcileCompactionSnapshot(merge ? current : [], snapshot.compactions))
+      setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
@@ -1788,7 +1847,15 @@ export function App() {
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
       loadState = transition.state
       window.clearTimeout(setupFailureTimer)
-      if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+      try {
+        if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+      } catch (reason) {
+        if (!(reason instanceof CompactionSnapshotProtocolError)) throw reason
+        reportedSetupFailure = true
+        setChannelError('conversation', reason.message, { conversationId })
+        stopEvents()
+        return
+      }
       if (!loadState.restFailed && reportedSetupFailure) {
         reportedSetupFailure = false
         setChannelError('conversation', null)
@@ -1912,8 +1979,10 @@ export function App() {
           setRuns(loadedRuns)
           setToolExecutions(loadedTools)
           setCompactions(loadedCompactions.items)
-          compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.beforeId, hasMore: loadedCompactions.hasMore }
-          setHasEarlierCompactions(loadedCompactions.hasMore)
+          compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,
+            coverage: loadedCompactions.boundary ? 'unknown' : 'exhausted' }
+          setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
+          setHasEarlierCompactions(loadedCompactions.boundary !== null)
           setExecJobs(loadedExecJobs)
           const queuedAttachmentIds = new Set(
             (composerSessionRef.current.queues[conversationId] ?? [])
@@ -1928,6 +1997,12 @@ export function App() {
         }
       } catch (reason) {
         if (!controller.signal.aborted && isCurrentLifecycle()) {
+          if (reason instanceof CompactionSnapshotProtocolError) {
+            reportedSetupFailure = true
+            stopEvents()
+            setChannelError('conversation', reason.message, { conversationId })
+            return
+          }
           const transition = transitionConversationLoad(loadState, { type: 'rest-failed' })
           loadState = transition.state
           if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
@@ -1983,9 +2058,9 @@ export function App() {
     execJobDetailRequestRef.current = request
     setExecJobDetailLoading(true)
     setExecJobError(null)
-    api<ExecJobDetail>(execJobDetailPath(conversationId, jobId), { signal: controller.signal })
+    api<unknown>(execJobDetailPath(conversationId, jobId), { signal: controller.signal })
+      .then(decodeExecJobDetail)
       .then((detail) => {
-        decodeExecJobScheduling(detail)
         if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
           setExecJobDetail(detail)
         }
@@ -2010,17 +2085,31 @@ export function App() {
   }, [execJobsOpen, selectedConversationId, selectedExecJobId, selectedExecJobRevision])
 
   useEffect(() => {
-    const sequence = ++contextEstimateSequenceRef.current
+    const previous = contextEstimateIdentityRef.current
     const candidateMessage = normalizeCandidateMessage(messageContent)
+    if (previous && previous.conversationId === selectedConversationId
+        && previous.candidateMessage === candidateMessage && previous.resumeRunId === contextResumeRunId
+        && contextEstimateSourcesEqual(previous.source, contextSource)
+        && contextEstimateQueueCountRef.current === queuedTurns.length) return
+    const oldWork = contextEstimateWorkRef.current
+    if (oldWork) {
+      window.clearTimeout(oldWork.timer)
+      oldWork.controller.abort()
+      contextEstimateWorkRef.current = null
+    }
+    contextEstimateQueueCountRef.current = queuedTurns.length
+    const sequence = ++contextEstimateSequenceRef.current
     const conversationId = selectedConversationId
     const identity = conversationId ? {
       sequence,
       conversationId,
       candidateMessage,
-      durableRevision: durableContextRevision,
+      source: contextSource,
       ...(contextResumeRunId ? { resumeRunId: contextResumeRunId } : {}),
     } : null
     contextEstimateIdentityRef.current = identity
+    setContextEstimateStatus('pending')
+    setContextEstimateStatusIdentity(identity)
 
     if (!identity) {
       setContextEstimate(null)
@@ -2035,12 +2124,12 @@ export function App() {
     const timer = window.setTimeout(() => {
       setContextEstimateStatus('loading')
       setContextEstimateStatusIdentity(identity)
-      api<ContextEstimate>(
+      api<unknown>(
         `/api/conversations/${encodeURIComponent(identity.conversationId)}/context-estimate`,
         { ...jsonRequest({ candidateMessage, resumeRunId: contextResumeRunId }), signal: controller.signal },
-      ).then((estimate) => {
+      ).then(decodeContextEstimate).then((estimate) => {
         const current = contextEstimateIdentityRef.current
-        if (current && contextEstimateIdentityMatches(identity, current)) {
+        if (!controller.signal.aborted && current && contextEstimateIdentityMatches(identity, current)) {
           setContextEstimate(estimate)
           setContextEstimateIdentity(identity)
           setContextEstimateStatus('pending')
@@ -2055,11 +2144,20 @@ export function App() {
       })
     }, 500)
 
-    return () => {
-      window.clearTimeout(timer)
-      controller.abort()
+    // Semantically identical SSE snapshots do not cancel/restart this work.
+    // Its lifetime is ended only by a changed subject or unmount.
+    contextEstimateWorkRef.current = { controller, timer }
+  }, [selectedConversationId, messageContent, contextSource, queuedTurns.length, contextResumeRunId])
+
+  useEffect(() => () => {
+    const work = contextEstimateWorkRef.current
+    if (work) {
+      window.clearTimeout(work.timer)
+      work.controller.abort()
+      contextEstimateWorkRef.current = null
     }
-  }, [selectedConversationId, messageContent, durableContextRevision, queuedTurns.length, contextResumeRunId])
+    contextEstimateIdentityRef.current = null
+  }, [])
 
   const reloadConversation = () => {
     if (!selectedConversationId || conversationReloadingRef.current) return
@@ -2155,6 +2253,7 @@ export function App() {
         `/api/agents/${encodeURIComponent(agentId)}`,
         jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
       )
+      acknowledgeContextControlChange()
       setAgents((current) =>
         current.map((agent) => agent.id === updated.id ? updated : agent)
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
@@ -2412,6 +2511,8 @@ export function App() {
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId) {
+        if (stagedAttachmentRetirementConfirmed(reason, attachmentId))
+          setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
         setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
       }
     }
@@ -2699,15 +2800,18 @@ export function App() {
       return { ...current, [conversationId]: remaining }
     })
     const discardedAttachmentIds = discarded?.attachmentIds ?? []
-    if (discardedAttachmentIds.length > 0) void Promise.all(
+    if (discardedAttachmentIds.length > 0) void Promise.allSettled(
       discardedAttachmentIds.map((attachmentId) => api<void>(
         `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
         { method: 'DELETE' },
       )),
-    ).catch(() => {
+    ).then((outcomes) => {
+      const failed = outcomes.filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+      if (failed.length === 0) return
       if (selectedConversationIdRef.current === conversationId) {
         setAttachmentError(
-          'The queued turn was removed, but one or more staged files could not be deleted. Reload the conversation to recover them.',
+          'The queued turn was removed, but one or more file removals did not complete. ' +
+          failed.map(item => item.reason instanceof Error ? item.reason.message : 'Removal status is unavailable.').join(' '),
         )
       }
     })
@@ -2792,10 +2896,10 @@ export function App() {
       ),
     }))
     try {
-      const result = await api<SteerRunResponse>(
+      const result = decodeSteerRunResponse(await api<unknown>(
         `/api/runs/${encodeURIComponent(runId)}/steer`,
         jsonRequest({ content: turn.content, requestId: turn.id }),
-      )
+      ))
       let metricsRefreshError: string | null = null
       if (result.disposition === 'steered') {
         setQueuedTurnsByConversation((current) => ({
@@ -2978,66 +3082,133 @@ export function App() {
   }
 
   async function loadHttpsAutomation() {
+    if (httpsWritePendingRef.current || !httpsMountedRef.current) return
+    httpsReadAbortRef.current?.abort()
+    const controller = new AbortController()
+    httpsReadAbortRef.current = controller
+    const isCurrent = latestRequestGuard(httpsReadGenerationRef, controller.signal)
     setHttpsLoading(true)
     setHttpsError(null)
     try {
-      const loaded = await api<HttpsAutomationStatus>('/api/https')
+      const loaded = decodeHttpsAutomationStatus(await api<unknown>('/api/https', { signal: controller.signal }))
+      if (!httpsMountedRef.current || !isCurrent()) return
       setHttpsAutomation(loaded)
+      setHttpsNotice(null)
       if (loaded.hostname) setHttpsHostname(loaded.hostname)
     } catch (error) {
-      setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS status could not be loaded.')
+      if (httpsMountedRef.current && isCurrent())
+        setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS status could not be loaded.')
     } finally {
-      setHttpsLoading(false)
+      if (httpsMountedRef.current && isCurrent()) {
+        httpsReadAbortRef.current = null
+        setHttpsLoading(false)
+      }
     }
   }
 
+  function invalidateHttpsRead() {
+    httpsReadGenerationRef.current += 1
+    httpsReadAbortRef.current?.abort()
+    httpsReadAbortRef.current = null
+    setHttpsLoading(false)
+  }
+
+  useEffect(() => {
+    httpsMountedRef.current = true
+    return () => {
+      httpsMountedRef.current = false
+      httpsReadGenerationRef.current += 1
+      httpsReadAbortRef.current?.abort()
+      httpsReadAbortRef.current = null
+    }
+  }, [])
+
   async function configureHttps(event: FormEvent) {
     event.preventDefault()
+    if (httpsWritePendingRef.current || !httpsMountedRef.current) return
     const hostname = httpsHostname.trim()
     if (!hostname) { setHttpsError('Enter a DNS hostname.'); return }
+    httpsWritePendingRef.current = true
+    invalidateHttpsRead()
     setHttpsSaving(true)
     setHttpsError(null)
     setHttpsNotice(null)
+    let acknowledged = false
     try {
-      const updated = await api<HttpsAutomationStatus>('/api/https', jsonRequest({ hostname }, 'PUT'))
+      const value = await api<unknown>('/api/https', jsonRequest({ hostname }, 'PUT'), () => {
+        acknowledged = true
+        if (httpsMountedRef.current) {
+          invalidateHttpsRead()
+          setHttpsAutomation(null)
+          setHttpsNotice('HTTPS configuration request acknowledged. Current configuration and certificate readiness are unverified until status is loaded.')
+        }
+      })
+      if (!httpsMountedRef.current) return
+      const updated = decodeHttpsAutomationStatus(value)
       setHttpsAutomation(updated)
       setHttpsHostname(updated.hostname ?? hostname)
       setHttpsNotice(updated.state === 'ready'
         ? 'Managed HTTPS is ready.'
         : 'Hostname saved. cert-manager is issuing the certificate; refresh status shortly.')
     } catch (error) {
-      setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS could not be configured.')
+      if (httpsMountedRef.current) setHttpsError(acknowledged
+        ? 'HTTPS configuration request was acknowledged, but returned status is invalid or unavailable. Refresh status; do not repeat the change automatically.'
+        : error instanceof Error ? error.message : 'Automatic HTTPS could not be configured.')
     } finally {
-      setHttpsSaving(false)
+      httpsWritePendingRef.current = false
+      if (httpsMountedRef.current) setHttpsSaving(false)
     }
   }
 
   async function disableHttps() {
+    if (httpsWritePendingRef.current || !httpsMountedRef.current) return
     if (!window.confirm('Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address. The private CA is retained so future certificates remain trusted.')) return
+    httpsWritePendingRef.current = true
+    invalidateHttpsRead()
     setHttpsSaving(true)
     setHttpsError(null)
     setHttpsNotice(null)
+    let acknowledged = false
     try {
-      const updated = await api<HttpsAutomationStatus>('/api/https', { method: 'DELETE' })
+      const value = await api<unknown>('/api/https', { method: 'DELETE' }, () => {
+        acknowledged = true
+        if (httpsMountedRef.current) {
+          invalidateHttpsRead()
+          setHttpsAutomation(null)
+          setHttpsNotice('HTTPS disable request acknowledged. Current configuration is unverified until status is loaded.')
+        }
+      })
+      if (!httpsMountedRef.current) return
+      const updated = decodeHttpsAutomationStatus(value)
       setHttpsAutomation(updated)
       setHttpsHostname('')
       setHttpsNotice('Managed HTTPS is disabled. The private CA was retained for trust continuity.')
     } catch (error) {
-      setHttpsError(error instanceof Error ? error.message : 'Automatic HTTPS could not be disabled.')
+      if (httpsMountedRef.current) setHttpsError(acknowledged
+        ? 'HTTPS disable request was acknowledged, but returned status is invalid or unavailable. Refresh status; do not repeat the change automatically.'
+        : error instanceof Error ? error.message : 'Automatic HTTPS could not be disabled.')
     } finally {
-      setHttpsSaving(false)
+      httpsWritePendingRef.current = false
+      if (httpsMountedRef.current) setHttpsSaving(false)
     }
   }
 
   async function loadStorageStatus() {
+    storageAbortRef.current?.abort()
+    const controller = new AbortController()
+    storageAbortRef.current = controller
+    const current = latestRequestGuard(storageRequestGenerationRef, controller.signal)
     setStorageLoading(true)
     setStorageError(null)
     try {
-      setStorageStatus(await api<StorageGovernanceStatus>('/api/storage'))
+      const status = readStorageGovernanceStatus(await api<unknown>('/api/storage', { signal: controller.signal }))
+      if (current()) setStorageStatus(status)
     } catch (error) {
+      if (!current()) return
+      setStorageStatus(null)
       setStorageError(error instanceof Error ? error.message : 'Storage status could not be loaded.')
     } finally {
-      setStorageLoading(false)
+      if (current()) setStorageLoading(false)
     }
   }
 
@@ -3119,6 +3290,7 @@ export function App() {
         skillLearningPromptCaching: settingsSkillLearningPromptCaching,
         expectedRevision: runtimeSettings.revision,
       }, 'PUT'))
+      acknowledgeContextControlChange()
       setRuntimeSettings(saved)
       setSettingsTokens(String(saved.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
@@ -3164,11 +3336,12 @@ export function App() {
   }
 
   function openProviderForm(provider?: ProviderRecord) {
-    providerEditorGenerationRef.current += 1
+    const editorGeneration = ++providerEditorGenerationRef.current
     setSettingsRegistry('providers')
     providerFormReturnFocusRef.current = document.activeElement instanceof HTMLElement
       ? document.activeElement
       : null
+    const focusOwner = document.activeElement
     if (provider) {
       refreshRegistryProviderStatus(provider.id)
       if (providerSupports(
@@ -3190,11 +3363,17 @@ export function App() {
     setProviderError(null)
     setProviderNotice(null)
     setProviderFormMode(provider ? 'edit' : 'add')
-    window.requestAnimationFrame(() => document.getElementById('provider-name')?.focus())
+    window.requestAnimationFrame(() => {
+      // Opening owns initial focus only until an actual user focus change or a
+      // different editor generation. A delayed frame must not redirect typing.
+      if (providerEditorGenerationRef.current === editorGeneration && document.activeElement === focusOwner)
+        document.getElementById('provider-name')?.focus()
+    })
   }
 
   function closeProviderForm() {
-    providerEditorGenerationRef.current += 1
+    const editorGeneration = ++providerEditorGenerationRef.current
+    const focusOwner = document.activeElement
     const returnFocus = providerFormReturnFocusRef.current
     providerFormReturnFocusRef.current = null
     selectedSettingsProviderIdRef.current = null
@@ -3208,7 +3387,9 @@ export function App() {
     setProviderModelCatalogLoading(false)
     setProviderDiscoveryConnectionStatus(null)
     window.requestAnimationFrame(() => {
-      if (returnFocus?.isConnected) returnFocus.focus()
+      if (providerEditorGenerationRef.current === editorGeneration && returnFocus?.isConnected
+          && (document.activeElement === focusOwner || !focusOwner?.isConnected && document.activeElement === document.body))
+        returnFocus.focus()
     })
   }
 
@@ -3257,6 +3438,7 @@ export function App() {
         ))
       }
       // Acknowledgement belongs to this write; the list read is ancillary.
+      acknowledgeContextControlChange()
       // Navigation may have opened another form while the request was pending.
       if (providerEditorGenerationRef.current === editorGeneration) closeProviderForm()
       setProviderNotice(editing ? 'Provider saved.' : 'Provider added.')
@@ -3281,11 +3463,19 @@ export function App() {
     delete validation.model
     setProviderFormErrors(validation)
     if (Object.keys(validation).length > 0) return
+    providerDiscoveryAbortRef.current?.abort()
+    const controller = new AbortController()
+    const request = { generation: providerEditorGenerationRef.current, source: captureProviderDiscoverySource(providerForm) }
+    providerDiscoveryAbortRef.current = controller
+    providerDiscoveryRequestRef.current = request
+    const isCurrent = () => providerDiscoveryRequestIsCurrent(request, providerDiscoveryRequestRef.current,
+      providerEditorGenerationRef.current, providerFormRef.current, controller.signal)
     setProviderModelCatalogLoading(true)
     setProviderDiscoveryConnectionStatus(null)
     setProviderError(null)
-    void api<unknown>('/api/providers/model-catalog', jsonRequest(providerRequest(draft, 0, providerPlugins)))
+    void api<unknown>('/api/providers/model-catalog', { ...jsonRequest(providerRequest(draft, 0, providerPlugins)), signal: controller.signal })
       .then((value) => {
+        if (!isCurrent()) return
         const catalog = decodeProviderModelCatalog(value)
         if (catalog.providerType !== providerForm.type) throw new Error('Provider model catalog returned for an unexpected plugin.')
         setProviderModelCatalog(catalog)
@@ -3293,15 +3483,21 @@ export function App() {
           ? (value as { connectionStatus?: unknown }).connectionStatus : null
         setProviderDiscoveryConnectionStatus(status === 'reachable' || status === 'unavailable' ? status : null)
         const model = catalog.models.find((item) => item.isDefault === true) ?? catalog.models[0]
-        if (model) setProviderForm((current) => ({ ...current, model: model.id }))
+        if (model) setProviderForm((current) => providerDiscoverySourceMatches(request.source, current) ? { ...current, model: model.id } : current)
         else setProviderError(catalog.error ?? 'Provider returned no selectable models.')
       })
       .catch((error: unknown) => {
+        if (!isCurrent()) return
         setProviderModelCatalog(null)
         setProviderDiscoveryConnectionStatus(null)
         setProviderError(error instanceof Error ? error.message : 'Provider model catalog could not be loaded.')
       })
-      .finally(() => setProviderModelCatalogLoading(false))
+      .finally(() => {
+        if (!isCurrent()) return
+        providerDiscoveryRequestRef.current = null
+        providerDiscoveryAbortRef.current = null
+        setProviderModelCatalogLoading(false)
+      })
   }
 
   async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string) {
@@ -3314,6 +3510,7 @@ export function App() {
     setProviderNotice(null)
     try {
       await api<void>(path, { method })
+      acknowledgeContextControlChange()
       await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       if (method === 'PUT' && operation.startsWith('default-chat:')) {
         try {
@@ -3362,6 +3559,7 @@ export function App() {
       }
       if (!window.confirm(providerDeletionConfirmation(preview))) return
       await api<void>(providerDeletionPath(preview), { method: 'DELETE' })
+      acknowledgeContextControlChange()
       removed = true
       if (selectedSettingsProviderIdRef.current === provider.id) closeProviderForm()
       await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
@@ -3557,6 +3755,7 @@ export function App() {
   }
 
   function openSettingsSection(section: SettingsSection) {
+    providerEditorGenerationRef.current += 1
     providerFormReturnFocusRef.current = null
     registryStatusAbortRef.current?.abort()
     registryStatusAbortRef.current = null
@@ -3855,7 +4054,7 @@ export function App() {
       )}
 
       {renderWorkspaceView(activeView, {
-        'skill-library': () => <SkillLibraryView />,
+        'skill-library': () => <SkillLibraryView onContextChange={acknowledgeContextControlChange} />,
         cron: () => (
           <CronJobsView
             agent={selectedAgent}
@@ -4220,6 +4419,7 @@ export function App() {
                   <WorkspaceSurfaceHeader description="Private CA · automatic leaf renewal" meta="Browser trust" title="Managed HTTPS" titleId="managed-https-title" />
                   {httpsLoading && <p className="muted" role="status">Loading HTTPS status…</p>}
                   {httpsError && <p className="error" role="alert">{httpsError}</p>}
+                  {httpsNotice && <p className="workspace-success" role="status">{httpsNotice}</p>}
                   {!httpsLoading && httpsError && !httpsAutomation && <button onClick={() => void loadHttpsAutomation()} type="button">Retry HTTPS status</button>}
                   {!httpsLoading && httpsAutomation && <>
                     <div className="https-status-line">
@@ -4229,7 +4429,7 @@ export function App() {
                     <p>Set one DNS hostname to create an 825-day server certificate. cert-manager renews it with a new leaf key when 95 days remain; the stable Harness private CA keeps that renewal transparent to trusted clients.</p>
                     {httpsAutomation.externalAddress && <p className="muted">Point the hostname’s DNS record to the ingress address <strong>{httpsAutomation.externalAddress}</strong>.</p>}
                     <label htmlFor="settings-https-hostname">Hostname</label>
-                    <input autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-hostname" maxLength={253} placeholder="harness.example.internal" spellCheck={false} type="text" value={httpsHostname} onChange={(event) => { setHttpsHostname(event.target.value); setHttpsNotice(null) }} />
+                    <input autoCapitalize="none" autoComplete="off" disabled={!httpsAutomation.supported || httpsSaving} id="settings-https-hostname" maxLength={253} placeholder="harness.example.internal" spellCheck={false} type="text" value={httpsHostname} onChange={(event) => { invalidateHttpsRead(); setHttpsHostname(event.target.value); setHttpsNotice(null) }} />
                     {httpsAutomation.configured && <dl className="https-certificate-details">
                       <div><dt>HTTPS address</dt><dd>{httpsAutomation.httpsUrl}</dd></div>
                       <div><dt>Certificate expires</dt><dd>{httpsAutomation.notAfter ? new Date(httpsAutomation.notAfter).toLocaleString() : 'Issuing…'}</dd></div>
@@ -4238,7 +4438,6 @@ export function App() {
                     </dl>}
                     {httpsAutomation.message && httpsAutomation.state !== 'ready' && <p className="muted">{httpsAutomation.message}</p>}
                     <p className="muted">Browsers must trust the Harness CA before this HTTPS origin—and closed-browser Web Push—will be trusted. Install the downloaded CA as a trusted root; bypassing a browser warning is not equivalent.</p>
-                    {httpsNotice && <p className="workspace-success" role="status">{httpsNotice}</p>}
                     <div className="form-actions">
                       <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
                       <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
@@ -4354,7 +4553,7 @@ export function App() {
                   <label><input checked={settingsSkillLearningPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsSkillLearningPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse skill-learning prefixes</label>
                   <small>Enabled by default for repeated skill-learning work.</small>
                 </fieldset>
-                <SkillModeSettings />
+                <SkillModeSettings onContextChange={acknowledgeContextControlChange} />
                 {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
                 <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>
               </>}
@@ -4364,12 +4563,14 @@ export function App() {
                   {storageLoading && <p className="muted" role="status">Inspecting durable storage…</p>}
                   {storageError && <p className="error" role="alert">{storageError}</p>}
                   {!storageLoading && storageStatus && <>
-                    <p>Nothing newer than <strong>{storageStatus.minimumAgeDays} days</strong> is eligible for housekeeping. Canonical conversations and attached files are never deleted automatically.</p>
+                    <p>Age-based housekeeping does not retire anything newer than <strong>{storageStatus.minimumAgeDays} days</strong>. Canonical conversations and attached files are never deleted automatically. Cleanup of an already-retired managed copy can retry sooner.</p>
                     <dl className="storage-metrics">
                       <div><dt>Database (all owners)</dt><dd>{compactByteCount(storageStatus.databaseBytes)}</dd></div>
                       <div><dt>Transcript</dt><dd>{storageStatus.messageCount.toLocaleString()} messages · {compactByteCount(storageStatus.messageBytes)}</dd></div>
                       <div><dt>Attached files</dt><dd>{storageStatus.attachedFileCount.toLocaleString()} · {compactByteCount(storageStatus.attachedFileBytes)}</dd></div>
                       <div><dt>Staged uploads</dt><dd>{storageStatus.stagedFileCount.toLocaleString()} · {compactByteCount(storageStatus.stagedFileBytes)}</dd></div>
+                      {storageStatus.pendingManagedCopyRetirements !== undefined && storageStatus.blockedManagedCopyRetirements !== undefined &&
+                        <div><dt>Retired managed copies</dt><dd>{storageStatus.pendingManagedCopyRetirements.toLocaleString()} pending cleanup · {storageStatus.blockedManagedCopyRetirements.toLocaleString()} blocked; canonical retirement is already committed</dd></div>}
                       <div><dt>Memory wiki</dt><dd>{storageStatus.wikiPageCount.toLocaleString()} pages · {compactByteCount(storageStatus.wikiBytes)}</dd></div>
                       <div><dt>Semantic index</dt><dd>{storageStatus.semanticIndexCount.toLocaleString()} hot ({compactByteCount(storageStatus.semanticIndexBytes)}) · {storageStatus.retiredSemanticIndexCount.toLocaleString()} retired</dd></div>
                       <div><dt>Dream backlog</dt><dd>{storageStatus.dreamBacklog.toLocaleString()} messages</dd></div>
@@ -4736,6 +4937,9 @@ export function App() {
                     {chatHistory.loadingOlder ? 'Loading older history…' : 'Load older history'}
                   </button>
                   {chatHistory.olderError && <p role="alert">{chatHistory.olderError}</p>}
+                  {compactionAttemptPage?.hasMore && compactionAttemptPage.beforeId && <small>
+                    Older compaction-attempt metadata is outside the loaded window; this control loads successful context boundaries and preserves the raw transcript.
+                  </small>}
                 </div>
               )}
               {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
@@ -4963,7 +5167,7 @@ export function App() {
               {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
               <div className="queue-status" id="message-queue-status">
                 <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status"
-                  title="Estimate of stored conversation context; excludes the draft and transient runtime metadata. Output space is not reserved. Not live usage or a compaction countdown.">
+                  title="Exact measurement of a stored-context server snapshot; excludes the draft and transient runtime metadata. Observed changes invalidate it. Private skill delivery, other-tab changes and provider runtime changes may require a new snapshot. Output space is not reserved; not live usage or a compaction countdown.">
                   {contextStatus}
                 </span>
                 {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (

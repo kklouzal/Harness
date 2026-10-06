@@ -1,3 +1,66 @@
+import type { Agent, Conversation, ConversationCompaction, ConversationGoalLedger, Message, Run, RuntimeSettings, ToolExecution } from './appTypes.ts'
+import type { ProviderRecord } from './providerRegistry.ts'
+
+type SourceValue = string | number | boolean | null | readonly SourceValue[]
+export type ContextEstimateSource = readonly SourceValue[]
+
+// This is an immutable witness of the inputs visible in this tab, not a server
+// revision or proof of invisible skill-delivery / other-tab changes. Copy only
+// durable source/control values: token deltas and telemetry do not cause counts.
+export function captureContextEstimateSource(input: {
+  agent: Agent | null
+  conversation: Conversation | null
+  provider: ProviderRecord | null
+  settings: RuntimeSettings | null
+  messages: readonly Message[]
+  tools: readonly ToolExecution[]
+  runs: readonly Run[]
+  compactions: readonly ConversationCompaction[]
+  goals: ConversationGoalLedger | null
+  acknowledgedControlRevision?: number
+}): ContextEstimateSource {
+  const { agent, conversation, provider, settings, messages, tools, runs, compactions, goals } = input
+  return [
+    input.acknowledgedControlRevision ?? 0,
+    agent ? [agent.id, agent.systemPrompt] : null,
+    conversation ? [conversation.id, conversation.agentId, conversation.providerId, conversation.selectedModel, conversation.reasoningEffort] : null,
+    provider ? [provider.id, provider.type, provider.baseUrl, provider.model, provider.enabled, provider.requestTimeoutSeconds,
+      Object.entries(provider.configuration).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([key, value]) => [key, value])] : null,
+    settings ? [settings.revision, settings.goalLedgerMode] : null,
+    messages.map((message) => [message.id, message.runId, message.runSequence, message.role, message.content, message.createdAt,
+      (message.attachments ?? []).map((attachment) => [attachment.id, attachment.fileName, attachment.kind, attachment.mediaType,
+        attachment.byteLength, attachment.sha256, attachment.workspacePath])]),
+    tools.map((tool) => [tool.id, tool.runId, tool.runSequence, tool.providerCallId, tool.providerTurnId,
+      tool.providerToolName, tool.command, tool.status, tool.stdout, tool.stderr, tool.error, tool.exitCode,
+      tool.requestedAt, tool.completedAt]),
+    runs.map((run) => [run.id, run.status]),
+    compactions.map((compaction) => [compaction.id, compaction.status, compaction.active, compaction.activeKnown ?? true,
+      compaction.parentCompactionId, compaction.cutoffKind, compaction.cutoffSourceId,
+      compaction.archiveContent, compaction.recentContent, compaction.completedAt]),
+    goals?.delivery && goals.delivery.retainedBytes > 0
+      ? [goals.delivery.windowId, goals.delivery.deliveredRevision, goals.delivery.retainedBytes, goals.delivery.retentionUnknown]
+      : goals?.ledger ? [goals.ledger.scopeId ?? null, goals.ledger.version ?? null,
+      goals.ledger.primaryGoalId ?? null, goals.ledger.focus, goals.ledger.goals.map((goal) => [
+        goal.id ?? null, goal.goalRef ?? null, goal.parentId ?? null, goal.parentRef ?? null,
+        goal.constraintRefs?.slice() ?? [], goal.outcome, goal.state, goal.supportPending ?? false,
+        goal.details.map((detail) => [detail.id ?? null, detail.detailRef ?? null, detail.relatedGoalRef ?? null,
+          detail.kind, detail.text, detail.supportPending ?? false]),
+      ])] : null,
+  ]
+}
+
+export function contextEstimateSourcesEqual(left: ContextEstimateSource | null, right: ContextEstimateSource | null): boolean {
+  if (left === right) return true
+  if (left === null || right === null || left.length !== right.length) return false
+  for (let i = 0; i < left.length; i++) {
+    const a = left[i], b = right[i]
+    if (Array.isArray(a) || Array.isArray(b)) {
+      if (!Array.isArray(a) || !Array.isArray(b) || !contextEstimateSourcesEqual(a, b)) return false
+    } else if (a !== b) return false
+  }
+  return true
+}
+
 export type ContextEstimate = {
   contextMaximum: number
   promptTokens: number
@@ -6,11 +69,28 @@ export type ContextEstimate = {
   availableTokens: number
 }
 
+export function decodeContextEstimate(value: unknown): ContextEstimate {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) throw new Error('Context estimate is invalid.')
+  const record = value as Record<string, unknown>
+  const fields = ['contextMaximum', 'promptTokens', 'currentPromptTokens', 'candidateMessageTokens', 'availableTokens'] as const
+  if (fields.some((field) => !Number.isSafeInteger(record[field])
+      || (record[field] as number) < -2_147_483_648 || (record[field] as number) > 2_147_483_647))
+    throw new Error('Context estimate is invalid.')
+  const estimate = record as ContextEstimate
+  if (estimate.contextMaximum <= 0 || estimate.promptTokens < 0 || estimate.currentPromptTokens < 0
+      || estimate.availableTokens !== Math.max(0, estimate.contextMaximum - estimate.promptTokens)
+      || estimate.candidateMessageTokens !== estimate.promptTokens - estimate.currentPromptTokens)
+    throw new Error('Context estimate is inconsistent.')
+  return { contextMaximum: estimate.contextMaximum, promptTokens: estimate.promptTokens,
+    currentPromptTokens: estimate.currentPromptTokens, candidateMessageTokens: estimate.candidateMessageTokens,
+    availableTokens: estimate.availableTokens }
+}
+
 export type ContextEstimateIdentity = {
   sequence: number
   conversationId: string
   candidateMessage: string | null
-  durableRevision: string
+  source: ContextEstimateSource
   resumeRunId?: string
 }
 
@@ -25,7 +105,7 @@ export function contextEstimateIdentityMatches(
   return request.sequence === current.sequence
     && request.conversationId === current.conversationId
     && request.candidateMessage === current.candidateMessage
-    && request.durableRevision === current.durableRevision
+    && contextEstimateSourcesEqual(request.source, current.source)
     && request.resumeRunId === current.resumeRunId
 }
 
@@ -33,25 +113,25 @@ export function contextEstimateSubjectMatches(
   estimateIdentity: ContextEstimateIdentity | null,
   conversationId: string | null,
   candidateMessage: string | null,
-  durableRevision: string,
+  source: ContextEstimateSource,
   resumeRunId?: string,
 ): boolean {
   return estimateIdentity !== null
     && estimateIdentity.conversationId === conversationId
     && estimateIdentity.candidateMessage === candidateMessage
-    && estimateIdentity.durableRevision === durableRevision
+    && contextEstimateSourcesEqual(estimateIdentity.source, source)
     && estimateIdentity.resumeRunId === resumeRunId
 }
 
 export function contextEstimateDurableSubjectMatches(
   estimateIdentity: ContextEstimateIdentity | null,
   conversationId: string | null,
-  durableRevision: string,
+  source: ContextEstimateSource,
   resumeRunId?: string,
 ): boolean {
   return estimateIdentity !== null
     && estimateIdentity.conversationId === conversationId
-    && estimateIdentity.durableRevision === durableRevision
+    && contextEstimateSourcesEqual(estimateIdentity.source, source)
     && estimateIdentity.resumeRunId === resumeRunId
 }
 
@@ -64,7 +144,7 @@ export function formatContextPercentage(currentPromptTokens: number, contextMaxi
 }
 
 export function formatCurrentContextEstimate(estimate: ContextEstimate): string {
-  return `Stored context ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
+  return `Stored context snapshot ${estimate.currentPromptTokens.toLocaleString()} / ${estimate.contextMaximum.toLocaleString()} tokens (${formatContextPercentage(estimate.currentPromptTokens, estimate.contextMaximum)})`
 }
 
 type ContextEstimateStatus = 'pending' | 'loading' | 'unavailable'

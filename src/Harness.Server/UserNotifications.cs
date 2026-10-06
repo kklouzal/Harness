@@ -239,7 +239,9 @@ internal sealed record WebPushSettings(
 
     internal static byte[]? DecodeBase64Url(string? value)
     {
-        if (string.IsNullOrEmpty(value) || value != value.Trim()
+        // The largest supported key is the 65-byte public point (88 padded
+        // Base64 characters). Reject size before scanning/copying/decoding.
+        if (string.IsNullOrEmpty(value) || value.Length > 88 || value != value.Trim()
             || value.Any(character => !char.IsAsciiLetterOrDigit(character)
                 && character is not ('-' or '_' or '=')))
             return null;
@@ -532,7 +534,8 @@ internal static class UserNotificationEndpoints
     {
         endpoint = null;
         error = null;
-        if (!Uri.TryCreate(request.Endpoint, UriKind.Absolute, out endpoint)
+        if (string.IsNullOrEmpty(request.Endpoint) || request.Endpoint.Length > 4096
+            || !Uri.TryCreate(request.Endpoint, UriKind.Absolute, out endpoint)
             || endpoint.Scheme != Uri.UriSchemeHttps || !IsKnownPushHost(endpoint.Host)
             || !endpoint.IsDefaultPort || !string.IsNullOrEmpty(endpoint.UserInfo)
             || !string.IsNullOrEmpty(endpoint.Fragment) || endpoint.AbsoluteUri.Length > 4096)
@@ -616,6 +619,81 @@ internal sealed record SavePushSubscriptionRequest(
     bool NotifyTurnCompleted = true,
     bool NotifyTurnFailed = true);
 
+// SDK 3.3.1 reads unsuccessful response bodies without a cancellation token.
+// Harness uses only status/headers, so discard that body before SDK parsing.
+// The caller owns this transport until every borrowed SDK operation is joined.
+internal sealed class WebPushTransport : IDisposable
+{
+    private readonly HttpClient _http;
+    private readonly VapidAuthentication _authentication;
+    private readonly PushServiceClient _client;
+    private int _disposed;
+
+    internal WebPushTransport(WebPushSettings settings, HttpMessageHandler? handler = null)
+    {
+        var authentication = new VapidAuthentication(settings.PublicKey!, settings.PrivateKey!);
+        HttpClient? http = null;
+        HttpMessageHandler? responses = null;
+        try
+        {
+            authentication.Subject = settings.Subject;
+            responses = new HeadersOnlyResponses(handler ?? new SocketsHttpHandler { AllowAutoRedirect = false });
+            http = new HttpClient(responses) { Timeout = TimeSpan.FromSeconds(15) };
+            _client = new PushServiceClient(http)
+            {
+                AutoRetryAfter = false,
+                DefaultTimeToLive = 3600,
+                DefaultAuthentication = authentication,
+                DefaultAuthenticationScheme = VapidAuthenticationScheme.Vapid
+            };
+            _http = http;
+            _authentication = authentication;
+        }
+        catch
+        {
+            http?.Dispose();
+            if (http is null) responses?.Dispose();
+            authentication.Dispose();
+            throw;
+        }
+    }
+
+    internal PushServiceClient Client
+    {
+        get
+        {
+            ObjectDisposedException.ThrowIf(Volatile.Read(ref _disposed) != 0, this);
+            return _client;
+        }
+    }
+
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        try { _http.Dispose(); }
+        finally { _authentication.Dispose(); }
+    }
+
+    private sealed class HeadersOnlyResponses(HttpMessageHandler inner) : DelegatingHandler(inner)
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            var response = await base.SendAsync(request, token);
+            try
+            {
+                response.Content.Dispose();
+                response.Content = new ByteArrayContent([]);
+                return response;
+            }
+            catch
+            {
+                response.Dispose();
+                throw;
+            }
+        }
+    }
+}
+
 internal sealed class UserNotificationWorker(
     IConfiguration configuration,
     DatabaseInitializationReadiness readiness,
@@ -625,35 +703,44 @@ internal sealed class UserNotificationWorker(
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("ConnectionStrings:Postgres is required.");
-    private readonly PushServiceClient? _pushClient = CreateClient(settings);
+    private readonly WebPushTransport? _push = settings.Enabled ? new(settings) : null;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
-        await readiness.WaitAsync(stoppingToken);
-        var nextCleanupAt = DateTime.MinValue;
-        while (!stoppingToken.IsCancellationRequested)
+        try
         {
-            try
+            await readiness.WaitAsync(stoppingToken);
+            var nextCleanupAt = DateTime.MinValue;
+            while (!stoppingToken.IsCancellationRequested)
             {
-                await EnqueueDueRemindersAsync(stoppingToken);
-                await PublishEventsAsync(stoppingToken);
-                if (_pushClient is not null) await DeliverPushAsync(stoppingToken);
-                if (DateTime.UtcNow >= nextCleanupAt)
+                try
                 {
-                    await CleanupAsync(stoppingToken);
-                    nextCleanupAt = DateTime.UtcNow.AddHours(6);
+                    await EnqueueDueRemindersAsync(stoppingToken);
+                    await PublishEventsAsync(stoppingToken);
+                    if (_push is not null) await DeliverPushAsync(stoppingToken);
+                    if (DateTime.UtcNow >= nextCleanupAt)
+                    {
+                        await CleanupAsync(stoppingToken);
+                        nextCleanupAt = DateTime.UtcNow.AddHours(6);
+                    }
                 }
+                catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { break; }
+                catch (Exception exception)
+                {
+                    if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception, "User notification worker iteration failed");
+                }
+                await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
             }
-            catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (Exception exception)
-            {
-                logger.LogError(exception, "User notification worker iteration failed");
-            }
-            await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
         }
+        finally { _push?.Dispose(); }
+    }
+
+    public override void Dispose()
+    {
+        base.Dispose();
+        // An active loop retains its signing/client resources until its finally
+        // joins. Never-started or completed services have no outstanding borrow.
+        if (ExecuteTask is null || ExecuteTask.IsCompleted) _push?.Dispose();
     }
 
     private async Task EnqueueDueRemindersAsync(CancellationToken cancellationToken)
@@ -828,7 +915,7 @@ internal sealed class UserNotificationWorker(
                     Topic = notification.Kind.StartsWith("needs_input", StringComparison.Ordinal)
                         ? $"{notification.ConversationId:N}" : null
                 };
-                await _pushClient!.RequestPushMessageDeliveryAsync(
+                await _push!.Client.RequestPushMessageDeliveryAsync(
                     subscription, message, cancellationToken);
                 await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
                     succeeded: true, abandon: false, null, cancellationToken);
@@ -841,7 +928,7 @@ internal sealed class UserNotificationWorker(
             catch (PushServiceClientException exception) when (
                 IsPermanentPushRejection(exception.StatusCode))
             {
-                logger.LogWarning(
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                     "Web Push service permanently rejected event {EventId} with {StatusCode}",
                     delivery.EventId, exception.StatusCode);
                 await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
@@ -851,7 +938,7 @@ internal sealed class UserNotificationWorker(
             catch (Exception exception) when (
                 exception is CryptographicException or FormatException or ArgumentException)
             {
-                logger.LogWarning("Invalid Web Push subscription {SubscriptionId}: {ErrorType}",
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Invalid Web Push subscription {SubscriptionId}: {ErrorType}",
                     delivery.SubscriptionId, exception.GetType().Name);
                 await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
                     succeeded: false, abandon: true,
@@ -860,7 +947,7 @@ internal sealed class UserNotificationWorker(
             catch (Exception exception) when (
                 exception is PushServiceClientException or HttpRequestException or TaskCanceledException)
             {
-                logger.LogWarning("Web Push delivery failed for event {EventId}: {ErrorType}",
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Web Push delivery failed for event {EventId}: {ErrorType}",
                     delivery.EventId, exception.GetType().Name);
                 await MarkDeliveryAsync(delivery.EventId, delivery.SubscriptionId,
                     succeeded: false, abandon: false,
@@ -924,26 +1011,6 @@ internal sealed class UserNotificationWorker(
             WHERE created_at < clock_timestamp() - interval '30 days';
             """, connection);
         await command.ExecuteNonQueryAsync(cancellationToken);
-    }
-
-    private static PushServiceClient? CreateClient(WebPushSettings settings)
-    {
-        if (!settings.Enabled) return null;
-        var authentication = new VapidAuthentication(
-            settings.PublicKey!, settings.PrivateKey!)
-        {
-            Subject = settings.Subject
-        };
-        return new PushServiceClient(new HttpClient
-        {
-            Timeout = TimeSpan.FromSeconds(15)
-        })
-        {
-            AutoRetryAfter = false,
-            DefaultTimeToLive = 3600,
-            DefaultAuthentication = authentication,
-            DefaultAuthenticationScheme = VapidAuthenticationScheme.Vapid
-        };
     }
 
     private static int RemainingTimeToLive(UserNotification notification)

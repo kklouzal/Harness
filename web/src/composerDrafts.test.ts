@@ -22,3 +22,13 @@ test('clearing or deleting one draft leaves other conversations untouched', () =
   assert.equal(composerDraft(removed, 'conversation-b'), 'B draft')
   assert.equal(removeComposerDraft(removed, 'missing'), removed)
 })
+
+test('prototype-named ids never read or remove inherited draft properties', () => {
+  const empty = {}
+  assert.equal(composerDraft(empty, 'constructor'), '')
+  assert.equal(composerDraft(empty, '__proto__'), '')
+  assert.strictEqual(removeComposerDraft(empty, 'constructor'), empty)
+  const drafts = setComposerDraft(empty, '__proto__', 'preserved')
+  assert.equal(composerDraft(drafts, '__proto__'), 'preserved')
+  assert.strictEqual(Object.getPrototypeOf(drafts), Object.prototype)
+})

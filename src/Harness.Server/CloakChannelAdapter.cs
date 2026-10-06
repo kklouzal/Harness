@@ -64,15 +64,27 @@ internal sealed class CloakAdapterSettings
 {
     internal string StatePath { get; }
     internal string NodeExecutablePath { get; }
+    internal string SupervisorExecutablePath { get; }
     internal string BridgeScriptPath { get; }
     internal string MediaRootPath { get; }
     internal TimeSpan AuthenticationTimeout { get; }
+    // Resolve stable lifetime capability once. No configuration/test override:
+    // namespace-init death, not an arbitrary host exit, fences prior owners.
+    internal bool ManagedProcessLifetimeSupported { get; } = OperatingSystem.IsLinux() && Environment.ProcessId == 1;
+
+    internal void RequireManagedProcessLifetime()
+    {
+        if (!ManagedProcessLifetimeSupported)
+            throw new ChannelAuthenticationUnavailableException("Managed Cloak requires the Linux server process as PID 1 in its supported container namespace; no account lifecycle mutation or launch was admitted.");
+    }
 
     public CloakAdapterSettings(IConfiguration configuration)
     {
         StatePath = FullPath(configuration["Channels:Cloak:StatePath"]
                              ?? "/var/lib/harness/channels/cloak", "state path");
         NodeExecutablePath = configuration["Channels:Cloak:NodeExecutablePath"] ?? "node";
+        SupervisorExecutablePath = FullPath(configuration["Channels:Cloak:SupervisorExecutablePath"]
+            ?? "/usr/local/bin/harness-cloak-supervisor", "supervisor executable path");
         BridgeScriptPath = FullPath(configuration["Channels:Cloak:BridgeScriptPath"]
                                     ?? Path.Combine(AppContext.BaseDirectory,
                                         "CloakAdapter", "bridge.mjs"), "bridge script path");
@@ -110,6 +122,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
 
     internal string PrepareKeystorePath(ChannelAccountContext account)
     {
+        settings.RequireManagedProcessLifetime();
         try { return Path.Combine(EnsureAccountDirectory(account), KeystoreFileName); }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException)
@@ -130,11 +143,23 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
             if (new FileInfo(path).Length is <= 0 or > 8_192)
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak credential has an invalid size.");
-            var token = await File.ReadAllTextAsync(path, cancellationToken);
+            await using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096,
+                FileOptions.Asynchronous | FileOptions.SequentialScan);
+            await using var bounded = new BoundedReadStream(stream, 8192,
+                () => new ChannelAuthenticationUnavailableException("Stored Cloak credential exceeds its byte limit."), leaveOpen: true);
+            using var reader = new StreamReader(bounded, new UTF8Encoding(false, true),
+                detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: true);
+            var token = await reader.ReadToEndAsync(cancellationToken);
             if (!CloakChannelAdapter.ValidTokenShape(token))
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak credential is corrupt.");
             return token;
+        }
+        catch (DecoderFallbackException)
+        {
+            // Decoder diagnostics may include credential bytes. The corruption
+            // category is actionable; raw bytes/causes do not cross this boundary.
+            throw new ChannelAuthenticationUnavailableException("Stored Cloak credential encoding is corrupt.");
         }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException)
@@ -158,15 +183,20 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
             await using var stream = new FileStream(
                 path, FileMode.Open, FileAccess.Read, FileShare.Read, 4_096,
                 FileOptions.Asynchronous | FileOptions.SequentialScan);
-            var identity = await JsonSerializer.DeserializeAsync<CloakStoredIdentity>(
-                stream, cancellationToken: cancellationToken);
+            await using var bounded = new BoundedReadStream(stream, 16384,
+                () => new ChannelAuthenticationUnavailableException("Stored Cloak identity metadata exceeds its byte limit."), leaveOpen: true);
+            using var document = await JsonDocument.ParseAsync(bounded,
+                new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false }, cancellationToken);
+            var identity = document.RootElement.Deserialize<CloakStoredIdentity>();
             if (identity is null
                 || string.IsNullOrWhiteSpace(identity.BotId)
                 || identity.BotId != identity.BotId.Trim()
                 || identity.BotId.Length > 500
+                || !TextBounds.IsPersistable(identity.BotId)
                 || string.IsNullOrWhiteSpace(identity.DisplayName)
                 || identity.DisplayName != identity.DisplayName.Trim()
-                || identity.DisplayName.Length > 500)
+                || identity.DisplayName.Length > 500
+                || !TextBounds.IsPersistable(identity.DisplayName))
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak identity metadata is corrupt.");
             return identity;
@@ -190,6 +220,12 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         CloakBridgeIdentity identity,
         CancellationToken cancellationToken)
     {
+        if (!CloakChannelAdapter.ValidTokenShape(token)
+            || string.IsNullOrWhiteSpace(identity.BotId) || identity.BotId.Length > 500
+            || identity.BotId != identity.BotId.Trim() || !TextBounds.IsPersistable(identity.BotId)
+            || string.IsNullOrWhiteSpace(identity.DisplayName) || identity.DisplayName.Length > 500
+            || identity.DisplayName != identity.DisplayName.Trim() || !TextBounds.IsPersistable(identity.DisplayName))
+            throw new ChannelAuthenticationUnavailableException("Cloak credential/identity metadata is invalid; nothing was stored.");
         try
         {
             var directory = EnsureAccountDirectory(account);
@@ -210,6 +246,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
 
     internal void ClearToken(ChannelAccountContext account)
     {
+        settings.RequireManagedProcessLifetime();
         try
         {
             var path = Path.Combine(AccountDirectory(account), TokenFileName);
@@ -225,6 +262,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
 
     internal void DeleteAccountState(ChannelAccountContext account)
     {
+        settings.RequireManagedProcessLifetime();
         try
         {
             var directory = AccountDirectory(account);
@@ -331,6 +369,7 @@ internal sealed class CloakChannelAdapter(
       IChannelVoiceControlCapability,
       IChannelHealthCapability,
       IChannelAuthenticationCapability,
+      IChannelAuthenticationSuspensionCapability,
       IChannelAccountDeletionCapability,
       IChannelBindingValidationCapability,
       IChannelBindingDiscoveryCapability
@@ -463,6 +502,7 @@ internal sealed class CloakChannelAdapter(
         IReadOnlyDictionary<string, string> supplied,
         CancellationToken cancellationToken)
     {
+        runtime.RequireAuthenticationSuspension(account.Id);
         if (!supplied.TryGetValue("token", out var token)
             || !ValidTokenShape(token))
             return new(false);
@@ -472,7 +512,6 @@ internal sealed class CloakChannelAdapter(
             && !string.Equals(NormalizeId(existing.BotId),
                 NormalizeId(token.Split('.')[0]), StringComparison.Ordinal))
             throw IdentityMismatch();
-        await runtime.StopAccountAsync(account.Id, cancellationToken);
         CloakBridgeIdentity identity;
         try
         {
@@ -493,14 +532,17 @@ internal sealed class CloakChannelAdapter(
         return new(true, identity.DisplayName);
     }
 
+    public Task<IAsyncDisposable> BeginAuthenticationSuspensionAsync(ChannelAccountContext account, CancellationToken cancellationToken) =>
+        runtime.BeginAuthenticationSuspensionAsync(account.Id, cancellationToken);
+
     public async Task ClearAuthenticationAsync(
         ChannelAccountContext account,
         CancellationToken cancellationToken)
     {
+        runtime.RequireAuthenticationSuspension(account.Id);
         // Delete the credential first. Even if runtime bookkeeping is temporarily
         // unavailable, the account fails closed and cannot reconnect.
         credentials.ClearToken(account);
-        await runtime.StopAccountAsync(account.Id, cancellationToken);
         runtime.Signal();
     }
 
@@ -508,7 +550,7 @@ internal sealed class CloakChannelAdapter(
         ChannelAccountContext account,
         CancellationToken cancellationToken)
     {
-        await runtime.StopAccountAsync(account.Id, cancellationToken);
+        runtime.RequireAuthenticationSuspension(account.Id);
         credentials.DeleteAccountState(account);
         runtime.Signal();
     }
@@ -562,7 +604,7 @@ internal sealed class CloakChannelAdapter(
 
     internal static bool ValidTokenShape(string token)
     {
-        if (string.IsNullOrWhiteSpace(token) || token.Length > MaxTokenLength
+        if (string.IsNullOrWhiteSpace(token) || token.Length > MaxTokenLength || !TextBounds.IsPersistable(token)
             || token != token.Trim() || token.Any(char.IsWhiteSpace)) return false;
         var parts = token.Split('.');
         return parts.Length == 3 && parts.All(part => part.Length is > 0 and <= 4_096);
@@ -578,6 +620,7 @@ internal sealed class CloakChannelAdapter(
 
 internal interface ICloakBridgeLauncher
 {
+    Task CleanupHeldAccountAsync(Guid accountId);
     Task<CloakBridgeIdentity> VerifyAsync(
         ChannelAccountContext account,
         CloakAccountConfiguration configuration,
@@ -592,13 +635,96 @@ internal interface ICloakBridgeLauncher
         string keystorePath,
         bool verification,
         Func<JsonElement, Task> onEvent,
-        CancellationToken cancellationToken);
+        CancellationToken cancellationToken,
+        DateTime? nativeObservedAtFloor = null);
 }
 
 internal sealed class CloakBridgeLauncher(
     CloakAdapterSettings settings,
-    ILogger<CloakBridgeLauncher> logger) : ICloakBridgeLauncher
+    CloakCredentialStore credentials,
+    CloakSpoolOwnership spools,
+    ILogger<CloakBridgeLauncher> logger) : ICloakBridgeLauncher, IAsyncDisposable
 {
+    private const int MaximumProcesses = 16;
+    private readonly object _ownershipGate = new();
+    private readonly Dictionary<Guid, ProcessReservation> _reservations = [];
+    private readonly Dictionary<Guid, SemaphoreSlim> _accountStartGates = [];
+    private readonly CancellationTokenSource _shutdown = new();
+    private Task? _disposeTask;
+    private bool _closing;
+    internal int ReservationCount { get { lock (_ownershipGate) return _reservations.Count; } }
+
+    private sealed class ProcessReservation(Guid accountId, SemaphoreSlim startGate)
+    {
+        internal Guid AccountId { get; } = accountId;
+        internal SemaphoreSlim StartGate { get; } = startGate;
+        internal CloakBridgeProcess? Process { get; set; }
+        internal CloakSettlementFile? Proof { get; set; }
+        internal bool CleanupHeld { get; set; }
+        internal TaskCompletionSource StartupSettled { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    }
+
+    private void ReleaseReservation(Guid id, Guid accountId)
+    {
+        lock (_ownershipGate)
+        {
+            _reservations.Remove(id);
+            if (!_reservations.Values.Any(value => value.AccountId == accountId)) _accountStartGates.Remove(accountId);
+        }
+    }
+
+    public async Task CleanupHeldAccountAsync(Guid accountId)
+    {
+        settings.RequireManagedProcessLifetime();
+        CloakBridgeProcess[] held;
+        lock (_ownershipGate) held = _reservations.Values.Where(reservation =>
+                reservation.AccountId == accountId && reservation.CleanupHeld && reservation.Process is not null)
+            .Select(reservation => reservation.Process!).ToArray();
+        foreach (var process in held) await process.DisposeAsync();
+        ProcessReservation[] artifacts;
+        lock (_ownershipGate) artifacts = _reservations.Values.Where(reservation =>
+            reservation.AccountId == accountId && reservation.CleanupHeld && reservation.Process is null).ToArray();
+        foreach (var artifact in artifacts)
+        {
+            artifact.Proof?.Dispose();
+            Guid[] ids;
+            lock (_ownershipGate)
+                ids = _reservations.Where(pair => ReferenceEquals(pair.Value, artifact)).Select(pair => pair.Key).ToArray();
+            foreach (var id in ids) ReleaseReservation(id, accountId);
+        }
+    }
+
+    public ValueTask DisposeAsync()
+    {
+        lock (_ownershipGate)
+        {
+            if (_disposeTask is not null) return new(_disposeTask);
+            _closing = true;
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completion.Task;
+            _ = DisposeOwnedAsync(completion, _reservations.Values.ToArray());
+            return new(_disposeTask);
+        }
+    }
+
+    private async Task DisposeOwnedAsync(TaskCompletionSource completion, ProcessReservation[] reservations)
+    {
+        try
+        {
+            _shutdown.Cancel();
+            await Task.WhenAll(reservations.Select(reservation => reservation.StartupSettled.Task));
+            await Task.WhenAll(reservations.Where(reservation => reservation.Process is not null)
+                .Select(reservation => reservation.Process!.DisposeAsync().AsTask()));
+            foreach (var reservation in reservations.Where(reservation => reservation.Process is null)) reservation.Proof?.Dispose();
+            _shutdown.Dispose();
+            completion.TrySetResult();
+        }
+        catch (Exception exception)
+        {
+            lock (_ownershipGate) _disposeTask = null;
+            completion.TrySetException(exception);
+        }
+    }
     public async Task<CloakBridgeIdentity> VerifyAsync(
         ChannelAccountContext account,
         CloakAccountConfiguration configuration,
@@ -606,6 +732,7 @@ internal sealed class CloakBridgeLauncher(
         string keystorePath,
         CancellationToken cancellationToken)
     {
+        settings.RequireManagedProcessLifetime();
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(settings.AuthenticationTimeout);
         var ready = new TaskCompletionSource<CloakBridgeIdentity>(
@@ -620,9 +747,10 @@ internal sealed class CloakBridgeLauncher(
                     try { ready.TrySetResult(ReadIdentity(value)); }
                     catch (ChannelProtocolException exception)
                     {
-                        logger.LogWarning(
-                            "Cloak returned invalid authentication identity for account {AccountId}",
-                            account.Id);
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(
+                                "Cloak returned invalid authentication identity for account {AccountId}",
+                                account.Id);
                         ready.TrySetException(exception);
                     }
                 }
@@ -631,16 +759,18 @@ internal sealed class CloakBridgeLauncher(
                     var error = ReadError(value);
                     if (ReadFatalCategory(value) == "credentials_rejected")
                     {
-                        logger.LogInformation(
-                            "Cloak rejected authentication for account {AccountId}",
-                            account.Id);
+                        if (logger.IsEnabled(LogLevel.Information))
+                            logger.LogInformation(
+                                "Cloak rejected authentication for account {AccountId}",
+                                account.Id);
                         ready.TrySetException(new CloakAuthenticationRejectedException(error));
                     }
                     else
                     {
-                        logger.LogWarning(
-                            "Cloak authentication failed for account {AccountId}: {Error}",
-                            account.Id, error);
+                        if (logger.IsEnabled(LogLevel.Warning))
+                            logger.LogWarning(
+                                "Cloak authentication failed for account {AccountId}: {Error}",
+                                account.Id, error);
                         ready.TrySetException(new ChannelAuthenticationUnavailableException(error));
                     }
                 }
@@ -664,81 +794,87 @@ internal sealed class CloakBridgeLauncher(
         string keystorePath,
         bool verification,
         Func<JsonElement, Task> onEvent,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        DateTime? nativeObservedAtFloor = null)
     {
+        settings.RequireManagedProcessLifetime();
+        CancellationTokenSource startupCancellation;
+        lock (_ownershipGate)
+        {
+            if (_closing) throw new ChannelAuthenticationUnavailableException("Cloak launch admission is closed; no process was spawned.");
+            startupCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _shutdown.Token);
+        }
+        using var startupLifetime = startupCancellation;
+        cancellationToken = startupCancellation.Token;
+        if (!verification && spools.IsAccountClosed(account.Id))
+            throw new ChannelAuthenticationUnavailableException("Cloak server spool cleanup is held; runtime startup is blocked until its consumers and artifacts settle.");
         if (!File.Exists(settings.BridgeScriptPath))
             throw new ChannelAuthenticationUnavailableException(
                 "The Cloak adapter bridge is not installed.");
+        await CleanupHeldAccountAsync(account.Id);
         Directory.CreateDirectory(Path.GetDirectoryName(keystorePath)!);
         var mediaRoot = Path.Combine(settings.MediaRootPath, account.Id.ToString("N"));
         Directory.CreateDirectory(mediaRoot);
         if (!OperatingSystem.IsWindows())
             File.SetUnixFileMode(mediaRoot,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
-        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.audio")
-                     .Concat(Directory.EnumerateFiles(mediaRoot, "*.wav")))
-        {
-            try { File.Delete(orphan); }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException)
-            {
-                logger.LogWarning(exception,
-                    "Could not remove orphaned Cloak voice audio {AudioPath}", orphan);
-            }
-        }
-        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.attachment"))
-        {
-            try { File.Delete(orphan); }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException)
-            {
-                logger.LogWarning(exception,
-                    "Could not remove orphaned Cloak attachment {AttachmentPath}", orphan);
-            }
-        }
-        foreach (var orphan in Directory.EnumerateFiles(mediaRoot, "*.outbound"))
-        {
-            try { File.Delete(orphan); }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException)
-            {
-                logger.LogWarning(exception,
-                    "Could not remove orphaned Cloak outbound attachment {AttachmentPath}",
-                    orphan);
-            }
-        }
         var start = new ProcessStartInfo
         {
-            FileName = settings.NodeExecutablePath,
+            FileName = settings.SupervisorExecutablePath,
             UseShellExecute = false,
             RedirectStandardInput = true,
             RedirectStandardOutput = true,
             RedirectStandardError = true,
             CreateNoWindow = true
         };
-        start.ArgumentList.Add(settings.BridgeScriptPath);
+        var reservationId = Guid.NewGuid();
+        ProcessReservation reservation;
+        lock (_ownershipGate)
+        {
+            if (_closing || _reservations.Count >= MaximumProcesses
+                || _reservations.Values.Count(value => value.AccountId == account.Id) >= 2)
+                throw new ChannelAuthenticationUnavailableException(
+                    "Cloak process admission is closed or exhausted (16 globally, two per account including verification and cleanup-held processes); no process was spawned.");
+            if (!_accountStartGates.TryGetValue(account.Id, out var startGate))
+                _accountStartGates[account.Id] = startGate = new(1, 1);
+            reservation = new(account.Id, startGate);
+            _reservations.Add(reservationId, reservation);
+        }
         var process = new Process { StartInfo = start, EnableRaisingEvents = true };
+        CloakBridgeProcess? bridgeProcess = null;
+        var startupEntered = false;
         try
         {
+            await reservation.StartGate.WaitAsync(cancellationToken);
+            startupEntered = true;
+            await CleanupHeldAccountAsync(account.Id);
+            bool anotherOwner;
+            lock (_ownershipGate) anotherOwner = _reservations.Any(pair => pair.Key != reservationId
+                && pair.Value.AccountId == account.Id && pair.Value.Process is not null);
+            // Credential verification is the second legitimate owner. Never
+            // mistake the live runtime's staged inputs for orphaned files.
+            if (!anotherOwner) spools.SweepOrphans(account.Id);
+            reservation.Proof = new CloakSettlementFile(mediaRoot);
+            reservation.Proof.Initialize();
+            start.ArgumentList.Add(reservation.Proof.Path);
+            start.ArgumentList.Add(settings.NodeExecutablePath);
+            start.ArgumentList.Add(settings.BridgeScriptPath);
             if (!process.Start())
                 throw new ChannelAuthenticationUnavailableException(
                     "The Cloak adapter bridge could not be started.");
-        }
-        catch (Exception exception)
-        {
-            process.Dispose();
-            if (exception is ChannelAuthenticationUnavailableException) throw;
-            throw new ChannelAuthenticationUnavailableException(
-                "The Cloak adapter bridge could not be started.", exception);
-        }
-        var bridgeProcess = new CloakBridgeProcess(process, mediaRoot, onEvent, logger);
-        bridgeProcess.StartReading();
-        try
-        {
+            bridgeProcess = new(process, mediaRoot, onEvent, logger, reservation.Proof,
+                onReleased: () => ReleaseReservation(reservationId, account.Id),
+                onCleanupHeld: () => { lock (_ownershipGate) reservation.CleanupHeld = true; });
+            lock (_ownershipGate) reservation.Process = bridgeProcess;
+            await bridgeProcess.WaitSupervisorReadyAsync(cancellationToken);
+            bridgeProcess.StartReading();
             await bridgeProcess.WriteAsync(new
             {
                 mode = verification ? "verify" : "runtime",
+                nativeObservedAtFloor = nativeObservedAtFloor is null ? (long?)null
+                    : new DateTimeOffset(DateTime.SpecifyKind(nativeObservedAtFloor.Value, DateTimeKind.Utc)).ToUnixTimeMilliseconds(),
                 token,
+                requireExistingIdentity = await credentials.ReadIdentityAsync(account, cancellationToken) is not null,
                 keystorePath,
                 mediaRoot,
                 gatewayUrl = configuration.GatewayUrl,
@@ -748,10 +884,37 @@ internal sealed class CloakBridgeLauncher(
             }, cancellationToken);
             return bridgeProcess;
         }
-        catch
+        catch (Exception exception)
         {
-            await bridgeProcess.DisposeAsync();
-            throw;
+            if (bridgeProcess is not null)
+            {
+                try { await bridgeProcess.DisposeAsync(); }
+                catch (Exception cleanup)
+                {
+                    throw new ChannelAuthenticationUnavailableException(
+                        "Cloak startup and cleanup failed; the process remains owned and a replacement is blocked until cleanup succeeds.",
+                        new AggregateException(exception, cleanup));
+                }
+            }
+            else
+            {
+                process.Dispose();
+                try { reservation.Proof?.Dispose(); }
+                catch (Exception cleanup)
+                {
+                    lock (_ownershipGate) reservation.CleanupHeld = true;
+                    throw new ChannelAuthenticationUnavailableException("Cloak startup artifact cleanup failed; its reservation remains held.", new AggregateException(exception, cleanup));
+                }
+                ReleaseReservation(reservationId, account.Id);
+            }
+            if (exception is ChannelAuthenticationUnavailableException) throw;
+            throw new ChannelAuthenticationUnavailableException(
+                "The Cloak adapter bridge could not be started.", exception);
+        }
+        finally
+        {
+            if (startupEntered) reservation.StartGate.Release();
+            reservation.StartupSettled.TrySetResult();
         }
     }
 
@@ -780,7 +943,7 @@ internal sealed class CloakBridgeLauncher(
     internal static string? ReadFatalCategory(JsonElement value) =>
         value.TryGetProperty("category", out var category)
         && category.ValueKind == JsonValueKind.String
-        && category.GetString() is "credentials_rejected" or "sdk_outdated" or "unavailable"
+        && category.GetString() is "credentials_rejected" or "sdk_outdated" or "unavailable" or "keystore_persistence_failed"
             ? category.GetString()
             : null;
 
@@ -792,7 +955,10 @@ internal sealed class CloakBridgeProcess(
     Process process,
     string mediaRoot,
     Func<JsonElement, Task> onEvent,
-    ILogger logger) : IAsyncDisposable
+    ILogger logger,
+    CloakSettlementFile settlement,
+    Action? onReleased = null,
+    Action? onCleanupHeld = null) : IAsyncDisposable
 {
     // A Harness message may be 1 MiB of UTF-8. System.Text.Json can expand that
     // substantially when escaping, so the local authenticated pipe needs room
@@ -803,6 +969,8 @@ internal sealed class CloakBridgeProcess(
     // Caller timeouts do not cancel SDK I/O. Keep its input files until the
     // bridge reports completion or exits, bounded by unresolved sends per account.
     private readonly Dictionary<Guid, string[]> _pendingSpools = [];
+    private readonly HashSet<string> _cleanupSpools = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CloakSpoolOwnership.Lease> _serverSpools = new(StringComparer.Ordinal);
     private const int MaxPendingSends = 16;
     private readonly Dictionary<Guid, TaskCompletionSource<(bool Succeeded, string? Error)>>
         _pendingTyping = [];
@@ -815,23 +983,79 @@ internal sealed class CloakBridgeProcess(
         _pendingChannelResolution = [];
     private readonly Dictionary<Guid, TaskCompletionSource<AttachmentOperationResult>>
         _pendingAttachments = [];
+    private sealed class DownloadSpool(string path)
+    {
+        internal string Path { get; } = path;
+        internal bool Dispatched;
+        internal bool CallerFinished;
+        internal bool NativeFinished;
+    }
+    private readonly Dictionary<Guid, DownloadSpool> _downloadSpools = [];
     private readonly object _gate = new();
+    private readonly CancellationTokenSource _closing = new();
     private Task? _reader;
+    private Task? _stderr;
+    private Task? _disposeTask;
+    private Task? _settlementTask;
+    private int _activeOperations;
+    private TaskCompletionSource? _operationsDrained;
     private bool _disposed;
+    private bool _resourcesReleased;
+    private readonly int _processId = process.Id;
 
-    internal int ProcessId => process.Id;
-    internal bool HasExited => process.HasExited;
+    internal int ProcessId => _processId;
+    internal bool HasExited { get { lock (_gate) return _resourcesReleased || process.HasExited; } }
+    internal bool IsAcceptingOperations { get { lock (_gate) return !_disposed; } }
+
+    internal Task WaitSupervisorReadyAsync(CancellationToken cancellationToken) => settlement.WaitReadyAsync(process, cancellationToken);
+    internal bool ProcessSettlementConfirmed => settlement.SettlementConfirmed;
 
     internal void StartReading()
     {
-        process.BeginErrorReadLine(); // Drain stderr; it may contain SDK diagnostics.
+        _stderr = DrainErrorAsync(); // Bounded chunks, not unbounded diagnostic lines.
         _reader = ReadOutputAsync();
+    }
+
+    private Operation EnterOperation(CancellationToken cancellationToken)
+    {
+        lock (_gate)
+        {
+            if (_disposed) throw new ChannelAuthenticationUnavailableException("The Cloak bridge is stopping; this operation was not dispatched.");
+            if (_activeOperations >= 128)
+                throw new ChannelAuthenticationUnavailableException("Cloak local operation admission is exhausted; this operation was not dispatched.");
+            _activeOperations++;
+            return new(this, CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, _closing.Token));
+        }
+    }
+
+    private sealed class Operation(CloakBridgeProcess owner, CancellationTokenSource cancellation) : IDisposable
+    {
+        internal CancellationToken Token => cancellation.Token;
+        public void Dispose()
+        {
+            cancellation.Dispose();
+            lock (owner._gate)
+                if (--owner._activeOperations == 0) owner._operationsDrained?.TrySetResult();
+        }
+    }
+
+    private void CheckPendingAdmission()
+    {
+        // Called under _gate. The corresponding Node queues are also bounded;
+        // timeout of a caller is not an assertion that SDK work was canceled.
+        if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
+            + _pendingTyping.Count + _pendingActivity.Count
+            + _pendingChannelResolution.Count + _pendingAttachments.Count >= 64)
+            throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
 
     internal async Task<ChannelSendResult> SendAsync(
         ChannelDelivery delivery,
         CancellationToken cancellationToken)
     {
+        var callerCancellation = cancellationToken;
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
         var outboundFiles = new List<string>();
         var completion = new TaskCompletionSource<ChannelSendResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
@@ -840,7 +1064,9 @@ internal sealed class CloakBridgeProcess(
             if (_disposed || process.HasExited)
                 return new(ChannelSendOutcome.Retryable,
                     "The Cloak bridge stopped before dispatch.");
-            if (_pending.Count >= MaxPendingSends)
+            if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
+                + _pendingTyping.Count + _pendingActivity.Count
+                + _pendingChannelResolution.Count + _pendingAttachments.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
             _pending.Add(delivery.Id, completion);
@@ -962,6 +1188,12 @@ internal sealed class CloakBridgeProcess(
             return new(ChannelSendOutcome.Indeterminate,
                 "Cloak did not report a local send outcome before the timeout.");
         }
+        catch (OperationCanceledException) when (!callerCancellation.IsCancellationRequested && completion.Task.IsCompletedSuccessfully)
+        {
+            // A local cleanup failure may close the bridge immediately after
+            // its native receipt. Preserve that receipt, never replay the send.
+            return await completion.Task;
+        }
         catch (Exception exception) when (
             !dispatchAttempted && !cancellationToken.IsCancellationRequested)
         {
@@ -974,23 +1206,54 @@ internal sealed class CloakBridgeProcess(
             if (!dispatchAttempted)
             {
                 lock (_gate) _pending.Remove(delivery.Id);
-                DeleteOutboundSpools(outboundFiles);
+                await DeleteOutboundSpoolsAsync(outboundFiles);
             }
             // Otherwise the bridge reader owns completion and spool cleanup,
             // including after timeout/cancellation of this caller.
         }
     }
 
-    private void DeleteOutboundSpools(IEnumerable<string> paths)
+    private async Task DeleteOutboundSpoolsAsync(IEnumerable<string> paths, bool notify = true)
     {
+        var failures = new List<Exception>();
         foreach (var path in paths)
         {
-            try { File.Delete(path); }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+            var name = Path.GetFileName(path);
+            var extension = Path.GetExtension(name);
+            if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), Path.GetFullPath(mediaRoot), StringComparison.Ordinal)
+                || extension is not (".outbound" or ".audio" or ".attachment")
+                || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), extension == ".attachment" ? "D" : "N", out _))
+                throw new ChannelProtocolException("Cloak spool cleanup rejected a path outside its exact generated account ownership.");
+            lock (_gate) _cleanupSpools.Add(path);
+            try
             {
-                logger.LogWarning(exception, "Could not remove Cloak media spool {Path}", path);
+                CloakSpoolOwnership.Lease? serverSpool;
+                lock (_gate) _serverSpools.TryGetValue(path, out serverSpool);
+                if (serverSpool is null) File.Delete(path);
+                else serverSpool.Finish();
+                lock (_gate) { _cleanupSpools.Remove(path); _serverSpools.Remove(path); }
+            }
+            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or ChannelProtocolException)
+            {
+                failures.Add(exception);
             }
         }
+        if (failures.Count == 0) return;
+        lock (_gate) _disposed = true;
+        if (notify)
+        {
+            try
+            {
+                await onEvent(JsonSerializer.SerializeToElement(new
+                {
+                    type = "fatal",
+                    category = "unavailable",
+                    error = "Cloak media artifact cleanup failed; the bridge is closed and cleanup ownership is retained. Accepted native sends will not be replayed."
+                }));
+            }
+            catch (Exception notification) { failures.Add(notification); }
+        }
+        throw new ChannelAuthenticationUnavailableException("Cloak media artifact cleanup is unconfirmed; owned paths remain retained for cleanup retry.", new AggregateException(failures));
     }
 
     private static string Wire(ChannelPresentationKind value) => value switch
@@ -1137,6 +1400,8 @@ internal sealed class CloakBridgeProcess(
         bool isTyping,
         CancellationToken cancellationToken)
     {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
         if (indicator.ConversationKind is not ("group" or "direct")
             || indicator.ConversationKind == "group" && indicator.Address.ScopeId is null
             || indicator.ConversationKind == "direct" && (indicator.Address.ScopeId is not null
@@ -1146,7 +1411,7 @@ internal sealed class CloakBridgeProcess(
         var completion = new TaskCompletionSource<(bool Succeeded, string? Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var operationId = Guid.NewGuid();
-        lock (_gate) _pendingTyping.Add(operationId, completion);
+        lock (_gate) { CheckPendingAdmission(); _pendingTyping.Add(operationId, completion); }
         try
         {
             await WriteAsync(new
@@ -1184,6 +1449,8 @@ internal sealed class CloakBridgeProcess(
         ChannelTurnActivity activity,
         CancellationToken cancellationToken)
     {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
         if (target.ConversationKind is not ("direct" or "group")
             || target.ConversationKind == "group" && target.Address.ScopeId is null
             || target.ConversationKind == "direct"
@@ -1194,7 +1461,7 @@ internal sealed class CloakBridgeProcess(
             (bool Succeeded, bool Retryable, string? Error)>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var operationId = Guid.NewGuid();
-        lock (_gate) _pendingActivity.Add(operationId, completion);
+        lock (_gate) { CheckPendingAdmission(); _pendingActivity.Add(operationId, completion); }
         try
         {
             await WriteAsync(new
@@ -1248,13 +1515,15 @@ internal sealed class CloakBridgeProcess(
         ChannelNativeAddress address,
         CancellationToken cancellationToken)
     {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
         if (address.ScopeId is null)
             throw new ChannelProtocolException(
                 "Cloak channel discovery requires a server and channel ID.");
         var operationId = Guid.NewGuid();
         var completion = new TaskCompletionSource<CloakChannelResolutionResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        lock (_gate) _pendingChannelResolution.Add(operationId, completion);
+        lock (_gate) { CheckPendingAdmission(); _pendingChannelResolution.Add(operationId, completion); }
         try
         {
             await WriteAsync(new
@@ -1296,6 +1565,8 @@ internal sealed class CloakBridgeProcess(
         Stream destination,
         CancellationToken cancellationToken)
     {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
         ArgumentNullException.ThrowIfNull(destination);
         if (!destination.CanWrite)
             throw new ArgumentException("Attachment destination must be writable.",
@@ -1303,8 +1574,15 @@ internal sealed class CloakBridgeProcess(
         var operationId = Guid.NewGuid();
         var completion = new TaskCompletionSource<AttachmentOperationResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
-        lock (_gate) _pendingAttachments.Add(operationId, completion);
         var path = Path.Combine(mediaRoot, $"{operationId:D}.attachment");
+        var spool = new DownloadSpool(path);
+        lock (_gate)
+        {
+            CheckPendingAdmission();
+            _pendingAttachments.Add(operationId, completion);
+            _downloadSpools.Add(operationId, spool);
+        }
+        Exception? primary = null;
         try
         {
             await WriteAsync(new
@@ -1313,7 +1591,7 @@ internal sealed class CloakBridgeProcess(
                 operationId,
                 nativeId = attachment.NativeId,
                 scopeId = attachment.Address.ScopeId
-            }, cancellationToken);
+            }, cancellationToken, beforeWrite: () => spool.Dispatched = true);
             var result = await completion.Task.WaitAsync(
                 TimeSpan.FromMinutes(2), cancellationToken);
             if (!result.Succeeded)
@@ -1332,27 +1610,38 @@ internal sealed class CloakBridgeProcess(
         }
         catch (TimeoutException exception)
         {
-            throw new ChannelAttachmentUnavailableException(
+            primary = new ChannelAttachmentUnavailableException(
                 "Cloak did not report an attachment outcome before the timeout.",
                 retryable: true, exception);
+            throw primary;
         }
         catch (Exception exception) when (
             exception is IOException or UnauthorizedAccessException)
         {
-            throw new ChannelAttachmentUnavailableException(
+            primary = new ChannelAttachmentUnavailableException(
                 "The Cloak attachment spool is unavailable.", retryable: true,
                 exception);
+            throw primary;
         }
+        catch (Exception exception) { primary = exception; throw; }
         finally
         {
-            lock (_gate) _pendingAttachments.Remove(operationId);
-            try { if (File.Exists(path)) File.Delete(path); }
-            catch (Exception exception) when (
-                exception is IOException or UnauthorizedAccessException)
+            bool cleanup;
+            lock (_gate)
             {
-                logger.LogWarning(exception,
-                    "Could not remove Cloak attachment spool {AttachmentPath}", path);
+                spool.CallerFinished = true;
+                cleanup = !spool.Dispatched || spool.NativeFinished;
+                if (cleanup)
+                {
+                    _pendingAttachments.Remove(operationId);
+                    _downloadSpools.Remove(operationId);
+                }
             }
+            // A canceled caller cannot erase ownership of a late SDK write.
+            // The matching receipt or actual native settlement owns that cleanup.
+            try { if (cleanup) await DeleteOutboundSpoolsAsync([path]); }
+            catch (Exception failure) when (primary is not null)
+            { throw new AggregateException("Cloak attachment download and owned spool cleanup failed.", primary, failure); }
         }
     }
 
@@ -1372,24 +1661,33 @@ internal sealed class CloakBridgeProcess(
     // Consumes this generated audio file, including failure before dispatch.
     internal Task<ChannelVoiceSession> PlayOwnedAudioAsync(
         ChannelVoiceTarget target,
-        string audioPath,
+        CloakSpoolOwnership.Lease spool,
         CancellationToken cancellationToken) =>
-        VoiceOperationAsync("voice_play", target, cancellationToken, audioPath);
+        VoiceOperationAsync("voice_play", target, cancellationToken, spool);
 
     private async Task<ChannelVoiceSession> VoiceOperationAsync(
         string type,
         ChannelVoiceTarget? target,
         CancellationToken cancellationToken,
-        string? audioPath = null)
+        CloakSpoolOwnership.Lease? spool = null)
     {
+        var audioPath = spool?.Path;
+        var callerCancellation = cancellationToken;
+        Operation? operation = null;
+        Exception? primary = null;
         var operationId = Guid.NewGuid();
         var completion = new TaskCompletionSource<VoiceOperationResult>(
             TaskCreationOptions.RunContinuationsAsynchronously);
         var dispatched = false;
         try
         {
+            if (spool is not null)
+                lock (_gate) _serverSpools.Add(spool.Path, spool);
+            operation = EnterOperation(cancellationToken);
+            cancellationToken = operation.Token;
             lock (_gate)
             {
+                CheckPendingAdmission();
                 if (_disposed || process.HasExited || _pendingVoice.Count >= MaxPendingSends)
                     throw new ChannelAuthenticationUnavailableException("The Cloak voice bridge is stopped or has too many unresolved operations.");
                 _pendingVoice.Add(operationId, completion);
@@ -1418,22 +1716,39 @@ internal sealed class CloakBridgeProcess(
         }
         catch (TimeoutException exception)
         {
-            throw new ChannelAuthenticationUnavailableException(
+            var failure = new ChannelAuthenticationUnavailableException(
                 "Cloak did not report a voice-session outcome before the timeout.",
                 exception);
+            primary = failure;
+            throw failure;
         }
+        catch (OperationCanceledException) when (!callerCancellation.IsCancellationRequested
+            && completion.Task.IsCompletedSuccessfully && completion.Task.Result.Succeeded
+            && completion.Task.Result.Session is not null)
+        {
+            return completion.Task.Result.Session;
+        }
+        catch (Exception exception) { primary = exception; throw; }
         finally
         {
-            if (!dispatched)
+            try
             {
-                lock (_gate) _pendingVoice.Remove(operationId);
-                if (audioPath is not null) DeleteOutboundSpools([audioPath]);
+                if (!dispatched)
+                {
+                    lock (_gate) _pendingVoice.Remove(operationId);
+                    if (audioPath is not null) await DeleteOutboundSpoolsAsync([audioPath]);
+                }
             }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Cloak voice operation and owned audio cleanup failed.", primary, cleanup); }
+            finally { operation?.Dispose(); }
         }
     }
 
     internal async Task WriteAsync(object value, CancellationToken cancellationToken, Action? beforeWrite = null)
     {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
         var json = JsonSerializer.Serialize(value);
         if (Encoding.UTF8.GetByteCount(json) > MaxLineCharacters)
             throw new ChannelProtocolException("Cloak bridge command exceeded its size limit.");
@@ -1461,14 +1776,12 @@ internal sealed class CloakBridgeProcess(
     {
         try
         {
-            while (await process.StandardOutput.ReadLineAsync() is { } line)
+            await foreach (var line in ReadBoundedLinesAsync(process.StandardOutput.BaseStream))
             {
-                if (line.Length > MaxLineCharacters)
-                    throw new ChannelProtocolException(
-                        "Cloak bridge response exceeded its size limit.");
                 using var document = JsonDocument.Parse(line, new JsonDocumentOptions
                 {
                     MaxDepth = 16,
+                    AllowDuplicateProperties = false,
                     AllowTrailingCommas = false,
                     CommentHandling = JsonCommentHandling.Disallow
                 });
@@ -1476,6 +1789,15 @@ internal sealed class CloakBridgeProcess(
                 var type = value.TryGetProperty("type", out var typeValue)
                            && typeValue.ValueKind == JsonValueKind.String
                     ? typeValue.GetString() : null;
+                if (type == "fatal" && CloakBridgeLauncher.ReadFatalCategory(value) == "keystore_persistence_failed")
+                {
+                    lock (_gate) _disposed = true;
+                    _closing.Cancel();
+                    await onEvent(value);
+                    // Existing reader ownership drives forced settlement in its
+                    // finally; no callback awaits Dispose or its own reader.
+                    break;
+                }
                 if (type == "send_result"
                     && TryReadSendResult(value, out var deliveryId, out var result))
                 {
@@ -1486,8 +1808,8 @@ internal sealed class CloakBridgeProcess(
                         _pending.Remove(deliveryId, out completion);
                         _pendingSpools.Remove(deliveryId, out spools);
                     }
-                    if (spools is not null) DeleteOutboundSpools(spools);
                     completion?.TrySetResult(result!);
+                    if (spools is not null) await DeleteOutboundSpoolsAsync(spools);
                 }
                 else if (type == "typing_result"
                          && TryReadTypingResult(value, out var indicatorId,
@@ -1517,8 +1839,8 @@ internal sealed class CloakBridgeProcess(
                         _pendingVoice.Remove(voiceOperationId, out completion);
                         _pendingSpools.Remove(voiceOperationId, out spools);
                     }
-                    if (spools is not null) DeleteOutboundSpools(spools);
                     completion?.TrySetResult(voiceResult!);
+                    if (spools is not null) await DeleteOutboundSpoolsAsync(spools);
                 }
                 else if (type == "channel_result"
                          && TryReadChannelResolutionResult(value,
@@ -1534,43 +1856,50 @@ internal sealed class CloakBridgeProcess(
                              out var attachmentOperationId, out var attachmentResult))
                 {
                     TaskCompletionSource<AttachmentOperationResult>? completion;
-                    lock (_gate) _pendingAttachments.TryGetValue(
-                        attachmentOperationId, out completion);
-                    // The SDK may produce this file after its caller cancelled.
-                    if (completion is null)
-                        DeleteOutboundSpools([Path.Combine(mediaRoot, $"{attachmentOperationId:D}.attachment")]);
+                    string? cleanup = null;
+                    lock (_gate)
+                    {
+                        _pendingAttachments.TryGetValue(attachmentOperationId, out completion);
+                        if (_downloadSpools.TryGetValue(attachmentOperationId, out var spool))
+                        {
+                            spool.NativeFinished = true;
+                            if (spool.CallerFinished)
+                            {
+                                cleanup = spool.Path;
+                                _downloadSpools.Remove(attachmentOperationId);
+                                _pendingAttachments.Remove(attachmentOperationId);
+                            }
+                        }
+                    }
+                    // Unknown/replayed IDs confer no authority to unlink a file.
                     completion?.TrySetResult(attachmentResult!);
+                    if (cleanup is not null) await DeleteOutboundSpoolsAsync([cleanup]);
                 }
                 await onEvent(value);
             }
         }
         catch (Exception exception)
         {
-            logger.LogWarning(exception,
-                "Cloak bridge process {ProcessId} output loop failed", process.Id);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception,
+                    "Cloak bridge process {ProcessId} output loop failed", process.Id);
             // A stopped reader cannot supervise sends or inbound events. Terminate
             // the child so the runtime observes an exit and performs one clean
             // backoff/restart instead of retaining a falsely-ready zombie.
-            try
-            {
-                if (!process.HasExited) process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException) { }
+            // Settlement is owned/coalesced below, not inferred from Kill or EOF.
         }
         finally
         {
             // EOF alone is not proof the child stopped using staged files.
-            try
-            {
-                if (!process.HasExited) process.Kill(entireProcessTree: true);
-            }
-            catch (InvalidOperationException) when (process.HasExited) { }
-            await process.WaitForExitAsync();
+            Exception? cleanupFailure = null;
+            try { await SettleProcessAsync(); }
+            catch (Exception exception) { cleanupFailure = exception; }
             string[][] spools;
+            string[] downloads;
             lock (_gate)
             {
-                spools = _pendingSpools.Values.ToArray();
-                _pendingSpools.Clear();
+                spools = cleanupFailure is null ? _pendingSpools.Values.ToArray() : [];
+                if (cleanupFailure is null) _pendingSpools.Clear();
                 foreach (var completion in _pending.Values)
                     completion.TrySetResult(new(ChannelSendOutcome.Indeterminate,
                         "The Cloak bridge stopped after delivery dispatch."));
@@ -1589,10 +1918,72 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pendingAttachments.Values)
                     completion.TrySetResult(new(false, true, null,
                         "The Cloak bridge stopped before downloading the attachment."));
+                downloads = cleanupFailure is null
+                    ? _downloadSpools.Values.Where(spool => spool.CallerFinished).Select(spool => spool.Path).ToArray() : [];
+                if (cleanupFailure is null)
+                    foreach (var pair in _downloadSpools.ToArray())
+                    {
+                        pair.Value.NativeFinished = true;
+                        if (!pair.Value.CallerFinished) continue;
+                        _downloadSpools.Remove(pair.Key);
+                        _pendingAttachments.Remove(pair.Key);
+                    }
                 _pending.Clear();
                 _pendingVoice.Clear();
             }
-            foreach (var paths in spools) DeleteOutboundSpools(paths);
+            foreach (var paths in spools) await DeleteOutboundSpoolsAsync(paths);
+            await DeleteOutboundSpoolsAsync(downloads);
+            if (cleanupFailure is not null)
+                throw new ChannelAuthenticationUnavailableException(
+                    "Cloak output supervision ended with unconfirmed process settlement; owned spools are retained.", cleanupFailure);
+        }
+    }
+
+    internal static async IAsyncEnumerable<string> ReadBoundedLinesAsync(Stream stream)
+    {
+        var bytes = new byte[16 * 1024];
+        using var line = new MemoryStream();
+        var utf8 = new UTF8Encoding(false, true);
+        int read;
+        while ((read = await stream.ReadAsync(bytes)) != 0)
+        {
+            var offset = 0;
+            for (var index = 0; index < read; index++)
+            {
+                if (bytes[index] != (byte)'\n') continue;
+                Append(index - offset);
+                var length = (int)line.Length;
+                if (length > 0 && line.GetBuffer()[length - 1] == (byte)'\r') length--;
+                yield return utf8.GetString(line.GetBuffer(), 0, length);
+                line.SetLength(0);
+                offset = index + 1;
+            }
+            Append(read - offset);
+
+            void Append(int length)
+            {
+                if (line.Length + length > MaxLineCharacters)
+                    throw new ChannelProtocolException("Cloak bridge response exceeded its byte limit.");
+                line.Write(bytes, offset, length);
+            }
+        }
+        if (line.Length != 0)
+            throw new ChannelProtocolException("Cloak bridge output ended with an incomplete line.");
+    }
+
+    private async Task DrainErrorAsync()
+    {
+        var bytes = new byte[16 * 1024];
+        while (await process.StandardError.BaseStream.ReadAsync(bytes) != 0) { }
+    }
+
+    private Task SettleProcessAsync()
+    {
+        lock (_gate)
+        {
+            if (_settlementTask is { IsCompletedSuccessfully: false, IsCompleted: false }) return _settlementTask;
+            if (_settlementTask is { IsCompletedSuccessfully: true }) return _settlementTask;
+            return _settlementTask = settlement.ConfirmSettlementAsync(process);
         }
     }
 
@@ -1872,15 +2263,25 @@ internal sealed class CloakBridgeProcess(
         return true;
     }
 
-    public async ValueTask DisposeAsync()
+    public ValueTask DisposeAsync()
     {
         lock (_gate)
         {
-            if (_disposed) return;
+            if (_resourcesReleased) return ValueTask.CompletedTask;
+            if (_disposeTask is not null) return new(_disposeTask);
             _disposed = true;
+            var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _disposeTask = completion.Task;
+            _ = DisposeOwnedAsync(completion);
+            return new(_disposeTask);
         }
+    }
+
+    private async Task DisposeOwnedAsync(TaskCompletionSource completion)
+    {
         try
         {
+            _closing.Cancel();
             if (!process.HasExited)
             {
                 using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
@@ -1897,21 +2298,53 @@ internal sealed class CloakBridgeProcess(
                 }
                 catch (Exception exception) when (exception is OperationCanceledException or IOException or InvalidOperationException)
                 {
-                    try
-                    {
-                        if (!process.HasExited) process.Kill(entireProcessTree: true);
-                    }
-                    catch (InvalidOperationException) when (process.HasExited) { }
-                    await process.WaitForExitAsync();
+                    // The graceful protocol did not settle; the independently
+                    // owned exact group below remains the cleanup authority.
                 }
             }
-            if (_reader is not null) await _reader;
+            await SettleProcessAsync();
+            using var joinTimeout = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            if (_reader is not null)
+            {
+                try { await _reader.WaitAsync(joinTimeout.Token); }
+                catch (ChannelAuthenticationUnavailableException) when (_reader.IsFaulted)
+                {
+                    // A previously unconfirmed reader can be recovered only
+                    // after the explicit group settlement above really succeeds.
+                }
+            }
+            if (_stderr is not null) await _stderr.WaitAsync(joinTimeout.Token);
+            Task operations;
+            lock (_gate)
+            {
+                _operationsDrained ??= new(TaskCreationOptions.RunContinuationsAsynchronously);
+                if (_activeOperations == 0) _operationsDrained.TrySetResult();
+                operations = _operationsDrained.Task;
+            }
+            await operations.WaitAsync(joinTimeout.Token);
+            string[][] spools;
+            lock (_gate) { spools = _pendingSpools.Values.ToArray(); _pendingSpools.Clear(); }
+            foreach (var paths in spools) await DeleteOutboundSpoolsAsync(paths, notify: false);
+            string[] cleanup;
+            lock (_gate) cleanup = _cleanupSpools.Concat(_downloadSpools.Values.Select(spool => spool.Path)).ToArray();
+            await DeleteOutboundSpoolsAsync(cleanup, notify: false);
+            lock (_gate) { _downloadSpools.Clear(); _pendingAttachments.Clear(); }
+            settlement.Dispose();
+            lock (_gate)
+            {
+                process.Dispose();
+                _closing.Dispose();
+                _resourcesReleased = true;
+            }
+            onReleased?.Invoke();
+            completion.TrySetResult();
         }
-        finally
+        catch (Exception exception)
         {
-            process.Dispose();
-            // This semaphore never creates a wait handle. Let GC reclaim it:
-            // writers released by child exit may still be unwinding their finally.
+            lock (_gate) _disposeTask = null;
+            onCleanupHeld?.Invoke();
+            completion.TrySetException(new ChannelAuthenticationUnavailableException(
+                "Cloak cleanup is unconfirmed; resources remain owned and restart is blocked until an explicit cleanup retry succeeds.", exception));
         }
     }
 }

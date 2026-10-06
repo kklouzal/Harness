@@ -62,7 +62,8 @@ internal static class ChannelAuthenticationContract
             || status.DisplayName is { } displayName
                 && (string.IsNullOrWhiteSpace(displayName)
                     || displayName != displayName.Trim()
-                    || displayName.Length > 500))
+                    || displayName.Length > 500
+                    || !TextBounds.IsPersistable(displayName)))
             throw new ChannelProtocolException(
                 "Channel plugin returned invalid authentication metadata.");
         return status;
@@ -95,8 +96,8 @@ internal sealed class ChannelIngressRouteResolver(IConfiguration configuration)
         string nativeUserId,
         CancellationToken cancellationToken)
     {
-        ChannelManagementValidation.ValidateNativeAddress(address);
-        ChannelManagementValidation.ValidateNativeIdentifier(
+        address = ChannelManagementValidation.ValidateNativeAddress(address);
+        nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
             nativeUserId, "Native user ID");
 
         const string sql = """

@@ -246,10 +246,12 @@ internal sealed class AssistantAttachmentService(
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relativePath, workspace, bytes, cancellationToken);
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var active = new NpgsqlCommand("""
+        try
+        {
+            await using var connection = new NpgsqlConnection(_connectionString);
+            await connection.OpenAsync(cancellationToken);
+            await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+            await using (var active = new NpgsqlCommand("""
             SELECT tool.provider_tool_name
             FROM tool_executions tool
             INNER JOIN runs run
@@ -261,19 +263,19 @@ internal sealed class AssistantAttachmentService(
               AND run.status='running'
             FOR UPDATE OF tool, run;
             """, connection, transaction))
-        {
-            active.Parameters.AddWithValue("tool", toolExecutionId);
-            active.Parameters.AddWithValue("run", claim.Id);
-            active.Parameters.AddWithValue("owner", claim.OwnerUserId);
-            active.Parameters.AddWithValue("conversation", claim.ConversationId);
-            active.Parameters.AddWithValue("agent", agentId);
-            var actualToolName = await active.ExecuteScalarAsync(cancellationToken) as string;
-            if (!string.Equals(actualToolName, expectedToolName, StringComparison.Ordinal))
-                throw new InvalidOperationException(
-                    "Attachment tool execution was no longer active.");
-        }
+            {
+                active.Parameters.AddWithValue("tool", toolExecutionId);
+                active.Parameters.AddWithValue("run", claim.Id);
+                active.Parameters.AddWithValue("owner", claim.OwnerUserId);
+                active.Parameters.AddWithValue("conversation", claim.ConversationId);
+                active.Parameters.AddWithValue("agent", agentId);
+                var actualToolName = await active.ExecuteScalarAsync(cancellationToken) as string;
+                if (!string.Equals(actualToolName, expectedToolName, StringComparison.Ordinal))
+                    throw new InvalidOperationException(
+                        "Attachment tool execution was no longer active.");
+            }
 
-        await using (var totals = new NpgsqlCommand("""
+            await using (var totals = new NpgsqlCommand("""
             SELECT count(*), COALESCE(sum(attachment.byte_length), 0)
             FROM message_attachments attachment
             INNER JOIN tool_executions tool
@@ -282,19 +284,19 @@ internal sealed class AssistantAttachmentService(
               AND tool.conversation_id=@conversation
               AND attachment.message_id IS NULL;
             """, connection, transaction))
-        {
-            totals.Parameters.AddWithValue("run", claim.Id);
-            totals.Parameters.AddWithValue("owner", claim.OwnerUserId);
-            totals.Parameters.AddWithValue("conversation", claim.ConversationId);
-            await using var reader = await totals.ExecuteReaderAsync(cancellationToken);
-            await reader.ReadAsync(cancellationToken);
-            if (reader.GetInt64(0) >= AttachmentLimits.MaxFilesPerTurn
-                || reader.GetInt64(1) + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
-                throw new InvalidOperationException(
-                    $"A single assistant message may attach at most {AttachmentLimits.TurnLimitDescription}.");
-        }
+            {
+                totals.Parameters.AddWithValue("run", claim.Id);
+                totals.Parameters.AddWithValue("owner", claim.OwnerUserId);
+                totals.Parameters.AddWithValue("conversation", claim.ConversationId);
+                await using var reader = await totals.ExecuteReaderAsync(cancellationToken);
+                await reader.ReadAsync(cancellationToken);
+                if (reader.GetInt64(0) >= AttachmentLimits.MaxFilesPerTurn
+                    || reader.GetInt64(1) + bytes.LongLength > AttachmentLimits.MaxTurnBytes)
+                    throw new InvalidOperationException(
+                        $"A single assistant message may attach at most {AttachmentLimits.TurnLimitDescription}.");
+            }
 
-        await using (var insert = new NpgsqlCommand("""
+            await using (var insert = new NpgsqlCommand("""
             INSERT INTO message_attachments
                 (id, owner_user_id, agent_id, conversation_id,
                  original_file_name, kind, media_type, byte_length, sha256,
@@ -310,29 +312,38 @@ internal sealed class AssistantAttachmentService(
               AND conversation_id=@conversation AND agent_id=@agent
               AND status='running';
             """, connection, transaction))
-        {
-            insert.Parameters.AddWithValue("id", attachmentId);
-            insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
-            insert.Parameters.AddWithValue("agent", agentId);
-            insert.Parameters.AddWithValue("conversation", claim.ConversationId);
-            insert.Parameters.AddWithValue("name", fileName);
-            insert.Parameters.AddWithValue("kind", kind);
-            insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
-            insert.Parameters.AddWithValue("length", bytes.LongLength);
-            insert.Parameters.AddWithValue("sha", hash);
-            insert.Parameters.AddWithValue("content", bytes);
-            insert.Parameters.AddWithValue("path", relativePath);
-            insert.Parameters.AddWithValue("tool", toolExecutionId);
-            insert.Parameters.AddWithValue("run", claim.Id);
-            insert.Parameters.AddWithValue("result", providerContent);
-            if (await insert.ExecuteNonQueryAsync(cancellationToken) != 2)
-                throw new InvalidOperationException(
-                    "Attachment tool execution was no longer active while saving its result.");
-        }
+            {
+                insert.Parameters.AddWithValue("id", attachmentId);
+                insert.Parameters.AddWithValue("owner", claim.OwnerUserId);
+                insert.Parameters.AddWithValue("agent", agentId);
+                insert.Parameters.AddWithValue("conversation", claim.ConversationId);
+                insert.Parameters.AddWithValue("name", fileName);
+                insert.Parameters.AddWithValue("kind", kind);
+                insert.Parameters.AddWithValue("media", (object?)mediaType ?? DBNull.Value);
+                insert.Parameters.AddWithValue("length", bytes.LongLength);
+                insert.Parameters.AddWithValue("sha", hash);
+                insert.Parameters.AddWithValue("content", bytes);
+                insert.Parameters.AddWithValue("path", relativePath);
+                insert.Parameters.AddWithValue("tool", toolExecutionId);
+                insert.Parameters.AddWithValue("run", claim.Id);
+                insert.Parameters.AddWithValue("result", providerContent);
+                if (await insert.ExecuteNonQueryAsync(cancellationToken) != 2)
+                    throw new InvalidOperationException(
+                        "Attachment tool execution was no longer active while saving its result.");
+            }
 
-        await transaction.CommitAsync(cancellationToken);
-        createdFile.Commit();
-        return providerContent;
+            await ManagedAttachmentPublication.CommitAsync(connection, transaction,
+                _connectionString, createdFile,
+                new(attachmentId, claim.OwnerUserId, agentId, claim.ConversationId, fileName,
+                    kind, mediaType, bytes.LongLength, hash, relativePath, toolExecutionId,
+                    claim.Id, expectedToolName, providerContent), cancellationToken);
+            return providerContent;
+        }
+        catch (Exception failure)
+        {
+            createdFile.Rollback(failure);
+            throw;
+        }
     }
 
     internal static async Task<byte[]> ReadWorkspaceFileAsync(
@@ -476,5 +487,5 @@ internal static class AttachmentToolJson
     }
 
     private static string Bound(string value, int maximum) =>
-        TextBounds.Truncate(value, maximum);
+        TextBounds.BoundDiagnostic(value, maximum);
 }

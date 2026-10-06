@@ -67,8 +67,8 @@ export function canDeleteConversation(policy: ConversationDeletionPolicy): boole
 function summarizeConversationIds(state: ComposerSessionState, conversationIds: string[]): LocalUnsentWorkSummary {
   const summary = emptySummary()
   for (const conversationId of conversationIds) {
-    const draft = Boolean(state.drafts[conversationId]?.trim())
-    const queue = state.queues[conversationId] ?? []
+    const draft = Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim())
+    const queue = Object.hasOwn(state.queues, conversationId) ? state.queues[conversationId]! : []
     if (!draft && queue.length === 0) continue
     summary.conversationCount += 1
     if (draft) summary.draftCount += 1
@@ -152,11 +152,11 @@ export function summarizeUnsentWork(
   const items: UnsentWorkItem[] = []
   for (const conversationId of ids) {
     if (conversationId === selectedConversationId) continue
-    const draft = Boolean(state.drafts[conversationId]?.trim())
-    const queue = state.queues[conversationId] ?? []
+    const draft = Object.hasOwn(state.drafts, conversationId) && Boolean(state.drafts[conversationId]?.trim())
+    const queue = Object.hasOwn(state.queues, conversationId) ? state.queues[conversationId]! : []
     if (!draft && queue.length === 0) continue
 
-    const stored = state.conversations[conversationId]
+    const stored = Object.hasOwn(state.conversations, conversationId) ? state.conversations[conversationId] : undefined
     const current = known.get(conversationId)
     const liveMatch = current && current.agentId === reconciledAgentId
       && (!stored || stored.agentId === current.agentId) ? current : undefined

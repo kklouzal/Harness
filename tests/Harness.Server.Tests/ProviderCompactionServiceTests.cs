@@ -9,6 +9,35 @@ namespace Harness.Server.Tests;
 public sealed class ProviderCompactionServiceTests
 {
     [Fact]
+    public async Task ExplicitMaintenanceOwnerSelectsItsProviderRatherThanAmbientIdentity()
+    {
+        var ambient = Guid.NewGuid(); var owner = Guid.NewGuid(); var settings = Settings();
+        var provider = new ProviderConfig(Guid.NewGuid(), owner, "Owned compactor", ProviderTypes.LlamaCpp,
+            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0);
+        var registry = new OwnerRecordingRegistry(provider); var factory = SummaryFactory("owned summary", 4, 1);
+        var service = new ProviderCompactionService(Policy(), registry,
+            new CurrentIdentity(new CurrentUser(ambient, "Ambient identity")), CreateCatalog(factory));
+        Assert.Same(provider, await service.ResolveProviderAsync(owner, TestContext.Current.CancellationToken));
+        Assert.Equal(owner, registry.LastOwner);
+        Assert.Equal("owned summary", await service.SummarizeToolPairAsync(owner, Source(), TestContext.Current.CancellationToken));
+        Assert.Equal(owner, registry.LastOwner);
+    }
+
+    [Fact]
+    public async Task MisScopedRegistrySnapshotIsRejectedBeforeAnyProviderCall()
+    {
+        var ambient = Guid.NewGuid(); var requested = Guid.NewGuid(); var settings = Settings();
+        var provider = new ProviderConfig(Guid.NewGuid(), ambient, "Foreign compactor", ProviderTypes.LlamaCpp,
+            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0);
+        var factory = new RecordingFactory((HttpRequestMessage _, CancellationToken _) => throw new InvalidOperationException("No provider call permitted."));
+        var service = new ProviderCompactionService(Policy(), new OwnerRecordingRegistry(provider),
+            new CurrentIdentity(new CurrentUser(ambient, "Ambient identity")), CreateCatalog(factory));
+        await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+            service.SummarizeToolPairAsync(requested, Source(), TestContext.Current.CancellationToken));
+        Assert.Empty(factory.Requests);
+    }
+
+    [Fact]
     public void FailureDiagnosticsRetainTypedCausesWithoutExternalMessages()
     {
         Assert.Equal("provider_transport_failure", ProviderCompactionService.FailureReason(
@@ -324,16 +353,10 @@ public sealed class ProviderCompactionServiceTests
     }
 
     [Fact]
-    public void ConversationSummarySpillCeilingAllowsFifteenPercentAndDoesNotSplitSurrogates()
+    public void ConversationSummarySpillCeilingAllowsFifteenPercent()
     {
         Assert.Equal(4_711, ProviderCompactionService.SpillCeilingCharacters(4_096));
-        Assert.Equal(new string('x', 4_711), ProviderCompactionService.TruncateAtSpillCeiling(
-            new string('x', 5_000), 4_096));
-
-        var nearBoundary = new string('x', 4_710) + "😀tail";
-        var truncated = ProviderCompactionService.TruncateAtSpillCeiling(nearBoundary, 4_096);
-        Assert.Equal(4_710, truncated.Length);
-        Assert.False(char.IsHighSurrogate(truncated[^1]));
+        Assert.Equal(589, ProviderCompactionService.SpillCeilingCharacters(512));
     }
 
     [Fact]
@@ -538,10 +561,14 @@ public sealed class ProviderCompactionServiceTests
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
-    [Fact]
-    public async Task ConversationSummaryAcceptsModelSpillAndTrimsOnlyAtTheFifteenPercentCeiling()
+    [Theory]
+    [InlineData(589)]
+    [InlineData(590)]
+    public async Task ConversationSummaryAcceptsWholeSpillButRejectsOversizedMaterialTail(int characters)
     {
-        var factory = SummaryFactory(new string('x', 700), 4, 1);
+        const string materialTail = "😀 Material final constraint must survive.";
+        var summary = new string('x', characters - materialTail.Length) + materialTail;
+        var factory = SummaryFactory(summary, 4, 1);
         var service = CreateService(factory);
         var provider = await service.ResolveProviderAsync(CancellationToken.None);
         var admission = await service.GetConversationSummaryAdmissionAsync(
@@ -554,11 +581,20 @@ public sealed class ProviderCompactionServiceTests
                 512,
                 CancellationToken.None));
 
-        var result = await service.SummarizePreparedConversationAsync(
-            provider, prepared, CancellationToken.None);
-
-        Assert.Equal(ProviderCompactionService.SpillCeilingCharacters(512), result.Content.Length);
-        Assert.Equal(1, result.CompletionTokens);
+        if (characters <= ProviderCompactionService.SpillCeilingCharacters(512))
+        {
+            var result = await service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None);
+            Assert.Equal(summary, result.Content);
+            Assert.EndsWith(materialTail, result.Content, StringComparison.Ordinal);
+            Assert.Equal(1, result.CompletionTokens);
+        }
+        else
+        {
+            var error = await Assert.ThrowsAsync<CompactionProviderUnavailableException>(() =>
+                service.SummarizePreparedConversationAsync(provider, prepared, CancellationToken.None));
+            Assert.Contains("character spill limit", error.Message, StringComparison.Ordinal);
+            Assert.DoesNotContain(materialTail, error.Message, StringComparison.Ordinal);
+        }
         Assert.Single(factory.Requests, request => request.Path == "/compact/v1/chat/completions");
     }
 
@@ -829,6 +865,15 @@ public sealed class ProviderCompactionServiceTests
 
     private static CompactionPolicySettings Policy(int reservedCompletionTokens = 1_024) =>
         new(ProtectedSuffixTokens: 4_096, ReservedCompletionTokens: reservedCompletionTokens);
+
+    private sealed class OwnerRecordingRegistry(ProviderConfig provider) : IProviderRegistryReader
+    {
+        internal Guid LastOwner { get; private set; }
+        public Task<ProviderConfig?> GetAsync(Guid owner, Guid id, CancellationToken token) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultChatAsync(Guid owner, CancellationToken token) => Task.FromResult<ProviderConfig?>(provider);
+        public Task<ProviderConfig?> GetDefaultCompactionAsync(Guid owner, CancellationToken token)
+        { LastOwner = owner; return Task.FromResult<ProviderConfig?>(provider); }
+    }
 
     private sealed class StaticProviderRegistryReader(ProviderConfig provider) : IProviderRegistryReader
     {

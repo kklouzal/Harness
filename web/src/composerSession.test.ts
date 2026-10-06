@@ -90,6 +90,27 @@ test('corrupt and unsupported records fail closed', () => {
   })), { drafts: {}, queues: {}, conversations: {} })
 })
 
+test('prototype-named persisted IDs remain own data without losing valid sibling work', () => {
+  const decoded = decodeComposerSession(`{
+    "version":2,"drafts":{"keep":"retained draft"},
+    "queues":{
+      "constructor":[{"id":"one","content":"first","phase":"pending"}],
+      "__proto__":[{"id":"two","content":"second","phase":"pending"}]
+    },
+    "conversations":{"__proto__":{"agentId":"agent","title":"Recovered"}}
+  }`)
+  assert.equal(decoded.drafts.keep, 'retained draft')
+  assert.equal(Object.getPrototypeOf(decoded.queues), Object.prototype)
+  assert.equal(Object.hasOwn(decoded.queues, '__proto__'), true)
+  assert.equal(decoded.queues.constructor[0]?.id, 'one')
+  assert.equal(decoded.queues.__proto__[0]?.id, 'two')
+  assert.equal(Object.hasOwn(decoded.conversations, 'constructor'), false)
+  assert.equal(Object.getPrototypeOf(decoded.conversations), Object.prototype)
+  assert.equal(Object.hasOwn(decoded.conversations, '__proto__'), true)
+  assert.equal(decoded.conversations.__proto__.title, 'Recovered')
+  assert.deepEqual(decodeComposerSession(encodeComposerSession(decoded)), decoded)
+})
+
 test('invalid entries and phases are ignored without discarding valid siblings', () => {
   const oversized = 'x'.repeat(20_001)
   const decoded = decodeComposerSession(JSON.stringify({ version: 1,

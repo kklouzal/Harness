@@ -145,6 +145,10 @@ internal static class ProviderDeletion
                 OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner
                     AND cc.status='pending' AND (cc.provider_id=p.id OR EXISTS (
                         SELECT 1 FROM conversations c WHERE c.id=cc.conversation_id AND c.provider_id=p.id)))
+                OR EXISTS (SELECT 1 FROM skill_learning_calls call
+                    INNER JOIN skill_learning_jobs job ON job.id=call.job_id
+                    INNER JOIN execution_scopes scope ON scope.id=job.scope_id
+                    WHERE scope.owner_user_id=@owner AND call.provider_id=p.id AND call.status='started')
                 OR EXISTS (SELECT 1 FROM conversation_goal_ledger_updates gl WHERE gl.owner_user_id=@owner
                     AND gl.status='pending' AND (gl.provider_id=p.id OR EXISTS (
                         SELECT 1 FROM conversations c WHERE c.id=gl.conversation_id AND c.provider_id=p.id)

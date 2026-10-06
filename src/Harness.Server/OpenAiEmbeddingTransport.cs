@@ -145,7 +145,7 @@ internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpCl
                         "Embedding provider returned an invalid embedding component.");
                 embedding[offset++] = component;
             }
-            results[indexValue] = embedding;
+            results[indexValue] = ProviderResultContract.ValidateEmbedding(embedding, expectedDimensions);
             seen[indexValue] = true;
         }
         if (seen.Any(value => !value))

@@ -13,6 +13,60 @@ namespace Harness.Server.Tests;
 public sealed class RuntimeSettingsEndpointTests
 {
     [Fact]
+    public async Task MissingExpectedRevisionIsRejectedBeforeProviderLookupOrMutation()
+    {
+        var handler = new MetadataHandler();
+        var store = new MemoryRuntimeSettingsStore();
+        await using var factory = new SettingsFactory(store, handler);
+        using var client = factory.CreateClient();
+        var before = await client.GetFromJsonAsync<RuntimeSettings>("/api/settings");
+        using var response = await client.PutAsJsonAsync("/api/settings", new
+        {
+            reservedCompletionTokens = 1024,
+            foregroundExecTimeoutSeconds = 900,
+            backgroundExecTimeoutSeconds = 3600,
+            interactiveSessionLimit = 3,
+            archiveSummaryTargetCharacters = 4096,
+            recentSummaryTargetCharacters = 8192
+        });
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Equal(before, await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+    }
+
+    [Theory]
+    [InlineData("reservedCompletionTokens")]
+    [InlineData("foregroundExecTimeoutSeconds")]
+    [InlineData("backgroundExecTimeoutSeconds")]
+    [InlineData("interactiveSessionLimit")]
+    [InlineData("archiveSummaryTargetCharacters")]
+    [InlineData("recentSummaryTargetCharacters")]
+    [InlineData("expectedRevision")]
+    public async Task NumericStringsAreRejectedBeforeProviderLookupOrSettingsMutation(string field)
+    {
+        var handler = new MetadataHandler();
+        var store = new MemoryRuntimeSettingsStore();
+        await using var factory = new SettingsFactory(store, handler);
+        using var client = factory.CreateClient();
+        var before = await client.GetFromJsonAsync<RuntimeSettings>("/api/settings");
+        var body = new Dictionary<string, object>
+        {
+            ["reservedCompletionTokens"] = 1024,
+            ["foregroundExecTimeoutSeconds"] = 900,
+            ["backgroundExecTimeoutSeconds"] = 3600,
+            ["interactiveSessionLimit"] = 3,
+            ["archiveSummaryTargetCharacters"] = 4096,
+            ["recentSummaryTargetCharacters"] = 8192,
+            ["expectedRevision"] = 0
+        };
+        body[field] = body[field].ToString()!;
+        using var response = await client.PutAsJsonAsync("/api/settings", body);
+        Assert.Equal(HttpStatusCode.BadRequest, response.StatusCode);
+        Assert.Equal(0, handler.RequestCount);
+        Assert.Equal(before, await client.GetFromJsonAsync<RuntimeSettings>("/api/settings"));
+    }
+
+    [Fact]
     public async Task PutAllowsCodexDefaultWithoutHttpMetadataResolution()
     {
         var store = new MemoryRuntimeSettingsStore();

@@ -69,6 +69,13 @@ test('channel descriptors retain provider-neutral fields and capability discover
   assert.equal(plugin.bindingPresentation?.group?.subconversations?.label, 'Forum')
   assert.equal(plugin.bindingPresentation?.allowedUsers.required, false)
   assert.equal(plugin.bindingPresentation?.discoverTopology, false)
+  for (const invalid of [false, 0, '', [], undefined])
+    assert.throws(() => decodeChannelPlugins([{ ...plugin, bindingPresentation: {
+      ...plugin.bindingPresentation, group: { ...plugin.bindingPresentation!.group, subconversations: invalid },
+    } }]), /catalog is invalid/)
+  assert.throws(() => decodeChannelPlugins([{ ...plugin, configurationFields: [
+    { ...plugin.configurationFields[0], key: 'token\n' },
+  ] }]), /catalog is invalid/)
 })
 
 test('accounts expose no credential material and enforce authentication readiness', () => {

@@ -13,7 +13,8 @@ internal sealed record GoalLedgerBudget(int MaximumTokens, int? CurrentTokens, s
 // retain no process-wide cache, transcript, or provider configuration.
 internal sealed class GoalLedgerTokenBudget(
     ProviderConfig? provider, IProviderPromptMetricsCapability? metrics, int maximum,
-    ILogger logger, bool nativeBytePolicy = false, bool systemRole = false)
+    ILogger logger, bool nativeBytePolicy = false, bool systemRole = false,
+    HarnessPromptMeasurementOptions? measurementOptions = null)
 {
     internal const int MaximumInstructionBytes = 512;
     private string? previousProjection;
@@ -21,6 +22,7 @@ internal sealed class GoalLedgerTokenBudget(
     private int? baseline;
     private GoalLedgerBudget? previousBudget;
     private bool measurementFailed;
+    private readonly HarnessPromptMeasurementOptions options = measurementOptions ?? new();
 
     internal async Task ValidateAsync(GoalLedger ledger, string user, CancellationToken token)
     {
@@ -60,12 +62,12 @@ internal sealed class GoalLedgerTokenBudget(
             // Use the main conversation mode, not the hidden-completion/provider default.
             // Empty tools keep this projection-only measurement independent of tool-schema size.
             baseline ??= ProviderResultContract.ValidatePromptTokenCount(
-                await metrics.CountPromptTokensAsync(provider, [HarnessMessage.User(user)], HarnessToolChoice.Auto, [], deadline.Token));
+                await metrics.CountPromptTokensAsync(provider, [HarnessMessage.User(user)], HarnessToolChoice.Auto, [], options, deadline.Token));
             var projected = new[] { HarnessMessage.GoalGuidance(projection, systemRole), HarnessMessage.User(user) };
             if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxAggregateContextContentBytes)
                 throw new ProviderContextUnavailableException("Goal ledger measurement exceeds the transcript bound.");
             var counted = ProviderResultContract.ValidatePromptTokenCount(
-                await metrics.CountPromptTokensAsync(provider, projected, HarnessToolChoice.Auto, [], deadline.Token));
+                await metrics.CountPromptTokensAsync(provider, projected, HarnessToolChoice.Auto, [], options, deadline.Token));
             if (counted < baseline.Value)
                 throw new ProviderProtocolException("Goal ledger injection token delta was negative.");
             return previousBudget = new(maximum, counted - baseline.Value, "measured");
@@ -78,8 +80,9 @@ internal sealed class GoalLedgerTokenBudget(
             // Preserve unknown explicitly. Admission and candidate validation decide
             // whether work can proceed; never fabricate a fitting count or retry here.
             measurementFailed = true;
-            logger.LogWarning("Goal ledger token measurement unavailable for provider {ProviderId}: {FailureType}",
-                provider.Id, exception.GetType().Name);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning("Goal ledger token measurement unavailable for provider {ProviderId}: {FailureType}",
+                    provider.Id, exception.GetType().Name);
             return previousBudget = new(maximum, null, "main provider token measurement failed");
         }
     }

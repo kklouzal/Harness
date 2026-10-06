@@ -23,11 +23,13 @@ internal sealed class RunCancellationCoordinator : IDisposable
 
     internal void Cancel(Guid runId)
     {
+        Entry? entry;
         lock (_gate)
         {
             if (_disposed) return;
-            if (_entries.TryGetValue(runId, out var entry)) entry.Source.Cancel();
+            _entries.TryGetValue(runId, out entry);
         }
+        entry?.Source.Cancel();
     }
 
     private void Complete(Guid runId, Entry entry)
@@ -55,18 +57,20 @@ internal sealed class RunCancellationCoordinator : IDisposable
 
     public void Dispose()
     {
+        Entry[] entries;
         lock (_gate)
         {
             if (_disposed) return;
             _disposed = true;
-            foreach (var entry in _entries.Values) entry.Source.Dispose();
+            entries = [.. _entries.Values];
             _entries.Clear();
         }
+        foreach (var entry in entries) entry.Source.Dispose();
     }
 
     internal sealed class Entry
     {
-        internal CancellationTokenSource Source { get; } = new();
+        internal OwnedCancellationSignal Source { get; } = new();
         internal int RegistrationCount { get; set; }
     }
 

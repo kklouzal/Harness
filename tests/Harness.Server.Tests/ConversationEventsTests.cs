@@ -8,7 +8,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ConversationEventsTests
+public sealed partial class ConversationEventsTests
 {
     [PostgreSqlFact]
     public async Task SnapshotCarriesRealUnsettledLeaseAndPreSummaryFailureContracts()
@@ -1279,12 +1279,8 @@ public sealed class ConversationEventsTests
             new(TaskCreationOptions.RunContinuationsAsynchronously);
 
         public Task<ExecTool.ExecResult> ExecuteAsync(
-            Guid agentId, string command, TimeSpan timeout, Guid executionId,
+            Guid agentId, Guid runId, string command, TimeSpan timeout, Guid executionId,
             CancellationToken cancellationToken) => throw new NotSupportedException();
-
-        public Task<ExecFileResult> ExecuteToFilesAsync(
-            Guid agentId, string command, string stdoutRelativePath, string stderrRelativePath,
-            TimeSpan? timeout, CancellationToken cancellationToken) => throw new NotSupportedException();
 
         public Task<InteractiveResult> ExecuteInteractiveAsync(
             Guid agentId, Guid runId, ExecInteractiveTool.Arguments arguments,

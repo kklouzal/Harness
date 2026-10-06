@@ -65,7 +65,7 @@ internal sealed class CronJobWorker(
         }
         catch (Exception exception)
         {
-            logger.LogCritical(exception, "Cron scheduler stopped unexpectedly");
+            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Cron scheduler stopped unexpectedly");
             throw;
         }
     }

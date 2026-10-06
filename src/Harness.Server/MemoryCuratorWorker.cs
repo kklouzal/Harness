@@ -58,7 +58,8 @@ internal sealed class MemoryCuratorWorker(
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested) { return; }
             catch (Exception)
             {
-                logger.LogWarning("Memory work selector failed; eligible work will be rechecked.");
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Memory work selector failed; eligible work will be rechecked.");
             }
             if (attempted > 0 || maintenanceClaimed)
             {
@@ -98,7 +99,7 @@ internal sealed class MemoryCuratorWorker(
         CancellationToken cancellationToken)
     {
         var leaseId = requests[0].LeaseId;
-        var elapsed = System.Diagnostics.Stopwatch.StartNew();
+        var elapsed = logger.IsEnabled(LogLevel.Information) ? System.Diagnostics.Stopwatch.StartNew() : null;
         try
         {
             CuratorDecision decision;
@@ -127,12 +128,13 @@ internal sealed class MemoryCuratorWorker(
                     decision.Outcomes))
             {
                 const string category = "edit_conflict";
-                logger.LogWarning(
-                    "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}",
-                    leaseId, requests.Select(request => request.Id).ToArray(), category);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(
+                        "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}",
+                        leaseId, requests.Select(request => request.Id).ToArray(), category);
                 await TransitionFailedBatchAsync(requests, category, cancellationToken);
             }
-            else
+            else if (elapsed is not null && logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("Memory curation committed {Requests} request outcomes with {Writes} page operations in {ElapsedMs} ms; {Applied} applied and {AlreadyRepresented} already represented",
                     requests.Count, decision.Operations.Count, elapsed.ElapsedMilliseconds,
                     decision.Outcomes.Count(outcome => outcome.Status == "applied"),
@@ -140,7 +142,8 @@ internal sealed class MemoryCuratorWorker(
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
-            if (!await queue.ReleaseBatchAsync(requests, CancellationToken.None))
+            if (!await queue.ReleaseBatchAsync(requests, CancellationToken.None)
+                && logger.IsEnabled(LogLevel.Information))
                 logger.LogInformation("Memory curator cancellation release was stale for lease {LeaseId} and requests {RequestIds}",
                     leaseId, requests.Select(request => request.Id).ToArray());
             throw;
@@ -148,9 +151,10 @@ internal sealed class MemoryCuratorWorker(
         catch (Exception exception)
         {
             var category = FailureCategory(exception);
-            logger.LogWarning(
-                "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}",
-                leaseId, requests.Select(request => request.Id).ToArray(), category);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(
+                    "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}",
+                    leaseId, requests.Select(request => request.Id).ToArray(), category);
             var diagnostic = exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException
                 ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850) : category;
             await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken);
@@ -170,7 +174,7 @@ internal sealed class MemoryCuratorWorker(
         // cannot fail unrelated survivors with its stale attempt count.
         var transitioned = await queue.RetryOrFailBatchAsync(
             requests, category, MaxAttempts, cancellationToken);
-        if (!transitioned)
+        if (!transitioned && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation(
                 "Memory curator failure transition was stale for lease {LeaseId} and requests {RequestIds}",
                 requests[0].LeaseId, requests.Select(request => request.Id).ToArray());

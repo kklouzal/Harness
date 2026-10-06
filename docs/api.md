@@ -6,6 +6,10 @@ The route catalogue below is derived from the literal public `/api/` route regis
 
 JSON uses the configured camel-case web contract. The trusted-LAN identity is server-controlled; clients never choose an owner UUID. An absent or foreign owned resource normally returns `404`. Non-2xx API responses use a nonempty bounded `error` field, with specific conflict/status codes where the operation defines them. Model/provider bodies and credentials are not arbitrary diagnostics.
 
+Numeric JSON fields require number tokens of their declared integer/number type;
+quoted numeric strings are rejected before mutation. Query-string selectors retain
+their separate documented textual parsing contracts.
+
 Create endpoints use their documented 201/202 semantics; duplicate request identity resolves existing work rather than running it again. The composer automatically waits only for recognized active-run/internal-wake contention. Provider, attachment, request-content, stale-question and scope-selection conflicts remain actionable errors—not generic retry instructions.
 
 ## Core request examples
@@ -40,7 +44,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/runtime` | — | Bounded server/exec lifecycle and capacity/status information; unavailable runtime data stays explicit. | [handler](../src/Harness.Server/Program.cs#L184) |
 | `GET /api/settings` | — | Durable runtime fields, including `goalLedgerMaxTokens`, `goalLedgerMode`, `goalLedgerEnableThinking` and `compactionEnableThinking`, and the current numeric `revision`. | [handler](../src/Harness.Server/Program.cs#L303) |
 | `PUT /api/settings` | Required runtime fields + `expectedRevision`; `goalLedgerMaxTokens?`, `goalLedgerMode?`, `goalLedgerEnableThinking?`, `compactionEnableThinking?` | Validated full update with a stale-revision conflict; omitted optional fields preserve saved values. See configuration ranges. | [handler](../src/Harness.Server/Program.cs#L312) |
-| `GET /api/storage` | — | owner-scoped logical storage counts/bytes, database size, dream backlog, the hard 120-day floor, and currently eligible staged-file/vector housekeeping counts; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
+| `GET /api/storage` | — | owner-scoped logical counts/bytes, database size, dream backlog,120-day new-retirement floor, coherent eligible housekeeping counts, and additive `pendingManagedCopyRetirements`/`blockedManagedCopyRetirements` subset; no content bodies | [handler](../src/Harness.Server/StorageGovernance.cs#L471) |
 
 ### Providers and defaults
 
@@ -96,7 +100,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created `{ id, ownerUserId, agentId, title, providerId, providerName }` using the current chat default; title is trimmed, 1–200 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs#L20) |
 | `PUT /api/conversations/{conversationId}` | `{ title }` | replaces the owned conversation title using create validation; identity, agent, provider selection, and history are unchanged | [handler](../src/Harness.Server/FeatureEndpoints.cs#L21) |
 | `DELETE /api/conversations/{conversationId}` | — | deletes an owned conversation and cascaded history; `204`, or `409` while work is active or a dispatched process lease remains unconfirmed | [handler](../src/Harness.Server/FeatureEndpoints.cs#L22) |
-| `GET /api/conversations/{conversationId}/compactions` | optional `history=true` for chronological history; `beforeId` UUID for the previous page | latest 50 durable lifecycle records with exact cutoff, provider snapshot, pre/post-compaction usage and unit, timestamps, active status, and successful archive/recent summaries | [handler](../src/Harness.Server/FeatureEndpoints.cs#L25) |
+| `GET /api/conversations/{conversationId}/compactions` | optional `history=true`; `beforeId` owned UUID cursor; `succeededOnly=true` for success boundaries; `limit`1..50 (default50) | bounded chronological pages; default prioritizes active summaries, while success-only lookup is strictly chronological and can find latest/previous boundaries without scanning failed pages | [handler](../src/Harness.Server/FeatureEndpoints.cs#L25) |
 | `POST /api/conversations/{conversationId}/context-estimate` | { candidateMessage?, resumeRunId? } | Read/measure the selected owned scope. Candidate uses the message validation contract; result may include current goal-budget information. Provider-count unavailability is explicit. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L27) |
 | `GET /api/conversations/{conversationId}/events` | SSE; reconnect with the supported event cursor | Bounded `conversation-state` snapshots and transient deltas/status; canonical reload/reset handles loss, not assumed durable event replay. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L30) |
 | `GET /api/conversations/{conversationId}/execution-scopes` | — | Whether explicit selection is required and bounded provable occurrence/ordinary run selectors. | [handler](../src/Harness.Server/ExecutionScopeEndpoints.cs#L6) |
@@ -191,7 +195,7 @@ See the [TensorFold metric contract](providers.md#tensorfold) for interval and c
 | `GET /api/attachments/{attachmentId}/preview` | — | Owned safe preview, not another provider request. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L130) |
 | `GET /api/conversations/{conversationId}/attachments` | — | Staged owned uploads available to that conversation. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L125) |
 | `POST /api/conversations/{conversationId}/attachments` | Bounded upload; see `AttachmentEndpoints` | Stage an attachment before turn admission; no automatic content inference. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L126) |
-| `DELETE /api/conversations/{conversationId}/attachments/{attachmentId}` | — | Remove an eligible staged attachment; delivered data follows its ownership rules. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L128) |
+| `DELETE /api/conversations/{conversationId}/attachments/{attachmentId}` | optional query `confirmMissingCopies=true` (defaultfalse) | Retire an eligible staged attachment before physical cleanup (`204`);503 may report confirmed retirement with pending exact-copy cleanup, or unconfirmed database outcome. Explicit same-ID reconciliation settles owned pending cleanup without replay/hash bypass. The separate missing-copy acknowledgement requires an already-retired receipt and both exact paths absent; no files are moved/deleted. Delivered data is ineligible. See [recovery](media.md#retiring-staged-copies). | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L128) |
 | `GET /api/tool-executions/{toolExecutionId}/image` | — | Exact retained generated-image preview when available; never regenerates or substitutes a changed file. | [handler](../src/Harness.Server/AttachmentEndpoints.cs#L131) |
 | `GET /api/tool-executions/{toolExecutionId}/media` | — | Small saved `media_view` metadata, loaded on demand. | [handler](../src/Harness.Server/ToolMediaPreviews.cs#L11) |
 | `GET /api/tool-executions/{toolExecutionId}/media/content` | `download?` | Exact saved preview bytes, range support and optional download; old unsaved snapshots remain unavailable. | [handler](../src/Harness.Server/ToolMediaPreviews.cs#L12) |
@@ -253,7 +257,7 @@ Interactive-terminal SSE is read-only and uses its own bounded byte cursor; it c
 
 ## Integration safety
 
-Use Settings/plugin descriptors for installed capabilities rather than hardcoding one provider’s fields in Core. Read deletion previews and current revisions before mutation. Stage only authorized bounded attachments and use their IDs at turn admission. Do not treat a command report, cache hit, sent channel receipt or successful health response as proof of a broader task outcome.
+Use Settings/plugin descriptors for installed capabilities rather than hardcoding one provider’s fields in Core. Read deletion previews and current revisions before mutation. Required provider/channel mutation `enabled` and settings/channel non-nullable `expectedRevision` fields must be present: omitted fields are not implicit false or revision zero. Explicit false and zero remain valid where their contracts permit them. Stage only authorized bounded attachments and use their IDs at turn admission. Do not treat a command report, cache hit, sent channel receipt or successful health response as proof of a broader task outcome.
 
 Tests belong against the disposable test environment. See [Development](development.md#verification) and the feature guides before automating side-effectful routes.
 

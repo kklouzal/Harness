@@ -5,7 +5,9 @@ internal enum ChannelRoutePreparationStatus
 {
     Ready,
     DeniedOrNotFound,
-    ProviderUnavailable
+    ProviderUnavailable,
+    NativeVisibilityPending,
+    NativeUnavailable
 }
 
 internal sealed record ChannelRoutePreparation(
@@ -30,7 +32,13 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         const string sql = """
             SELECT b.id, b.owner_user_id, b.agent_id, b.conversation_id,
-                   b.display_name, b.routing_mode
+                   b.display_name, b.routing_mode,b.native_available,
+                   b.native_scope_available IS FALSE OR b.native_conversation_available IS FALSE
+                     OR b.native_thread_id IS NOT NULL AND b.native_subconversation_available IS FALSE
+                     OR b.native_type_matches IS FALSE OR b.native_other_blocker IS NOT NULL
+                     OR EXISTS(SELECT 1 FROM channel_native_scope_permissions permission
+                        WHERE permission.owner_user_id=b.owner_user_id AND permission.account_id=b.account_id
+                            AND permission.native_scope_id=b.native_scope_id AND b.channel_mode='text' AND NOT permission.view_text)
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
@@ -39,7 +47,7 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
               AND a.enabled
               AND a.authentication_state IN ('not_required','authenticated')
-              AND b.enabled AND b.native_available AND b.channel_mode=@channel_mode
+              AND b.enabled AND b.channel_mode=@channel_mode
               AND b.conversation_kind=@conversation_kind
               AND b.native_scope_id IS NOT DISTINCT FROM @scope_id
               AND b.native_conversation_id=@conversation_id
@@ -77,6 +85,9 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
             templateConversationId = reader.GetGuid(3);
             displayName = reader.GetString(4);
             routingMode = reader.GetString(5);
+            if (!reader.GetBoolean(6))
+                return new(reader.GetBoolean(7) ? ChannelRoutePreparationStatus.NativeUnavailable
+                    : ChannelRoutePreparationStatus.NativeVisibilityPending);
         }
 
         if (routingMode == "single")
@@ -87,6 +98,16 @@ internal sealed class ChannelSubconversationRouter(IConfiguration configuration)
         }
 
         var nativeId = receipt.Address.ThreadId!;
+        var childState = await ChannelNativeAvailability.ObserveChildPresenceAsync(connection, transaction,
+            ownerUserId, bindingId, nativeId, receipt.OccurredAt, cancellationToken);
+        if (childState != ChannelNativeAvailabilityState.Available)
+        {
+            // Commit the exact native observation (which may merely preserve a
+            // newer denial), but never allocate a conversation behind it.
+            await transaction.CommitAsync(cancellationToken);
+            return new(childState == ChannelNativeAvailabilityState.Unknown
+                ? ChannelRoutePreparationStatus.NativeVisibilityPending : ChannelRoutePreparationStatus.NativeUnavailable);
+        }
         await using (var existing = new NpgsqlCommand("""
             SELECT conversation_id, native_available
             FROM channel_binding_subconversations

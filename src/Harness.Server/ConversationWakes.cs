@@ -1094,14 +1094,14 @@ internal sealed class ConversationWakeWorker(
                             catch (OperationCanceledException)
                                 when (!stoppingToken.IsCancellationRequested)
                             {
-                                logger.LogWarning(
+                                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                                     "Conversation wake {WakeId} timed out while steering run {RunId}",
                                     wake.Id, activeRunId);
                             }
                             catch (Exception exception)
                                 when (!stoppingToken.IsCancellationRequested)
                             {
-                                logger.LogWarning(
+                                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                                     exception,
                                     "Conversation wake {WakeId} could not steer run {RunId}",
                                     wake.Id, activeRunId);
@@ -1157,7 +1157,7 @@ internal sealed class ConversationWakeWorker(
         }
         catch (Exception exception)
         {
-            logger.LogCritical(exception, "Conversation wake scheduler stopped unexpectedly");
+            if (logger.IsEnabled(LogLevel.Critical)) logger.LogCritical(exception, "Conversation wake scheduler stopped unexpectedly");
             throw;
         }
     }

@@ -17,7 +17,7 @@ internal interface IExecRuntime
         Task.FromResult(new ExecFileControlResult(fence, false, id, "Runtime does not implement confirmed background cancellation."));
     Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid executionId, ExecFileFence fence,
         string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
-        ExecuteToFilesAsync(agentId, command, stdoutPath, stderrPath, timeout, token);
+        throw new NotSupportedException("Runtime does not implement fenced background execution; no command was sent.");
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
@@ -30,17 +30,10 @@ internal interface IExecRuntime
 
     Task<ExecTool.ExecResult> ExecuteAsync(
         Guid agentId,
+        Guid runId,
         string command,
         TimeSpan timeout,
         Guid executionId,
-        CancellationToken cancellationToken);
-
-    Task<ExecFileResult> ExecuteToFilesAsync(
-        Guid agentId,
-        string command,
-        string stdoutRelativePath,
-        string stderrRelativePath,
-        TimeSpan? timeout,
         CancellationToken cancellationToken);
 
     Task<InteractiveResult> ExecuteInteractiveAsync(
@@ -86,12 +79,27 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
     private volatile bool _tokenLoaded;
     private ExecFileFence? _fileFence;
+    private readonly TimeProvider _timeProvider = TimeProvider.System;
+    internal static readonly TimeSpan MetadataResponseTimeout = TimeSpan.FromSeconds(5);
+    internal static readonly TimeSpan RuntimeResponseGrace = TimeSpan.FromSeconds(20);
+    // Native registry joins allow 20s, plus 5s to observe their receipt. Startup
+    // additionally permits 10s of socket availability polling and a 5s snapshot.
+    internal static readonly TimeSpan FileControlResponseTimeout = TimeSpan.FromSeconds(25);
+    internal static readonly TimeSpan RecoveryResponseTimeout = TimeSpan.FromSeconds(40);
+    internal static readonly TimeSpan ScopeCloseResponseTimeout = TimeSpan.FromSeconds(35);
     internal const int MaximumFileControlResponseBytes = 4096;
-    private static readonly JsonSerializerOptions FileControlJson = new(JsonSerializerDefaults.Web);
+    internal const int MaximumRuntimeResponseBytes = 1_048_576;
+    private static readonly JsonSerializerOptions RuntimeJson = new(JsonSerializerDefaults.Web)
+    {
+        NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
+    };
     private static readonly UTF8Encoding FileControlUtf8 = new(false, true);
     public ExecFileFence? FileExecutionFence => Volatile.Read(ref _fileFence);
 
     public async Task<ExecFileControlResult> RecoverFileExecutionsAsync(CancellationToken token)
+        => await WithinDeadlineAsync(RecoverFileExecutionsCoreAsync, RecoveryResponseTimeout, token);
+
+    private async Task<ExecFileControlResult> RecoverFileExecutionsCoreAsync(CancellationToken token)
     {
         Volatile.Write(ref _fileFence, null);
         await EnsureTokenAsync(token);
@@ -99,7 +107,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         var state = await ReadFileControlAsync<ExecFileRuntimeState>(response, token);
         if (state.Fence is null || state.Fence.RuntimeInstanceId == Guid.Empty || state.Fence.Generation < 0
             || state.Fence.Generation == long.MaxValue || state.Capacity is < 1 or > 65_536
-            || state.Occupied is < 0 or > 32 || state.Retained < state.Occupied || state.Retained > state.Capacity)
+            || state.Occupied is < 0 or > TrackedFileExecutionRegistry.MaximumOccupied
+            || state.Retained < state.Occupied || state.Retained > state.Capacity)
             throw new JsonException("Background runtime state is outside its supported bounds.");
         var proof = await PostFileControlAsync<ExecFileControlResult>("v1/file-executions/reset", new ExecFileControlRequest(state.Fence), token);
         if (proof.Fence is null || proof.Fence.RuntimeInstanceId != state.Fence.RuntimeInstanceId || proof.ExecutionId is not null
@@ -129,7 +138,9 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
 
     public async Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token)
     {
-        var proof = await PostFileControlAsync<ExecFileControlResult>("v1/file-executions/cancel", new ExecFileControlRequest(fence, id), token);
+        var proof = await WithinDeadlineAsync(
+            deadline => PostFileControlAsync<ExecFileControlResult>("v1/file-executions/cancel", new ExecFileControlRequest(fence, id), deadline),
+            FileControlResponseTimeout, token);
         if (proof.Fence != fence || proof.ExecutionId != id)
             throw new JsonException("Background cancellation proof does not match its execution fence.");
         return proof;
@@ -138,9 +149,14 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     public async Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid executionId, ExecFileFence fence,
         string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token)
     {
-        var result = await PostFileControlAsync<ExecFileResult>("v1/execute", new ExecRuntimeRequest(agentId, command,
-            timeout is null ? null : checked((int)Math.Ceiling(timeout.Value.TotalSeconds)), executionId,
-            stdoutPath, stderrPath, fence), token);
+        var seconds = timeout is null ? (int?)null : checked((int)Math.Ceiling(timeout.Value.TotalSeconds));
+        var request = new ExecRuntimeRequest(agentId, command, seconds, executionId, stdoutPath, stderrPath, fence);
+        // Unlimited services intentionally keep observing until their owner is
+        // cancelled. Finite jobs cannot hold a worker on a stalled reply forever.
+        var result = seconds is null
+            ? await PostFileControlAsync<ExecFileResult>("v1/execute", request, token)
+            : await WithinDeadlineAsync(deadline => PostFileControlAsync<ExecFileResult>("v1/execute", request, deadline),
+                TimeSpan.FromSeconds(seconds.Value) + RuntimeResponseGrace, token);
         if (result.Fence != fence || result.ExecutionId != executionId || result.StdoutBytes < 0 || result.StderrBytes < 0
             || result.Status is not ("succeeded" or "failed" or "cancelled" or "timed_out" or "execution_failed")
             || (result.Status is "succeeded" or "failed") != (result.ExitCode is not null)
@@ -187,7 +203,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         var fence = RequireFileControlProperty(document.RootElement, "fence");
         RequireFileControlProperty(fence, "runtimeInstanceId");
         RequireFileControlProperty(fence, "generation");
-        return document.RootElement.Deserialize<T>(FileControlJson)
+        return document.RootElement.Deserialize<T>(RuntimeJson)
             ?? throw new JsonException("Background runtime control response is null.");
     }
 
@@ -245,14 +261,15 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         {
             BaseAddress = new Uri("http://harness-exec-runtime/"),
             Timeout = System.Threading.Timeout.InfiniteTimeSpan,
-            MaxResponseContentBufferSize = 1_048_576
+            MaxResponseContentBufferSize = MaximumRuntimeResponseBytes
         };
     }
 
-    internal ExecRuntimeClient(HttpClient client, string tokenPath)
+    internal ExecRuntimeClient(HttpClient client, string tokenPath, TimeProvider? timeProvider = null)
     {
         _client = client;
         _tokenPath = tokenPath;
+        _timeProvider = timeProvider ?? TimeProvider.System;
     }
 
     public async Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken)
@@ -263,7 +280,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         response.EnsureSuccessStatusCode();
         await response.Content.LoadIntoBufferAsync(4_096, cancellationToken);
-        var budget = await response.Content.ReadFromJsonAsync<ExecutionResourceBudget>(cancellationToken)
+        var budget = await response.Content.ReadFromJsonAsync<ExecutionResourceBudget>(RuntimeJson, cancellationToken)
             ?? throw new JsonException("Execution runtime returned no resource budget.");
         if (!budget.IsValid)
             throw new JsonException("Execution runtime returned an invalid resource budget.");
@@ -278,7 +295,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         if (response.StatusCode == HttpStatusCode.NotFound) return null; // Rolling upgrade.
         response.EnsureSuccessStatusCode();
         await response.Content.LoadIntoBufferAsync(262_144, cancellationToken);
-        var snapshot = await response.Content.ReadFromJsonAsync<RuntimeLifecycleSnapshot>(cancellationToken);
+        var snapshot = await response.Content.ReadFromJsonAsync<RuntimeLifecycleSnapshot>(RuntimeJson, cancellationToken);
         if (snapshot?.Runtime is null || snapshot.Runtime.InstanceId == Guid.Empty
             || snapshot.Events is null || snapshot.Events.Length > RuntimeLifecycleJournal.Capacity
             || snapshot.DroppedOldest < 0)
@@ -303,34 +320,45 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         response.EnsureSuccessStatusCode();
     }
 
-    public Task<ExecTool.ExecResult> ExecuteAsync(
+    public async Task<ExecTool.ExecResult> ExecuteAsync(
         Guid agentId,
+        Guid runId,
         string command,
         TimeSpan timeout,
         Guid executionId,
-        CancellationToken cancellationToken) =>
-        PostAsync<ExecTool.ExecResult>(new ExecRuntimeRequest(
-            agentId,
-            command,
-            checked((int)Math.Ceiling(timeout.TotalSeconds)),
-            executionId,
-            null,
-            null), cancellationToken);
-
-    public Task<ExecFileResult> ExecuteToFilesAsync(
-        Guid agentId,
-        string command,
-        string stdoutRelativePath,
-        string stderrRelativePath,
-        TimeSpan? timeout,
-        CancellationToken cancellationToken) =>
-        PostAsync<ExecFileResult>(new ExecRuntimeRequest(
-            agentId,
-            command,
-            timeout is null ? null : checked((int)Math.Ceiling(timeout.Value.TotalSeconds)),
-            null,
-            stdoutRelativePath,
-            stderrRelativePath), cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        var fence = FileExecutionFence ?? throw new ForegroundSettlementException(
+            "Foreground execution is unavailable until fenced runtime recovery completes; no command was sent.");
+        try
+        {
+            var result = await PostWithinDeadlineAsync<ExecTool.ExecResult>("v1/execute", new ExecRuntimeRequest(
+                agentId, command, checked((int)Math.Ceiling(timeout.TotalSeconds)),
+                executionId, null, null, fence, runId),
+                TimeSpan.FromSeconds(Math.Ceiling(timeout.TotalSeconds)) + RuntimeResponseGrace, cancellationToken);
+            if (result.Fence != fence || result.ExecutionId != executionId
+                || !result.ProcessSettlementConfirmed
+                || result.Status is not ("succeeded" or "failed" or "cancelled" or "timed_out" or "execution_failed")
+                || result.Stdout is null || result.Stderr is null
+                || !TextBounds.IsPersistable(result.Stdout) || !TextBounds.IsPersistable(result.Stderr)
+                || Encoding.UTF8.GetByteCount(result.Stdout) > ExecTool.MaxOutputBytes
+                || Encoding.UTF8.GetByteCount(result.Stderr) > ExecTool.MaxOutputBytes
+                || result.StdoutByteCount < 0 || result.StderrByteCount < 0
+                || (result.Status is "succeeded" or "failed") != (result.ExitCode is not null)
+                || result.Status == "succeeded" && result.ExitCode != 0 || result.Status == "failed" && result.ExitCode == 0)
+                throw new JsonException("Foreground execution did not return a valid owned settlement receipt.");
+            return result;
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) { throw; }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or JsonException
+            or InvalidOperationException or OperationCanceledException or TimeoutException)
+        {
+            // The request may have reached the runtime. Stop this run; its finally
+            // path closes/fences/joins the exact scope before releasing execution.
+            throw new ForegroundSettlementException(
+                "Foreground execution acknowledgement or settlement is uncertain; stop this run and join its owned scope. No command was replayed.", exception);
+        }
+    }
 
     public Task<InteractiveResult> ExecuteInteractiveAsync(
         Guid agentId,
@@ -338,7 +366,7 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
         CancellationToken cancellationToken) =>
-        PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+        PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
             arguments.Action,
             agentId,
             runId,
@@ -351,15 +379,15 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Action == "close" ? null : arguments.WaitSeconds,
             arguments.Rows,
             arguments.Columns,
-            activeSessionLimit), cancellationToken);
+            activeSessionLimit), TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
         Guid conversationId,
         PlaywrightPageTool.Arguments arguments,
         CancellationToken cancellationToken) =>
-        PostJsonAsync<PlaywrightPageResult>("v1/playwright", new PlaywrightRuntimeRequest(
-            agentId, conversationId, arguments), cancellationToken);
+        PostWithinDeadlineAsync<PlaywrightPageResult>("v1/playwright", new PlaywrightRuntimeRequest(
+            agentId, conversationId, arguments), PlaywrightPageTool.Timeout + RuntimeResponseGrace, cancellationToken);
 
     public Task<InteractiveResult> ReadInteractiveAsync(
         Guid agentId,
@@ -368,44 +396,69 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         long offset,
         int waitSeconds,
         CancellationToken cancellationToken) =>
-        PostJsonAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+        PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
             "read", agentId, runId, null, sessionId, null, null, null,
             offset, waitSeconds, null, null, null),
-            cancellationToken,
+            TimeSpan.FromSeconds(waitSeconds) + MetadataResponseTimeout, cancellationToken,
             waitForAvailability: false);
 
     public async Task<IReadOnlyList<InteractiveSessionSummary>> ListInteractiveSessionsAsync(
         Guid agentId,
         Guid runId,
         CancellationToken cancellationToken) =>
-        await PostJsonAsync<InteractiveSessionSummary[]>(
+        await PostWithinDeadlineAsync<InteractiveSessionSummary[]>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
                 "list", agentId, runId, null, null, null, null, null,
                 null, null, null, null, null),
-            cancellationToken);
+            MetadataResponseTimeout, cancellationToken);
 
     public async Task CloseInteractiveSessionsAsync(
         Guid agentId,
         Guid runId,
         CancellationToken cancellationToken) =>
-        _ = await PostJsonAsync<InteractiveCloseResponse>(
+        ValidateCloseResponse(await PostWithinDeadlineAsync<InteractiveCloseResponse>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
                 "close_run", agentId, runId, null, null, null, null, null,
                 null, null, null, null, null),
-            cancellationToken);
+            ScopeCloseResponseTimeout, cancellationToken));
 
     public async Task CloseAllInteractiveSessionsAsync(CancellationToken cancellationToken) =>
-        _ = await PostJsonAsync<InteractiveCloseResponse>(
+        ValidateCloseResponse(await PostWithinDeadlineAsync<InteractiveCloseResponse>(
             "v1/interactive",
             new InteractiveRuntimeRequest(
                 "close_all", Guid.Empty, Guid.Empty, null, null, null, null, null,
                 null, null, null, null, null),
-            cancellationToken);
+            ScopeCloseResponseTimeout, cancellationToken));
 
-    private async Task<T> PostAsync<T>(ExecRuntimeRequest request, CancellationToken cancellationToken)
-        => await PostJsonAsync<T>("v1/execute", request, cancellationToken);
+    private static void ValidateCloseResponse(InteractiveCloseResponse response)
+    {
+        if (response.Closed is < 0 or > ExecInteractiveTool.MaxTotalSessions)
+            throw new JsonException("Execution runtime returned invalid interactive cleanup metadata.");
+        if (!response.ForegroundSettlementConfirmed || response.ForegroundClosed is < 0 or > 65_536)
+            throw new JsonException("Execution runtime did not confirm foreground scope settlement.");
+    }
+
+    private Task<T> PostWithinDeadlineAsync<T>(string path, object request, TimeSpan budget,
+        CancellationToken caller, bool waitForAvailability = true)
+        => WithinDeadlineAsync(token => PostJsonAsync<T>(path, request, token, waitForAvailability), budget, caller);
+
+    private async Task<T> WithinDeadlineAsync<T>(Func<CancellationToken, Task<T>> operation, TimeSpan budget,
+        CancellationToken caller)
+    {
+        using var deadline = new CancellationTokenSource(budget, _timeProvider);
+        using var owned = new OwnedCancellationSignal(deadline.Token, caller);
+        try { return await operation(owned.Token); }
+        catch (OperationCanceledException exception) when (caller.IsCancellationRequested)
+        { throw new OperationCanceledException(exception.Message, exception, caller); }
+        catch (OperationCanceledException exception) when (deadline.IsCancellationRequested)
+        {
+            // A POST may have reached its owner. Cancellation bounds transport
+            // observation; it neither proves absence of effects nor replays them.
+            throw new TimeoutException("Execution runtime reply exceeded its operation/transport deadline. The request may have been received; no action was replayed or settlement inferred.", exception);
+        }
+    }
 
     private async Task<T> PostJsonAsync<T>(
         string path,
@@ -418,6 +471,10 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         else
             await EnsureTokenAsync(cancellationToken);
         using var response = await _client.PostAsJsonAsync(path, request, cancellationToken);
+        // Enforce the private wire bound even with an injected HttpClient. More
+        // importantly, duplicate case aliases cannot turn conflicting cleanup
+        // metadata into last-property-wins proof of physical settlement.
+        await response.Content.LoadIntoBufferAsync(MaximumRuntimeResponseBytes, cancellationToken);
         if (!response.IsSuccessStatusCode)
         {
             var detail = await response.Content.ReadAsStringAsync(cancellationToken);
@@ -426,7 +483,10 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
                 $"Execution runtime returned HTTP {(int)response.StatusCode}: {detail}");
         }
 
-        return await response.Content.ReadFromJsonAsync<T>(cancellationToken)
+        using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
+        using var document = await JsonDocument.ParseAsync(stream, cancellationToken: cancellationToken);
+        ValidateFileControlProperties(document.RootElement);
+        return document.RootElement.Deserialize<T>(RuntimeJson)
                ?? throw new InvalidOperationException("Execution runtime returned an empty response.");
     }
 
@@ -520,11 +580,15 @@ internal static class ExecRuntimeHost
             Path.GetFullPath(workspaceRoot)));
 
         var builder = WebApplication.CreateSlimBuilder(args[1..]);
+        builder.Services.ConfigureHttpJsonOptions(options =>
+            options.SerializerOptions.NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict);
         builder.WebHost.ConfigureKestrel(options =>
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
         var app = builder.Build();
         if (Environment.ProcessId != 1)
             throw new InvalidOperationException("The isolated execution runtime must own PID 1 of its container lifetime.");
+        ExecSandbox.ProtectRuntimeOwner();
+        FileProcessOwner.InitializeProofRoot();
         await using var fileExecutions = new TrackedFileExecutionRegistry(RuntimeIdentity.Current.InstanceId);
         var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager();
@@ -559,22 +623,33 @@ internal static class ExecRuntimeHost
             ExecRuntimeRequest request,
             HttpContext context) =>
         {
-            using var executionLifetime = CancellationTokenSource.CreateLinkedTokenSource(
-                context.RequestAborted, app.Lifetime.ApplicationStopping);
             try
             {
                 Validate(request);
                 var workspace = workspaces.EnsureAgentWorkspace(request.AgentId);
                 if (request.StdoutRelativePath is null)
                 {
-                    var result = await ExecTool.ExecuteAsync(
-                        request.Command,
-                        workspace,
-                        TimeSpan.FromSeconds(request.TimeoutSeconds!.Value),
-                        executionLifetime.Token,
-                        request.ExecutionId,
-                        useTrustedLauncher: true);
-                    return Results.Ok(result);
+                    ExecTool.ExecResult? foreground = null;
+                    var receipt = await fileExecutions.DispatchAsync(request.FileFence!, request.ExecutionId!.Value,
+                        async (owner, token) =>
+                        {
+                            foreground = await ExecTool.ExecuteAsync(request.Command, workspace,
+                                TimeSpan.FromSeconds(request.TimeoutSeconds!.Value), token, request.ExecutionId,
+                                useTrustedLauncher: true, processOwner: owner);
+                            return new ExecFileResult(foreground.Status, foreground.ExitCode, foreground.Error,
+                                foreground.StdoutByteCount, foreground.StderrByteCount);
+                        }, app.Lifetime.ApplicationStopping,
+                        new ForegroundExecutionScope(request.AgentId, request.RunId!.Value), context.RequestAborted);
+                    foreground ??= new(receipt.Status, "", "", receipt.ExitCode, receipt.Error);
+                    return Results.Ok(foreground with
+                    {
+                        Status = receipt.Status,
+                        ExitCode = receipt.ExitCode,
+                        Error = receipt.Error,
+                        ProcessSettlementConfirmed = receipt.ProcessSettlementConfirmed,
+                        Fence = receipt.Fence,
+                        ExecutionId = receipt.ExecutionId
+                    });
                 }
 
                 if (request.FileFence is null || request.ExecutionId is null || request.ExecutionId == Guid.Empty)
@@ -619,14 +694,23 @@ internal static class ExecRuntimeHost
             {
                 var arguments = ValidateInteractive(request);
                 if (request.Action == "close_all")
-                    return Results.Ok(new InteractiveCloseResponse(
-                        await interactiveSessions.CloseAllAsync()));
+                {
+                    var foreground = fileExecutions.CloseAllForegroundAsync(context.RequestAborted);
+                    var interactive = interactiveSessions.CloseAllAsync();
+                    await Task.WhenAll(foreground, interactive);
+                    return Results.Ok(new InteractiveCloseResponse(interactive.Result, foreground.Result, true));
+                }
 
                 if (request.Action == "list")
                     return Results.Ok(interactiveSessions.List(request.AgentId, request.RunId));
                 if (request.Action == "close_run")
+                {
+                    var foreground = fileExecutions.CloseForegroundScopeAsync(request.AgentId, request.RunId, context.RequestAborted);
+                    var interactive = interactiveSessions.CloseRunAsync(request.AgentId, request.RunId);
+                    await Task.WhenAll(foreground, interactive);
                     return Results.Ok(new InteractiveCloseResponse(
-                        await interactiveSessions.CloseRunAsync(request.AgentId, request.RunId)));
+                        interactive.Result, foreground.Result, true));
+                }
                 if (request.Action == "read")
                     return Results.Ok(await interactiveSessions.ReadAsync(
                         request.AgentId,
@@ -690,7 +774,9 @@ internal static class ExecRuntimeHost
         var foreground = request.StdoutRelativePath is null && request.StderrRelativePath is null;
         if (foreground)
         {
-            if (request.FileFence is not null || request.ExecutionId is null || request.ExecutionId == Guid.Empty
+            if (request.FileFence is null || request.FileFence.RuntimeInstanceId == Guid.Empty || request.FileFence.Generation < 0
+                || request.RunId is null || request.RunId == Guid.Empty
+                || request.ExecutionId is null || request.ExecutionId == Guid.Empty
                 || request.TimeoutSeconds is null
                 || !RuntimeSettingsDefaults.IsValidForegroundExecTimeoutSeconds(
                     request.TimeoutSeconds.Value))
@@ -788,7 +874,11 @@ internal sealed record ExecRuntimeRequest(
     Guid? ExecutionId,
     string? StdoutRelativePath,
     string? StderrRelativePath,
-    ExecFileFence? FileFence = null);
+    ExecFileFence? FileFence = null,
+    Guid? RunId = null);
+
+internal sealed class ForegroundSettlementException(string message, Exception? inner = null)
+    : Exception(message, inner);
 
 internal sealed record ExecFileResult(
     string Status,
@@ -855,6 +945,15 @@ internal static class ExecFileExecution
             stderrTask = process.StandardError.BaseStream.CopyToAsync(
                 stderr, readerShutdown.Token);
             await process.WaitForExitAsync(linked.Token);
+            if (useTrustedLauncher && !owner.ConfirmSettlement())
+            {
+                await ExecTool.FinishReadersBestEffortAsync(process, readerShutdown, stdoutTask, stderrTask);
+                await stdout.FlushAsync(CancellationToken.None);
+                await stderr.FlushAsync(CancellationToken.None);
+                return Result("execution_failed", null,
+                    "Trusted supervisor exited without protected process-settlement proof. Owned children remain unconfirmed; controlled isolated-runtime recovery is required. No command was replayed.",
+                    stdout, stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
+            }
             if (await ExecTool.TerminateRemainingProcessGroupAsync(processGroupId))
             {
                 await ExecTool.FinishReadersBestEffortAsync(

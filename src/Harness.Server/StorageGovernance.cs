@@ -22,12 +22,32 @@ internal sealed record StorageGovernanceStatus(
     long ChannelPayloadCount,
     long ChannelPayloadBytes,
     long EligibleChannelPayloadCount,
-    bool CanonicalHistoryAutomaticDeletion);
+    bool CanonicalHistoryAutomaticDeletion,
+    long PendingManagedCopyRetirements,
+    long BlockedManagedCopyRetirements);
 
 internal sealed class StorageGovernanceStore
 {
     internal const int MinimumAgeDays = 120;
     internal const int CleanupBatchSize = 100;
+    // One predicate governs status and final locked retirement selection. Age
+    // does not retire files still participating in active source/run work.
+    private const string StagedEligibilitySql = """
+        attachment.message_id IS NULL AND attachment.created_at<@cutoff
+        AND attachment.workspace_relative_path IN (
+            'inbox/'||attachment.id::text||'/'||attachment.original_file_name,
+            'outbox/'||attachment.id::text||'/'||attachment.original_file_name)
+        AND octet_length(attachment.original_file_name)<=240
+        AND strpos(attachment.original_file_name,'/')=0 AND strpos(attachment.original_file_name,E'\\')=0
+        AND attachment.original_file_name NOT IN ('.','..') AND attachment.original_file_name !~ '[[:cntrl:]]'
+        AND NOT EXISTS(SELECT 1 FROM runs active_run WHERE active_run.conversation_id=attachment.conversation_id
+            AND active_run.status IN ('queued','running'))
+        AND NOT EXISTS(SELECT 1 FROM tool_executions active_tool WHERE active_tool.id=attachment.source_tool_execution_id
+            AND active_tool.status IN ('pending','running'))
+        AND NOT EXISTS(SELECT 1 FROM channel_inbound_events active_source WHERE active_source.id=attachment.source_channel_event_id
+            AND active_source.status IN ('received','processing'))
+        AND NOT EXISTS(SELECT 1 FROM managed_attachment_retirements retirement WHERE retirement.attachment_id=attachment.id)
+        """;
     private readonly string _connectionString;
     private readonly WorkspaceSettings _workspaces;
     private readonly TimeProvider _timeProvider;
@@ -57,7 +77,7 @@ internal sealed class StorageGovernanceStore
         Guid ownerUserId,
         CancellationToken cancellationToken = default)
     {
-        const string sql = """
+        var sql = $"""
             SELECT pg_database_size(current_database()),
               (SELECT count(*) FROM messages WHERE owner_user_id=@owner),
               (SELECT COALESCE(sum(octet_length(content)), 0) FROM messages WHERE owner_user_id=@owner),
@@ -65,8 +85,8 @@ internal sealed class StorageGovernanceStore
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NOT NULL),
               (SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL),
               (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL),
-              (SELECT count(*) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL AND created_at < @cutoff),
-              (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments WHERE owner_user_id=@owner AND message_id IS NULL AND created_at < @cutoff),
+              (SELECT count(*) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
+              (SELECT COALESCE(sum(byte_length), 0) FROM message_attachments attachment WHERE owner_user_id=@owner AND {StagedEligibilitySql}),
               (SELECT count(*) FROM agent_memories WHERE owner_user_id=@owner),
               (SELECT COALESCE(sum(pg_column_size(memory)), 0) FROM agent_memories memory WHERE owner_user_id=@owner),
               (SELECT count(*) FROM agent_memories memory
@@ -146,7 +166,10 @@ internal sealed class StorageGovernanceStore
                     AND event.run_id IS NOT NULL AND EXISTS (
                       SELECT 1 FROM messages message
                       WHERE message.run_id=event.run_id AND message.owner_user_id=@owner
-                        AND message.role='user'))));
+                        AND message.role='user')))),
+              (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner AND completed_at IS NULL),
+              (SELECT count(*) FROM managed_attachment_retirements WHERE owner_user_id=@owner
+                AND completed_at IS NULL AND (automatic_attempts>=8 OR last_error_code IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed')));
             """;
         var cutoff = Cutoff();
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -166,7 +189,7 @@ internal sealed class StorageGovernanceStore
             reader.GetInt64(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10),
             reader.GetInt64(11), reader.GetInt64(12), reader.GetInt64(13), reader.GetInt64(14),
             reader.GetInt64(15), reader.GetInt64(16), reader.GetInt64(17),
-            reader.GetInt64(18), false);
+            reader.GetInt64(18), false, reader.GetInt64(19), reader.GetInt64(20));
     }
 
     internal async Task<int> RetireSemanticIndexesAsync(
@@ -270,43 +293,96 @@ internal sealed class StorageGovernanceStore
     internal async Task<int> RemoveAbandonedStagedFilesAsync(
         CancellationToken cancellationToken = default)
     {
-        const string selectSql = """
-            SELECT id, agent_id, workspace_relative_path
-            FROM message_attachments
-            WHERE message_id IS NULL AND created_at < @cutoff
-            ORDER BY created_at, id
-            FOR UPDATE SKIP LOCKED
-            LIMIT @limit;
-            """;
-        var candidates = new List<(Guid Id, Guid AgentId, string RelativePath)>();
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
-        await using (var command = new NpgsqlCommand(selectSql, connection, transaction))
+        var failures = new List<Exception>();
+        var pending = new List<ManagedAttachmentRetirement>();
+        var completed = 0;
+        await using (var selection = new NpgsqlConnection(_connectionString))
         {
-            command.Parameters.AddWithValue("cutoff", Cutoff());
-            command.Parameters.AddWithValue("limit", CleanupBatchSize);
-            await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-            while (await reader.ReadAsync(cancellationToken))
-                candidates.Add((reader.GetGuid(0), reader.GetGuid(1), reader.GetString(2)));
+            await selection.OpenAsync(cancellationToken);
+            await using (var due = new NpgsqlCommand($"""
+            SELECT {ManagedAttachmentRetirements.ReceiptColumns} FROM managed_attachment_retirements
+            WHERE completed_at IS NULL AND available_at<=clock_timestamp() AND automatic_attempts<8
+                AND (last_error_code IS NULL OR last_error_code NOT IN ('copy_changed','copy_not_regular','active_attachment','capture_unconfirmed'))
+            ORDER BY available_at,created_at,attachment_id LIMIT @limit;
+            """, selection))
+            {
+                due.Parameters.AddWithValue("limit", CleanupBatchSize);
+                await using var reader = await due.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken))
+                    pending.Add(ManagedAttachmentRetirement.ReadReceipt(reader));
+            }
         }
-        var removed = 0;
-        foreach (var item in candidates)
+        foreach (var copy in pending)
         {
-            // Cross-filesystem/database atomicity is impossible. Removing the
-            // exact managed copy first is retry-safe: a crash leaves the
-            // canonical staged row, while an I/O failure keeps it discoverable.
-            if (!AttachmentWorkspace.TryDeleteManagedCopy(
-                    _workspaces, item.Id, item.AgentId, item.RelativePath)) continue;
-            await using var delete = new NpgsqlCommand("""
-                DELETE FROM message_attachments
-                WHERE id=@id AND message_id IS NULL;
-                """, connection, transaction);
-            delete.Parameters.AddWithValue("id", item.Id);
-            removed += await delete.ExecuteNonQueryAsync(cancellationToken);
+            try
+            {
+                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _workspaces, copy,
+                        explicitReconciliation: false, cancellationToken)) completed++;
+            }
+            catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
         }
-        await transaction.CommitAsync(cancellationToken);
-        return removed;
+        var candidates = new List<ManagedAttachmentRetirement>();
+        var current = new List<ManagedAttachmentRetirement>();
+        await using (var registration = new NpgsqlConnection(_connectionString))
+        {
+            await registration.OpenAsync(cancellationToken);
+            await using (var select = new NpgsqlCommand($"""
+            SELECT {ManagedAttachmentRetirements.Columns} FROM message_attachments attachment
+            WHERE {StagedEligibilitySql} ORDER BY created_at,id LIMIT @limit;
+            """, registration))
+            {
+                select.Parameters.AddWithValue("cutoff", Cutoff());
+                select.Parameters.AddWithValue("limit", CleanupBatchSize - pending.Count);
+                await using var reader = await select.ExecuteReaderAsync(cancellationToken);
+                while (await reader.ReadAsync(cancellationToken)) candidates.Add(ManagedAttachmentRetirement.Read(reader));
+            }
+            if (candidates.Count > 0)
+            {
+                await using var transaction = await registration.BeginTransactionAsync(cancellationToken);
+                foreach (var owner in candidates.Select(copy => copy.OwnerUserId).Distinct().Order())
+                    await ManagedAttachmentRetirements.LockOwnerAsync(registration, transaction, owner, cancellationToken);
+                await using (var locked = new NpgsqlCommand($"""
+                SELECT {ManagedAttachmentRetirements.Columns} FROM message_attachments attachment
+                WHERE id=ANY(@ids) AND {StagedEligibilitySql} ORDER BY created_at,id FOR UPDATE SKIP LOCKED;
+                """, registration, transaction))
+                {
+                    locked.Parameters.AddWithValue("ids", candidates.Select(copy => copy.Id).ToArray());
+                    locked.Parameters.AddWithValue("cutoff", Cutoff());
+                    await using var reader = await locked.ExecuteReaderAsync(cancellationToken);
+                    while (await reader.ReadAsync(cancellationToken)) current.Add(ManagedAttachmentRetirement.Read(reader));
+                }
+                foreach (var copy in current)
+                    await ManagedAttachmentRetirements.RecordAsync(registration, transaction, copy, "abandoned", cancellationToken);
+                await ManagedAttachmentRetirements.CommitAsync(registration, transaction, _connectionString, current, cancellationToken);
+            }
+        }
+        foreach (var copy in current)
+        {
+            try
+            {
+                if (await ManagedAttachmentRetirements.CleanupAsync(_connectionString, _workspaces, copy,
+                        explicitReconciliation: false, cancellationToken)) completed++;
+            }
+            catch (AttachmentRetirementCleanupException failure) { failures.Add(failure); }
+        }
+        if (failures.Count > 0)
+            throw new AggregateException("Staged sources were durably retired, but bounded physical cleanup has pending copies.", failures);
+        await using (var pruning = new NpgsqlConnection(_connectionString))
+        {
+            await pruning.OpenAsync(cancellationToken);
+            await using (var prune = new NpgsqlCommand("""
+            WITH expired AS (SELECT attachment_id FROM managed_attachment_retirements
+                WHERE completed_at<@cutoff ORDER BY completed_at,attachment_id FOR UPDATE SKIP LOCKED LIMIT @limit)
+            DELETE FROM managed_attachment_retirements retirement USING expired
+                WHERE retirement.attachment_id=expired.attachment_id;
+            """, pruning))
+            {
+                prune.Parameters.AddWithValue("cutoff", Cutoff());
+                prune.Parameters.AddWithValue("limit", CleanupBatchSize);
+                await prune.ExecuteNonQueryAsync(cancellationToken);
+            }
+        }
+        return completed;
     }
 
     internal async Task<int> PruneDuplicateChannelPayloadsAsync(
@@ -426,7 +502,7 @@ internal sealed class StorageGovernanceWorker(
                     catch (Exception exception)
                     {
                         failed = true;
-                        logger.LogWarning(exception,
+                        if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
                             "Storage governance {MaintenanceClass} maintenance failed; it will be retried",
                             name);
                         return 0;
@@ -447,7 +523,7 @@ internal sealed class StorageGovernanceWorker(
                     store.RemoveTerminalChannelMessageMutationsAsync);
                 if (retired > 0 || staged > 0 || channel > 0 || topology > 0
                     || mutations > 0)
-                    logger.LogInformation(
+                    if (logger.IsEnabled(LogLevel.Information)) logger.LogInformation(
                         "Storage governance retired {RetiredVectors} semantic indexes, removed {RemovedStagedFiles} abandoned staged files, pruned {PrunedChannelPayloads} duplicate channel payloads, removed {RemovedTopologyEvents} applied channel topology events, and removed {RemovedMessageMutations} terminal channel message mutations",
                         retired, staged, channel, topology, mutations);
             }
@@ -458,7 +534,7 @@ internal sealed class StorageGovernanceWorker(
             catch (Exception exception)
             {
                 failed = true;
-                logger.LogWarning(exception, "Storage governance pass failed; it will be retried");
+                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Storage governance pass failed; it will be retried");
             }
             await Task.Delay(failed ? FailureRetryInterval : Interval, stoppingToken);
         }

@@ -1301,10 +1301,13 @@ internal static class FeatureEndpoints
         Guid conversationId,
         Guid? beforeId,
         bool? history,
+        bool? succeededOnly,
+        int? limit,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
+        if (limit is < 1 or > 50) return Invalid("Compaction page limit must be from 1 to 50.");
         const string sql = """
             SELECT EXISTS (
                 SELECT 1 FROM conversations
@@ -1331,14 +1334,15 @@ internal static class FeatureEndpoints
                    AND selected.owner_user_id = candidate.owner_user_id
                 WHERE candidate.conversation_id = @conversation_id
                   AND candidate.owner_user_id = @owner_user_id
+                  AND (NOT @succeeded_only OR candidate.status='succeeded')
                   AND (@before_id IS NULL OR (candidate.created_at, candidate.id) < (
                       SELECT cursor.created_at, cursor.id FROM conversation_compactions cursor
                       WHERE cursor.id = @before_id AND cursor.conversation_id = @conversation_id
                         AND cursor.owner_user_id = @owner_user_id))
-                ORDER BY (NOT @history AND @before_id IS NULL AND EXISTS (
+                ORDER BY (NOT @history AND NOT @succeeded_only AND @before_id IS NULL AND EXISTS (
                              SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id)) DESC,
                          candidate.created_at DESC, candidate.id DESC
-                LIMIT 50
+                LIMIT @limit
             ) cc
             INNER JOIN conversations c
                 ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
@@ -1350,6 +1354,8 @@ internal static class FeatureEndpoints
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("history", history == true);
+        command.Parameters.AddWithValue("succeeded_only", succeededOnly == true);
+        command.Parameters.AddWithValue("limit", limit ?? 50);
         command.Parameters.Add("before_id", NpgsqlTypes.NpgsqlDbType.Uuid).Value = (object?)beforeId ?? DBNull.Value;
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
@@ -1366,9 +1372,7 @@ internal static class FeatureEndpoints
         Guid conversationId,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
-        ConversationCompactionMaintenance maintenance,
-        IHostApplicationLifetime lifetime,
-        ILoggerFactory loggerFactory,
+        ManualConversationCompactionService manualCompaction,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -1402,25 +1406,18 @@ internal static class FeatureEndpoints
             TimeSpan.FromSeconds(reader.GetInt32(5)), true, reader.GetInt32(7),
             reader.IsDBNull(8) ? null : reader.GetInt32(8),
             reader.IsDBNull(9) ? "{}" : reader.GetString(9));
-        var ownerUserId = currentIdentity.User.Id;
-        var logger = loggerFactory.CreateLogger("ManualConversationCompaction");
-        _ = Task.Run(async () =>
+        var admission = manualCompaction.TrySchedule(currentIdentity.User.Id, conversationId, provider);
+        if (admission == ManualCompactionAdmission.Duplicate)
+            return Results.Conflict(new { error = "Conversation compaction is already admitted." });
+        if (admission is ManualCompactionAdmission.Capacity or ManualCompactionAdmission.Stopping)
         {
-            try
+            return Results.Json(new
             {
-                await maintenance.CompactOrdinaryAsync(
-                    ownerUserId, conversationId, provider, lifetime.ApplicationStopping);
-            }
-            catch (OperationCanceledException) when (lifetime.ApplicationStopping.IsCancellationRequested)
-            {
-                // Shutdown recovery marks any durable pending compaction interrupted.
-            }
-            catch (Exception exception)
-            {
-                logger.LogError(exception,
-                    "Manual conversation compaction failed for {ConversationId}", conversationId);
-            }
-        });
+                error = admission == ManualCompactionAdmission.Capacity
+                ? "Manual compaction capacity is occupied; no preparation was started."
+                : "Manual compaction is stopping; no preparation was started."
+            }, statusCode: StatusCodes.Status503ServiceUnavailable);
+        }
         return Results.Accepted($"/api/conversations/{conversationId:D}/compactions",
             new ConversationCompactionOutcome("pending",
                 "Conversation compaction is running in the background."));
@@ -2248,7 +2245,7 @@ internal static class FeatureEndpoints
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
         var response = ReadExecJob(reader, conversationId, capacity);
-        var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
+        var agentWorkspace = Path.Combine(workspaceSettings.RootPath, reader.GetGuid(12).ToString("D"));
         var stdoutTail = ExecJobStore.ReadTail(
             agentWorkspace, conversationId, jobId, response.StdoutPath, "stdout.log");
         var stderrTail = ExecJobStore.ReadTail(
@@ -2259,6 +2256,10 @@ internal static class FeatureEndpoints
             StderrBytes = Math.Max(response.StderrBytes, stderrTail.Bytes),
             StdoutTail = stdoutTail.Text,
             StderrTail = stderrTail.Text,
+            StdoutTailAvailable = stdoutTail.Available,
+            StderrTailAvailable = stderrTail.Available,
+            StdoutTailError = stdoutTail.Error,
+            StderrTailError = stderrTail.Error,
             StdoutTruncated = Math.Max(response.StdoutBytes, stdoutTail.Bytes)
                 > ExecJobStore.TailBytes,
             StderrTruncated = Math.Max(response.StderrBytes, stderrTail.Bytes)
@@ -2353,7 +2354,7 @@ internal static class FeatureEndpoints
     private sealed record ContextEstimateRequest(string? CandidateMessage, Guid? ResumeRunId = null);
     private sealed record ProviderMutationRequest(
         string? Name, string? Type, string? BaseUrl, string? Model,
-        int RequestTimeoutSeconds, bool Enabled, int DisplayOrder,
+        int RequestTimeoutSeconds, [property: System.Text.Json.Serialization.JsonRequired] bool Enabled, int DisplayOrder,
         int? EmbeddingDimensions, JsonElement? Configuration);
 
     private static bool TryNormalizeProviderRequest(
@@ -2454,5 +2455,7 @@ internal static class FeatureEndpoints
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
         string? StdoutPath, string? StderrPath, string StdoutTail = "", string StderrTail = "",
         bool StdoutTruncated = false, bool StderrTruncated = false,
-        ExecJobSchedulingPolicy.Scheduling? Scheduling = null);
+        ExecJobSchedulingPolicy.Scheduling? Scheduling = null,
+        bool? StdoutTailAvailable = null, bool? StderrTailAvailable = null,
+        string? StdoutTailError = null, string? StderrTailError = null);
 }
