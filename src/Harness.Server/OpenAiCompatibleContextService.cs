@@ -334,7 +334,7 @@ internal sealed class OpenAiCompatibleContextService
             await CountVllmPromptTokensAsync(
                 provider,
                 () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
-                    provider.Model, [HarnessMessage.Instruction(string.Empty)], "auto"),
+                    provider.Model, [HarnessMessage.User("Harness compatibility probe.")], "auto"),
                 probeTimeout.Token);
             return new(
                 new ProviderContextCapability(ProviderContextState.Available, context),
@@ -836,7 +836,7 @@ internal sealed class OpenAiCompatibleContextService
         string providerLabel = "llama.cpp") =>
         SendJsonAsync(provider, HttpMethod.Get, endpoint, null, maxBytes, cancellationToken, providerLabel);
 
-    private async Task<JsonDocument> SendJsonAsync(
+    internal async Task<JsonDocument> SendJsonAsync(
         OpenAiCompatibleEndpoint provider,
         HttpMethod method,
         string endpoint,
@@ -845,7 +845,8 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         string providerLabel = "llama.cpp",
         bool promptMeasurement = false,
-        bool visualInput = false)
+        bool visualInput = false,
+        bool allowDuplicateProperties = true)
     {
         using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
@@ -891,6 +892,7 @@ internal sealed class OpenAiCompatibleContextService
             var document = await JsonDocument.ParseAsync(bounded, new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
+                AllowDuplicateProperties = allowDuplicateProperties,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 32
             }, cancellationToken);

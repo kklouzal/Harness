@@ -8,7 +8,7 @@ Harness is a self-hosted agent runtime built with ASP.NET Core, PostgreSQL, and 
 
 | Area | Capabilities |
 |---|---|
-| Model execution | Provider plugins for llama.cpp, vLLM, and native Codex; independent provider defaults for background functions and media. |
+| Model execution | Provider plugins for llama.cpp, vLLM, TensorFold, and native Codex; independent provider defaults for background functions and media. |
 | Durable work | Canonical transcripts, ordered tool results, cancellation, isolated scheduled occurrences, background jobs, timers, and bounded subagents. |
 | Workspace tools | Shell commands, interactive terminals, confined file operations, Playwright browser sessions, and persistent per-agent files. |
 | Intent and learning | Persistent hierarchical goals, explicit/factual memory, curated Wiki knowledge, and a shared **Skill Library** available to all your agents. |

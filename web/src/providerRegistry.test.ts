@@ -50,6 +50,24 @@ const plugins = decodeProviderPlugins([
     capabilityNames: ['health', 'authentication', 'interactiveAuthentication'],
     supportedPurposes: ['chat'], configurationFields: [],
   },
+  {
+    type: 'tensorfold', displayName: 'TensorFold', capabilities: 0,
+    capabilityNames: ['health'],
+    supportedPurposes: ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator'],
+    configurationFields: [
+      httpConfigurationFields[0],
+      ...['thinkingKeyword', 'thinkingOnValue', 'thinkingOffValue'].map((key) => ({
+        key, label: key, kind: 'string', required: false,
+        helpText: null, minimum: null, maximum: null,
+        maximumLength: key === 'thinkingKeyword' ? 64 : 128, projectionName: null,
+      })),
+      {
+        key: 'thinkingTopLevel', label: 'Send thinking override at request top level',
+        kind: 'boolean', required: false, helpText: null, minimum: null, maximum: null,
+        maximumLength: null, projectionName: null,
+      },
+    ],
+  },
 ])
 const decodeProviders = (value: unknown) => decodeProviderRecords(value, plugins)
 const providerDraft = (provider?: Parameters<typeof makeProviderDraft>[0]) =>
@@ -183,6 +201,42 @@ test('provider decoding orders records and omits owner ids', () => {
 test('provider decoding accepts first-class vLLM records', () => {
   const [provider] = decodeProviders([rawProvider({ type: 'vllm' })])
   assert.equal(provider.type, 'vllm')
+})
+
+test('TensorFold records round-trip through descriptor-driven configuration and background roles', () => {
+  const baseUrl = 'http://192.168.1.50:8888/v1/'
+  const configuration = {
+    baseUrl, thinkingKeyword: 'enable_thinking', thinkingOnValue: 'true',
+    thinkingOffValue: 'false', thinkingTopLevel: false,
+  }
+  const [provider] = decodeProviders([rawProvider({
+    type: 'tensorfold', name: 'TensorFold', model: 'Qwen3.8-Flash-Next',
+    baseUrl, configuration,
+    isDefaultGoalLedger: true, isDefaultSkillLearning: true,
+    isDefaultCompaction: true, isDefaultMemoryCurator: true,
+  })])
+  const draft = providerDraft(provider)
+  assert.deepEqual(validateProviderDraft(draft), {})
+  assert.deepEqual(providerRequest(draft, 0), {
+    name: 'TensorFold', type: 'tensorfold', model: 'Qwen3.8-Flash-Next',
+    requestTimeoutSeconds: 120, enabled: true, displayOrder: 0,
+    configuration,
+  })
+  assert.equal(provider.isDefaultGoalLedger, true)
+  assert.equal(provider.isDefaultSkillLearning, true)
+  assert.equal(provider.isDefaultCompaction, true)
+  assert.equal(provider.isDefaultMemoryCurator, true)
+  const plugin = plugins.find((item) => item.type === 'tensorfold')
+  assert.equal(plugin?.displayName, 'TensorFold')
+  for (const purpose of ['chat', 'goalLedger', 'skillLearning', 'compaction', 'memoryCurator'] as const) {
+    assert.equal(providerSupportsPurpose(plugin, purpose), true)
+  }
+  for (const purpose of ['embedding', 'speechToText', 'textToSpeech', 'imageGeneration'] as const) {
+    assert.equal(providerSupportsPurpose(plugin, purpose), false)
+  }
+  assert.equal(providerSupports(plugin, 'health'), true)
+  assert.equal(providerSupports(plugin, 'interactiveAuthentication'), false)
+  assert.ok(validateProviderDraft({ ...draft, configuration: { baseUrl: '' } }).configuration?.baseUrl)
 })
 
 test('provider decoding enforces plugin-specific URL bounds', () => {

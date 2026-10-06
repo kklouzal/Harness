@@ -43,6 +43,97 @@ public sealed class ProviderRegistryTests
     }
 
     [Theory]
+    [InlineData("http://192.168.1.50:8888", "http://192.168.1.50:8888/")]
+    [InlineData("http://192.168.1.50:8888/v1", "http://192.168.1.50:8888/v1/")]
+    [InlineData(" http://192.168.1.50:8888/v1/ ", "http://192.168.1.50:8888/v1/")]
+    [InlineData("https://tensorfold.invalid/prefix/v1", "https://tensorfold.invalid/prefix/v1/")]
+    public void TensorFoldConfigurationPreservesRootAndVersionedBaseUrls(
+        string endpoint, string expected)
+    {
+        Assert.True(ProviderConfig.TryNormalize(
+            " TensorFold ", ProviderTypes.TensorFold, endpoint, " served-model ", 120,
+            true, 0, null, TensorFoldProviderAdapter.PluginDescriptor,
+            out var input, out var error), error);
+
+        Assert.Equal("TensorFold", input!.Name);
+        Assert.Equal(ProviderTypes.TensorFold, input.Type);
+        Assert.Equal("served-model", input.Model);
+        Assert.Equal(expected, input.BaseUrl);
+        Assert.Null(input.EmbeddingDimensions);
+        using var configuration = JsonDocument.Parse(input.ConfigurationJson);
+        Assert.Equal(expected, configuration.RootElement.GetProperty("baseUrl").GetString());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("ftp://192.168.1.50:8888/v1")]
+    [InlineData("http://user:password@192.168.1.50:8888/v1")]
+    [InlineData("http://192.168.1.50:8888/v1?key=value")]
+    [InlineData("http://192.168.1.50:8888/v1#fragment")]
+    public void TensorFoldConfigurationRejectsInvalidTransportEndpoints(string? endpoint)
+    {
+        Assert.False(ProviderConfig.TryNormalize(
+            "TensorFold", ProviderTypes.TensorFold, endpoint, "served-model", 120,
+            true, 0, null, TensorFoldProviderAdapter.PluginDescriptor,
+            out var input, out var error));
+
+        Assert.Null(input);
+        Assert.NotNull(error);
+    }
+
+    [Fact]
+    public void TensorFoldConfigurationRejectsUnsupportedEmbeddingAndUnknownFields()
+    {
+        Assert.False(ProviderConfig.TryNormalize(
+            "TensorFold", ProviderTypes.TensorFold, "http://192.168.1.50:8888/v1",
+            "served-model", 120, true, 0, 768, TensorFoldProviderAdapter.PluginDescriptor,
+            out _, out var dimensionsError));
+        Assert.Contains("not supported", dimensionsError, StringComparison.Ordinal);
+
+        using var document = JsonDocument.Parse("""
+            {"baseUrl":"http://192.168.1.50:8888/v1","unsupportedSecret":"value"}
+            """);
+        Assert.False(ProviderConfig.TryNormalize(
+            "TensorFold", ProviderTypes.TensorFold, "served-model", 120, true, 0,
+            document.RootElement, TensorFoldProviderAdapter.PluginDescriptor,
+            out _, out var unknownError));
+        Assert.Contains("not supported", unknownError, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("{\"thinkingKeyword\":\"enable_thinking\"}")]
+    [InlineData("{\"thinkingKeyword\":\"enable_thinking\",\"thinkingOnValue\":\"true\",\"thinkingOffValue\":\"true\"}")]
+    [InlineData("{\"thinkingKeyword\":\"messages\",\"thinkingOnValue\":\"true\",\"thinkingOffValue\":\"false\"}")]
+    [InlineData("{\"thinkingKeyword\":\"enable_thinking\",\"thinkingOnValue\":\"true\",\"thinkingOffValue\":\"false\",\"thinkingTopLevel\":true}")]
+    public void TensorFoldConfigurationRejectsIncompleteUnsafeOrIneffectiveThinkingOverrides(string overrides)
+    {
+        using var document = JsonDocument.Parse(overrides[..^1]
+            + ",\"baseUrl\":\"http://192.168.1.50:8888/v1\"}");
+
+        Assert.False(ProviderConfig.TryNormalize("TensorFold", ProviderTypes.TensorFold,
+            "selected-model", 120, true, 0, document.RootElement,
+            TensorFoldProviderAdapter.PluginDescriptor, out var input, out var error));
+
+        Assert.Null(input);
+        Assert.Contains("Thinking", error, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public void TensorFoldConfigurationAcceptsCompleteNativeTemplateThinkingOverride()
+    {
+        using var document = JsonDocument.Parse("""
+            {"baseUrl":"http://192.168.1.50:8888/v1","thinkingKeyword":"enable_thinking","thinkingOnValue":"true","thinkingOffValue":"false","thinkingTopLevel":false}
+            """);
+
+        Assert.True(ProviderConfig.TryNormalize("TensorFold", ProviderTypes.TensorFold,
+            "selected-model", 120, true, 0, document.RootElement,
+            TensorFoldProviderAdapter.PluginDescriptor, out var input, out var error), error);
+
+        Assert.NotNull(input);
+        Assert.Equal("http://192.168.1.50:8888/v1/", input.BaseUrl);
+    }
+
+    [Theory]
     [InlineData("bad\0name", "model")]
     [InlineData("provider", "bad\0model")]
     public void ProviderFieldsRejectUnpersistableText(string name, string model)
@@ -623,6 +714,85 @@ public sealed class ProviderRegistryTests
         finally
         {
             await PostgresTestSupport.DeleteUsers(connectionString, users.ToArray());
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task TensorFoldRegistryRoundTripsConfigurationAndRejectsUnsupportedEmbeddingPurpose()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await InitializeConfiguredAsync(connectionString, "tensorfold-registry-owner");
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var descriptor = factory.Services.GetRequiredService<ProviderPluginDescriptorCatalog>()
+                .Get(ProviderTypes.TensorFold);
+            Assert.Equal("TensorFold", descriptor.DisplayName);
+
+            using var createdResponse = await client.PostAsJsonAsync("/api/providers", new
+            {
+                name = " TensorFold ",
+                type = ProviderTypes.TensorFold,
+                model = " served-model ",
+                requestTimeoutSeconds = 120,
+                enabled = true,
+                displayOrder = 1,
+                configuration = new { baseUrl = "http://192.168.1.50:8888/v1" }
+            });
+            Assert.Equal(HttpStatusCode.Created, createdResponse.StatusCode);
+            var created = (await createdResponse.Content.ReadFromJsonAsync<ProviderResponse>())!;
+            Assert.Equal(ProviderTypes.TensorFold, created.Type);
+            Assert.Equal("TensorFold", created.Name);
+            Assert.Equal("served-model", created.Model);
+            Assert.Equal("http://192.168.1.50:8888/v1/", created.BaseUrl);
+            Assert.Null(created.EmbeddingDimensions);
+            Assert.Equal(created.BaseUrl, created.Configuration.GetProperty("baseUrl").GetString());
+
+            await AssertStatusAsync(HttpStatusCode.NoContent, client.PutAsJsonAsync(
+                $"/api/providers/{created.Id}", new
+                {
+                    name = "TensorFold updated",
+                    type = ProviderTypes.TensorFold,
+                    model = "served-model",
+                    requestTimeoutSeconds = 300,
+                    enabled = true,
+                    displayOrder = 1,
+                    configuration = new { baseUrl = "http://192.168.1.50:8888" }
+                }));
+
+            var updated = Assert.Single(
+                (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
+                provider => provider.Id == created.Id);
+            Assert.Equal("TensorFold updated", updated.Name);
+            Assert.Equal("http://192.168.1.50:8888/", updated.BaseUrl);
+            Assert.Equal(300, updated.RequestTimeoutSeconds);
+            Assert.Equal(updated.BaseUrl, updated.Configuration.GetProperty("baseUrl").GetString());
+
+            foreach (var purpose in new[] { "chat", "compaction", "memory-curator", "goal-ledger", "skill-learning" })
+                await AssertStatusAsync(HttpStatusCode.NoContent,
+                    client.PutAsync($"/api/providers/default-{purpose}/{created.Id}", null));
+            var selected = Assert.Single(
+                (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
+                provider => provider.Id == created.Id);
+            Assert.True(selected.IsDefaultChat);
+            Assert.True(selected.IsDefaultCompaction);
+            Assert.True(selected.IsDefaultMemoryCurator);
+            Assert.True(selected.IsDefaultGoalLedger);
+            Assert.True(selected.IsDefaultSkillLearning);
+
+            await AssertStatusAsync(HttpStatusCode.Conflict,
+                client.PutAsync($"/api/providers/default-embedding/{created.Id}", null));
+            foreach (var purpose in new[] { "speech-to-text", "text-to-speech", "image-generation" })
+                await AssertStatusAsync(HttpStatusCode.Conflict,
+                    client.PutAsync($"/api/providers/default-{purpose}/{created.Id}", null));
+            Assert.DoesNotContain(
+                (await client.GetFromJsonAsync<ProviderResponse[]>("/api/providers"))!,
+                provider => provider.IsDefaultEmbedding);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
         }
     }
 

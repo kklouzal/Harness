@@ -59,6 +59,26 @@ test('model catalog decoding preserves HTTP catalogs without invented reasoning 
   assert.equal(catalog.models[0].supportedReasoningEfforts, null)
 })
 
+test('TensorFold model selection preserves context and only reported reasoning and media', () => {
+  const catalog = decodeProviderModelCatalog(rawCatalog({
+    providerType: 'tensorfold',
+    models: [rawModel({
+      id: 'Qwen3.8-Flash-Next',
+      name: null, displayName: null, description: null,
+      contextMaximum: 262144,
+      supportedReasoningEfforts: null, defaultReasoningEffort: null,
+      inputModalities: ['text', 'image'], isDefault: true,
+    })],
+  }))
+  assert.equal(catalog.providerType, 'tensorfold')
+  assert.equal(catalog.models[0].contextMaximum, 262144)
+  assert.deepEqual(catalog.models[0].inputModalities, ['text', 'image'])
+  assert.deepEqual(deriveProviderSelection(catalog, null), {
+    providerId: 'provider-a', model: 'Qwen3.8-Flash-Next', reasoningEffort: null,
+  })
+  assert.equal(selectionForModel(catalog, 'invented-model'), null)
+})
+
 test('model catalog decoding accepts truthful unavailable responses and rejects malformed metadata', () => {
   const unavailable = decodeProviderModelCatalog(rawCatalog({
     availability: 'unavailable',

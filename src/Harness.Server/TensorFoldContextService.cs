@@ -1,0 +1,215 @@
+using System.Text.Json;
+
+// Exact measurement comes from the versioned Harness launcher running inside
+// TensorFold, not a local approximation of its tokenizer or image expansion.
+internal sealed class TensorFoldContextService(
+    OpenAiCompatibleContextService contextService,
+    ThinkingControlDiscovery thinkingDiscovery)
+{
+    internal OpenAiCompatibleContextService Shared => contextService;
+
+    internal async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        using var models = await SendAsync(provider, "v1/models", null, cancellationToken);
+        var result = ReadModels(models.RootElement);
+        var selected = result.FirstOrDefault(model => model.Id == provider.Model)
+            ?? (result.Count == 1 ? result[0] : null);
+        if (selected is null) return result;
+        using var health = await SendAsync(provider, "health", null, cancellationToken);
+        var context = ReadContext(health.RootElement);
+        var efforts = await thinkingDiscovery.ResolveReasoningEffortsAsync(
+            provider with { Model = selected.Id }, cancellationToken);
+        return result.Select(model => model.Id == selected.Id
+            ? model with { ContextMaximum = context, SupportedReasoningEfforts = efforts }
+            : model).ToArray();
+    }
+
+    internal async Task<ProviderMetadata> GetMetadataAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        ProviderContextCapability capability = new(ProviderContextState.Unavailable, null);
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(provider.RequestTimeout < TimeSpan.FromSeconds(2)
+                ? provider.RequestTimeout : TimeSpan.FromSeconds(2));
+            var metadata = await GetOrchestrationMetadataAsync(provider, timeout.Token);
+            capability = metadata.Capability;
+            // Metadata checks the required endpoint without optional thinking probes.
+            var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+                provider.Model, [HarnessMessage.User("Harness compatibility probe.")],
+                stream: false, maxCompletionTokens: 1, tools: []);
+            await CountAsync(provider, payload, timeout.Token);
+            return metadata;
+        }
+        catch (Exception exception) when (exception is ProviderContextUnavailableException
+            or HttpRequestException or IOException or TimeoutException
+            || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            return new(capability, new(ProviderCompatibilityState.Unavailable,
+                "TensorFold requires the Harness compatibility launcher with exact /v1/tokenize support; "
+                + "no stock TensorFold launch flag provides it. "
+                + (exception is ProviderContextUnavailableException ? exception.Message : "Provider metadata was unavailable.")));
+        }
+    }
+
+    internal async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        using var models = await SendAsync(provider, "v1/models", null, cancellationToken);
+        if (!ReadModels(models.RootElement).Any(model => model.Id == provider.Model))
+            throw new ProviderContextDiagnosticException("TensorFold configured model was absent from model metadata.");
+        using var health = await SendAsync(provider, "health", null, cancellationToken);
+        return new(new(ProviderContextState.Available, ReadContext(health.RootElement)),
+            new(ProviderCompatibilityState.Compatible, null));
+    }
+
+    internal async Task<int> CountPromptTokensAsync(
+        ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools,
+        CancellationToken cancellationToken, string? reasoningEffort = null)
+    {
+        var control = reasoningEffort is null
+            ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
+            : ThinkingControl.ReasoningEffort(reasoningEffort);
+        var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            provider.Model, messages, stream: false, maxCompletionTokens: 1,
+            toolChoice: toolChoice switch
+            {
+                HarnessToolChoice.Auto => "auto",
+                HarnessToolChoice.Required => "required",
+                _ => throw new ArgumentOutOfRangeException(nameof(toolChoice))
+            }, tools: tools, thinkingControl: control,
+            thinkingTokenBudgetFieldName: "thinking_budget");
+        return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasVisualInput));
+    }
+
+    internal async Task<int> CountPlainPromptTokensAsync(
+        ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+        HarnessTextCompletionOptions? options, CancellationToken cancellationToken)
+    {
+        var control = options?.EnableThinking is null ? null
+            : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(options.EnableThinking);
+        var payload = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            provider.Model, messages, 1, enableThinking: options?.EnableThinking,
+            jsonSchema: options?.JsonSchema, function: options?.Function,
+            thinkingControl: control, additionalFunction: options?.AdditionalFunction,
+            thinkingTokenBudget: options?.ThinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget");
+        return await CountAsync(provider, payload, cancellationToken);
+    }
+
+    internal async Task<bool> ProbeRuntimeSystemMessageAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        const string first = "HARNESS_TENSORFOLD_SYSTEM_BEGIN";
+        const string late = "HARNESS_TENSORFOLD_SYSTEM_LATE";
+        const string afterTools = "HARNESS_TENSORFOLD_SYSTEM_AFTER_TOOLS";
+        var messages = new[]
+        {
+            HarnessMessage.Instruction(first), HarnessMessage.User("Earlier user message."),
+            HarnessMessage.Assistant("Earlier reply."), HarnessMessage.RuntimeInstruction(late),
+            HarnessMessage.User("Current user message."),
+            HarnessMessage.Assistant(null, [new HarnessToolCall("probe", ContextTools.StatusName, "{}")]),
+            HarnessMessage.ToolResult("probe", "Completed probe tool."),
+            HarnessMessage.GoalGuidance(afterTools, systemRole: true)
+        };
+        var serialized = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            provider.Model, messages, false, 1);
+        var payload = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(serialized)!;
+        payload["return_prompt"] = JsonSerializer.SerializeToElement(true);
+        using var document = await SendAsync(provider, "v1/tokenize", JsonSerializer.SerializeToUtf8Bytes(payload),
+            cancellationToken, promptMeasurement: true);
+        if (!document.RootElement.TryGetProperty("prompt", out var value) || value.ValueKind != JsonValueKind.String)
+            return false;
+        var prompt = ReadText(value);
+        var firstIndex = prompt.IndexOf(first, StringComparison.Ordinal);
+        var lateIndex = prompt.IndexOf(late, StringComparison.Ordinal);
+        var toolIndex = prompt.IndexOf(afterTools, StringComparison.Ordinal);
+        return firstIndex >= 0 && lateIndex > firstIndex && toolIndex > lateIndex;
+    }
+
+    private async Task<int> CountAsync(ProviderConfig provider, byte[] payload,
+        CancellationToken cancellationToken, bool visualInput = false)
+    {
+        using var document = await SendAsync(provider, "v1/tokenize", payload, cancellationToken,
+            promptMeasurement: true, visualInput: visualInput);
+        var root = document.RootElement;
+        if (!root.TryGetProperty("harness_tokenizer_version", out var version)
+            || version.ValueKind != JsonValueKind.Number || !version.TryGetInt32(out var revision) || revision != 1
+            || !root.TryGetProperty("model", out var model) || model.ValueKind != JsonValueKind.String
+            || ReadText(model) != provider.Model
+            || !root.TryGetProperty("context_length", out var context) || context.ValueKind != JsonValueKind.Number
+            || !context.TryGetInt32(out var maximum) || maximum <= 0
+            || !root.TryGetProperty("count", out var count) || count.ValueKind != JsonValueKind.Number
+            || !count.TryGetInt32(out var result) || result < 0)
+            throw new ProviderContextDiagnosticException("TensorFold tokenize response has no valid non-negative integer count.");
+        return result;
+    }
+
+    private async Task<JsonDocument> SendAsync(ProviderConfig provider, string endpoint,
+        byte[]? payload, CancellationToken cancellationToken, bool promptMeasurement = false, bool visualInput = false)
+    {
+        try
+        {
+            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            timeout.CancelAfter(provider.RequestTimeout);
+            return await contextService.SendJsonAsync(
+                new(TensorFoldEndpoint.Root(provider), provider.Model, provider.RequestTimeout),
+                payload is null ? HttpMethod.Get : HttpMethod.Post, endpoint, payload,
+                promptMeasurement ? OpenAiCompatibleContextService.MaxTemplateResponseBytes
+                    : OpenAiCompatibleContextService.MaxMetadataResponseBytes,
+                timeout.Token, "TensorFold", promptMeasurement, visualInput, allowDuplicateProperties: false);
+        }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or TimeoutException
+            || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+        {
+            throw new ProviderContextDiagnosticException("TensorFold context metadata or exact prompt counting was unavailable.", exception);
+        }
+    }
+
+    private static int ReadContext(JsonElement health)
+    {
+        if (!health.TryGetProperty("ok", out var ok) || ok.ValueKind != JsonValueKind.True
+            || !health.TryGetProperty("backend", out var backend) || backend.ValueKind != JsonValueKind.String
+            || ReadText(backend) != "tensorfold"
+            || !health.TryGetProperty("context_length", out var context)
+            || context.ValueKind != JsonValueKind.Number || !context.TryGetInt32(out var maximum) || maximum <= 0)
+            throw new ProviderContextDiagnosticException("TensorFold health metadata has no valid runtime context maximum.");
+        return maximum;
+    }
+
+    private static IReadOnlyList<ProviderModel> ReadModels(JsonElement root)
+    {
+        if (!root.TryGetProperty("data", out var data) || data.ValueKind != JsonValueKind.Array
+            || data.GetArrayLength() > 1000)
+            throw new ProviderContextDiagnosticException("TensorFold model metadata has no valid data array.");
+        var models = new List<ProviderModel>();
+        foreach (var item in data.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("id", out var id)
+                || id.ValueKind != JsonValueKind.String)
+                throw new ProviderContextDiagnosticException("TensorFold model metadata has an invalid model identity.");
+            var identity = ReadText(id);
+            if (!ProviderResultContract.ValidText(identity, ProviderConfig.MaxModelLength))
+                throw new ProviderContextDiagnosticException("TensorFold model metadata has an invalid model identity.");
+            models.Add(new(identity));
+        }
+        return ProviderModelCatalogContract.Normalize(models);
+    }
+
+    private static string ReadText(JsonElement value)
+    {
+        try
+        {
+            var text = value.GetString()!;
+            if (!TextBounds.IsPersistable(text))
+                throw new ProviderContextDiagnosticException("TensorFold metadata contains invalid Unicode text.");
+            return text;
+        }
+        catch (InvalidOperationException exception)
+        {
+            throw new ProviderContextDiagnosticException("TensorFold metadata contains invalid Unicode text.", exception);
+        }
+    }
+}

@@ -97,7 +97,7 @@ internal static partial class ProviderConfiguration
             canonical.Add(field.Key, value);
         }
 
-        if (descriptor.Type is ProviderTypes.Vllm or ProviderTypes.LlamaCpp
+        if (descriptor.Type is ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold
             && !ThinkingControlDiscovery.ValidateConfiguration(JsonSerializer.SerializeToElement(canonical), out var thinkingError))
             return Fail(thinkingError!, out normalized, out error);
         var json = JsonSerializer.Serialize(canonical);

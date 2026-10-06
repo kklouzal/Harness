@@ -11,13 +11,21 @@ public sealed class OpenAiCompatibleContextServiceTests
     [Fact]
     public async Task MetadataCompatibilityDoesNotRunOptionalThinkingDiscovery()
     {
-        var handler = new RecordingHandler((request, _) =>
+        var handler = new RecordingHandler(async (request, _) =>
         {
             var path = request.RequestUri!.AbsolutePath;
             Assert.True(path is "/prefix/v1/models" or "/prefix/tokenize");
-            return Task.FromResult(path == "/prefix/v1/models"
+            if (path == "/prefix/tokenize")
+            {
+                using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                var messages = payload.RootElement.GetProperty("messages");
+                Assert.Equal("user", messages[0].GetProperty("role").GetString());
+                Assert.Equal("Harness compatibility probe.", messages[0].GetProperty("content").GetString());
+                return Json("""{"count":10}""");
+            }
+            return path == "/prefix/v1/models"
                 ? Json("""{"data":[{"id":"selected","max_model_len":8192}]}""")
-                : Json("""{"count":10}"""));
+                : throw new InvalidOperationException("Unexpected provider path.");
         });
         var provider = Provider() with { Type = ProviderTypes.Vllm, ConfigurationJson = "{}" };
         var metadata = await CreateService(handler).GetVllmMetadataAsync(provider, CancellationToken.None);

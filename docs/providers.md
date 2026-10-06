@@ -4,7 +4,7 @@
 
 Settings manages owner-scoped provider records. A plugin defines its configuration fields and capability interfaces; Core owns admission, durable transcripts, tools, execution, continuations and failure handling. A declared feature, a successful metadata probe and a usable model are different things. Health checks do not generate content merely to claim a capability.
 
-The shipped chat paths include llama.cpp, vLLM and native Codex. Installed descriptors also expose embeddings, speech and image-generation providers. Use the descriptor-driven Settings form rather than assuming every provider accepts the same endpoint, authentication or model fields.
+The shipped chat paths include llama.cpp, vLLM, TensorFold and native Codex. Installed descriptors also expose embeddings, speech and image-generation providers. Use the descriptor-driven Settings form rather than assuming every provider accepts the same endpoint, authentication or model fields.
 
 A conversation selects a provider/model/thinking configuration. Admission snapshots that selection into the queued run, preserving historical attribution if the registry changes later. Missing/disabled selected providers reject new admission explicitly; a default change is not a silent reroute of existing conversations.
 
@@ -25,11 +25,97 @@ On upgrade, the skill-learning selection can be seeded from the prior goal selec
 
 ## OpenAI-compatible transports
 
-llama.cpp and vLLM adapters translate the shared transcript/tool catalogue into their supported chat APIs. Ordinary conversational generation streams with automatic tool selection. Goal/skill work uses non-streaming private function submissions; eligible goal observations can choose between their bounded helper and terminal submission. These functions are not added to the public agent catalogue.
+llama.cpp, vLLM and TensorFold adapters translate the shared transcript/tool catalogue into their supported chat APIs. Ordinary conversational generation streams with automatic tool selection. Goal/skill work uses non-streaming private function submissions; eligible goal observations can choose between their bounded helper and terminal submission. These functions are not added to the public agent catalogue.
 
 The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
 
 Exact prompt measurement is provider-specific. llama.cpp uses its template/tokenization facilities with the actual selected model and matching generation options; vLLM uses its supported model/tokenization contract. Training context size, another model’s metadata, byte length, or cumulative usage is not substituted for runtime capacity. Required measurement follows the configured timeout and cancellation; informational probes have their own short deadline.
+
+## TensorFold
+
+Select **TensorFold** in Settings and enter the server root or OpenAI API base, for example
+`http://192.168.1.50:8888/v1`. Discover models and select the served model name; this deployment
+serves `Qwen3.8-Flash-Next`. TensorFold is a separate provider type (`tensorfold`), with its own
+server contract. It can be selected independently for chat, Goal Ledger, skill learning,
+compaction, and memory curation. Embeddings, speech, and image generation use their own providers.
+
+The installed server audited for this integration is TensorFold **0.6.1**, commit
+`17c73e189f5e6a5304cda7ea37f086f9c49b4788`. It supplies OpenAI chat/tool and structured-output
+APIs and supports image and video data URLs when launched with `--vision` and a suitable model. The current
+deployment already enables `--vision --vision-max-images 50 --thinking` and uses
+`--context 262144`. Optional `--vision-urls` permits server-side retrieval of public HTTP(S)
+image URLs; Harness's data URL input does not require it. Model/API support still governs the
+available input modalities. The audited Flash-Next CUDA frontend accepts at most two video clips,
+64 MiB per clip and 96 MiB total, sampling at 2 fps up to 256 frames. Video decoding requires
+PyAV. These native limits apply during both exact counting and generation.
+Harness also applies its existing 32 MiB serialized visual-request limit, including data URL encoding.
+
+Stock TensorFold 0.6.1 has **no tool-aware tokenization or template API**: `/tokenize` and
+`/v1/tokenize` are absent. No launch flag adds exact prompt counting. Harness supplies a
+project-owned [compatibility launcher](../scripts/tensorfold_harness.py) that adds generation-free
+`POST /v1/tokenize` using TensorFold's native preparation of the loaded model, tool definitions,
+chat template, request options, and image/video expansion. It leaves installed TensorFold dependencies
+unchanged and requires TensorFold 0.6.1 with the CUDA backend. Counting oversized history is
+permitted so compaction can reduce it; image safety limits still apply. Missing required counting
+is reported explicitly; an estimated count is not a substitute.
+
+Install the launcher at `/opt/harness/tensorfold_harness.py` in a derivative container image.
+Replace the `tensorfold` executable with `python3 /opt/harness/tensorfold_harness.py`, keeping the
+existing `serve MODEL` arguments, mounted model path, and launch flags. The launcher requires
+`--thinking-budget 0` (the existing server default) so each request can choose its own budget.
+For example, replace `MODEL` below with the existing container's model path:
+
+```bash
+python3 /opt/harness/tensorfold_harness.py serve MODEL \
+  --host 0.0.0.0 --port 8888 --name Qwen3.8-Flash-Next \
+  --parallel 4 --context 262144 --kv-dtype int8 \
+  --mtp-drafts 4 --mtp-confidence .50 \
+  --temperature 1 --top-p .95 --top-k 20 --max-tokens 32768 \
+  --decode-share .5 --ple-on-ssd \
+  --vision --vision-max-images 50 --thinking --thinking-budget 0
+```
+
+The audited container also lacks the optional `xgrammar` dependency needed to enforce JSON-schema
+responses, including Memory Wiki curation. The [derivative Dockerfile](../deploy/tensorfold/Dockerfile)
+installs supported pinned
+grammar dependencies (`xgrammar==0.2.8`, within TensorFold's `>=0.2.8,<0.3` requirement), preserving
+the TensorFold version/source and the existing CUDA stack, and installs the launcher as its entrypoint.
+Build and verify that image before replacing a running container. No launch flag installs this dependency.
+Required private-function submissions and ordinary tools use the native tool API and do not
+depend on JSON-schema grammar support.
+
+Harness discovers reasoning controls and selectable effort by comparing stable native token
+renderings through the launcher's endpoint. The template can map several protocol names to the
+same level; Harness advertises only distinct renderings instead of manufacturing choices.
+Counting and generation receive the same selected top-level `reasoning_effort`. Harness sends
+positive budgets as native `thinking_budget`, maps its unrestricted `-1` to native `0`, and
+disables thinking when Harness requests a zero budget.
+
+TensorFold's prefix cache is engine-owned. Its API has no per-request reuse toggle, so Harness's
+background reuse switches do not disable it. Native
+`usage.prompt_tokens_details.cached_tokens` records cache reads. Harness reads
+`tensorfold.prefill_s`, `decode_s`, and `decode_tps`, converting native seconds to milliseconds
+for timing displays. The current parallel CUDA path omits `decode_tps`; throughput remains
+unknown when absent. Cache-read tokens still occupy context.
+
+Additional supported launch controls are:
+
+| Flag | Behavior |
+|---|---|
+| `--thinking` / `--no-thinking` | Enable or disable the server's reasoning default. |
+| `--reasoning-effort low\|medium\|high\|xhigh` | Set the default reasoning effort. |
+| `--thinking-budget 0` | Required by the Harness launcher: native `0` is unlimited, and Harness selects the per-request budget. |
+| `--prompt-cache-gib GiB` | Bound engine prompt-cache memory; `0` disables it. |
+| `--checkpoint-slots N` | Configure prefix checkpoint capacity. |
+| `--snapshot-dir path\|none` | Select the disk-snapshot directory, or disable snapshots with `none`. |
+| `--spill-gib GiB` | Bound disk spilling; requires a snapshot directory. |
+| `--vision-urls` | Permit public HTTP(S) image retrieval when needed. |
+
+Tools and structured output are API features; vLLM-specific auto-tool-choice, parser, and
+token-metrics flags are not TensorFold flags. Cache sizing, concurrency, KV dtype, speculative
+decoding, and disk placement are deployment choices. Validate them against the served model and
+hardware rather than treating them as client compatibility requirements. The web **Help** tab
+also documents TensorFold setup and launch controls.
 
 ## Native Codex
 

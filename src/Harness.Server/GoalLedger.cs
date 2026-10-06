@@ -147,9 +147,9 @@ internal sealed record GoalLedgerProviderBootstrapSettings(
         if (!int.TryParse(timeoutValue, out var seconds) || seconds is < 1 or > 600)
             throw new InvalidOperationException(
                 "Configuration 'GoalLedger:RequestTimeoutSeconds' must be an integer from 1 to 600.");
-        if (type is not ProviderTypes.LlamaCpp and not ProviderTypes.Vllm)
+        if (type is not ProviderTypes.LlamaCpp and not ProviderTypes.Vllm and not ProviderTypes.TensorFold)
             throw new InvalidOperationException(
-                "Configuration 'GoalLedger:ProviderType' must be llama.cpp or vllm.");
+                "Configuration 'GoalLedger:ProviderType' must be llama.cpp, vllm, or tensorfold.");
         return new(baseUrl!, model, TimeSpan.FromSeconds(seconds), type);
     }
 }

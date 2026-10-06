@@ -290,6 +290,8 @@ spec:
           image: harness-exec-runtime:48ba32d
           imagePullPolicy: IfNotPresent
           env:
+            - name: GoalLedger__Mode
+              value: shadow
             - name: HARNESS_EXEC_WORKSPACE_ROOT
               value: /workspaces
             - name: HARNESS_EXEC_RUNTIME_SOCKET

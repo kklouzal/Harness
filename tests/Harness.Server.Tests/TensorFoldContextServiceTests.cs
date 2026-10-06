@@ -1,0 +1,340 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class TensorFoldContextServiceTests
+{
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task MetadataRequiresExactTokenizerSupportWithoutOptionalThinkingDiscovery(bool tokenizerInstalled)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
+            request.RequestUri!.AbsolutePath switch
+            {
+                "/prefix/v1/models" => TensorFoldTestHttpClientFactory.Json(
+                    "{\"data\":[{\"id\":\"selected-model\",\"n_ctx_train\":262144}]}"),
+                "/prefix/health" => TensorFoldTestHttpClientFactory.Json(
+                    "{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":8192}"),
+                "/prefix/v1/tokenize" when tokenizerInstalled => TensorFoldTestHttpClientFactory.TokenCount(12),
+                "/prefix/v1/tokenize" => new HttpResponseMessage(HttpStatusCode.NotFound),
+                _ => throw new InvalidOperationException("Metadata must not run optional thinking discovery.")
+            }));
+
+        var metadata = await CreateService(factory).GetMetadataAsync(
+            Provider(), TestContext.Current.CancellationToken);
+
+        Assert.Equal("available", metadata.Capability.Status);
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        Assert.Equal(tokenizerInstalled ? "compatible" : "unavailable", metadata.Compatibility.Status);
+        if (!tokenizerInstalled)
+            Assert.Contains("/v1/tokenize", metadata.Compatibility.Detail, StringComparison.Ordinal);
+        Assert.Equal(["/prefix/health", "/prefix/v1/models", "/prefix/v1/tokenize"],
+            factory.Requests.Select(request => request.Path).Order());
+        using var payload = JsonDocument.Parse(factory.Requests.Single(
+            request => request.Path == "/prefix/v1/tokenize").Body!);
+        Assert.False(payload.RootElement.TryGetProperty("reasoning_effort", out _));
+        Assert.False(payload.RootElement.TryGetProperty("chat_template_kwargs", out _));
+    }
+
+    [Theory]
+    [InlineData("{\"ok\":true,\"backend\":42,\"context_length\":8192}")]
+    [InlineData("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":\"8192\"}")]
+    [InlineData("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":0}")]
+    [InlineData("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":-1}")]
+    [InlineData("{\"ok\":false,\"backend\":\"tensorfold\",\"context_length\":8192}")]
+    [InlineData("[]")]
+    public async Task OrchestrationRejectsMalformedRuntimeContextInsideProviderBoundary(string health)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(request.RequestUri!.AbsolutePath == "/prefix/health"
+                ? health : "{\"data\":[{\"id\":\"selected-model\"}]}")));
+
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).GetOrchestrationMetadataAsync(Provider(), TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task OrchestrationRejectsConfiguredModelAbsentFromNativeCatalog()
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json("{\"data\":[{\"id\":\"another-model\"}]}")));
+
+        var error = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).GetOrchestrationMetadataAsync(Provider(), TestContext.Current.CancellationToken));
+
+        Assert.Contains("configured model", error.Message, StringComparison.Ordinal);
+        Assert.Single(factory.Requests);
+    }
+
+    [Theory]
+    [InlineData("count", "-1")]
+    [InlineData("count", "\"12\"")]
+    [InlineData("count", "1.5")]
+    [InlineData("count", "2147483648")]
+    [InlineData("model", "\"wrong-model\"")]
+    [InlineData("model", "false")]
+    [InlineData("context_length", "0")]
+    [InlineData("context_length", "\"8192\"")]
+    [InlineData("harness_tokenizer_version", "2")]
+    [InlineData("harness_tokenizer_version", "\"1\"")]
+    public async Task ExactCountingRejectsInvalidCountOrTokenizerIdentity(string field, string invalidJson)
+    {
+        var response = new Dictionary<string, object?>
+        {
+            ["count"] = 12,
+            ["model"] = "selected-model",
+            ["context_length"] = 8192,
+            ["harness_tokenizer_version"] = 1
+        };
+        response[field] = JsonSerializer.Deserialize<JsonElement>(invalidJson);
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(response))));
+
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
+        Assert.Single(factory.Requests);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("[]")]
+    [InlineData("{\"count\":1}")]
+    [InlineData("{\"count\":1,\"count\":2,\"model\":\"selected-model\",\"context_length\":8192,\"harness_tokenizer_version\":1}")]
+    public async Task ExactCountingRejectsMissingAmbiguousOrNonObjectEnvelope(string json)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(json)));
+
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task TokenCountingEnforcesBoundedResponseSize()
+    {
+        var json = JsonSerializer.Serialize(new
+        {
+            count = 12,
+            padding = new string('x',
+            OpenAiCompatibleContextService.MaxTemplateResponseBytes)
+        });
+        var factory = new TensorFoldTestHttpClientFactory((_, _) =>
+            Task.FromResult(TensorFoldTestHttpClientFactory.Json(json)));
+
+        await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() =>
+            CreateService(factory).CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RuntimeSystemRoleProbeUsesBoundedRenderedPromptAndRequiresMarkerOrder(bool validOrder)
+    {
+        var prompt = validOrder
+            ? "HARNESS_TENSORFOLD_SYSTEM_BEGIN then HARNESS_TENSORFOLD_SYSTEM_LATE then HARNESS_TENSORFOLD_SYSTEM_AFTER_TOOLS"
+            : "HARNESS_TENSORFOLD_SYSTEM_LATE then HARNESS_TENSORFOLD_SYSTEM_BEGIN then HARNESS_TENSORFOLD_SYSTEM_AFTER_TOOLS";
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(new { prompt }))));
+
+        var supported = await CreateService(factory).ProbeRuntimeSystemMessageAsync(
+            Provider(), TestContext.Current.CancellationToken);
+
+        Assert.Equal(validOrder, supported);
+        var request = Assert.Single(factory.Requests);
+        Assert.Equal("/prefix/v1/tokenize", request.Path);
+        using var payload = JsonDocument.Parse(request.Body!);
+        Assert.True(payload.RootElement.GetProperty("return_prompt").GetBoolean());
+        Assert.Equal(8, payload.RootElement.GetProperty("messages").GetArrayLength());
+    }
+
+    [Theory]
+    [InlineData("health", """{"ok":true,"backend":"\uD800","context_length":8192}""")]
+    [InlineData("models", """{"data":[{"id":"\uD800"}]}""")]
+    [InlineData("count", """{"count":12,"model":"\uD800","context_length":8192,"harness_tokenizer_version":1}""")]
+    [InlineData("prompt", """{"prompt":"\uD800"}""")]
+    public async Task MalformedUnicodeRemainsContainedInsideProviderBoundary(string surface, string malformed)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(request.RequestUri!.AbsolutePath switch
+            {
+                "/prefix/health" => surface == "health" ? malformed
+                    : "{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":8192}",
+                "/prefix/v1/models" => surface == "models" ? malformed
+                    : "{\"data\":[{\"id\":\"selected-model\"}]}",
+                "/prefix/v1/tokenize" => malformed,
+                _ => throw new InvalidOperationException("Unexpected provider route.")
+            })));
+        var service = CreateService(factory);
+        Task InvokeAsync() => surface switch
+        {
+            "health" or "models" => service.GetOrchestrationMetadataAsync(
+                Provider(), TestContext.Current.CancellationToken),
+            "count" => service.CountPlainPromptTokensAsync(Provider(),
+                [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken),
+            _ => service.ProbeRuntimeSystemMessageAsync(Provider(), TestContext.Current.CancellationToken)
+        };
+
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(InvokeAsync);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeCountingPreservesImageAndVideoToolResultInput(bool video)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) =>
+        {
+            Assert.Equal("/prefix/v1/tokenize", request.RequestUri!.AbsolutePath);
+            return Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(1123));
+        });
+        var messages = video ? VllmVideoViewTests.Messages(includeImage: false)
+            : VllmImageViewTests.Messages();
+        var provider = Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+
+        Assert.Equal(1123, await CreateService(factory).CountPromptTokensAsync(provider,
+            messages, HarnessToolChoice.Auto, HarnessToolCatalog.All,
+            TestContext.Current.CancellationToken));
+
+        using var payload = JsonDocument.Parse(Assert.Single(factory.Requests).Body!);
+        Assert.Equal(video ? "video_url" : "image_url", payload.RootElement.GetProperty("messages")[4]
+            .GetProperty("content")[1].GetProperty("type").GetString());
+    }
+
+    [Theory]
+    [InlineData("http://provider.invalid/", "/")]
+    [InlineData("http://provider.invalid/v1", "/")]
+    [InlineData("http://provider.invalid/v1/", "/")]
+    [InlineData("http://provider.invalid/prefix/", "/prefix/")]
+    [InlineData("http://provider.invalid/prefix/v1/", "/prefix/")]
+    public void RuntimeRootPreservesProxyPrefixAndRemovesOnlyVersionSuffix(string endpoint, string root)
+    {
+        Assert.Equal(root, TensorFoldEndpoint.Root(Provider(endpoint)).AbsolutePath);
+    }
+
+    [Theory]
+    [InlineData("http://provider.invalid/prefix/", "/prefix/v1/tokenize")]
+    [InlineData("http://provider.invalid/prefix/v1/", "/prefix/v1/tokenize")]
+    public async Task ForegroundCountingUsesSelectedToolsAndVersionedNativeTokenizer(
+        string endpoint, string path)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((request, _) =>
+        {
+            Assert.Equal(path, request.RequestUri!.AbsolutePath);
+            return Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(42));
+        });
+        var service = CreateService(factory);
+        var provider = Provider(endpoint) with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+        var schema = JsonSerializer.Deserialize<JsonElement>("""
+            {"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}
+            """);
+        IReadOnlyList<HarnessToolDefinition> tools = [new("lookup", "Look up a record.", schema)];
+        IReadOnlyList<HarnessMessage> messages =
+        [
+            HarnessMessage.Instruction("Use the supplied lookup tool."),
+            HarnessMessage.User("Find the record.")
+        ];
+
+        var count = await service.CountPromptTokensAsync(
+            provider, messages, HarnessToolChoice.Required, tools, TestContext.Current.CancellationToken);
+
+        Assert.Equal(42, count);
+        var request = Assert.Single(factory.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        using var payload = JsonDocument.Parse(request.Body!);
+        Assert.Equal("selected-model", payload.RootElement.GetProperty("model").GetString());
+        Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
+        var tool = Assert.Single(payload.RootElement.GetProperty("tools").EnumerateArray());
+        Assert.Equal("lookup", tool.GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal(2, payload.RootElement.GetProperty("messages").GetArrayLength());
+        Assert.False(payload.RootElement.GetProperty("stream").GetBoolean());
+    }
+
+    [Fact]
+    public async Task PlainCountingKeepsOnlyPrivateFunctionSubmissionAndThinkingPolicy()
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) =>
+            Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(73)));
+        var service = CreateService(factory);
+        var provider = Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+        var function = new HarnessFunctionDefinition("submit_result", "Submit the result.",
+            JsonSerializer.Deserialize<JsonElement>("""
+                {"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}
+                """));
+
+        var count = await service.CountPlainPromptTokensAsync(provider,
+            [HarnessMessage.User("Return the bounded result.")],
+            new(EnableThinking: false, Function: function), TestContext.Current.CancellationToken);
+
+        Assert.Equal(73, count);
+        var request = Assert.Single(factory.Requests);
+        Assert.Equal("/prefix/v1/tokenize", request.Path);
+        using var payload = JsonDocument.Parse(request.Body!);
+        var tool = Assert.Single(payload.RootElement.GetProperty("tools").EnumerateArray());
+        Assert.Equal("submit_result", tool.GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal("submit_result", payload.RootElement.GetProperty("tool_choice")
+            .GetProperty("function").GetProperty("name").GetString());
+        Assert.False(payload.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
+        Assert.False(payload.RootElement.TryGetProperty("response_format", out _));
+    }
+
+    internal static ProviderConfig Provider(string endpoint = "http://provider.invalid/prefix/v1/") =>
+        new(Guid.NewGuid(), Guid.NewGuid(), "TensorFold", ProviderTypes.TensorFold,
+            new Uri(endpoint), "selected-model", TimeSpan.FromSeconds(30), true, 0);
+
+    internal static TensorFoldContextService CreateService(IHttpClientFactory factory) =>
+        new(new(factory), new(factory));
+}
+
+internal sealed class TensorFoldTestHttpClientFactory(
+    Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> responder) : IHttpClientFactory
+{
+    private readonly object requestLock = new();
+    private readonly List<TensorFoldTestRequest> requests = [];
+    private readonly Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> requestResponder = responder;
+
+    internal IReadOnlyList<TensorFoldTestRequest> Requests
+    {
+        get { lock (requestLock) return requests.ToArray(); }
+    }
+
+    public HttpClient CreateClient(string name) => new(new Handler(this))
+    {
+        Timeout = Timeout.InfiniteTimeSpan
+    };
+
+    internal static HttpResponseMessage Json(string json, HttpStatusCode status = HttpStatusCode.OK) =>
+        new(status) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+
+    internal static HttpResponseMessage TokenCount(int count) => Json(JsonSerializer.Serialize(new
+    {
+        count,
+        model = "selected-model",
+        context_length = 8192,
+        harness_tokenizer_version = 1
+    }));
+
+    internal static HttpResponseMessage Sse(string text) =>
+        new(HttpStatusCode.OK) { Content = new StringContent(text, Encoding.UTF8, "text/event-stream") };
+
+    private sealed class Handler(TensorFoldTestHttpClientFactory factory) : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null
+                ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+            lock (factory.requestLock)
+                factory.requests.Add(new(request.Method, request.RequestUri!.AbsolutePath, body));
+            return await factory.requestResponder(request, cancellationToken);
+        }
+    }
+}
+
+internal sealed record TensorFoldTestRequest(HttpMethod Method, string Path, string? Body);

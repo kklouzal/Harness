@@ -126,6 +126,43 @@ public sealed class ProviderAdapterCatalogTests
     }
 
     [Fact]
+    public void Resolve_ReturnsIndependentTensorFoldAdapterAndRejectsTypeAliases()
+    {
+        var factory = new StubHttpClientFactory();
+        var adapter = new TensorFoldProviderAdapter(
+            new TensorFoldContextService(new(factory), new(factory)), new ProviderStatusProbe(factory),
+            new OpenAiChatTransport(factory));
+        var catalog = new ProviderAdapterCatalog([CreateVllmAdapter(), adapter]);
+
+        Assert.Same(adapter, catalog.ResolvePlugin(ProviderTypes.TensorFold));
+        Assert.Equal(ProviderTypes.TensorFold, adapter.Descriptor.Type);
+        Assert.Equal("TensorFold", adapter.Descriptor.DisplayName);
+        Assert.Throws<UnsupportedProviderTypeException>(() => catalog.ResolvePlugin("TensorFold"));
+        Assert.False(catalog.TryResolveCapability<IProviderHealthCapability>("tensor-fold", out _));
+    }
+
+    [Fact]
+    public async Task ProviderPluginEndpointPublishesRegisteredTensorFoldConfiguration()
+    {
+        await using var factory = new TestApplicationFactory();
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/api/provider-plugins");
+        using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var descriptor = Assert.Single(document.RootElement.EnumerateArray(),
+            plugin => plugin.GetProperty("type").GetString() == ProviderTypes.TensorFold);
+        Assert.Equal("TensorFold", descriptor.GetProperty("displayName").GetString());
+        var baseUrl = Assert.Single(descriptor.GetProperty("configurationFields").EnumerateArray(),
+            field => field.GetProperty("key").GetString() == "baseUrl");
+        Assert.True(baseUrl.GetProperty("required").GetBoolean());
+        Assert.Equal("httpUrl", baseUrl.GetProperty("kind").GetString());
+        Assert.DoesNotContain(descriptor.GetProperty("configurationFields").EnumerateArray(),
+            field => field.GetProperty("key").GetString() == "embeddingDimensions");
+    }
+
+    [Fact]
     public async Task VllmAdapter_UsesSharedOpenAiChatTransportWithoutChangingRequestOrStreamSemantics()
     {
         HttpRequestMessage? observedRequest = null;

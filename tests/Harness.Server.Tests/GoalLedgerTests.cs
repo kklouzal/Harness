@@ -8,6 +8,51 @@ namespace Harness.Server.Tests;
 public sealed class GoalLedgerTests
 {
     [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    [InlineData(ProviderTypes.TensorFold)]
+    public void BootstrapConfigurationAcceptsInstalledHttpGoalProviders(string type)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["GoalLedger:ProviderType"] = type,
+                ["GoalLedger:BaseUrl"] = "http://192.168.1.50:8888/v1",
+                ["GoalLedger:Model"] = " model ",
+                ["GoalLedger:RequestTimeoutSeconds"] = "120"
+            }).Build();
+
+        var settings = GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration);
+
+        Assert.NotNull(settings);
+        Assert.Equal(type, settings.ProviderType);
+        Assert.Equal("http://192.168.1.50:8888/v1/", settings.BaseUrl.AbsoluteUri);
+        Assert.Equal("model", settings.Model);
+        Assert.Equal(TimeSpan.FromSeconds(120), settings.RequestTimeout);
+    }
+
+    [Theory]
+    [InlineData("openai")]
+    [InlineData("TensorFold")]
+    [InlineData(ProviderTypes.Codex)]
+    public void BootstrapConfigurationRejectsUnsupportedGoalProviderTypes(string type)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["GoalLedger:ProviderType"] = type,
+                ["GoalLedger:BaseUrl"] = "http://192.168.1.50:8888/v1",
+                ["GoalLedger:Model"] = "model",
+                ["GoalLedger:RequestTimeoutSeconds"] = "120"
+            }).Build();
+
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration));
+
+        Assert.Contains("GoalLedger:ProviderType", error.Message, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("g1", null, "requested_references_already_supplied")]
     [InlineData("d2", null, "requested_references_already_supplied")]
     [InlineData("00000000-0000-0000-0000-000000000001", null, "requested_references_already_supplied")]

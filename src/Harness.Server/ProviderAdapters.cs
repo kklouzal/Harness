@@ -68,14 +68,14 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     OpenAiCompatibleContextService contextService,
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
-    OpenAiEmbeddingTransport embeddingTransport) : IProviderPlugin,
+    OpenAiEmbeddingTransport? embeddingTransport = null) : IProviderPlugin,
     IProviderChatCapability,
     IProviderHealthCapability, IProviderPromptMetricsCapability,
     IProviderTextCompletionCapability,
     IProviderStructuredOutputCapability,
     IProviderFunctionSubmissionCapability,
     IOpenAiCompatibleToolChat,
-    IProviderModelCatalogCapability, IProviderEmbeddingCapability,
+    IProviderModelCatalogCapability,
     IProviderStreamingChatCapability, IProviderRequiredToolChoiceCapability,
     IProviderDeferredToolExecutionCapability,
     IProviderPromptCachingCapability,
@@ -120,9 +120,13 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     public abstract ProviderPluginDescriptor Descriptor { get; }
     public string ProviderType => Descriptor.Type;
     protected abstract bool IsVllm { get; }
-    private string ThinkingTokenBudgetFieldName => IsVllm
+    protected virtual string ThinkingTokenBudgetFieldName => IsVllm
         ? "thinking_token_budget"
         : "thinking_budget_tokens";
+    protected virtual bool SupportsImages => IsVllm;
+    protected virtual bool SupportsVideos => IsVllm;
+    protected virtual OpenAiChatTelemetryDialect TelemetryDialect => IsVllm
+        ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp;
     protected abstract OpenAiCompatibleRequestOptions CacheOptionsFor(
         HarnessPromptCaching promptCaching);
     protected virtual ValueTask<OpenAiCompatibleRequestOptions> RequestOptionsForAsync(
@@ -137,7 +141,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     }
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsReasoningEffort: true,
-            supportsImageToolResults: IsVllm, supportsVideoToolResults: IsVllm);
+            supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos);
 
     public async Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,
@@ -146,7 +150,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         return new(await statusProbe.GetStatusAsync(provider, cancellationToken));
     }
 
-    public async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
+    public virtual async Task<IReadOnlyList<ProviderModel>> ListModelsAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         async () =>
@@ -176,7 +180,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         string input,
         int expectedDimensions,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => embeddingTransport.EmbedAsync(
+        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings")).EmbedAsync(
             provider, input, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
@@ -185,7 +189,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         IReadOnlyList<string> inputs,
         int expectedDimensions,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
-        () => embeddingTransport.EmbedBatchAsync(
+        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings")).EmbedBatchAsync(
             provider, inputs, expectedDimensions, cancellationToken),
         $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
 
@@ -194,7 +198,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ?? throw new InvalidOperationException(
             $"Provider '{provider.Name}' does not configure embedding dimensions.");
 
-    public async Task<ProviderMetadata> GetMetadataAsync(
+    public virtual async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => IsVllm
@@ -202,7 +206,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             : contextService.GetMetadataAsync(provider, cancellationToken),
         $"{Descriptor.DisplayName} context metadata is unavailable.", cancellationToken);
 
-    public async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
+    public virtual async Task<ProviderMetadata> GetOrchestrationMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
         () => IsVllm
@@ -217,7 +221,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken) =>
         CountPromptTokensAsync(provider, messages, toolChoice, HarnessToolCatalog.All, cancellationToken);
 
-    public async Task<int> CountPromptTokensAsync(
+    public virtual async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice,
@@ -230,7 +234,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 provider, messages, ToolChoiceWireValue(toolChoice), cancellationToken, tools),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
-    public async Task<int> CountPromptTokensAsync(
+    public virtual async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice,
@@ -250,7 +254,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
     }
 
-    public async Task<bool> ProbeRuntimeSystemMessageAsync(
+    public virtual async Task<bool> ProbeRuntimeSystemMessageAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) =>
         await contextService.ProbeRuntimeSystemMessageAsync(
@@ -262,7 +266,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken) =>
         CountPromptTokensAsync(provider, messages, HarnessToolChoice.Auto, cancellationToken);
 
-    public async Task<int> CountPlainPromptTokensAsync(
+    public virtual async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
@@ -273,7 +277,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                 provider, messages, cancellationToken),
         $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
 
-    public async Task<int> CountPlainPromptTokensAsync(
+    public virtual async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessTextCompletionOptions options,
@@ -368,7 +372,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
                     ToolStartedAsync,
                     request.ResponseProgress ?? (_ => { }),
                     cancellationToken,
-                    IsVllm ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp,
+                    TelemetryDialect,
                     request.ProviderProgressCallback,
                     requestOptions,
                     request.ThinkingTokenBudget,
@@ -397,7 +401,7 @@ internal sealed class LlamaCppProviderAdapter(
     OpenAiChatTransport chatTransport,
     OpenAiEmbeddingTransport embeddingTransport,
     LlamaCppRequestSlotResolver? requestSlotResolver = null) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport)
+        contextService, statusProbe, chatTransport, embeddingTransport), IProviderEmbeddingCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.LlamaCpp,
@@ -436,7 +440,7 @@ internal sealed class VllmProviderAdapter(
     ProviderStatusProbe statusProbe,
     OpenAiChatTransport chatTransport,
     OpenAiEmbeddingTransport embeddingTransport) : OpenAiCompatibleProviderAdapter(
-        contextService, statusProbe, chatTransport, embeddingTransport)
+        contextService, statusProbe, chatTransport, embeddingTransport), IProviderEmbeddingCapability
 {
     internal static readonly ProviderPluginDescriptor PluginDescriptor = new(
         ProviderTypes.Vllm,

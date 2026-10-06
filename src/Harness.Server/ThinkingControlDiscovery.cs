@@ -147,7 +147,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp)) return [];
+        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold)) return [];
         var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
         EffortCacheEntry entry;
         lock (cacheLock)
@@ -231,7 +231,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             return new(keyword.GetString(), on, off,
                 configuration.RootElement.TryGetProperty("thinkingTopLevel", out var top) && top.GetBoolean(), "configured");
         }
-        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp)) return ThinkingControl.Unknown;
+        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold)) return ThinkingControl.Unknown;
         var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
         CacheEntry entry;
         lock (cacheLock)
@@ -280,7 +280,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     private async Task<ThinkingControl> DiscoverAsync(ProviderConfig provider, CancellationToken cancellationToken)
     {
         var vllm = provider.Type == ProviderTypes.Vllm;
-        using var metadata = await SendAsync(provider, vllm ? "tokenizer_info" : "props", null, cancellationToken);
+        using var metadata = provider.Type == ProviderTypes.TensorFold
+            ? null : await SendAsync(provider, vllm ? "tokenizer_info" : "props", null, cancellationToken);
         var template = metadata is null ? null : FindTemplate(metadata.RootElement);
         // Metadata prioritizes candidates; server normalization can support a control absent from the raw template.
         bool Mentions(string name) => template is not null
@@ -347,10 +348,12 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             ["add_special_tokens"] = false
         };
         control.Apply(payload, enabled);
-        using var response = await SendAsync(provider, provider.Type == ProviderTypes.Vllm ? "tokenize" : "apply-template",
+        if (provider.Type == ProviderTypes.TensorFold) payload["return_tokens"] = true;
+        using var response = await SendAsync(provider, provider.Type == ProviderTypes.TensorFold
+            ? "v1/tokenize" : provider.Type == ProviderTypes.Vllm ? "tokenize" : "apply-template",
             payload, cancellationToken);
         if (response is null || response.RootElement.ValueKind != JsonValueKind.Object) return null;
-        if (provider.Type == ProviderTypes.Vllm)
+        if (provider.Type is ProviderTypes.Vllm or ProviderTypes.TensorFold)
         {
             if (!response.RootElement.TryGetProperty("tokens", out var tokens) || tokens.ValueKind != JsonValueKind.Array
                 || tokens.GetArrayLength() == 0 || tokens.EnumerateArray().Any(token => token.ValueKind != JsonValueKind.Number || !token.TryGetInt64(out var id) || id < 0)) return null;
@@ -373,7 +376,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     {
         using var client = httpClientFactory.CreateClient(OpenAiCompatibleContextService.HttpClientName);
         using var request = new HttpRequestMessage(payload is null ? HttpMethod.Get : HttpMethod.Post,
-            new Uri(provider.RequireBaseUrl(), endpoint));
+            new Uri(provider.Type == ProviderTypes.TensorFold
+                ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), endpoint));
         if (payload is not null) request.Content = JsonContent.Create(payload);
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode) return null;

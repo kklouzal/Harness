@@ -13,7 +13,8 @@ internal static class OpenAiCompatibleRequestBuilder
         byte[] content)
     {
         var request = new HttpRequestMessage(
-            HttpMethod.Post, new Uri(provider.RequireBaseUrl(), relativePath))
+            HttpMethod.Post, new Uri(provider.Type == ProviderTypes.TensorFold
+                ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), relativePath))
         {
             Content = new ByteArrayContent(content)
         };
@@ -154,7 +155,17 @@ internal static class OpenAiCompatibleRequestBuilder
         if (budget is < -1)
             throw new ArgumentOutOfRangeException(nameof(budget), "Thinking token budget must be -1 or non-negative.");
         if (budget is not null)
-            payload[fieldName] = budget.Value;
+        {
+            // TensorFold's native zero means unlimited, while Harness zero
+            // forbids thinking. The launcher requires a zero global budget.
+            payload[fieldName] = fieldName == "thinking_budget" && budget == -1 ? 0 : budget.Value;
+            if (fieldName == "thinking_budget" && budget == 0)
+            {
+                if (!payload.TryGetValue("chat_template_kwargs", out var kwargs))
+                    payload["chat_template_kwargs"] = kwargs = new Dictionary<string, object?>();
+                ((Dictionary<string, object?>)kwargs!)["enable_thinking"] = false;
+            }
+        }
     }
 
     // Shared by generation and exact prompt measurement so the model sees the same contract.

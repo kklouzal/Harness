@@ -5,7 +5,8 @@ internal enum OpenAiChatTelemetryDialect
 {
     Standard,
     LlamaCpp,
-    Vllm
+    Vllm,
+    TensorFold
 }
 
 internal static class OpenAiChatStreamParser
@@ -258,10 +259,21 @@ internal static class OpenAiChatStreamParser
             if (state.SawFinish) throw Protocol(providerLabel, "returned a choice chunk after its finish reason.");
             if (choices[0].ValueKind != JsonValueKind.Object)
                 throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
+            var choice = choices[0];
             if (root.TryGetProperty("usage", out var choiceUsage)
                 && choiceUsage.ValueKind != JsonValueKind.Null)
-                throw Protocol(providerLabel, "returned usage on a choice streaming chunk.");
-            var choice = choices[0];
+            {
+                // TensorFold includes final usage and native timings in the
+                // terminal choice frame rather than a separate usage-only frame.
+                if (telemetryDialect != OpenAiChatTelemetryDialect.TensorFold)
+                    throw Protocol(providerLabel, "returned usage on a choice streaming chunk.");
+                if (state.Usage is not null
+                    || !choice.TryGetProperty("finish_reason", out var terminal)
+                    || terminal.ValueKind != JsonValueKind.String
+                    || terminal.GetString() is not ("stop" or "length" or "tool_calls"))
+                    throw Protocol(providerLabel, "returned usage on a nonterminal choice streaming chunk.");
+                state.Usage = ParseUsage(choiceUsage, telemetryDialect, providerLabel);
+            }
             if (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind != JsonValueKind.Number
                 || !choiceIndex.TryGetInt32(out var index) || index != 0)
                 throw Protocol(providerLabel, "returned an unexpected streaming choice index.");
@@ -401,6 +413,9 @@ internal static class OpenAiChatStreamParser
             OpenAiChatTelemetryDialect.Vllm
                 when TryGetUniqueProperty(root, "metrics", providerLabel, out var reported) =>
                 ParseVllmMetrics(reported, providerLabel),
+            OpenAiChatTelemetryDialect.TensorFold
+                when TryGetUniqueProperty(root, "tensorfold", providerLabel, out var tensorFold) =>
+                ParseTensorFoldMetrics(tensorFold, providerLabel),
             _ => null
         };
         if (metrics is not null)
@@ -414,6 +429,18 @@ internal static class OpenAiChatStreamParser
                 throw Protocol(providerLabel, "returned invalid performance metrics.", exception);
             }
         }
+    }
+
+    private static HarnessProviderMetrics? ParseTensorFoldMetrics(JsonElement value, string providerLabel)
+    {
+        if (value.ValueKind != JsonValueKind.Object
+            || !TryReadOptionalNonnegativeDouble(value, "prefill_s", out var prefill, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(value, "decode_s", out var decode, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(value, "decode_tps", out var throughput, providerLabel))
+            throw Protocol(providerLabel, "returned invalid TensorFold performance metrics.");
+        if (prefill is null && decode is null && throughput is null) return null;
+        return new(InputProcessingMilliseconds: prefill * 1000,
+            GenerationMilliseconds: decode * 1000, OutputTokensPerSecond: throughput);
     }
 
     private static HarnessProviderMetrics? ParseLlamaCppMetrics(

@@ -5,6 +5,7 @@ internal static class ProviderTypes
 {
     internal const string LlamaCpp = "llama.cpp";
     internal const string Vllm = "vllm";
+    internal const string TensorFold = "tensorfold";
     internal const string Codex = "codex";
     internal const string OpenAiSpeechToText = "openai-speech-to-text";
     internal const string OpenAiTextToSpeech = "openai-text-to-speech";

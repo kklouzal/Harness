@@ -70,6 +70,7 @@ builder.Services.AddSingleton<IProviderAuthenticationReconciler, CodexAuthentica
 builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
 builder.Services.AddSingleton<ThinkingControlDiscovery>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
+builder.Services.AddSingleton<TensorFoldContextService>();
 builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
@@ -89,6 +90,7 @@ builder.Services.AddSingleton<ICodexAccountService>(sp => sp.GetRequiredService<
 builder.Services.AddHostedService<CodexAppServerWarmupService>();
 builder.Services.AddSingleton<IProviderPlugin, LlamaCppProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, VllmProviderAdapter>();
+builder.Services.AddSingleton<IProviderPlugin, TensorFoldProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, CodexProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, OpenAiSpeechToTextProviderAdapter>();
 builder.Services.AddSingleton<IProviderPlugin, OpenAiTextToSpeechProviderAdapter>();

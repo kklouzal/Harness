@@ -9,7 +9,8 @@ internal sealed class ProviderStatusProbe
     }
 
     internal async Task<ProviderHealthState> GetStatusAsync(ProviderConfig provider, CancellationToken cancellationToken)
-        => await GetStatusAsync(provider.RequireBaseUrl(), provider.RequestTimeout, cancellationToken);
+        => await GetStatusAsync(provider.Type == ProviderTypes.TensorFold
+            ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), provider.RequestTimeout, cancellationToken);
 
     private async Task<ProviderHealthState> GetStatusAsync(
         Uri baseUrl,
