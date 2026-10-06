@@ -2,26 +2,38 @@ internal sealed class ExecJobWakeSignal : CoalescingWakeSignal
 {
     private readonly object _completionGate = new();
     private readonly Dictionary<Guid, Dictionary<long, TaskCompletionSource>> _completionWaiters = [];
+    private readonly Dictionary<Guid, Dictionary<long, TaskCompletionSource>> _startedWaiters = [];
     private long _nextWaiterId;
 
-    internal CompletionRegistration RegisterCompletion(Guid jobId)
+    internal CompletionRegistration RegisterCompletion(Guid jobId) => Register(jobId, _completionWaiters);
+    internal CompletionRegistration RegisterStarted(Guid jobId) => Register(jobId, _startedWaiters);
+
+    private CompletionRegistration Register(Guid jobId, Dictionary<Guid, Dictionary<long, TaskCompletionSource>> registry)
     {
         var completion = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         lock (_completionGate)
         {
             var waiterId = ++_nextWaiterId;
-            if (!_completionWaiters.TryGetValue(jobId, out var waiters))
-                _completionWaiters.Add(jobId, waiters = []);
+            if (!registry.TryGetValue(jobId, out var waiters))
+                registry.Add(jobId, waiters = []);
             waiters.Add(waiterId, completion);
-            return new(this, jobId, waiterId, waiters, completion.Task);
+            return new(this, jobId, waiterId, registry, waiters, completion.Task);
         }
     }
 
     internal void SignalCompleted(Guid jobId)
     {
+        Signal(jobId, _completionWaiters);
+        Signal(jobId, _startedWaiters);
+    }
+
+    internal void SignalStarted(Guid jobId) => Signal(jobId, _startedWaiters);
+
+    private void Signal(Guid jobId, Dictionary<Guid, Dictionary<long, TaskCompletionSource>> registry)
+    {
         lock (_completionGate)
         {
-            if (!_completionWaiters.Remove(jobId, out var waiters)) return;
+            if (!registry.Remove(jobId, out var waiters)) return;
             // Continuations are asynchronous; completing under this gate cannot run a waiter.
             foreach (var completion in waiters.Values) completion.TrySetResult();
         }
@@ -30,14 +42,15 @@ internal sealed class ExecJobWakeSignal : CoalescingWakeSignal
     private void Unregister(
         Guid jobId,
         long waiterId,
+        Dictionary<Guid, Dictionary<long, TaskCompletionSource>> registry,
         Dictionary<long, TaskCompletionSource> waiters)
     {
         lock (_completionGate)
         {
             waiters.Remove(waiterId);
-            if (waiters.Count == 0 && _completionWaiters.TryGetValue(jobId, out var current)
+            if (waiters.Count == 0 && registry.TryGetValue(jobId, out var current)
                 && ReferenceEquals(current, waiters))
-                _completionWaiters.Remove(jobId);
+                registry.Remove(jobId);
         }
     }
 
@@ -45,6 +58,7 @@ internal sealed class ExecJobWakeSignal : CoalescingWakeSignal
         ExecJobWakeSignal owner,
         Guid jobId,
         long waiterId,
+        Dictionary<Guid, Dictionary<long, TaskCompletionSource>> registry,
         Dictionary<long, TaskCompletionSource> waiters,
         Task completion) : IDisposable
     {
@@ -54,7 +68,7 @@ internal sealed class ExecJobWakeSignal : CoalescingWakeSignal
         public void Dispose()
         {
             if (Interlocked.Exchange(ref _disposed, 1) == 0)
-                owner.Unregister(jobId, waiterId, waiters);
+                owner.Unregister(jobId, waiterId, registry, waiters);
         }
     }
 }

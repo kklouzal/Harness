@@ -744,6 +744,7 @@ internal sealed class ProviderCompactionService
 
     internal static string FailureReason(Exception exception) => exception switch
     {
+        CompactionContextChangedException changed => changed.Message,
         ProviderTextCompletionException shape => shape.Diagnostic,
         ProviderContextDiagnosticException context => context.Message,
         CompactionProviderUnavailableException compaction => compaction.Message,

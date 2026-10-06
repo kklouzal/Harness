@@ -44,7 +44,8 @@ internal static class ExecSandbox
     internal static ProcessStartInfo BuildStartInfo(
         string workingDirectory,
         string command,
-        bool useTrustedLauncher = false)
+        bool useTrustedLauncher = false,
+        string? settlementProofPath = null)
     {
         if (useTrustedLauncher)
         {
@@ -54,6 +55,11 @@ internal static class ExecSandbox
                 throw new InvalidOperationException(
                     "Isolated runtime execution requires the trusted static launcher.");
             var runtimeStartInfo = BaseStartInfo(workingDirectory, TrustedLauncherPath);
+            if (settlementProofPath is not null)
+            {
+                runtimeStartInfo.ArgumentList.Add("--settlement-proof");
+                runtimeStartInfo.ArgumentList.Add(settlementProofPath);
+            }
             runtimeStartInfo.ArgumentList.Add(workingDirectory);
             runtimeStartInfo.ArgumentList.Add(command);
             return runtimeStartInfo;

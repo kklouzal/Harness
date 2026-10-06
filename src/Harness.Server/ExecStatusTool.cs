@@ -27,7 +27,14 @@ internal static class ExecStatusTool
                 type = "integer",
                 minimum = 0,
                 maximum = MaxWaitSeconds,
-                description = "Wait up to 30 seconds; default 0."
+                description = "Wait; default0."
+            },
+            wait_until = new
+            {
+                type = "string",
+                @enum = new[] { "terminal", "started" },
+                @default = "terminal",
+                description = "started: dispatch/terminal, not readiness."
             },
             tail_bytes = new
             {
@@ -35,7 +42,7 @@ internal static class ExecStatusTool
                 minimum = 0,
                 maximum = ExecJobStore.TailBytes,
                 @default = ExecJobStore.TailBytes,
-                description = "Bytes per output tail; 0 returns metadata only."
+                description = "Bytes/tail; 0: metadata only."
             }
         },
         required = new[] { "job_id" },
@@ -44,8 +51,8 @@ internal static class ExecStatusTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Inspect job status and output tails in this conversation/child scope. Use wait_seconds, not polling. " +
-        "Terminal reads acknowledge notices, not task success.",
+        "Conversation/child status/output tails; wait_seconds, not polling. Queued: unstarted; " +
+        "running: not service-ready. Terminal read acknowledges notices, not task success.",
         ArgumentsSchema);
 
     internal static bool TryParseArguments(
@@ -54,10 +61,10 @@ internal static class ExecStatusTool
         arguments = null;
         if (!TryParse(
                 json, allowStatusOptions: true,
-                out var jobId, out var waitSeconds, out var tailBytes,
+                out var jobId, out var waitSeconds, out var tailBytes, out var waitForStart,
                 out error, "status"))
             return false;
-        arguments = new(jobId, waitSeconds, tailBytes);
+        arguments = new(jobId, waitSeconds, tailBytes, waitForStart);
         return true;
     }
 
@@ -65,7 +72,7 @@ internal static class ExecStatusTool
         string json, out Guid jobId, out string? error, string operation) =>
         TryParse(
             json, allowStatusOptions: false,
-            out jobId, out _, out _, out error, operation);
+            out jobId, out _, out _, out _, out error, operation);
 
     private static bool TryParse(
         string json,
@@ -73,12 +80,14 @@ internal static class ExecStatusTool
         out Guid jobId,
         out int waitSeconds,
         out int tailBytes,
+        out bool waitForStart,
         out string? error,
         string operation)
     {
         jobId = default;
         waitSeconds = 0;
         tailBytes = ExecJobStore.TailBytes;
+        waitForStart = false;
         error = null;
         try
         {
@@ -92,6 +101,7 @@ internal static class ExecStatusTool
             var foundJobId = false;
             var foundWait = false;
             var foundTailBytes = false;
+            var foundWaitUntil = false;
             foreach (var property in root.EnumerateObject())
             {
                 if (property.Name == "job_id" && !foundJobId
@@ -117,14 +127,22 @@ internal static class ExecStatusTool
                     foundTailBytes = true;
                     continue;
                 }
+                if (allowStatusOptions && property.Name == "wait_until" && !foundWaitUntil
+                    && property.Value.ValueKind == JsonValueKind.String
+                    && property.Value.GetString() is "terminal" or "started")
+                {
+                    foundWaitUntil = true;
+                    waitForStart = property.Value.GetString() == "started";
+                    continue;
+                }
                 error = allowStatusOptions
-                    ? $"Exec {operation} accepts only a valid UUID 'job_id', optional whole-number 'wait_seconds' from 0 to {MaxWaitSeconds}, and optional whole-number 'tail_bytes' from 0 to {ExecJobStore.TailBytes}."
+                    ? $"Exec {operation} accepts a UUID 'job_id', whole-number 'wait_seconds' from 0 to {MaxWaitSeconds}, 'wait_until' terminal or started, and whole-number 'tail_bytes' from 0 to {ExecJobStore.TailBytes}."
                     : $"Exec {operation} requires only a valid UUID 'job_id'.";
                 return false;
             }
             if (foundJobId) return true;
             error = allowStatusOptions
-                ? $"Exec {operation} requires a valid UUID 'job_id'; optional 'wait_seconds' and 'tail_bytes' must be within their documented bounds."
+                ? $"Exec {operation} requires a UUID 'job_id'; optional 'wait_seconds', 'wait_until', and 'tail_bytes' must match their documented bounds."
                 : $"Exec {operation} requires only a valid UUID 'job_id'.";
             return false;
         }
@@ -138,10 +156,11 @@ internal static class ExecStatusTool
             jobId = default;
             waitSeconds = 0;
             tailBytes = ExecJobStore.TailBytes;
+            waitForStart = false;
             error = $"Exec {operation} arguments must contain valid Unicode.";
             return false;
         }
     }
 
-    internal sealed record Arguments(Guid JobId, int WaitSeconds, int TailBytes);
+    internal sealed record Arguments(Guid JobId, int WaitSeconds, int TailBytes, bool WaitForStart = false);
 }

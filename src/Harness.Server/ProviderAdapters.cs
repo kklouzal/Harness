@@ -198,6 +198,18 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         ?? throw new InvalidOperationException(
             $"Provider '{provider.Name}' does not configure embedding dimensions.");
 
+    public async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string input,
+        int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings"))
+            .EmbedChunksAsync(provider, input, expectedDimensions, cancellationToken),
+        $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
+
+    public async Task<IReadOnlyList<IReadOnlyList<float[]>>> EmbedBatchChunksAsync(ProviderConfig provider,
+        IReadOnlyList<string> inputs, int expectedDimensions, CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(
+        () => (embeddingTransport ?? throw new UnsupportedProviderCapabilityException(ProviderType, "Embeddings"))
+            .EmbedBatchChunksAsync(provider, inputs, expectedDimensions, cancellationToken),
+        $"{Descriptor.DisplayName} embeddings are unavailable.", cancellationToken);
+
     public virtual async Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken) => await OpenAiCompatibleFailureBoundary.InvokeAsync(

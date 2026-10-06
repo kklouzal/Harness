@@ -18,10 +18,37 @@ public sealed class ModelFacingContractTests
         Assert.Contains("not proof or permission", text);
         Assert.Contains("inspect before retrying", text);
         Assert.Contains("edited artifacts", text);
+        Assert.Contains("assertions that fail", text);
+        Assert.Contains("Stubs/syntax are not browser proof", text);
+        Assert.Contains("Report checks and gaps", text);
         Assert.DoesNotContain("absent means unavailable", text);
         var effective = HarnessTranscript.WithCompactionAwareness("Agent's original instructions.");
         Assert.Equal(effective, HarnessTranscript.WithCompactionAwareness(effective));
         Assert.StartsWith("Agent's original instructions.", effective);
+    }
+
+    [Fact]
+    public void ToolRecoveryDescribesActualTypesReadinessAndBrowserBoundaries()
+    {
+        var timeout = ExecTool.ToolDefinition.InputSchema.GetProperty("properties")
+            .GetProperty("timeout_seconds").GetProperty("description").GetString();
+        Assert.Contains("JSON integer", timeout);
+        Assert.Contains("not string", timeout);
+        Assert.False(ExecTool.TryParseArguments("""{"command":"true","timeout_seconds":"60"}""",
+            out _, out _, out _, out _, out _, out var error));
+        Assert.Contains("60, not \"60\"", error);
+        Assert.True(ExecTool.TryParseArguments("""{"command":"true","timeout_seconds":60}""",
+            out _, out _, out _, out _, out _, out _));
+        Assert.Contains("Queued/stub work is unverified", PlaywrightPageTool.ToolDefinition.Description);
+        var url = PlaywrightPageTool.ToolDefinition.InputSchema.GetProperty("properties")
+            .GetProperty("url").GetProperty("description").GetString();
+        Assert.Contains("http(s)", url);
+        Assert.Contains("No file://", url);
+        Assert.Contains("open before goto", url);
+        Assert.False(PlaywrightPageTool.TryParseArguments("""{"action":"open","url":"file:///workspace/index.html"}""",
+            out _, out _));
+        Assert.True(PlaywrightPageTool.TryParseArguments("""{"action":"open","url":"http://127.0.0.1:8731/index.html"}""",
+            out _, out _));
     }
 
     [Fact]

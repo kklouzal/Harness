@@ -237,6 +237,10 @@ public sealed class ProviderDeletionTests
         await fixture.Execute("""
             UPDATE exec_jobs SET status='cancelled', completed_at=clock_timestamp() WHERE owner_user_id=@owner
             """);
+        // A terminal receipt is not proof that a dispatched process has stopped.
+        await fixture.Execute("UPDATE exec_jobs SET started_at=clock_timestamp() WHERE owner_user_id=@owner");
+        await AssertBlocked();
+        await fixture.Execute("UPDATE exec_jobs SET process_settled_at=clock_timestamp() WHERE owner_user_id=@owner");
         await AssertStatus(HttpStatusCode.NoContent, fixture.Delete());
 
         async Task AssertBlocked()

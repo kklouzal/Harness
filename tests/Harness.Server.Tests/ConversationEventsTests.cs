@@ -11,6 +11,60 @@ namespace Harness.Server.Tests;
 public sealed class ConversationEventsTests
 {
     [PostgreSqlFact]
+    public async Task SnapshotCarriesRealUnsettledLeaseAndPreSummaryFailureContracts()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = PostgresTestSupport.Configuration(cs, $"sse-maintenance-{Guid.NewGuid():N}", "SSE maintenance owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(cs, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var run = Guid.NewGuid(); var tool = Guid.NewGuid(); var job = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync();
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO runs(id,owner_user_id,conversation_id,status)
+                    VALUES(@run,@owner,@conversation,'succeeded');
+                INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
+                    sequence,run_sequence,provider_call_id,command,status)
+                    VALUES(@tool,@owner,@agent,@conversation,@run,1,1,'background-fixture','true','pending');
+                INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,
+                    tool_execution_id,command,status,started_at,completed_at)
+                    VALUES(@job,@owner,@agent,@conversation,@run,@tool,'true','cancelled',clock_timestamp(),clock_timestamp());
+                """, connection))
+            {
+                insert.Parameters.AddWithValue("run", run); insert.Parameters.AddWithValue("owner", owner.Id);
+                insert.Parameters.AddWithValue("conversation", conversation.Id); insert.Parameters.AddWithValue("agent", conversation.AgentId);
+                insert.Parameters.AddWithValue("tool", tool); insert.Parameters.AddWithValue("job", job);
+                await insert.ExecuteNonQueryAsync();
+            }
+            await using var scopeQuery = new NpgsqlCommand("SELECT execution_scope_id FROM runs WHERE id=@run", connection);
+            scopeQuery.Parameters.AddWithValue("run", run);
+            var scope = Assert.IsType<Guid>(await scopeQuery.ExecuteScalarAsync());
+            await ConversationMaintenanceFailures.RecordAsync(cs, owner.Id, conversation.Id, scope,
+                "conversation", "measurement", null, new ProviderContextDiagnosticException("private input"), CancellationToken.None);
+            using var stream = await OpenStream(client, conversation.Id, null);
+            using var reader = new StreamReader(stream.Stream);
+            var snapshot = (await ReadNamedFrame(reader, "conversation-state", stream.Cancellation.Token)).Data;
+            var observed = Assert.Single(snapshot.GetProperty("execJobs").EnumerateArray());
+            Assert.Equal(job, observed.GetProperty("id").GetGuid());
+            var scheduling = observed.GetProperty("scheduling");
+            Assert.Equal("finite", scheduling.GetProperty("lane").GetString());
+            Assert.True(scheduling.GetProperty("leaseHeld").GetBoolean());
+            Assert.Equal("unconfirmed", scheduling.GetProperty("settlement").GetString());
+            Assert.Equal(JsonValueKind.Null, scheduling.GetProperty("serviceReady").ValueKind);
+            Assert.Equal(1, scheduling.GetProperty("capacity").GetProperty("ownerOutstanding").GetInt64());
+            var failure = Assert.Single(snapshot.GetProperty("maintenanceFailures").EnumerateArray());
+            Assert.Equal("failed", failure.GetProperty("state").GetString());
+            Assert.Equal("measurement", failure.GetProperty("phase").GetString());
+            Assert.DoesNotContain("private", failure.GetProperty("diagnostic").GetString());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task Stream_HidesMissingAndAnotherUsersConversationsBeforeOpening()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

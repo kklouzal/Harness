@@ -611,6 +611,19 @@ internal interface IProviderEmbeddingCapability
         IReadOnlyList<string> inputs,
         int expectedDimensions,
         CancellationToken cancellationToken);
+
+    // A document may exceed a backend's single-context capacity. Every vector
+    // represents a complete contiguous token window; callers retain full source
+    // and rank a document by its maximum chunk similarity, never an averaged or
+    // truncated substitute. Existing single-vector providers retain their path.
+    async Task<IReadOnlyList<float[]>> EmbedChunksAsync(ProviderConfig provider, string input,
+        int expectedDimensions, CancellationToken cancellationToken) =>
+        [await EmbedAsync(provider, input, expectedDimensions, cancellationToken)];
+
+    async Task<IReadOnlyList<IReadOnlyList<float[]>>> EmbedBatchChunksAsync(ProviderConfig provider,
+        IReadOnlyList<string> inputs, int expectedDimensions, CancellationToken cancellationToken) =>
+        (await EmbedBatchAsync(provider, inputs, expectedDimensions, cancellationToken))
+            .Select(value => (IReadOnlyList<float[]>)new[] { value }).ToArray();
 }
 
 internal sealed class ProviderPluginDescriptorCatalog

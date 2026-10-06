@@ -1,8 +1,10 @@
 using System.Text.Json;
 
-internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, ThinkingControlDiscovery? thinkingDiscovery = null)
+internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
+    ThinkingControlDiscovery? thinkingDiscovery = null, TimeProvider? timeProvider = null)
 {
     private readonly ThinkingControlDiscovery thinkingDiscovery = thinkingDiscovery ?? new(httpClientFactory);
+    private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     internal const string HttpClientName = "openai.chat";
 
     internal async Task<HarnessTurnResult> CompleteStreamingWithToolsAsync(
@@ -44,6 +46,10 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
             provider, "v1/chat/completions", requestBytes);
 
         var client = httpClientFactory.CreateClient(HttpClientName);
+        // Discovery, rendering and payload preparation are excluded. The client
+        // observation includes HTTP/queue/stream latency, not only GPU work.
+        var observeFirstOutput = telemetryDialect == OpenAiChatTelemetryDialect.TensorFold;
+        var requestStarted = observeFirstOutput ? clock.GetTimestamp() : 0;
         using var response = await client.SendAsync(
             request,
             HttpCompletionOption.ResponseHeadersRead,
@@ -81,7 +87,10 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory, 
             onProviderProgress is null
                 ? null
                 : (progress, _) => onProviderProgress(progress),
-            telemetryDialect);
+            telemetryDialect,
+            onFirstOutput: observeFirstOutput
+                ? () => clock.GetElapsedTime(requestStarted).TotalMilliseconds
+                : null);
         var usage = turn.Usage is null
             ? new HarnessTurnUsage(null, null, null)
             : new HarnessTurnUsage(

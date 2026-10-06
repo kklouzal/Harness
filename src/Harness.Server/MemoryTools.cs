@@ -441,8 +441,80 @@ internal static class MemoryEditActionExtensions
     }
 }
 
-internal sealed class MemoryStore
+internal sealed partial class MemoryStore
 {
+    internal const string SearchSql = """
+        WITH query_terms AS (
+            SELECT DISTINCT term
+            FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
+            WHERE char_length(term) >= 2
+            ORDER BY term
+            LIMIT 32
+        ),
+        candidates AS (
+            SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at,
+                   GREATEST(1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector),
+                       COALESCE((SELECT max(1 - (chunk.embedding OPERATOR(public.<=>) @embedding::public.vector))
+                           FROM agent_memory_embedding_chunks chunk WHERE chunk.source_message_id=am.source_message_id),
+                           '-Infinity'::double precision)) AS semantic_score
+            FROM agent_memories am
+            JOIN messages m
+              ON m.id = am.source_message_id
+             AND m.owner_user_id = @owner_user_id
+             AND m.conversation_id = am.conversation_id
+             AND m.role IN ('user', 'assistant')
+            JOIN conversations c
+              ON c.id = m.conversation_id
+             AND c.owner_user_id = @owner_user_id
+             AND c.agent_id = @agent_id
+            WHERE am.owner_user_id = @owner_user_id
+              AND am.agent_id = @agent_id
+              AND NOT EXISTS (
+                  SELECT 1 FROM memory_index_jobs job
+                  WHERE job.source_message_id = am.source_message_id)
+              AND NOT EXISTS (
+                  SELECT 1
+                  FROM agent_memory_recall_suppressions suppression
+                  WHERE suppression.owner_user_id = am.owner_user_id
+                    AND suppression.agent_id = am.agent_id
+                    AND suppression.memory_id IN (am.memory_id, am.source_message_id))
+              AND am.embedding_provider = @embedding_provider
+              AND am.embedding_model = @embedding_model
+              AND am.embedding_dimensions = @embedding_dimensions
+              AND am.index_version = @index_version
+              AND am.embedding_provider_fingerprint=@provider_fingerprint
+            ORDER BY semantic_score DESC,
+                     m.created_at DESC, am.memory_id
+            LIMIT @candidate_limit
+        ),
+        scored AS (
+            SELECT c.*,
+                   COALESCE((
+                       SELECT count(*)::double precision
+                              / NULLIF((SELECT count(*) FROM query_terms), 0)
+                       FROM query_terms qt
+                       WHERE lower(c.content) LIKE ('%' || qt.term || '%')
+                   ), 0) AS lexical_score,
+                   exp(-GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - c.created_at)))
+                       / (365.0 * 86400.0)) AS recency_score,
+                   COALESCE(ARRAY(
+                       SELECT qt.term
+                       FROM query_terms qt
+                       WHERE lower(c.content) LIKE ('%' || qt.term || '%')
+                       ORDER BY qt.term
+                       LIMIT 8
+                   ), ARRAY[]::text[]) AS matched_terms
+            FROM candidates c
+        )
+        SELECT memory_id, conversation_id, role, content, created_at,
+               semantic_score, lexical_score, recency_score,
+               semantic_score + (0.08 * lexical_score) + (0.02 * recency_score) AS score,
+               matched_terms
+        FROM scored
+        ORDER BY score DESC, semantic_score DESC, created_at DESC, memory_id
+        LIMIT @candidate_limit;
+        """;
+
     private const int IndexVersion = AttachmentIndexProjection.Version;
     private const int MaxIndexErrorLength = 1_000;
     private readonly string _connectionString;
@@ -476,6 +548,7 @@ internal sealed class MemoryStore
         internal Guid ProviderId => Provider.Id;
         internal string Model => Provider.Model;
         internal string Identity => Provider.Id.ToString("D");
+        internal byte[] Fingerprint => EmbeddingIndexProfile.Fingerprint(Provider);
     }
 
     internal async Task<IReadOnlyList<MemorySearchResult>> SearchAsync(
@@ -489,73 +562,7 @@ internal sealed class MemoryStore
         var queryEmbedding = await EmbedAsync(provider, query, cancellationToken);
         var vector = ToVectorLiteral(queryEmbedding);
         var candidateLimit = Math.Max(40, limit * 8);
-        const string sql = """
-            WITH query_terms AS (
-                SELECT DISTINCT term
-                FROM regexp_split_to_table(lower(@query), '[^[:alnum:]]+') AS term
-                WHERE char_length(term) >= 2
-                ORDER BY term
-                LIMIT 32
-            ),
-            candidates AS (
-                SELECT am.memory_id, m.conversation_id, m.role, am.content, m.created_at,
-                       1 - (am.embedding OPERATOR(public.<=>) @embedding::public.vector) AS semantic_score
-                FROM agent_memories am
-                JOIN messages m
-                  ON m.id = am.source_message_id
-                 AND m.owner_user_id = @owner_user_id
-                 AND m.conversation_id = am.conversation_id
-                 AND m.role IN ('user', 'assistant')
-                JOIN conversations c
-                  ON c.id = m.conversation_id
-                 AND c.owner_user_id = @owner_user_id
-                 AND c.agent_id = @agent_id
-                WHERE am.owner_user_id = @owner_user_id
-                  AND am.agent_id = @agent_id
-                  AND NOT EXISTS (
-                      SELECT 1 FROM memory_index_jobs job
-                      WHERE job.source_message_id = am.source_message_id)
-                  AND NOT EXISTS (
-                      SELECT 1
-                      FROM agent_memory_recall_suppressions suppression
-                      WHERE suppression.owner_user_id = am.owner_user_id
-                        AND suppression.agent_id = am.agent_id
-                        AND suppression.memory_id IN (am.memory_id, am.source_message_id))
-                  AND am.embedding_provider = @embedding_provider
-                  AND am.embedding_model = @embedding_model
-                  AND am.embedding_dimensions = @embedding_dimensions
-                  AND am.index_version = @index_version
-                ORDER BY am.embedding OPERATOR(public.<=>) @embedding::public.vector,
-                         m.created_at DESC, am.memory_id
-                LIMIT @candidate_limit
-            ),
-            scored AS (
-                SELECT c.*,
-                       COALESCE((
-                           SELECT count(*)::double precision
-                                  / NULLIF((SELECT count(*) FROM query_terms), 0)
-                           FROM query_terms qt
-                           WHERE lower(c.content) LIKE ('%' || qt.term || '%')
-                       ), 0) AS lexical_score,
-                       exp(-GREATEST(0, EXTRACT(EPOCH FROM (clock_timestamp() - c.created_at)))
-                           / (365.0 * 86400.0)) AS recency_score,
-                       COALESCE(ARRAY(
-                           SELECT qt.term
-                           FROM query_terms qt
-                           WHERE lower(c.content) LIKE ('%' || qt.term || '%')
-                           ORDER BY qt.term
-                           LIMIT 8
-                       ), ARRAY[]::text[]) AS matched_terms
-                FROM candidates c
-            )
-            SELECT memory_id, conversation_id, role, content, created_at,
-                   semantic_score, lexical_score, recency_score,
-                   semantic_score + (0.08 * lexical_score) + (0.02 * recency_score) AS score,
-                   matched_terms
-            FROM scored
-            ORDER BY score DESC, semantic_score DESC, created_at DESC, memory_id
-            LIMIT @candidate_limit;
-            """;
+        const string sql = SearchSql;
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -566,6 +573,7 @@ internal sealed class MemoryStore
         command.Parameters.AddWithValue("embedding_provider", provider.Identity);
         command.Parameters.AddWithValue("embedding_model", provider.Model);
         command.Parameters.AddWithValue("embedding_dimensions", provider.Dimensions);
+        command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, provider.Fingerprint);
         command.Parameters.AddWithValue("index_version", IndexVersion);
         command.Parameters.AddWithValue("embedding", vector);
         command.Parameters.AddWithValue("candidate_limit", candidateLimit);
@@ -771,19 +779,18 @@ internal sealed class MemoryStore
     internal async Task EnqueueBackfillAsync(CancellationToken cancellationToken)
     {
         const string sql = """
-            INSERT INTO memory_index_jobs (source_message_id)
-            SELECT m.id
+            WITH embedding_profiles AS MATERIALIZED (
+                SELECT p.*,d.owner_user_id AS profile_owner,harness_embedding_profile_fingerprint(p) AS profile_fingerprint
+                FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
+                    AND p.owner_user_id=d.owner_user_id AND p.enabled AND p.embedding_dimensions IS NOT NULL
+            )
+            INSERT INTO memory_index_jobs (source_message_id,provider_fingerprint)
+            SELECT m.id,p.profile_fingerprint
             FROM messages m
             JOIN conversations c
               ON c.id = m.conversation_id
              AND c.owner_user_id = m.owner_user_id
-            JOIN provider_defaults d
-              ON d.owner_user_id = m.owner_user_id
-            JOIN providers p
-              ON p.id = d.default_embedding_provider_id
-             AND p.owner_user_id = d.owner_user_id
-             AND p.enabled
-             AND p.embedding_dimensions IS NOT NULL
+            JOIN embedding_profiles p ON p.profile_owner=m.owner_user_id
             LEFT JOIN agent_memories am ON am.source_message_id = m.id
             LEFT JOIN memory_index_retirements retirement ON retirement.source_message_id = m.id
             WHERE m.role IN ('user', 'assistant')
@@ -797,8 +804,14 @@ internal sealed class MemoryStore
                    OR am.embedding_provider <> p.id::text
                    OR am.embedding_model <> p.model
                    OR am.embedding_dimensions <> p.embedding_dimensions
+                   OR am.embedding_provider_fingerprint IS DISTINCT FROM p.profile_fingerprint
                    OR am.index_version <> @index_version)
-            ON CONFLICT (source_message_id) DO NOTHING;
+            ON CONFLICT (source_message_id) DO UPDATE SET
+                provider_fingerprint=EXCLUDED.provider_fingerprint,available_at=clock_timestamp(),
+                locked_at=NULL,lease_id=NULL,failure_attempts=0,failure_kind=NULL,failure_code=NULL,quarantined_at=NULL,
+                last_error=CASE WHEN memory_index_jobs.provider_fingerprint IS NULL AND memory_index_jobs.quarantined_at IS NULL
+                    THEN memory_index_jobs.last_error ELSE NULL END,updated_at=clock_timestamp()
+            WHERE memory_index_jobs.provider_fingerprint IS DISTINCT FROM EXCLUDED.provider_fingerprint;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -812,16 +825,20 @@ internal sealed class MemoryStore
         var job = await ClaimNextIndexJobAsync(cancellationToken);
         if (job is null) return false;
 
+        using var work = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        work.CancelAfter(TimeSpan.FromMinutes(9));
+        var workToken = work.Token;
+
         try
         {
-            var source = await LoadSourceAsync(job.SourceMessageId, cancellationToken);
+            var source = await LoadSourceAsync(job.SourceMessageId, workToken);
             if (source is null)
             {
-                await CompleteIndexJobAsync(job, cancellationToken);
+                await CompleteIndexJobAsync(job, workToken);
                 return true;
             }
 
-            var provider = await ResolveProviderAsync(source.OwnerUserId, cancellationToken);
+            var provider = await ResolveProviderAsync(source.OwnerUserId, workToken);
 
             var contentHash = SHA256.HashData(Encoding.UTF8.GetBytes(source.Content));
             if (source.Memory is not null
@@ -831,15 +848,23 @@ internal sealed class MemoryStore
                 && source.Memory.Model == provider.Model
                 && source.Memory.Dimensions == provider.Dimensions
                 && source.Memory.IndexVersion == IndexVersion
+                && source.Memory.ProviderFingerprint is { } fingerprint
+                && CryptographicOperations.FixedTimeEquals(fingerprint, provider.Fingerprint)
                 && source.Memory.Content == source.Content)
             {
-                await CompleteIndexJobAsync(job, cancellationToken);
+                await CompleteIndexJobAsync(job, workToken);
                 return true;
             }
 
-            var embedding = await EmbedAsync(provider, source.Content, cancellationToken);
-            await UpsertMemoryAsync(source, job, provider, contentHash, embedding, cancellationToken);
-            await CompleteIndexJobAsync(job, cancellationToken);
+            using var operation = CancellationTokenSource.CreateLinkedTokenSource(workToken);
+            operation.CancelAfter(provider.Provider.RequestTimeout);
+            var vectors = await _providerAdapters.ResolveCapability<IProviderEmbeddingCapability>(provider.Provider.Type)
+                .EmbedChunksAsync(provider.Provider, source.Content, provider.Dimensions, operation.Token);
+            if (vectors.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks)
+                throw new ProviderProtocolException("Embedding chunk count was invalid.");
+            foreach (var vectorValue in vectors) ProviderResultContract.ValidateEmbedding(vectorValue, provider.Dimensions);
+            await UpsertMemoryAsync(source, job, provider, contentHash, vectors, workToken);
+            await CompleteIndexJobAsync(job, workToken);
             return true;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -849,7 +874,7 @@ internal sealed class MemoryStore
         }
         catch (Exception exception)
         {
-            await RetryIndexJobAsync(job, exception.Message, cancellationToken);
+            await RetryIndexJobAsync(job, MemoryIndexFailurePolicy.Classify(exception), cancellationToken);
             return true;
         }
     }
@@ -857,10 +882,20 @@ internal sealed class MemoryStore
     private async Task<IndexJob?> ClaimNextIndexJobAsync(CancellationToken cancellationToken)
     {
         const string sql = """
-            WITH candidate AS (
+            WITH exhausted AS (
+                UPDATE memory_index_jobs SET quarantined_at=clock_timestamp(),locked_at=NULL,lease_id=NULL,
+                    failure_kind='permanent',failure_code='attempts_exhausted',
+                    last_error='Lifetime embedding failure accounting is exhausted; recovery is unavailable.',updated_at=clock_timestamp()
+                WHERE source_message_id IN (
+                    SELECT source_message_id FROM memory_index_jobs WHERE attempts=@history_limit AND quarantined_at IS NULL
+                        AND available_at<=clock_timestamp() AND (locked_at IS NULL OR locked_at<clock_timestamp()-interval '10 minutes')
+                    ORDER BY available_at,created_at,source_message_id FOR UPDATE SKIP LOCKED LIMIT 1)
+            ), candidate AS (
                 SELECT source_message_id
                 FROM memory_index_jobs
                 WHERE available_at <= clock_timestamp()
+                  AND quarantined_at IS NULL
+                  AND attempts<@history_limit
                   AND (locked_at IS NULL OR locked_at < clock_timestamp() - interval '10 minutes')
                 ORDER BY available_at, created_at, source_message_id
                 FOR UPDATE SKIP LOCKED
@@ -875,6 +910,7 @@ internal sealed class MemoryStore
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("history_limit", ProviderTelemetryContract.MaxJsonSafeInteger);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         return await reader.ReadAsync(cancellationToken)
             ? new IndexJob(reader.GetGuid(0), reader.GetGuid(1))
@@ -886,7 +922,7 @@ internal sealed class MemoryStore
         const string sql = $"""
             SELECT m.id, m.owner_user_id, c.agent_id, m.conversation_id, m.role, m.content, m.created_at,
                    am.content_hash, am.embedding_provider, am.embedding_model,
-                   am.embedding_dimensions, am.index_version, am.content
+                   am.embedding_dimensions, am.index_version, am.content,am.embedding_provider_fingerprint
             FROM messages m
             JOIN conversations c
               ON c.id = m.conversation_id
@@ -924,7 +960,7 @@ internal sealed class MemoryStore
             memory = new ExistingMemory(
                 reader.IsDBNull(7) ? null : reader.GetFieldValue<byte[]>(7),
                 reader.GetString(8), reader.GetString(9), reader.GetInt32(10),
-                reader.GetInt32(11), reader.GetString(12));
+                reader.GetInt32(11), reader.GetString(12), reader.IsDBNull(13) ? null : reader.GetFieldValue<byte[]>(13));
         }
         await reader.NextResultAsync(cancellationToken);
         var attachments = new List<AttachmentIndexSource>();
@@ -942,14 +978,14 @@ internal sealed class MemoryStore
         IndexJob job,
         EmbeddingProviderSnapshot provider,
         byte[] contentHash,
-        float[] embedding,
+        IReadOnlyList<float[]> embeddings,
         CancellationToken cancellationToken)
     {
         const string sql = """
             INSERT INTO agent_memories (
                 memory_id, owner_user_id, agent_id, conversation_id, source_message_id,
                 role, content, content_hash, embedding, embedding_provider, embedding_model,
-                embedding_dimensions, index_version, created_at, embedded_at, updated_at)
+                embedding_dimensions, index_version, created_at, embedded_at, updated_at,embedding_provider_fingerprint)
             SELECT
                 COALESCE((SELECT memory_id FROM memory_index_jobs
                           WHERE source_message_id=@source_message_id AND lease_id=@lease_id),
@@ -957,7 +993,7 @@ internal sealed class MemoryStore
                 @owner_user_id, @agent_id, @conversation_id, @source_message_id,
                 @role, @content, @content_hash, @embedding::public.vector, @embedding_provider,
                 @embedding_model, @embedding_dimensions, @index_version, @created_at,
-                clock_timestamp(), clock_timestamp()
+                clock_timestamp(), clock_timestamp(),@provider_fingerprint
             WHERE EXISTS (
                 SELECT 1 FROM memory_index_jobs
                 WHERE source_message_id=@source_message_id AND lease_id=@lease_id)
@@ -972,6 +1008,7 @@ internal sealed class MemoryStore
                 embedding_provider = EXCLUDED.embedding_provider,
                 embedding_model = EXCLUDED.embedding_model,
                 embedding_dimensions = EXCLUDED.embedding_dimensions,
+                embedding_provider_fingerprint = EXCLUDED.embedding_provider_fingerprint,
                 index_version = EXCLUDED.index_version,
                 created_at = EXCLUDED.created_at,
                 embedded_at = clock_timestamp(),
@@ -990,6 +1027,7 @@ internal sealed class MemoryStore
             lease.Parameters.AddWithValue("lease_id", job.LeaseId);
             if (await lease.ExecuteScalarAsync(cancellationToken) is not Guid) return;
         }
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, source.OwnerUserId, provider.Fingerprint, cancellationToken)) return;
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("memory_id", Guid.NewGuid());
         command.Parameters.AddWithValue("owner_user_id", source.OwnerUserId);
@@ -1000,13 +1038,27 @@ internal sealed class MemoryStore
         command.Parameters.AddWithValue("role", source.Role);
         command.Parameters.AddWithValue("content", source.Content);
         command.Parameters.AddWithValue("content_hash", NpgsqlDbType.Bytea, contentHash);
-        command.Parameters.AddWithValue("embedding", ToVectorLiteral(embedding));
+        command.Parameters.AddWithValue("embedding", ToVectorLiteral(embeddings[0]));
+        command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, provider.Fingerprint);
         command.Parameters.AddWithValue("embedding_provider", provider.Identity);
         command.Parameters.AddWithValue("embedding_model", provider.Model);
         command.Parameters.AddWithValue("embedding_dimensions", provider.Dimensions);
         command.Parameters.AddWithValue("index_version", IndexVersion);
         command.Parameters.AddWithValue("created_at", NpgsqlDbType.TimestampTz, source.CreatedAt);
         await command.ExecuteNonQueryAsync(cancellationToken);
+        await using (var clear = new NpgsqlCommand("DELETE FROM agent_memory_embedding_chunks WHERE source_message_id=@source", connection, transaction))
+        { clear.Parameters.AddWithValue("source", source.Id); await clear.ExecuteNonQueryAsync(cancellationToken); }
+        for (var index = 1; index < embeddings.Count; index++)
+        {
+            await using var chunk = new NpgsqlCommand("""
+                INSERT INTO agent_memory_embedding_chunks(source_message_id,owner_user_id,agent_id,provider_fingerprint,dimensions,ordinal,embedding)
+                VALUES(@source,@owner,@agent,@fingerprint,@dimensions,@ordinal,@embedding::public.vector)
+                """, connection, transaction);
+            chunk.Parameters.AddWithValue("source", source.Id); chunk.Parameters.AddWithValue("owner", source.OwnerUserId);
+            chunk.Parameters.AddWithValue("agent", source.AgentId); chunk.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, provider.Fingerprint);
+            chunk.Parameters.AddWithValue("dimensions", provider.Dimensions); chunk.Parameters.AddWithValue("ordinal", index);
+            chunk.Parameters.AddWithValue("embedding", ToVectorLiteral(embeddings[index])); await chunk.ExecuteNonQueryAsync(cancellationToken);
+        }
         await transaction.CommitAsync(cancellationToken);
     }
 
@@ -1028,26 +1080,33 @@ internal sealed class MemoryStore
 
     private async Task RetryIndexJobAsync(
         IndexJob job,
-        string error,
+        MemoryIndexFailure failure,
         CancellationToken cancellationToken)
     {
         const string sql = """
             UPDATE memory_index_jobs
             SET attempts = attempts + 1,
+                failure_attempts=failure_attempts+1,
+                failure_kind=CASE WHEN attempts+1>=@history_limit THEN 'permanent' ELSE @kind END,
+                failure_code=CASE WHEN attempts+1>=@history_limit THEN 'attempts_exhausted' ELSE @code END,
+                quarantined_at=CASE WHEN NOT @retryable OR failure_attempts+1>=8 OR attempts+1>=@history_limit THEN clock_timestamp() ELSE NULL END,
                 available_at = clock_timestamp()
-                    + make_interval(secs => LEAST(300, power(2, LEAST(attempts, 8))::integer)),
+                    + make_interval(secs => LEAST(300, power(2, LEAST(failure_attempts, 8))::integer)),
                 locked_at = NULL,
                 lease_id = NULL,
-                last_error = @error,
+                last_error = CASE WHEN attempts+1>=@history_limit THEN 'Lifetime embedding failure accounting is exhausted; recovery is unavailable.' ELSE @error END,
                 updated_at = clock_timestamp()
-            WHERE source_message_id = @source_message_id AND lease_id=@lease_id;
+            WHERE source_message_id = @source_message_id AND lease_id=@lease_id AND attempts<@history_limit AND failure_attempts<8;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("source_message_id", job.SourceMessageId);
         command.Parameters.AddWithValue("lease_id", job.LeaseId);
-        command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, MaxIndexErrorLength));
+        command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(failure.Error, MaxIndexErrorLength));
+        command.Parameters.AddWithValue("kind", failure.Kind); command.Parameters.AddWithValue("code", failure.Code);
+        command.Parameters.AddWithValue("retryable", failure.Retryable);
+        command.Parameters.AddWithValue("history_limit", ProviderTelemetryContract.MaxJsonSafeInteger);
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
@@ -1068,11 +1127,10 @@ internal sealed class MemoryStore
     {
         var provider = await _providerRegistry.GetDefaultEmbeddingAsync(ownerUserId, cancellationToken);
         if (provider is null || !provider.Enabled)
-            throw new InvalidOperationException("No enabled default embedding provider is configured for this owner.");
+            throw new EmbeddingConfigurationFailure("missing_provider");
         if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(
                 provider.Type, out var embedding))
-            throw new InvalidOperationException(
-                "The default embedding provider does not expose embedding capability.");
+            throw new EmbeddingConfigurationFailure("unsupported_provider");
         return new EmbeddingProviderSnapshot(
             provider,
             ProviderResultContract.ValidateEmbeddingDimensions(
@@ -1143,7 +1201,8 @@ internal sealed class MemoryStore
         string Model,
         int Dimensions,
         int IndexVersion,
-        string Content);
+        string Content,
+        byte[]? ProviderFingerprint);
 
     private sealed record IndexJob(Guid SourceMessageId, Guid LeaseId);
 

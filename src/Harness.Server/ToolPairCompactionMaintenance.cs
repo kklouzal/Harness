@@ -1,6 +1,12 @@
 using System.Text;
 using Npgsql;
 
+internal sealed record ToolPairMaintenanceSnapshot(string ToolName, string Status,
+    string ArgumentsJson, string ResultContent, string ProviderCallId, Guid RunId, Guid ScopeId);
+
+internal sealed class CompactionContextChangedException(Exception? inner = null)
+    : Exception("Maintenance source or counted context changed before publication; no stale projection was published.", inner);
+
 internal sealed class ToolPairCompactionMaintenance(
     IConfiguration configuration,
     CompactionPolicySettings settings,
@@ -8,7 +14,8 @@ internal sealed class ToolPairCompactionMaintenance(
     ProviderCompactionService compactionService,
     ILogger<ToolPairCompactionMaintenance> logger,
     GoalLedgerSettings? goalLedgerSettings = null,
-    RuntimeContextStatusService? runtimeContextStatusService = null)
+    RuntimeContextStatusService? runtimeContextStatusService = null,
+    AssistantDeltaBroadcaster? deltaBroadcaster = null)
 {
     private readonly RuntimeContextStatusService roleSupport = runtimeContextStatusService ?? new();
     internal const int MaxSummaryAttemptsPerMaintenance = 4;
@@ -33,219 +40,271 @@ internal sealed class ToolPairCompactionMaintenance(
                 "The context provider snapshot must belong to the conversation owner.",
                 nameof(contextProvider));
 
-        await RetireExpiredRawPayloadsAsync(
-            _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
-        var loaded = await LoadAsync(
-            ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId);
-        if (loaded is null) return;
-        if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
-            loaded = loaded with
-            {
-                GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
-                contextProvider, providerAdapters, roleSupport, cancellationToken)
-            };
-        if (!loaded.Tools.Any(tool => tool.PairSummary is null
-                                     && tool.Status is not ("pending" or "running")))
-            return;
-        var messageTokens = new Dictionary<Guid, int>();
-        var toolTokens = new Dictionary<Guid, (int Call, int Result)>();
-        IProviderPromptMetricsCapability? promptMetricsAdapter = null;
-        var baseline = 0;
-        int systemTokens;
-        int contextMaximum;
-        int protectedSuffix;
-        if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
-                loaded.Provider.Type, out var providerAdapter))
+        Guid? scopeId = null;
+        Guid? previousFailure = null;
+        var phase = "preparation";
+        ProviderConfig? diagnosticProvider = contextProvider;
+        var hadFailure = false;
+        try
         {
-            promptMetricsAdapter = providerAdapter;
-            var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
-            Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
-                providerAdapter!.CountPromptTokensAsync(
-                    loaded.Provider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
-                    measurementOptions, cancellationToken);
-            var metadata = ProviderResultContract.Validate(
-                await providerAdapter!.GetOrchestrationMetadataAsync(
-                    loaded.Provider, cancellationToken));
-            if (metadata.Capability.ContextMaximum is not int maximum) return;
-            contextMaximum = maximum;
-            protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
-                settings.ProtectedSuffixTokens, contextMaximum);
-
-            baseline = ProviderResultContract.ValidatePromptTokenCount(
-                await CountPromptAsync(HarnessTranscript.Create("", [])));
-            systemTokens = ProviderResultContract.ValidatePromptTokenCount(
-                await CountPromptAsync(OccupancyBaseTranscript(loaded)));
-            foreach (var message in loaded.Messages)
+            await RetireExpiredRawPayloadsAsync(
+                _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
+            var loaded = await LoadAsync(
+                ownerUserId, conversationId, contextProvider, cancellationToken, triggerRunId);
+            if (loaded is null) return;
+            scopeId = loaded.ScopeId;
+            previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
+                _connectionString, ownerUserId, conversationId, loaded.ScopeId, "toolPair", cancellationToken);
+            if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
+                loaded = loaded with
+                {
+                    GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
+                    contextProvider, providerAdapters, roleSupport, cancellationToken)
+                };
+            if (!loaded.Tools.Any(tool => tool.PairSummary is null
+                                         && tool.Status is not ("pending" or "running")))
             {
-                var count = ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(
-                        HarnessTranscript.Create("", [(message.Role, message.Content)])));
-                messageTokens[message.Id] = Math.Max(0, count - baseline);
+                await ConversationMaintenanceFailures.ResolveAsync(_connectionString, ownerUserId,
+                    conversationId, loaded.ScopeId, "toolPair", previousFailure, cancellationToken);
+                return;
             }
-
-            foreach (var tool in loaded.Tools)
+            var messageTokens = new Dictionary<Guid, int>();
+            var toolTokens = new Dictionary<Guid, (int Call, int Result)>();
+            var pairWeights = new Dictionary<Guid, int>();
+            MaintenancePromptMeasurement? measurement = null;
+            int systemTokens;
+            int contextMaximum;
+            int protectedSuffix;
+            if (providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
+                    loaded.Provider.Type, out var providerAdapter))
             {
-                var callCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(ToolCallMessages(tool)));
-                var pairCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(ToolPairMessages(tool)));
-                toolTokens[tool.Id] = (
-                    Math.Max(0, callCount - baseline),
-                    Math.Max(0, pairCount - callCount));
+                phase = "measurement";
+                var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
+                Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
+                    providerAdapter!.CountPromptTokensAsync(
+                        loaded.Provider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
+                        measurementOptions, cancellationToken);
+                var metadata = ProviderResultContract.Validate(
+                    await providerAdapter!.GetOrchestrationMetadataAsync(
+                        loaded.Provider, cancellationToken));
+                if (metadata.Capability.ContextMaximum is not int maximum) return;
+                contextMaximum = maximum;
+                protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
+                    settings.ProtectedSuffixTokens, contextMaximum);
+
+                measurement = await MaintenancePromptMeasurement.CreateAsync(
+                    loaded.Messages.Where(message => message.Role == "user")
+                        .Select(message => HarnessMessage.User(message.Content)).ToArray(), CountPromptAsync, loaded.Provider.Type, cancellationToken);
+                // Archival planning uses relative valid-window weights, including a
+                // conservative fixed anchor/setup charge. It does not claim an exact
+                // full-context token total when durable history exceeds request bounds.
+                systemTokens = SaturatingAdd(measurement.BaseWindowTokens,
+                    [await measurement.WeightAsync(OccupancyBaseTranscript(loaded))]);
+                foreach (var message in loaded.Messages)
+                {
+                    messageTokens[message.Id] = await measurement.WeightAsync(
+                        HarnessTranscript.Create("", [(message.Role, message.Content)]));
+                }
+
+                foreach (var tool in loaded.Tools)
+                {
+                    var callCount = await measurement.WeightAsync(ToolCallMessages(tool));
+                    var pairCount = await measurement.WeightAsync(ToolPairMessages(tool));
+                    pairWeights[tool.Id] = pairCount;
+                    toolTokens[tool.Id] = (
+                        callCount,
+                        Math.Max(0, pairCount - callCount));
+                }
+
             }
-
-        }
-        else if (providerAdapters.GetDescriptor(loaded.Provider.Type)
-                 .Supports(ProviderCapabilities.NativeContinuation))
-        {
-            // Native providers retain their own live context, but Core still needs a bounded,
-            // reconstructable durable transcript after continuation invalidation. Use exact
-            // UTF-8 storage pressure rather than pretending an unavailable tokenizer is exact.
-            systemTokens = HarnessTranscript.MeasureUtf8(OccupancyBaseTranscript(loaded));
-            foreach (var message in loaded.Messages)
-                messageTokens[message.Id] = Utf8Bytes(message.Content);
-            foreach (var tool in loaded.Tools)
+            else if (providerAdapters.GetDescriptor(loaded.Provider.Type)
+                     .Supports(ProviderCapabilities.NativeContinuation))
             {
-                var callBytes = HarnessTranscript.MeasureUtf8(ToolCallMessages(tool));
-                var pairBytes = HarnessTranscript.MeasureUtf8(ToolPairMessages(tool));
-                toolTokens[tool.Id] = (callBytes, Math.Max(0, pairBytes - callBytes));
-            }
-            contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
-            protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
-                (int)Math.Min(int.MaxValue, (long)settings.ProtectedSuffixTokens * 4),
-                contextMaximum);
-        }
-        else
-        {
-            return;
-        }
-
-        var linkedAssistantIds = loaded.Tools
-            .Where(tool => tool.AssistantMessageId.HasValue)
-            .Select(tool => tool.AssistantMessageId!.Value)
-            .ToHashSet();
-        // Linked assistant output shares a provider turn with the calls. Attach its
-        // planning cost once, without treating that text as removable pair content.
-        var assistantCostByTool = new Dictionary<Guid, int>();
-        foreach (var group in loaded.Tools.Where(tool => tool.AssistantMessageId.HasValue)
-                     .GroupBy(tool => tool.AssistantMessageId!.Value))
-        {
-            var first = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).First();
-            assistantCostByTool[first.Id] = messageTokens[group.Key];
-        }
-        var sourceMessages = loaded.Messages
-            .Where(message => !linkedAssistantIds.Contains(message.Id))
-            .Select(message => new ContextSourceMessage(
-                message.Id,
-                message.RunId,
-                message.RunSequence,
-                message.Role,
-                message.CreatedAt,
-                messageTokens[message.Id]))
-            .ToArray();
-        var sourceTools = loaded.Tools.Select(tool => new ContextSourceToolExecution(
-            tool.Id,
-            tool.RunId,
-            tool.RunSequence,
-            tool.CreatedAt,
-            SaturatingAdd(toolTokens[tool.Id].Call, [assistantCostByTool.GetValueOrDefault(tool.Id)]),
-            toolTokens[tool.Id].Result,
-            ParseStatus(tool.Status))).ToArray();
-        var units = ConversationCompactionPlanner.BuildUnits(
-            sourceMessages,
-            sourceTools,
-            loaded.ActiveRunId);
-
-        // Maintenance must be able to plan over history which is already larger than the
-        // final provider-request content bound. Each durable atom was counted independently
-        // above, so do not materialize the complete provider request merely to decide what
-        // should be compacted.
-        var currentTokens = SaturatingAdd(
-            systemTokens,
-            units.Select(unit => unit.RenderedTokens));
-        var triggerTokens = ConversationCompactionPlanner.TriggerTokens(
-            contextMaximum, settings.TriggerPercentage);
-        var cut = ConversationCompactionPlanner.Plan(
-            units,
-            currentTokens,
-            contextMaximum,
-            settings.TriggerPercentage,
-            protectedSuffix);
-        var eligible = ConversationCompactionPlanner
-            .SelectCompletedToolPairsForMaintenance(units, cut)
-            .ToHashSet();
-
-        var candidates = loaded.Tools
-            .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null)
-            .OrderByDescending(tool => SaturatingAdd(0,
-                [toolTokens[tool.Id].Call, toolTokens[tool.Id].Result]))
-            .ThenBy(tool => tool.CreatedAt)
-            .ThenBy(tool => tool.Id)
-            .Take(MaxSummaryAttemptsPerMaintenance);
-        foreach (var tool in candidates)
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (currentTokens < triggerTokens) break;
-            var rawCost = SaturatingAdd(0,
-                [toolTokens[tool.Id].Call, toolTokens[tool.Id].Result]);
-            if (rawCost == 0) continue;
-
-            string summary;
-            try
-            {
-                summary = await compactionService.SummarizeToolPairAsync(
-                    new ToolPairSummarySource(
-                        tool.ToolName,
-                        tool.Status,
-                        tool.ArgumentsJson,
-                        tool.ResultContent),
-                    cancellationToken);
-            }
-            catch (CompactionProviderUnavailableException)
-            {
-                continue;
-            }
-            catch (Exception exception) when (
-                exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
-            {
-                logger.LogWarning(
-                    exception,
-                    "Tool pair {ToolExecutionId} could not be compacted; raw payload was retained",
-                    tool.Id);
-                continue;
-            }
-
-            var summarizedTool = tool with { PairSummary = summary };
-            int summarizedCost;
-            if (promptMetricsAdapter is not null)
-            {
-                var pairCount = ProviderResultContract.ValidatePromptTokenCount(
-                    await promptMetricsAdapter.CountPromptTokensAsync(
-                        loaded.Provider, ToolPairMessages(summarizedTool), HarnessToolChoice.Auto,
-                        HarnessToolCatalog.All, new(loaded.ReasoningEffort), cancellationToken));
-                summarizedCost = Math.Max(0, pairCount - baseline);
+                // Native providers retain their own live context, but Core still needs a bounded,
+                // reconstructable durable transcript after continuation invalidation. Use exact
+                // UTF-8 storage pressure rather than pretending an unavailable tokenizer is exact.
+                systemTokens = HarnessTranscript.MeasureUtf8(OccupancyBaseTranscript(loaded));
+                foreach (var message in loaded.Messages)
+                    messageTokens[message.Id] = Utf8Bytes(message.Content);
+                foreach (var tool in loaded.Tools)
+                {
+                    var callBytes = HarnessTranscript.MeasureUtf8(ToolCallMessages(tool));
+                    var pairBytes = HarnessTranscript.MeasureUtf8(ToolPairMessages(tool));
+                    pairWeights[tool.Id] = pairBytes;
+                    toolTokens[tool.Id] = (callBytes, Math.Max(0, pairBytes - callBytes));
+                }
+                contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
+                protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
+                    (int)Math.Min(int.MaxValue, (long)settings.ProtectedSuffixTokens * 4),
+                    contextMaximum);
             }
             else
             {
-                summarizedCost = HarnessTranscript.MeasureUtf8(ToolPairMessages(summarizedTool));
+                return;
             }
 
-            if (!ProvidesUsefulSavings(rawCost, summarizedCost))
+            var linkedAssistantIds = loaded.Tools
+                .Where(tool => tool.AssistantMessageId.HasValue)
+                .Select(tool => tool.AssistantMessageId!.Value)
+                .ToHashSet();
+            // Linked assistant output shares a provider turn with the calls. Attach its
+            // planning cost once, without treating that text as removable pair content.
+            var assistantCostByTool = new Dictionary<Guid, int>();
+            foreach (var group in loaded.Tools.Where(tool => tool.AssistantMessageId.HasValue)
+                         .GroupBy(tool => tool.AssistantMessageId!.Value))
             {
-                logger.LogDebug(
-                    "Tool pair {ToolExecutionId} summary was discarded because it did not reduce context enough",
-                    tool.Id);
-                continue;
+                var first = group.OrderBy(tool => tool.RunSequence).ThenBy(tool => tool.Id).First();
+                assistantCostByTool[first.Id] = messageTokens[group.Key];
+            }
+            var sourceMessages = loaded.Messages
+                .Where(message => !linkedAssistantIds.Contains(message.Id))
+                .Select(message => new ContextSourceMessage(
+                    message.Id,
+                    message.RunId,
+                    message.RunSequence,
+                    message.Role,
+                    message.CreatedAt,
+                    messageTokens[message.Id]))
+                .ToArray();
+            var sourceTools = loaded.Tools.Select(tool => new ContextSourceToolExecution(
+                tool.Id,
+                tool.RunId,
+                tool.RunSequence,
+                tool.CreatedAt,
+                SaturatingAdd(toolTokens[tool.Id].Call, [assistantCostByTool.GetValueOrDefault(tool.Id)]),
+                toolTokens[tool.Id].Result,
+                ParseStatus(tool.Status))).ToArray();
+            var units = ConversationCompactionPlanner.BuildUnits(
+                sourceMessages,
+                sourceTools,
+                loaded.ActiveRunId);
+
+            // Maintenance must be able to plan over history which is already larger than the
+            // final provider-request content bound. Each durable atom was counted independently
+            // above, so do not materialize the complete provider request merely to decide what
+            // should be compacted.
+            var currentTokens = SaturatingAdd(
+                systemTokens,
+                units.Select(unit => unit.RenderedTokens));
+            var triggerTokens = ConversationCompactionPlanner.TriggerTokens(
+                contextMaximum, settings.TriggerPercentage);
+            var cut = ConversationCompactionPlanner.Plan(
+                units,
+                currentTokens,
+                contextMaximum,
+                settings.TriggerPercentage,
+                protectedSuffix);
+            var eligible = ConversationCompactionPlanner
+                .SelectCompletedToolPairsForMaintenance(units, cut)
+                .ToHashSet();
+
+            var candidates = loaded.Tools
+                .Where(tool => eligible.Contains(tool.Id) && tool.PairSummary is null)
+                .OrderByDescending(tool => pairWeights[tool.Id])
+                .ThenBy(tool => tool.CreatedAt)
+                .ThenBy(tool => tool.Id)
+                .Take(MaxSummaryAttemptsPerMaintenance);
+            foreach (var tool in candidates)
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                if (currentTokens < triggerTokens) break;
+                var rawCost = pairWeights[tool.Id];
+                if (rawCost == 0) continue;
+
+                string summary;
+                try
+                {
+                    phase = "summarization";
+                    // The compaction service owns provider resolution. A thrown
+                    // exception need not identify its selected provider snapshot.
+                    diagnosticProvider = null;
+                    summary = await compactionService.SummarizeToolPairAsync(
+                        new ToolPairSummarySource(
+                            tool.ToolName,
+                            tool.Status,
+                            tool.ArgumentsJson,
+                            tool.ResultContent),
+                        cancellationToken);
+                }
+                catch (CompactionProviderUnavailableException exception)
+                {
+                    hadFailure = true;
+                    await ConversationMaintenanceFailures.RecordPreservingFailureAsync(_connectionString, ownerUserId,
+                        conversationId, loaded.ScopeId, "toolPair", phase, diagnosticProvider, exception, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+                    continue;
+                }
+                catch (Exception exception) when (
+                    exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+                {
+                    hadFailure = true;
+                    await ConversationMaintenanceFailures.RecordPreservingFailureAsync(_connectionString, ownerUserId,
+                        conversationId, loaded.ScopeId, "toolPair", phase, diagnosticProvider, exception, cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
+                        exception,
+                        "Tool pair {ToolExecutionId} could not be compacted; raw payload was retained",
+                        tool.Id);
+                    continue;
+                }
+
+                var summarizedTool = tool with { PairSummary = summary };
+                phase = "measurement";
+                diagnosticProvider = contextProvider;
+                int summarizedCost;
+                if (measurement is not null)
+                {
+                    summarizedCost = await measurement.WeightAsync(ToolPairMessages(summarizedTool));
+                }
+                else
+                {
+                    summarizedCost = HarnessTranscript.MeasureUtf8(ToolPairMessages(summarizedTool));
+                }
+
+                if (!ProvidesUsefulSavings(rawCost, summarizedCost))
+                {
+                    if (logger.IsEnabled(LogLevel.Debug)) logger.LogDebug(
+                        "Tool pair {ToolExecutionId} summary was discarded because it did not reduce context enough",
+                        tool.Id);
+                    continue;
+                }
+
+                phase = "persistence";
+                if (await PersistSummaryAndInvalidateContinuationAsync(
+                        _connectionString, ownerUserId, conversationId, tool.Id, summary, asOf,
+                        new(tool.ToolName, tool.Status, tool.ArgumentsJson, tool.ResultContent,
+                            tool.ProviderCallId, tool.RunId, loaded.ScopeId),
+                        cancellationToken))
+                    currentTokens = Math.Max(0, currentTokens - (rawCost - summarizedCost));
+                else
+                {
+                    hadFailure = true;
+                    await ConversationMaintenanceFailures.RecordPreservingFailureAsync(_connectionString,
+                        ownerUserId, conversationId, loaded.ScopeId, "toolPair", phase, contextProvider,
+                        new CompactionContextChangedException(), cancellationToken);
+                    deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+                }
             }
 
-            if (await PersistSummaryAndInvalidateContinuationAsync(
-                    _connectionString, ownerUserId, conversationId, tool.Id, summary, asOf,
-                    cancellationToken))
-                currentTokens = Math.Max(0, currentTokens - (rawCost - summarizedCost));
+            await RetireExpiredRawPayloadsAsync(
+                _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
+            if (!hadFailure)
+            {
+                await ConversationMaintenanceFailures.ResolveAsync(_connectionString, ownerUserId,
+                    conversationId, loaded.ScopeId, "toolPair", previousFailure, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+            }
         }
-
-        await RetireExpiredRawPayloadsAsync(
-            _connectionString, ownerUserId, conversationId, asOf, cancellationToken);
+        catch (Exception exception) when (exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
+        {
+            if (scopeId is Guid scope)
+            {
+                await ConversationMaintenanceFailures.RecordPreservingFailureAsync(_connectionString, ownerUserId,
+                    conversationId, scope, "toolPair", phase, diagnosticProvider, exception, cancellationToken);
+                deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
+            }
+            throw;
+        }
     }
 
     internal async Task TryMaintainConversationAsync(
@@ -268,7 +327,7 @@ internal sealed class ToolPairCompactionMaintenance(
         catch (Exception exception) when (
             exception is not OperationCanceledException || !cancellationToken.IsCancellationRequested)
         {
-            logger.LogWarning(
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
                 exception,
                 "Tool-pair maintenance failed for conversation {ConversationId}; raw payloads were retained",
                 conversationId);
@@ -425,12 +484,13 @@ internal sealed class ToolPairCompactionMaintenance(
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills, effort);
+            goalLedger, frames, false, skills, effort, scopeId);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
         string connectionString,
         Guid ownerUserId, Guid conversationId, Guid toolId, string summary, DateTime asOf,
+        ToolPairMaintenanceSnapshot expected,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -447,6 +507,12 @@ internal sealed class ToolPairCompactionMaintenance(
                   AND provider_pair_summary IS NULL
                   AND provider_pair_summarized_at IS NULL
                   AND provider_pair_compacted_at IS NULL
+                  AND provider_tool_name=@expected_name AND status=@expected_status
+                  AND provider_arguments_json=@expected_arguments AND provider_result_content=@expected_result
+                  AND provider_call_id=@expected_call AND run_id=@expected_run
+                  AND EXISTS(SELECT 1 FROM runs r WHERE r.id=tool_executions.run_id
+                      AND r.owner_user_id=@owner_user_id AND r.conversation_id=@conversation_id
+                      AND r.execution_scope_id=@expected_scope)
                 RETURNING run_id
             )
             UPDATE execution_scopes
@@ -464,6 +530,13 @@ internal sealed class ToolPairCompactionMaintenance(
         command.Parameters.AddWithValue("id", toolId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("expected_name", expected.ToolName);
+        command.Parameters.AddWithValue("expected_status", expected.Status);
+        command.Parameters.AddWithValue("expected_arguments", expected.ArgumentsJson);
+        command.Parameters.AddWithValue("expected_result", expected.ResultContent);
+        command.Parameters.AddWithValue("expected_call", expected.ProviderCallId);
+        command.Parameters.AddWithValue("expected_run", expected.RunId);
+        command.Parameters.AddWithValue("expected_scope", expected.ScopeId);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 
@@ -602,7 +675,7 @@ internal sealed class ToolPairCompactionMaintenance(
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
         GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
-        string? ReasoningEffort);
+        string? ReasoningEffort, Guid ScopeId);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     private sealed record LoadedTool(

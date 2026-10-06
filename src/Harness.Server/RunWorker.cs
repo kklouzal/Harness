@@ -792,11 +792,17 @@ internal sealed class RunWorker(
                             PromptTokens: long,
                             CompletionTokens: long
                         } exhaustedUsage
-                    })
+                    } exhausted)
                 {
                     await AccumulateAndPersistUsageAsync(
                         connectionString, claim, usageAccumulator, exhaustedUsage,
-                        null, providerLabel, cancellationToken);
+                        exhausted.ProviderMetrics, providerLabel, cancellationToken);
+                }
+                else if (exception is IHarnessCompletionLimitFailure { ProviderMetrics: { } limitMetrics })
+                {
+                    ProviderTelemetryContract.ValidateMetrics(limitMetrics);
+                    await PersistUsageAsync(connectionString, claim, false,
+                        null, null, null, null, null, null, limitMetrics, cancellationToken);
                 }
                 deltaBroadcaster?.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
@@ -1896,7 +1902,8 @@ internal sealed class RunWorker(
                     call, null, null, null, null, null, null,
                     ExecStatusJobId: arguments!.JobId,
                     ExecStatusWaitSeconds: arguments.WaitSeconds,
-                    ExecStatusTailBytes: arguments.TailBytes)
+                    ExecStatusTailBytes: arguments.TailBytes,
+                    ExecStatusWaitForStart: arguments.WaitForStart)
                 : Malformed(error);
         }
         if (call.Name == ExecHistoryTool.Name)
@@ -2190,7 +2197,7 @@ internal sealed class RunWorker(
             {
                 if (context.ExecJobStore is null)
                     throw new InvalidOperationException("Background exec storage is unavailable.");
-                var jobId = await PersistBackgroundExecQueuedAsync(
+                content = await PersistBackgroundExecQueuedAsync(
                     context.ConnectionString,
                     context.Claim,
                     context.AgentId,
@@ -2201,13 +2208,6 @@ internal sealed class RunWorker(
                     context.ExecJobStore,
                     context.RuntimeSettingsAccessor,
                     cancellationToken);
-                content = JsonSerializer.Serialize(new
-                {
-                    status = "queued",
-                    background = true,
-                    job_id = jobId,
-                    steer_on_complete = call.SteerOnComplete
-                });
                 context.ExecJobStore.NotifyQueued(
                     context.Claim.OwnerUserId, context.Claim.ConversationId);
                 context.DeltaBroadcaster?.NotifyDurableStateChanged(
@@ -2348,7 +2348,8 @@ internal sealed class RunWorker(
                     statusJobId,
                     cancellationToken,
                     TimeSpan.FromSeconds(call.ExecStatusWaitSeconds),
-                    call.ExecStatusTailBytes);
+                    call.ExecStatusTailBytes,
+                    call.ExecStatusWaitForStart);
                 if (read.ObservedTerminal) observedExecJobId = statusJobId;
                 content = JsonSerializer.Serialize(read.Payload);
                 status = "succeeded";
@@ -2745,6 +2746,15 @@ internal sealed class RunWorker(
         {
             await TryPersistCancelledToolAsync(context, call.ExecutionId);
             throw;
+        }
+        catch (ExecJobAdmissionException failure) when (call.Background && call.Command is not null)
+        {
+            var content = JsonSerializer.Serialize(failure.ProviderPayload());
+            EnsureProviderToolResultBound(content);
+            await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                call.ExecutionId, content, "execution_failed", failure.Message, cancellationToken);
+            NotifyChanged();
+            return new(content, Success: false);
         }
         catch (WebSearchException failure) when (call.Call.Name == WebSearchTool.Name)
         {
@@ -4153,7 +4163,7 @@ internal sealed class RunWorker(
         }
     }
 
-    private static async Task<Guid> PersistBackgroundExecQueuedAsync(
+    private static async Task<string> PersistBackgroundExecQueuedAsync(
         string connectionString, RunClaim claim, Guid agentId, Guid executionId,
         string commandText, int? requestedTimeoutSeconds, bool steerOnComplete,
         ExecJobStore store,
@@ -4176,13 +4186,8 @@ internal sealed class RunWorker(
             claim, agentId, executionId, commandText, timeoutPolicy, timeoutSeconds,
             steerOnComplete,
             connection, transaction, cancellationToken);
-        var providerContent = JsonSerializer.Serialize(new
-        {
-            status = "queued",
-            background = true,
-            job_id = jobId,
-            steer_on_complete = steerOnComplete
-        });
+        var providerContent = JsonSerializer.Serialize(await store.QueuedProviderPayloadAsync(
+            claim.OwnerUserId, jobId, timeoutSeconds, steerOnComplete, connection, transaction, cancellationToken));
         await using var complete = new NpgsqlCommand("""
             UPDATE tool_executions
             SET status = 'succeeded', stdout = @stdout, exit_code = 0,
@@ -4199,7 +4204,7 @@ internal sealed class RunWorker(
         if (await complete.ExecuteNonQueryAsync(cancellationToken) != 1)
             throw new InvalidOperationException("Background exec enqueue lost its active tool execution.");
         await transaction.CommitAsync(cancellationToken);
-        return jobId;
+        return providerContent;
     }
 
     internal static Task PersistStructuredToolCompletedAsync(
@@ -4872,6 +4877,7 @@ internal sealed class RunWorker(
         Guid? ExecStatusJobId = null,
         int ExecStatusWaitSeconds = 0,
         int ExecStatusTailBytes = ExecJobStore.TailBytes,
+        bool ExecStatusWaitForStart = false,
         Guid? ExecCancelJobId = null,
         FileTools.CreateFileArguments? CreateFile = null,
         ExecHistoryTool.Arguments? ExecHistory = null,

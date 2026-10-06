@@ -13,7 +13,8 @@
     "test:history": "node ../scripts/test-chat-history.mjs",
     "test:wiki-search": "node ../scripts/test-wiki-web-search.mjs",
     "test:runtime": "node ../scripts/test-runtime-settings.mjs",
-    "test:skill-settings": "node ../scripts/test-skill-mode-settings.mjs"
+    "test:skill-settings": "node ../scripts/test-skill-mode-settings.mjs",
+    "test:provider-telemetry": "node ../scripts/test-provider-telemetry.mjs"
   },
   "dependencies": {
     "@xterm/xterm": "6.0.0",

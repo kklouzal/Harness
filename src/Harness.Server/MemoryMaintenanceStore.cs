@@ -241,7 +241,8 @@ internal sealed partial class MemoryMaintenanceStore
                       OR indexed.embedding_revision <> page.revision
                       OR indexed.embedding_provider <> embedding_provider.id::text
                       OR indexed.embedding_model <> embedding_provider.model
-                      OR indexed.embedding_dimensions <> embedding_provider.embedding_dimensions)
+                      OR indexed.embedding_dimensions <> embedding_provider.embedding_dimensions
+                      OR indexed.embedding_provider_fingerprint IS DISTINCT FROM harness_embedding_profile_fingerprint(embedding_provider.*))
               ))
             ON CONFLICT (owner_user_id, agent_id)
                 WHERE kind='consolidate' AND status IN ('pending', 'processing')
@@ -861,13 +862,16 @@ internal sealed partial class MemoryMaintenanceStore
                     routing_text=EXCLUDED.routing_text,
                     search_vector=EXCLUDED.search_vector,
                     embedding=NULL, embedding_provider=NULL, embedding_model=NULL,
-                    embedding_dimensions=NULL, embedding_revision=NULL,
+                    embedding_dimensions=NULL, embedding_revision=NULL, embedding_provider_fingerprint=NULL,
                     chunk_offset=0, chunk_keep_page_id=NULL,
                     chunk_keep_revision=NULL, chunk_snapshot_revision=NULL,
                     updated_at=clock_timestamp()
                 RETURNING page_id
             )
-            SELECT count(*) FROM indexed;
+            , deleted_chunks AS (
+                DELETE FROM memory_consolidation_embedding_chunks
+                WHERE page_id IN (SELECT page_id FROM indexed)
+            ) SELECT count(*) FROM indexed;
             """, connection, transaction);
         AddScopeParameters(command, run);
         command.Parameters.AddWithValue("target_revision", run.TargetRevision.Value);
@@ -893,6 +897,7 @@ internal sealed partial class MemoryMaintenanceStore
             string providerIdentity,
             string model,
             int dimensions,
+            byte[] providerFingerprint,
             CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
@@ -911,7 +916,8 @@ internal sealed partial class MemoryMaintenanceStore
                 OR state.embedding_revision <> page.revision
                 OR state.embedding_provider <> @embedding_provider
                 OR state.embedding_model <> @embedding_model
-                OR state.embedding_dimensions <> @embedding_dimensions)
+                OR state.embedding_dimensions <> @embedding_dimensions
+                OR state.embedding_provider_fingerprint IS DISTINCT FROM @provider_fingerprint)
             ORDER BY (state.last_reviewed_revision < page.revision) DESC,
                      state.last_reviewed_at NULLS FIRST, page.revision, page.id
             LIMIT @limit;
@@ -926,6 +932,7 @@ internal sealed partial class MemoryMaintenanceStore
         command.Parameters.AddWithValue("embedding_provider", providerIdentity);
         command.Parameters.AddWithValue("embedding_model", model);
         command.Parameters.AddWithValue("embedding_dimensions", dimensions);
+        command.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, providerFingerprint);
         command.Parameters.AddWithValue("limit", batchLimit);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var inputBytes = 0;
@@ -945,21 +952,39 @@ internal sealed partial class MemoryMaintenanceStore
     internal async Task<bool> ApplyConsolidationEmbeddingsAsync(
         MaintenanceRun run,
         IReadOnlyList<ConsolidationEmbeddingPage> pages,
-        IReadOnlyList<float[]> embeddings,
+        IReadOnlyList<IReadOnlyList<float[]>> embeddings,
         string providerIdentity,
         string model,
         int dimensions,
+        byte[] providerFingerprint,
         CancellationToken cancellationToken = default)
     {
         if (run.Kind != MaintenanceKind.Consolidate || run.TargetRevision is null
             || pages.Count == 0
             || pages.Count != embeddings.Count || pages.Select(page => page.PageId).Distinct().Count()
                 != pages.Count || pages.Any(page => page.Revision > run.TargetRevision.Value)
-            || embeddings.Any(value => value.Length != dimensions)) return false;
+            || providerFingerprint.Length != 32
+            || embeddings.Any(chunks => chunks.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks
+                || chunks.Any(value => value.Length != dimensions || value.Any(component => !float.IsFinite(component))))) return false;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
         if (!await LockLeaseAsync(connection, transaction, run, cancellationToken)) return false;
+        if (!await EmbeddingIndexProfile.LockCurrentAsync(connection, transaction, run.OwnerUserId, providerFingerprint, cancellationToken))
+            throw new ConsolidationProjectionChangedException();
+        await using (var guard = new NpgsqlCommand("""
+            SELECT id,revision FROM agent_memory_wiki_pages WHERE owner_user_id=@owner AND agent_id=@agent
+                AND id=ANY(@ids) ORDER BY id FOR SHARE;
+            """, connection, transaction))
+        {
+            guard.Parameters.AddWithValue("owner", run.OwnerUserId); guard.Parameters.AddWithValue("agent", run.AgentId);
+            guard.Parameters.AddWithValue("ids", NpgsqlDbType.Array | NpgsqlDbType.Uuid, pages.Select(page => page.PageId).ToArray());
+            var revisions = pages.ToDictionary(page => page.PageId, page => page.Revision); var found = 0;
+            await using var reader = await guard.ExecuteReaderAsync(cancellationToken);
+            while (await reader.ReadAsync(cancellationToken))
+            { if (revisions[reader.GetGuid(0)] != reader.GetInt64(1)) throw new ConsolidationProjectionChangedException(); found++; }
+            if (found != pages.Count) throw new ConsolidationProjectionChangedException();
+        }
         for (var index = 0; index < pages.Count; index++)
         {
             await using var update = new NpgsqlCommand("""
@@ -969,6 +994,7 @@ internal sealed partial class MemoryMaintenanceStore
                     embedding_model=@embedding_model,
                     embedding_dimensions=@embedding_dimensions,
                     embedding_revision=@revision,
+                    embedding_provider_fingerprint=@provider_fingerprint,
                     last_reviewed_revision=LEAST(
                         state.last_reviewed_revision, @revision - 1),
                     last_reviewed_at=NULL,
@@ -983,14 +1009,33 @@ internal sealed partial class MemoryMaintenanceStore
             update.Parameters.AddWithValue("owner_user_id", run.OwnerUserId);
             update.Parameters.AddWithValue("agent_id", run.AgentId);
             update.Parameters.AddWithValue("revision", pages[index].Revision);
-            update.Parameters.AddWithValue("embedding", MemoryStore.ToVectorLiteral(embeddings[index]));
+            update.Parameters.AddWithValue("embedding", MemoryStore.ToVectorLiteral(embeddings[index][0]));
             update.Parameters.AddWithValue("embedding_provider", providerIdentity);
             update.Parameters.AddWithValue("embedding_model", model);
             update.Parameters.AddWithValue("embedding_dimensions", dimensions);
+            update.Parameters.AddWithValue("provider_fingerprint", NpgsqlDbType.Bytea, providerFingerprint);
             if (await update.ExecuteNonQueryAsync(cancellationToken) != 1)
             {
                 await transaction.RollbackAsync(cancellationToken);
                 throw new ConsolidationProjectionChangedException();
+            }
+            await using (var delete = new NpgsqlCommand("DELETE FROM memory_consolidation_embedding_chunks WHERE page_id=@page", connection, transaction))
+            {
+                delete.Parameters.AddWithValue("page", pages[index].PageId);
+                await delete.ExecuteNonQueryAsync(cancellationToken);
+            }
+            for (var ordinal = 1; ordinal < embeddings[index].Count; ordinal++)
+            {
+                await using var chunk = new NpgsqlCommand("""
+                    INSERT INTO memory_consolidation_embedding_chunks(page_id,owner_user_id,agent_id,provider_fingerprint,dimensions,revision,ordinal,embedding)
+                    VALUES(@page,@owner,@agent,@fingerprint,@dimensions,@revision,@ordinal,@embedding::public.vector);
+                    """, connection, transaction);
+                chunk.Parameters.AddWithValue("page", pages[index].PageId);
+                chunk.Parameters.AddWithValue("owner", run.OwnerUserId); chunk.Parameters.AddWithValue("agent", run.AgentId);
+                chunk.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, providerFingerprint);
+                chunk.Parameters.AddWithValue("dimensions", dimensions); chunk.Parameters.AddWithValue("revision", pages[index].Revision);
+                chunk.Parameters.AddWithValue("ordinal", ordinal); chunk.Parameters.AddWithValue("embedding", MemoryStore.ToVectorLiteral(embeddings[index][ordinal]));
+                await chunk.ExecuteNonQueryAsync(cancellationToken);
             }
         }
         if (!await AdvanceConsolidationUnitAsync(
@@ -1048,7 +1093,8 @@ internal sealed partial class MemoryMaintenanceStore
                 SELECT page.id, page.path, page.title,
                        state.normalized_hash, state.routing_text, state.embedding,
                        state.embedding_provider, state.embedding_model,
-                       state.embedding_dimensions
+                       state.embedding_dimensions, state.embedding_provider_fingerprint,
+                       state.embedding_revision, page.revision
                 FROM agent_memory_wiki_pages page
                 JOIN memory_consolidation_page_state state ON state.page_id=page.id
                 WHERE page.id=@target_page_id AND page.owner_user_id=@owner_user_id
@@ -1080,7 +1126,12 @@ internal sealed partial class MemoryMaintenanceStore
                                   AND state.embedding_provider=target.embedding_provider
                                   AND state.embedding_model=target.embedding_model
                                   AND state.embedding_dimensions=target.embedding_dimensions
-                            THEN 1 - (state.embedding OPERATOR(public.<=>) target.embedding)
+                                  AND state.embedding_provider_fingerprint=target.embedding_provider_fingerprint
+                                  AND state.embedding_revision=page.revision
+                                  AND target.embedding_revision=target.revision
+                            THEN (SELECT max(1 - (candidate.embedding OPERATOR(public.<=>) reference.embedding))
+                                FROM (SELECT state.embedding UNION ALL SELECT embedding FROM memory_consolidation_embedding_chunks WHERE page_id=state.page_id) candidate
+                                CROSS JOIN (SELECT target.embedding UNION ALL SELECT embedding FROM memory_consolidation_embedding_chunks WHERE page_id=target.id) reference)
                             ELSE NULL END AS semantic_score
                 FROM agent_memory_wiki_pages page
                 JOIN memory_consolidation_page_state state ON state.page_id=page.id

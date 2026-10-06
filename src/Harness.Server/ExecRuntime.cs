@@ -10,6 +10,14 @@ using Microsoft.AspNetCore.Server.Kestrel.Core;
 
 internal interface IExecRuntime
 {
+    ExecFileFence? FileExecutionFence => null;
+    Task<ExecFileControlResult> RecoverFileExecutionsAsync(CancellationToken token) =>
+        Task.FromResult(new ExecFileControlResult(new(Guid.Empty, 0), false, Error: "Runtime does not implement confirmed background settlement."));
+    Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token) =>
+        Task.FromResult(new ExecFileControlResult(fence, false, id, "Runtime does not implement confirmed background cancellation."));
+    Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid executionId, ExecFileFence fence,
+        string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
+        ExecuteToFilesAsync(agentId, command, stdoutPath, stderrPath, timeout, token);
     // Optional metadata; older/test runtimes must not substitute host resources.
     Task<ExecutionResourceBudget> GetResourceBudgetAsync(CancellationToken cancellationToken) =>
         Task.FromResult(ExecutionResourceBudget.Unknown);
@@ -77,6 +85,134 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
     private readonly string _tokenPath;
     private readonly SemaphoreSlim _tokenGate = new(1, 1);
     private volatile bool _tokenLoaded;
+    private ExecFileFence? _fileFence;
+    internal const int MaximumFileControlResponseBytes = 4096;
+    private static readonly JsonSerializerOptions FileControlJson = new(JsonSerializerDefaults.Web);
+    private static readonly UTF8Encoding FileControlUtf8 = new(false, true);
+    public ExecFileFence? FileExecutionFence => Volatile.Read(ref _fileFence);
+
+    public async Task<ExecFileControlResult> RecoverFileExecutionsAsync(CancellationToken token)
+    {
+        Volatile.Write(ref _fileFence, null);
+        await EnsureTokenAsync(token);
+        using var response = await GetFileRuntimeStateAsync(token);
+        var state = await ReadFileControlAsync<ExecFileRuntimeState>(response, token);
+        if (state.Fence is null || state.Fence.RuntimeInstanceId == Guid.Empty || state.Fence.Generation < 0
+            || state.Fence.Generation == long.MaxValue || state.Capacity is < 1 or > 65_536
+            || state.Occupied is < 0 or > 32 || state.Retained < state.Occupied || state.Retained > state.Capacity)
+            throw new JsonException("Background runtime state is outside its supported bounds.");
+        var proof = await PostFileControlAsync<ExecFileControlResult>("v1/file-executions/reset", new ExecFileControlRequest(state.Fence), token);
+        if (proof.Fence is null || proof.Fence.RuntimeInstanceId != state.Fence.RuntimeInstanceId || proof.ExecutionId is not null
+            || (state.Resetting ? proof.Fence.Generation < state.Fence.Generation : proof.Fence.Generation != state.Fence.Generation + 1)
+            || proof.Fence.Generation > state.Fence.Generation + 1)
+            throw new JsonException("Background recovery proof does not match its runtime/generation.");
+        if (proof.SettlementConfirmed) Volatile.Write(ref _fileFence, proof.Fence);
+        return proof;
+    }
+
+    private async Task<HttpResponseMessage> GetFileRuntimeStateAsync(CancellationToken token)
+    {
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                return await _client.GetAsync("v1/file-executions/state", HttpCompletionOption.ResponseHeadersRead, token);
+            }
+            catch (HttpRequestException) when (attempt < 40)
+            {
+                // Startup availability only. No malformed/status reply or
+                // mutating reset/dispatch/cancel request is retried.
+                await Task.Delay(TimeSpan.FromMilliseconds(250), token);
+            }
+        }
+    }
+
+    public async Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token)
+    {
+        var proof = await PostFileControlAsync<ExecFileControlResult>("v1/file-executions/cancel", new ExecFileControlRequest(fence, id), token);
+        if (proof.Fence != fence || proof.ExecutionId != id)
+            throw new JsonException("Background cancellation proof does not match its execution fence.");
+        return proof;
+    }
+
+    public async Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid executionId, ExecFileFence fence,
+        string command, string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token)
+    {
+        var result = await PostFileControlAsync<ExecFileResult>("v1/execute", new ExecRuntimeRequest(agentId, command,
+            timeout is null ? null : checked((int)Math.Ceiling(timeout.Value.TotalSeconds)), executionId,
+            stdoutPath, stderrPath, fence), token);
+        if (result.Fence != fence || result.ExecutionId != executionId || result.StdoutBytes < 0 || result.StderrBytes < 0
+            || result.Status is not ("succeeded" or "failed" or "cancelled" or "timed_out" or "execution_failed")
+            || (result.Status is "succeeded" or "failed") != (result.ExitCode is not null)
+            || result.Status == "succeeded" && result.ExitCode != 0 || result.Status == "failed" && result.ExitCode == 0)
+            throw new JsonException("Background execution result has an invalid identity or result contract.");
+        return result;
+    }
+
+    private async Task<T> PostFileControlAsync<T>(string path, object request, CancellationToken token)
+    {
+        await EnsureTokenAsync(token);
+        using var message = new HttpRequestMessage(HttpMethod.Post, path) { Content = JsonContent.Create(request) };
+        using var response = await _client.SendAsync(message, HttpCompletionOption.ResponseHeadersRead, token);
+        return await ReadFileControlAsync<T>(response, token);
+    }
+
+    private static async Task<T> ReadFileControlAsync<T>(HttpResponseMessage response, CancellationToken token)
+    {
+        if (!response.IsSuccessStatusCode)
+            throw new InvalidOperationException($"Background runtime control returned HTTP {(int)response.StatusCode}; no replay or settlement is being claimed.");
+        if (response.Content.Headers.ContentLength > MaximumFileControlResponseBytes)
+            throw new JsonException("Background runtime control response exceeded its byte limit.");
+        using var stream = await response.Content.ReadAsStreamAsync(token);
+        var bytes = new byte[MaximumFileControlResponseBytes + 1];
+        var length = 0;
+        while (length < bytes.Length)
+        {
+            var read = await stream.ReadAsync(bytes.AsMemory(length), token);
+            if (read == 0) break;
+            length += read;
+        }
+        if (length > MaximumFileControlResponseBytes)
+            throw new JsonException("Background runtime control response exceeded its byte limit.");
+        string json;
+        try { json = FileControlUtf8.GetString(bytes, 0, length); }
+        catch (DecoderFallbackException) { throw new JsonException("Background runtime control response is not valid UTF-8."); }
+        using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 8 });
+        ValidateFileControlProperties(document.RootElement);
+        string[] required = typeof(T) == typeof(ExecFileRuntimeState)
+            ? ["fence", "resetting", "occupied", "retained", "capacity"]
+            : typeof(T) == typeof(ExecFileControlResult) ? ["fence", "settlementConfirmed"]
+            : ["status", "stdoutBytes", "stderrBytes", "processSettlementConfirmed", "outputDrainConfirmed", "fence", "executionId"];
+        foreach (var name in required) RequireFileControlProperty(document.RootElement, name);
+        var fence = RequireFileControlProperty(document.RootElement, "fence");
+        RequireFileControlProperty(fence, "runtimeInstanceId");
+        RequireFileControlProperty(fence, "generation");
+        return document.RootElement.Deserialize<T>(FileControlJson)
+            ?? throw new JsonException("Background runtime control response is null.");
+    }
+
+    private static JsonElement RequireFileControlProperty(JsonElement element, string name)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+            foreach (var property in element.EnumerateObject())
+                if (string.Equals(property.Name, name, StringComparison.OrdinalIgnoreCase)) return property.Value;
+        throw new JsonException("Background runtime control response is missing required metadata.");
+    }
+
+    private static void ValidateFileControlProperties(JsonElement element)
+    {
+        if (element.ValueKind == JsonValueKind.Object)
+        {
+            var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            foreach (var property in element.EnumerateObject())
+            {
+                if (!names.Add(property.Name)) throw new JsonException("Background runtime control response contains duplicate metadata.");
+                ValidateFileControlProperties(property.Value);
+            }
+        }
+        else if (element.ValueKind == JsonValueKind.Array)
+            foreach (var item in element.EnumerateArray()) ValidateFileControlProperties(item);
+    }
 
     public ExecRuntimeClient(IConfiguration configuration)
     {
@@ -387,6 +523,9 @@ internal static class ExecRuntimeHost
         builder.WebHost.ConfigureKestrel(options =>
             options.ListenUnixSocket(socketPath, listen => listen.Protocols = HttpProtocols.Http1));
         var app = builder.Build();
+        if (Environment.ProcessId != 1)
+            throw new InvalidOperationException("The isolated execution runtime must own PID 1 of its container lifetime.");
+        await using var fileExecutions = new TrackedFileExecutionRegistry(RuntimeIdentity.Current.InstanceId);
         var lifecycle = new RuntimeLifecycleJournal();
         await using var interactiveSessions = new InteractiveSessionManager();
         await using var playwrightSessions = new PlaywrightSessionManager(
@@ -438,22 +577,39 @@ internal static class ExecRuntimeHost
                     return Results.Ok(result);
                 }
 
-                var fileResult = await ExecFileExecution.ExecuteAsync(
-                    request.Command,
-                    workspace,
-                    request.StdoutRelativePath,
-                    request.StderrRelativePath!,
-                    request.TimeoutSeconds is null
-                        ? null
-                        : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
-                    executionLifetime.Token,
-                    useTrustedLauncher: true);
+                if (request.FileFence is null || request.ExecutionId is null || request.ExecutionId == Guid.Empty)
+                    return Results.BadRequest(new { error = "Tracked file execution requires a runtime fence and execution ID." });
+                var fileResult = await fileExecutions.DispatchAsync(request.FileFence, request.ExecutionId.Value,
+                    (owner, token) => ExecFileExecution.ExecuteAsync(request.Command, workspace,
+                        request.StdoutRelativePath, request.StderrRelativePath!,
+                        request.TimeoutSeconds is null ? null : TimeSpan.FromSeconds(request.TimeoutSeconds.Value),
+                        token, useTrustedLauncher: true, processOwner: owner), app.Lifetime.ApplicationStopping);
                 return Results.Ok(fileResult);
             }
             catch (ArgumentException exception)
             {
                 return Results.BadRequest(new { error = exception.Message });
             }
+            catch (InvalidOperationException exception)
+            { return Results.Conflict(new { error = exception.Message }); }
+        });
+        app.MapGet("/v1/file-executions/state", () => Results.Ok(fileExecutions.State()));
+        app.MapPost("/v1/file-executions/reset", async (ExecFileControlRequest request, HttpContext context) =>
+        {
+            try { return Results.Ok(await fileExecutions.ResetAsync(request.Fence, context.RequestAborted)); }
+            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+        });
+        app.MapPost("/v1/file-executions/cancel", async (ExecFileControlRequest request, HttpContext context) =>
+        {
+            if (request.ExecutionId is not { } id || id == Guid.Empty) return Results.BadRequest();
+            try { return Results.Ok(await fileExecutions.CancelAndJoinAsync(request.Fence, id, context.RequestAborted)); }
+            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
+        });
+        app.MapPost("/v1/file-executions/query", (ExecFileControlRequest request) =>
+        {
+            if (request.ExecutionId is not { } id || id == Guid.Empty) return Results.BadRequest();
+            try { return Results.Ok(fileExecutions.Query(request.Fence, id)); }
+            catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapPost("/v1/interactive", async (
             InteractiveRuntimeRequest request,
@@ -534,7 +690,7 @@ internal static class ExecRuntimeHost
         var foreground = request.StdoutRelativePath is null && request.StderrRelativePath is null;
         if (foreground)
         {
-            if (request.ExecutionId is null || request.ExecutionId == Guid.Empty
+            if (request.FileFence is not null || request.ExecutionId is null || request.ExecutionId == Guid.Empty
                 || request.TimeoutSeconds is null
                 || !RuntimeSettingsDefaults.IsValidForegroundExecTimeoutSeconds(
                     request.TimeoutSeconds.Value))
@@ -542,10 +698,20 @@ internal static class ExecRuntimeHost
             return;
         }
 
-        if (request.ExecutionId is not null
+        if (request.ExecutionId is null || request.ExecutionId == Guid.Empty || request.FileFence is null
+            || request.FileFence.RuntimeInstanceId == Guid.Empty || request.FileFence.Generation < 0
             || request.StdoutRelativePath is null
             || request.StderrRelativePath is null)
             throw new ArgumentException("File execution metadata is incomplete.");
+        if (request.StdoutRelativePath.Length > 256 || request.StderrRelativePath.Length > 256)
+            throw new ArgumentException("Tracked output paths exceed the supported length.");
+        var pieces = request.StdoutRelativePath.Split('/');
+        if (pieces.Length != 5
+            || pieces[0] != ".harness" || pieces[1] != "exec-jobs" || pieces[4] != "stdout.log"
+            || !Guid.TryParseExact(pieces[2], "D", out _) || !Guid.TryParseExact(pieces[3], "D", out var job)
+            || job != request.ExecutionId
+            || request.StderrRelativePath != request.StdoutRelativePath[..^10] + "stderr.log")
+            throw new ArgumentException("Tracked output paths must match the execution ID and generated job log layout.");
     }
 
     internal static ExecInteractiveTool.Arguments? ValidateInteractive(
@@ -621,14 +787,19 @@ internal sealed record ExecRuntimeRequest(
     int? TimeoutSeconds,
     Guid? ExecutionId,
     string? StdoutRelativePath,
-    string? StderrRelativePath);
+    string? StderrRelativePath,
+    ExecFileFence? FileFence = null);
 
 internal sealed record ExecFileResult(
     string Status,
     int? ExitCode,
     string? Error,
     long StdoutBytes,
-    long StderrBytes);
+    long StderrBytes,
+    bool ProcessSettlementConfirmed = false,
+    ExecFileFence? Fence = null,
+    Guid? ExecutionId = null,
+    bool OutputDrainConfirmed = false);
 
 internal static class ExecFileExecution
 {
@@ -639,7 +810,8 @@ internal static class ExecFileExecution
         string stderrRelativePath,
         TimeSpan? timeout,
         CancellationToken cancellationToken,
-        bool useTrustedLauncher)
+        bool useTrustedLauncher,
+        FileProcessOwner? processOwner = null)
     {
         // Disable FileStream's user-space buffer so status readers can observe each pipe write
         // while the process is still running. The OS page cache still batches physical I/O.
@@ -651,11 +823,14 @@ internal static class ExecFileExecution
             stdoutParent.FileName, bufferSize: 1);
         await using var stderr = stderrParent.CreateNewFile(
             stderrParent.FileName, bufferSize: 1);
-        using var process = new Process
+        var process = new Process
         {
-            StartInfo = ExecSandbox.BuildStartInfo(workspace, command, useTrustedLauncher),
             EnableRaisingEvents = true
         };
+        using var localOwner = processOwner is null ? new FileProcessOwner() : null;
+        var owner = processOwner ?? localOwner!;
+        var proofPath = owner.Prepare(process, useTrustedLauncher);
+        process.StartInfo = ExecSandbox.BuildStartInfo(workspace, command, useTrustedLauncher, proofPath);
         ExecTool.ApplyEnvironment(process.StartInfo, workspace);
         using var readerShutdown = new CancellationTokenSource();
         using var timeoutSource = timeout is null ? null : new CancellationTokenSource(timeout.Value);
@@ -663,8 +838,11 @@ internal static class ExecFileExecution
             ? CancellationTokenSource.CreateLinkedTokenSource(cancellationToken)
             : CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeoutSource.Token);
         cancellationToken.ThrowIfCancellationRequested();
-        if (!process.Start())
-            return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0);
+        owner.Starting();
+        var started = process.Start();
+        owner.Started(started);
+        if (!started)
+            return new ExecFileResult("execution_failed", null, "Process could not be started.", 0, 0, true);
         var processGroupId = process.Id;
         var stdoutTask = Task.CompletedTask;
         var stderrTask = Task.CompletedTask;
@@ -688,7 +866,7 @@ internal static class ExecFileExecution
                     null,
                     "Command left background processes running; Harness terminated them.",
                     stdout,
-                    stderr);
+                    stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
             }
             await Task.WhenAll(stdoutTask, stderrTask).WaitAsync(linked.Token);
         }
@@ -705,14 +883,17 @@ internal static class ExecFileExecution
                 null,
                 $"Background command exceeded the configured {ExecTool.FormatTimeout(timeout!.Value)} timeout.",
                 stdout,
-                stderr);
+                stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
         }
         catch (OperationCanceledException)
         {
             await ExecTool.TerminateExecutionAsync(process, processGroupId, useTrustedLauncher);
             await ExecTool.FinishReadersBestEffortAsync(
                 process, readerShutdown, stdoutTask, stderrTask);
-            throw;
+            await stdout.FlushAsync(CancellationToken.None);
+            await stderr.FlushAsync(CancellationToken.None);
+            return Result("cancelled", null, "Background command was cancelled.", stdout, stderr, owner,
+                stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
         }
         catch
         {
@@ -727,7 +908,7 @@ internal static class ExecFileExecution
             process.ExitCode,
             null,
             stdout,
-            stderr);
+            stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
     }
 
     private static ExecFileResult Result(
@@ -735,7 +916,7 @@ internal static class ExecFileExecution
         int? exitCode,
         string? error,
         FileStream stdout,
-        FileStream stderr) =>
-        new(status, exitCode, error, stdout.Length, stderr.Length);
+        FileStream stderr, FileProcessOwner owner, bool outputDrained) =>
+        new(status, exitCode, error, stdout.Length, stderr.Length, owner.ConfirmSettlement(), OutputDrainConfirmed: outputDrained);
 
 }

@@ -29,9 +29,9 @@ internal static class ExecTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Run builds, tests, workspace-local installs or CLI/network commands in fresh Bash at workspace root. esbuild is installed on PATH. " +
-        "cwd/variables reset; HOME=.home (git-ignored), umask 002. Use $TMPDIR; /tmp is shared volatile 1 GiB " +
-        "tmpfs. cgroups: /sys/fs/cgroup/{cpu.max,memory.max}.",
+        "Run builds/tests/installs or CLI/network in fresh workspace-root Bash; esbuild on PATH. " +
+        "HOME=.home (git-ignored); cwd/vars reset; umask 002. Use $TMPDIR; /tmp is shared volatile 1 GiB tmpfs. " +
+        "Limits: /sys/fs/cgroup/{cpu.max,memory.max}.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -42,19 +42,19 @@ internal static class ExecTool
                     type = "string",
                     minLength = 1,
                     maxLength = MaxCommandLength,
-                    description = "Dependent steps: set -e -o pipefail; check preconditions. Failures retain changes."
+                    description = "set -e -o pipefail; check preconditions; assert final artifacts. Failures exit nonzero; changes persist. Stubs/booleans not full proof."
                 },
                 background = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Queue a tracked job; keep servers foreground. Command exit stops children. May not survive restart."
+                    description = "Job: keep servers foreground. Command exit stops children; restart interrupts."
                 },
                 parallel = new
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Independent foreground siblings only; parallel=true runs them concurrently. Shared files/dependencies are uncoordinated."
+                    description = "Independent foreground siblings concurrently; files/dependencies uncoordinated."
                 },
                 steer_on_complete = new
                 {
@@ -74,7 +74,7 @@ internal static class ExecTool
                             maximum = RuntimeSettingsDefaults.MaximumBackgroundExecTimeoutSeconds
                         }
                     },
-                    description = "Foreground: 1..86400s; background: 1..604800s or -1 (no timeout)."
+                    description = "JSON integer, not string. Foreground 1..86400s; background 1..604800s or -1 (unlimited)."
                 }
             },
             required = new[] { "command" },
@@ -160,7 +160,7 @@ internal static class ExecTool
                         || !property.Value.TryGetInt32(out var value))
                     {
                         command = null;
-                        error = "Exec argument 'timeout_seconds' must be -1 or a whole number of seconds within the supported range.";
+                        error = "Exec argument 'timeout_seconds' must be a JSON integer (for example 60, not \"60\"); -1 is allowed only for background work. Use the advertised range or omit the optional field.";
                         return false;
                     }
                     timeoutSeconds = value;
@@ -588,7 +588,8 @@ internal static class ExecTool
         }
 
         SignalProcessGroup(processGroupId, SigKill);
-        await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace);
+        if (!await WaitForProcessGroupExitAsync(processGroupId, ProcessGroupShutdownGrace))
+            throw new IOException("Command cleanup could not confirm all process-group members exited.");
     }
 
     internal static async Task TerminateExecutionAsync(
@@ -632,6 +633,8 @@ internal static class ExecTool
         await TerminateProcessGroupAsync(processGroupId);
         return true;
     }
+
+    internal static bool ProcessGroupIsEmpty(int processGroupId) => GetLiveProcessGroupMembers(processGroupId).Count == 0;
 
     private static async Task<bool> WaitForProcessGroupExitAsync(int processGroupId, TimeSpan timeout)
     {
@@ -699,12 +702,14 @@ internal static class ExecTool
             try
             {
                 var stat = File.ReadAllText(Path.Combine(processDirectory, "stat"));
-                if (TryReadProcessGroup(stat, out var state, out var group) && group == processGroupId && state != 'Z')
+                if (!TryReadProcessGroup(stat, out var state, out var group))
+                    throw new IOException("Process-group inspection returned an invalid process record.");
+                if (group == processGroupId && state != 'Z')
                 {
                     members.Add(pid);
                 }
             }
-            catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or DirectoryNotFoundException)
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
             {
                 // Processes can exit while /proc is being scanned.
             }

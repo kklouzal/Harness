@@ -774,7 +774,7 @@ public sealed class FeatureEndpointTests
             Assert.Equal(hiddenError, (await absent.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             using var conflict = await client.DeleteAsync($"/api/agents/{agent.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-            Assert.Equal("Cannot delete an agent while one of its conversations has a queued or running run or background exec job.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
+            Assert.Equal("Cannot delete an agent while a conversation has an active run or queued, running, or process-unsettled background exec job.", (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             Assert.Equal(2, (await client.GetFromJsonAsync<ConversationResponse[]>($"/api/agents/{agent.Id}/conversations"))!.Length);
             await SetRunStatus(connectionString, activeRun.Id, "succeeded");
             await InsertToolExecutions(connectionString, owner.Id, conversations[0], activeRun.Id);
@@ -820,7 +820,7 @@ public sealed class FeatureEndpointTests
 
             using var conflict = await client.DeleteAsync($"/api/conversations/{conversation.Id}");
             Assert.Equal(HttpStatusCode.Conflict, conflict.StatusCode);
-            Assert.Equal("Cannot delete a conversation while it has a queued or running run or background exec job.",
+            Assert.Equal("Cannot delete a conversation while it has an active run or queued, running, or process-unsettled background exec job.",
                 (await conflict.Content.ReadFromJsonAsync<ErrorResponse>())?.Error);
             await SetRunStatus(connectionString, run.Id, "succeeded");
             await InsertToolExecutions(connectionString, owner.Id, conversation, run.Id);
@@ -843,7 +843,7 @@ public sealed class FeatureEndpointTests
     }
 
     [PostgreSqlFact]
-    public async Task DeleteConversationAndAgentRejectQueuedAndRunningExecJobsButAllowTerminalJobs()
+    public async Task DeleteConversationAndAgentRejectActiveOrUnsettledExecJobsButAllowSettledTerminalJobs()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
@@ -878,6 +878,17 @@ public sealed class FeatureEndpointTests
             }
 
             await SetExecJobStatus(connectionString, jobId, "cancelled");
+            using (var conversationConflict = await client.DeleteAsync($"/api/conversations/{conversation.Id}"))
+                Assert.Equal(HttpStatusCode.Conflict, conversationConflict.StatusCode);
+            using (var agentConflict = await client.DeleteAsync($"/api/agents/{conversation.AgentId}"))
+                Assert.Equal(HttpStatusCode.Conflict, agentConflict.StatusCode);
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("UPDATE exec_jobs SET process_settled_at=clock_timestamp() WHERE id=@id", connection);
+                command.Parameters.AddWithValue("id", jobId);
+                Assert.Equal(1, await command.ExecuteNonQueryAsync());
+            }
             using var deleted = await client.DeleteAsync($"/api/agents/{conversation.AgentId}");
             Assert.Equal(HttpStatusCode.NoContent, deleted.StatusCode);
         }

@@ -1,0 +1,50 @@
+using System.Net;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+// Error bodies are untrusted and can echo private input or credentials. Only
+// allowlisted codes and the native context-size numeric contract survive here.
+internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
+{
+    internal HttpStatusCode Status { get; }
+    internal string ErrorCode { get; }
+    internal int? ContextLimit { get; }
+    internal long? RequestedTokens { get; }
+    internal bool Transient => Status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
+        || (int)Status >= 500;
+
+    private EmbeddingProviderFailure(HttpStatusCode status, string code, int? limit, long? tokens)
+        : base($"Embedding provider rejected the request (HTTP {(int)status}; {code})"
+            + (limit is int maximum && tokens is long count ? $"; input tokens {count}, context limit {maximum}." : "."))
+        => (Status, ErrorCode, ContextLimit, RequestedTokens) = (status, code, limit, tokens);
+
+    internal static EmbeddingProviderFailure FromBody(HttpStatusCode status, byte[] body)
+    {
+        var code = $"http_{(int)status}";
+        int? limit = null;
+        long? tokens = null;
+        try
+        {
+            using var json = JsonDocument.Parse(body, new JsonDocumentOptions { MaxDepth = 8, AllowDuplicateProperties = false });
+            if (json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.Object
+                && error.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String
+                && type.GetString() is "exceed_context_size_error" or "context_length_exceeded")
+            {
+                code = "context_exceeded";
+                if (error.TryGetProperty("message", out var message) && message.ValueKind == JsonValueKind.String
+                    && message.GetString() is { Length: <= 1000 } text)
+                {
+                    var match = Regex.Match(text, @"\Arequest \(([0-9]+) tokens\) exceeds the available context size \(([0-9]+) tokens\)",
+                        RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(20));
+                    if (match.Success && long.TryParse(match.Groups[1].Value, out var requested)
+                        && int.TryParse(match.Groups[2].Value, out var maximum) && requested >= maximum
+                        && maximum is > 0 and <= HarnessProviderLimits.MaxEmbeddingInputTokens && requested <= ProviderTelemetryContract.MaxJsonSafeInteger)
+                        (tokens, limit) = (requested, maximum);
+                }
+            }
+        }
+        catch (Exception exception) when (exception is JsonException or RegexMatchTimeoutException or InvalidOperationException) { }
+        return new(status, code, limit, tokens);
+    }
+}

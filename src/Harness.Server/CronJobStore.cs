@@ -292,7 +292,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                          AND (child.status IN ('queued','running') OR task.settled_at IS NULL
                               OR EXISTS (SELECT 1 FROM exec_jobs execution
                                   WHERE execution.conversation_id=task.child_conversation_id
-                                    AND execution.status IN ('queued','running'))))
+                                    AND (execution.status IN ('queued','running')
+                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))))
             FROM cron_jobs
             WHERE id=@id AND owner_user_id=@owner_user_id
             FOR UPDATE;
@@ -493,7 +494,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                        SELECT 1 FROM exec_jobs execution
                        WHERE execution.conversation_id=j.conversation_id
                          AND execution.owner_user_id=j.owner_user_id
-                         AND execution.status IN ('queued','running'))
+                         AND (execution.status IN ('queued','running')
+                             OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))
                    AND NOT EXISTS (
                        SELECT 1 FROM subagent_tasks task JOIN runs child ON child.id=task.id
                        WHERE task.parent_conversation_id=j.conversation_id
@@ -502,7 +504,8 @@ internal sealed class CronJobStore(IConfiguration configuration)
                               OR task.reported_at IS NULL
                               OR EXISTS (SELECT 1 FROM exec_jobs execution
                                   WHERE execution.conversation_id=task.child_conversation_id
-                                    AND execution.status IN ('queued','running'))))
+                                    AND (execution.status IN ('queued','running')
+                                        OR (execution.started_at IS NOT NULL AND execution.process_settled_at IS NULL)))))
                    AND NOT EXISTS (
                        SELECT 1 FROM conversation_wakes wake
                        WHERE wake.conversation_id=j.conversation_id

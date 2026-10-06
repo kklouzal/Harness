@@ -2,7 +2,7 @@
 
 ## Scope and errors
 
-The route catalogue below is derived from **all 137 literal public `/api/` route registrations** in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
+The route catalogue below is derived from the literal public `/api/` route registrations in the supplied server source. It is an integration reference, not a runtime-test record. Refer to versioned verification reports for executed checks and their limits. Internal execution-side socket endpoints are a different authenticated transport and are not public application routes.
 
 JSON uses the configured camel-case web contract. The trusted-LAN identity is server-controlled; clients never choose an owner UUID. An absent or foreign owned resource normally returns `404`. Non-2xx API responses use a nonempty bounded `error` field, with specific conflict/status codes where the operation defines them. Model/provider bodies and credentials are not arbitrary diagnostics.
 
@@ -84,14 +84,18 @@ Each entry links the concrete registration. Request/response descriptions summar
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
+| `GET /api/agents/{agentId}/memory-index` | — | Owned bounded queue counts and up to 100 quarantined sources with classified/current and historical attempts; does not expose source text. | [handler](../src/Harness.Server/MemoryIndexEndpoints.cs) |
+| `POST /api/agents/{agentId}/memory-index/retry` | `{ sourceMessageIds }`, 1–100 distinct UUIDs | Atomic owner-scoped recovery of quarantined, unleased sources; schedules work, not indexing completion. `404` for missing/foreign selection, `409` for changed state or exhausted lifetime accounting. | [handler](../src/Harness.Server/MemoryIndexEndpoints.cs) |
+| `GET /api/conversations/{conversationId}/maintenance-failures` | optional `runId` scope selector | Up to two bounded maintenance episodes for the selected owned execution scope, including pre-summary failures and resolution. | [handler](../src/Harness.Server/ConversationMaintenanceFailures.cs) |
+| `POST /api/conversations/{conversationId}/exec-jobs/{jobId}/settle` | empty | Authenticated cancel/join and durable process-settlement confirmation, without command replay. Success `{ jobId, settlementConfirmed: true }`; `409` retains an unconfirmed capacity lease. Read the job afterward for canonical metadata. | [handler](../src/Harness.Server/FeatureEndpoints.cs) |
 | `GET /api/agents` | — | owned `[{ id, ownerUserId, name, systemPrompt }]`, ordered by name then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs#L15) |
 | `POST /api/agents` | `{ name, systemPrompt }` | created agent; name is trimmed, 1–100 chars; system prompt is required and 0–32,768 UTF-8 bytes (32 KiB; empty is allowed) | [handler](../src/Harness.Server/FeatureEndpoints.cs#L16) |
 | `PUT /api/agents/{agentId}` | `{ name, systemPrompt }` | fully replaces the owned agent's editable fields using the same validation as create | [handler](../src/Harness.Server/FeatureEndpoints.cs#L17) |
-| `DELETE /api/agents/{agentId}` | — | deletes an owned agent and all cascaded history; `204`, or `409` if any conversation has a queued/running run | [handler](../src/Harness.Server/FeatureEndpoints.cs#L18) |
+| `DELETE /api/agents/{agentId}` | — | deletes an owned agent and all cascaded history; `204`, or `409` while any conversation has active work or an unconfirmed dispatched process lease | [handler](../src/Harness.Server/FeatureEndpoints.cs#L18) |
 | `GET /api/agents/{agentId}/conversations` | — | owned conversations, ordered by title then ID | [handler](../src/Harness.Server/FeatureEndpoints.cs#L19) |
 | `POST /api/agents/{agentId}/conversations` | `{ title }` | created `{ id, ownerUserId, agentId, title, providerId, providerName }` using the current chat default; title is trimmed, 1–200 chars | [handler](../src/Harness.Server/FeatureEndpoints.cs#L20) |
 | `PUT /api/conversations/{conversationId}` | `{ title }` | replaces the owned conversation title using create validation; identity, agent, provider selection, and history are unchanged | [handler](../src/Harness.Server/FeatureEndpoints.cs#L21) |
-| `DELETE /api/conversations/{conversationId}` | — | deletes an owned conversation and cascaded history; `204`, or `409` while a run is queued/running | [handler](../src/Harness.Server/FeatureEndpoints.cs#L22) |
+| `DELETE /api/conversations/{conversationId}` | — | deletes an owned conversation and cascaded history; `204`, or `409` while work is active or a dispatched process lease remains unconfirmed | [handler](../src/Harness.Server/FeatureEndpoints.cs#L22) |
 | `GET /api/conversations/{conversationId}/compactions` | optional `history=true` for chronological history; `beforeId` UUID for the previous page | latest 50 durable lifecycle records with exact cutoff, provider snapshot, pre/post-compaction usage and unit, timestamps, active status, and successful archive/recent summaries | [handler](../src/Harness.Server/FeatureEndpoints.cs#L25) |
 | `POST /api/conversations/{conversationId}/context-estimate` | { candidateMessage?, resumeRunId? } | Read/measure the selected owned scope. Candidate uses the message validation contract; result may include current goal-budget information. Provider-count unavailability is explicit. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L27) |
 | `GET /api/conversations/{conversationId}/events` | SSE; reconnect with the supported event cursor | Bounded `conversation-state` snapshots and transient deltas/status; canonical reload/reset handles loss, not assumed durable event replay. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L30) |
@@ -109,6 +113,36 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/runs/{runId}/tool-executions` | — | ordered owned tool audit rows, including command, status, bounded stdout/stderr/error, exit code, timestamps, and the same optional validated `question` projection | [handler](../src/Harness.Server/FeatureEndpoints.cs#L42) |
 
 Compaction history pages are returned in ascending `(created_at, id)` order. Without query parameters, active summaries retain priority within the 50-record page. Use `history=true` for the newest chronological page, then `beforeId` set to the first record ID of each page to retrieve up to 50 strictly older records; an empty page marks the beginning. Cursor IDs must belong to the authorized conversation; unknown or foreign cursors return 404. SSE snapshot bounds are unchanged.
+
+#### Run usage and latest-call statistics
+
+REST run records and SSE `conversation-state` snapshots share the concrete
+[run read model](../src/Harness.Server/ConversationReadModels.cs). `promptTokens`,
+`completionTokens`, `cachedPromptTokens` and `cacheWritePromptTokens` accumulate
+usage across that run's provider calls; absent values remain unknown. `providerMetrics`
+instead describes the latest completed provider call, not the whole run.
+
+Existing native timing/rate fields retain their provider-reported meanings. TensorFold
+also maps the final response's exact `inputTokens`, `cachedInputTokens` and `outputTokens`
+into that same-call metrics object, and can expose three optional, nullable extensions:
+
+| Field | Provenance and scope |
+|---|---|
+| `derivedInputTokensPerSecond` | Same-terminal-event uncached input tokens divided by native prefill seconds; requires known cache count and positive finite duration. |
+| `derivedOutputTokensPerSecond` | Same-terminal-event completion tokens divided by native decode seconds; requires positive finite duration. |
+| `clientTimeToFirstTokenMilliseconds` | Client-monotonic elapsed time from dispatch after discovery/preparation to the first validated nonempty content/reasoning/tool-name/argument delta, before subscriber callbacks. Includes client/network/queue overhead; not native TTFT. |
+
+Derived values are labeled phase averages, not measured GPU-exclusive or whole-run
+throughput. Their double-precision API expression is `tokens * 1000 / phaseMilliseconds`
+after native unit conversion; clients validate that same operation order rather than
+combining rounded display labels or cumulative totals. Reported zero counts are retained;
+missing inputs, zero-duration phases and
+unrepresentable derived results do not fabricate a rate or discard reported counts/timings.
+Old persisted JSON and DTOs without these extensions remain
+valid. Final completion-limit statistics are retained with their failure, while cancelled,
+disconnected or invalid streams do not manufacture complete terminal statistics. Native
+TensorFold statistics arrive at call completion, not as a live per-token telemetry feed.
+See the [TensorFold metric contract](providers.md#tensorfold) for interval and cache limits.
 
 ### Goals and learned skills
 

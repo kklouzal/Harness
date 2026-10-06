@@ -17,6 +17,23 @@ namespace Harness.Server.Tests;
 
 public sealed class HttpsAutomationTests
 {
+    [Fact]
+    public void ExplicitVerifiedApiOriginDoesNotReplaceTheGenericInClusterDefault()
+    {
+        var defaults = HttpsAutomationSettings.FromConfiguration(new ConfigurationBuilder().Build());
+        Assert.Equal(new Uri("https://kubernetes.default.svc/"), defaults.ApiBaseUrl);
+        var configured = HttpsAutomationSettings.FromConfiguration(new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["HttpsAutomation:Enabled"] = "true",
+                ["HttpsAutomation:ApiBaseUrl"] = "https://172.16.0.10:6443/"
+            }).Build());
+        Assert.True(configured.Enabled);
+        Assert.Equal(new Uri("https://172.16.0.10:6443/"), configured.ApiBaseUrl);
+        Assert.Equal(defaults.CaCertificatePath, configured.CaCertificatePath);
+        Assert.Equal(defaults.TokenPath, configured.TokenPath);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

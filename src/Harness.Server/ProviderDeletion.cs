@@ -138,7 +138,8 @@ internal static class ProviderDeletion
                     AND r.status IN ('queued','running') AND (r.provider_id=p.id OR EXISTS (
                         SELECT 1 FROM conversations c WHERE c.id=r.conversation_id AND c.provider_id=p.id)))
                 OR EXISTS (SELECT 1 FROM exec_jobs e WHERE e.owner_user_id=@owner
-                    AND e.status IN ('queued','running') AND (EXISTS (
+                    AND (e.status IN ('queued','running')
+                        OR (e.started_at IS NOT NULL AND e.process_settled_at IS NULL)) AND (EXISTS (
                         SELECT 1 FROM conversations c WHERE c.id=e.conversation_id AND c.provider_id=p.id)
                     OR EXISTS (SELECT 1 FROM runs r WHERE r.id=e.originating_run_id AND r.provider_id=p.id)))
                 OR EXISTS (SELECT 1 FROM conversation_compactions cc WHERE cc.owner_user_id=@owner

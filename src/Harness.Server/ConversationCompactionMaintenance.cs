@@ -121,12 +121,30 @@ internal sealed class ConversationCompactionMaintenance(
                 nameof(contextProvider));
 
         Guid? pendingId = null;
+        Guid? scopeId = null;
+        Guid? previousFailure = null;
+        var phase = "preparation";
+        ProviderConfig? diagnosticProvider = contextProvider;
+        ConversationCompactionOutcome? committedOutcome = null;
+        async Task<ConversationCompactionOutcome> FinishAsync(ConversationCompactionOutcome outcome)
+        {
+            if (scopeId is Guid scope)
+            {
+                await ConversationMaintenanceFailures.ResolveAsync(_connectionString, ownerUserId,
+                    conversationId, scope, "conversation", previousFailure, cancellationToken);
+                deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            }
+            return outcome;
+        }
         try
         {
             var loaded = await LoadAsync(ownerUserId, conversationId, triggerRunId, cancellationToken, contextProvider: contextProvider);
             if (loaded is null) return new("deferred", triggerRunId.HasValue
                 ? "The conversation no longer has this active run."
                 : "The conversation no longer exists or has no ordinary execution scope.");
+            scopeId = loaded.ScopeId;
+            previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
+                _connectionString, ownerUserId, conversationId, loaded.ScopeId, "conversation", cancellationToken);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
                 contextProvider, providerAdapters, roleSupport, cancellationToken);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
@@ -135,7 +153,7 @@ internal sealed class ConversationCompactionMaintenance(
                 loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             var groups = ConversationCompactionProjection.BuildGroups(
                 projected.Messages, projected.Tools, triggerRunId);
-            if (groups.Count < 2) return new("no_eligible_history", "No completed prefix can be removed while retaining the current task and recent history.");
+            if (groups.Count < 2) return await FinishAsync(new("no_eligible_history", "No completed prefix can be removed while retaining the current task and recent history."));
 
             var hasExactMetrics = providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 contextProvider.Type, out var promptMetrics);
@@ -153,18 +171,29 @@ internal sealed class ConversationCompactionMaintenance(
                 boundaryMeasurement.PromptUsage, boundaryMeasurement.MaximumUsage,
                 boundaryMeasurement.ReservedResponseTokens ?? 0);
             if (!manual && boundaryMeasurement is not null && !pressureRequested)
-                return new("not_needed", "Usage is below the automatic maintenance threshold.",
-                    UsageBefore: checked((int)boundaryMeasurement.PromptUsage), UsageUnit: boundaryMeasurement.UsageUnit);
+                return await FinishAsync(new("not_needed", "Usage is below the automatic maintenance threshold.",
+                    UsageBefore: checked((int)boundaryMeasurement.PromptUsage), UsageUnit: boundaryMeasurement.UsageUnit));
 
             int contextMaximum;
             int currentUsage;
             var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
+            var configurationFingerprint = await CompactionPublicationGuard.ConfigurationAsync(
+                _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
+            var canonicalBefore = byteAnalysis
+                ? CreateMaintenanceTranscript(
+                    HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
+                    groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills)
+                : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
+                    projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills);
+            var countedContextFingerprint = CompactionPublicationGuard.PromptFingerprint(
+                canonicalBefore, loaded.EvidenceEpoch, loaded.ReasoningEffort);
             Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
                 promptMetrics!.CountPromptTokensAsync(
                     contextProvider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
                     measurementOptions, cancellationToken);
             if (hasExactMetrics)
             {
+                phase = "measurement";
                 if (boundaryMeasurement is { UsageUnit: "tokens", IsExact: true })
                 {
                     contextMaximum = checked((int)boundaryMeasurement.MaximumUsage);
@@ -181,28 +210,23 @@ internal sealed class ConversationCompactionMaintenance(
                 // metadata. Compare canonical durable projections on both sides
                 // so removing that transient content cannot masquerade as savings.
                 currentUsage = ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(CreateProjectedTranscript(
-                        loaded.SystemPrompt, loaded.ActiveCompaction,
-                        projected.Messages, projected.Tools, loaded.GoalLedger,
-                        goalFrames, goalSystemRole, loaded.Skills)));
+                    await CountPromptAsync(canonicalBefore));
             }
             else
             {
                 contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
-                currentUsage = HarnessTranscript.MeasureUtf8(byteAnalysis
-                    ? CreateMaintenanceTranscript(
-                        HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
-                        groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills)
-                    : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                        projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills));
+                currentUsage = HarnessTranscript.MeasureUtf8(canonicalBefore);
             }
             if (!manual && !ShouldAutomaticallyMaintain(currentUsage, contextMaximum,
                     settings.TriggerPercentage, boundaryMeasurement))
-                return new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+                return await FinishAsync(new("not_needed", "Usage is below the automatic maintenance threshold.", UsageBefore: currentUsage, UsageUnit: usageUnit));
 
-            var baseline = hasExactMetrics
-                ? ProviderResultContract.ValidatePromptTokenCount(
-                    await CountPromptAsync(HarnessTranscript.Create("", [])))
+            var measurement = hasExactMetrics
+                ? await MaintenancePromptMeasurement.CreateAsync(
+                    projected.Messages.Where(message => message.Role == "user")
+                        .Select(message => HarnessMessage.User(message.Content)).ToArray(), CountPromptAsync, contextProvider.Type, cancellationToken)
+                : null;
+            var byteBaseline = hasExactMetrics ? 0
                 : HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
 
             // Never summarize the newest active iteration: its results may include
@@ -217,11 +241,9 @@ internal sealed class ConversationCompactionMaintenance(
                     : HarnessTranscript.Create("",
                         selected.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                         selected.SelectMany(group => group.Tools).ToArray());
-                var usage = hasExactMetrics
-                    ? ProviderResultContract.ValidatePromptTokenCount(
-                        await CountPromptAsync(transcript))
-                    : HarnessTranscript.MeasureUtf8(transcript);
-                return Math.Max(0, usage - baseline);
+                return measurement is not null
+                    ? await measurement.WeightAsync(transcript)
+                    : Math.Max(0, HarnessTranscript.MeasureUtf8(transcript) - byteBaseline);
             }
 
             var configuredProtectedSuffix = hasExactMetrics
@@ -235,7 +257,7 @@ internal sealed class ConversationCompactionMaintenance(
                 : groups.Count - groups.TakeWhile(group =>
                     !ReferenceEquals(group, protectedActiveGroup)).Count();
             if (retainedCount == groups.Count)
-                return new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+                return await FinishAsync(new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit));
 
             // Token counts are not additive across independently rendered groups.
             // Grow whole suffixes geometrically, then refine while preserving a
@@ -249,7 +271,7 @@ internal sealed class ConversationCompactionMaintenance(
                 protectedSuffixUsage = await MeasureGroupsAsync(groups.Count - retainedCount, retainedCount);
             }
             if (protectedSuffixUsage < protectedSuffixTarget)
-                return new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+                return await FinishAsync(new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit));
             while (retainedCount - insufficientCount > 1)
             {
                 var candidateCount = insufficientCount + (retainedCount - insufficientCount) / 2;
@@ -263,7 +285,10 @@ internal sealed class ConversationCompactionMaintenance(
             }
             var compactableGroups = groups.Take(groups.Count - retainedCount).ToArray();
 
+            phase = "preparation";
+            diagnosticProvider = null;
             var compactionProvider = await compactionService.ResolveProviderAsync(cancellationToken);
+            diagnosticProvider = compactionProvider;
             var compactionAdmission = await compactionService
                 .GetConversationSummaryAdmissionAsync(
                     compactionProvider, cancellationToken);
@@ -275,7 +300,7 @@ internal sealed class ConversationCompactionMaintenance(
                 compactionAdmission,
                 currentRuntimeSettings.RecentSummaryTargetCharacters,
                 cancellationToken, hint, byteAnalysis);
-            if (preparedPrefix is null) return new("no_eligible_history", "The selected historical prefix could not be admitted within the summarizer budget and bounded chunk limits; no summary was generated.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+            if (preparedPrefix is null) return await FinishAsync(new("no_eligible_history", "The selected historical prefix could not be admitted within the summarizer budget and bounded chunk limits; no summary was generated.", UsageBefore: currentUsage, UsageUnit: usageUnit));
             PreparedConversationSummary? preparedArchive = null;
             var preservedArchive = loaded.ActiveCompaction?.ArchiveContent ?? "";
             if (loaded.ActiveCompaction is { } active
@@ -289,17 +314,20 @@ internal sealed class ConversationCompactionMaintenance(
                     compactionAdmission,
                     currentRuntimeSettings.ArchiveSummaryTargetCharacters,
                     cancellationToken, hint);
-                if (preparedArchive is null) return new("no_eligible_history", "Existing summaries do not fit the summarizer input budget.", UsageBefore: currentUsage, UsageUnit: usageUnit);
+                if (preparedArchive is null) return await FinishAsync(new("no_eligible_history", "Existing summaries do not fit the summarizer input budget.", UsageBefore: currentUsage, UsageUnit: usageUnit));
             }
             var compactedGroups = compactableGroups
                 .Take(preparedPrefix.GroupCount)
                 .ToArray();
+            phase = "measurement";
+            diagnosticProvider = contextProvider;
 
             var sourceMessages = compactedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray();
             var sourceTools = compactedGroups.SelectMany(group => group.Tools).ToArray();
             var cutoffGroup = compactedGroups[^1];
             var sourceUsage = await MeasureGroupsAsync(0, preparedPrefix.GroupCount);
             pendingId = Guid.NewGuid();
+            phase = "persistence";
             var sourceDigest = DigestSource(
                 loaded.ActiveCompaction, sourceMessages, sourceTools);
             await BeginAsync(
@@ -320,6 +348,8 @@ internal sealed class ConversationCompactionMaintenance(
                 cancellationToken);
             deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
 
+            phase = "summarization";
+            diagnosticProvider = compactionProvider;
             var recentResult = await compactionService.SummarizePreparedConversationAsync(
                 compactionProvider, preparedPrefix.Summary, cancellationToken);
             var archiveResult = preparedArchive is null
@@ -335,6 +365,8 @@ internal sealed class ConversationCompactionMaintenance(
                     Tools = group.Tools.Select(tool => tool.ToolName == SkillLookupTool.Name
                     ? tool with { ResultContent = SkillLookupTool.SummaryReceipt(tool.ResultContent) } : tool).ToArray()
                 }).ToArray();
+            phase = "measurement";
+            diagnosticProvider = contextProvider;
             var compactedTranscript = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt,
@@ -408,6 +440,7 @@ internal sealed class ConversationCompactionMaintenance(
                     currentUsage, actualUsageAfter, usageUnit);
             }
 
+            phase = "persistence";
             await CompleteAsync(
                 pendingId.Value,
                 ownerUserId,
@@ -420,12 +453,16 @@ internal sealed class ConversationCompactionMaintenance(
                 triggerRunId,
                 compactedGroups.Length,
                 sourceDigest,
+                contextProvider, configurationFingerprint, countedContextFingerprint,
+                CompactionPublicationGuard.SettingsFingerprint(currentRuntimeSettings), goalSystemRole, byteAnalysis,
                 cancellationToken);
-            deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
-            return new("compacted", "Compaction committed; rebuild the provider context before resuming generation. Usage after includes the receipt.",
+            committedOutcome = new("compacted", "Compaction committed; rebuild the provider context before resuming generation. Usage after includes the receipt.",
                 pendingId, currentUsage, actualUsageAfter, usageUnit, cutoffGroup.Kind,
-                cutoffGroup.SourceId, protectedSuffixUsage,
-                compactableGroups.Length - preparedPrefix.GroupCount);
+                cutoffGroup.SourceId, protectedSuffixUsage, compactableGroups.Length - preparedPrefix.GroupCount);
+            await ConversationMaintenanceFailures.ResolveAsync(_connectionString, ownerUserId,
+                conversationId, loaded.ScopeId, "conversation", previousFailure, cancellationToken);
+            deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+            return committedOutcome;
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -436,16 +473,36 @@ internal sealed class ConversationCompactionMaintenance(
         }
         catch (Exception exception)
         {
-            logger.LogWarning(
-                exception,
+            if (committedOutcome is not null)
+            {
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning(exception, "Compaction {CompactionId} committed but its diagnostic resolution was unavailable", pendingId);
+                deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
+                return committedOutcome with
+                {
+                    Reason = committedOutcome.Reason
+                    + " Maintenance diagnostics could not be resolved; refresh durable state before interpreting an older warning."
+                };
+            }
+            var reported = phase == "persistence" && exception is PostgresException
+            { SqlState: "40001" or "40P01" or "55P03" }
+                ? new CompactionContextChangedException(exception) : exception;
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(
+                reported,
                 "Conversation {ConversationId} could not be compacted; verbatim context was retained",
                 conversationId);
             var failure = "Conversation compaction failed; verbatim context was retained. "
-                + ProviderCompactionService.FailureReason(exception);
+                + ProviderCompactionService.FailureReason(reported);
             if (pendingId.HasValue)
             {
                 await TryFailAsync(
                     pendingId.Value, ownerUserId, conversationId, failure);
+            }
+            if (scopeId is Guid scope)
+            {
+                await ConversationMaintenanceFailures.RecordPreservingFailureAsync(_connectionString, ownerUserId,
+                    conversationId, scope, "conversation", phase, diagnosticProvider, reported, cancellationToken);
+                deltaBroadcaster.NotifyDurableStateChanged(ownerUserId, conversationId);
             }
             return new("failed", failure, pendingId);
         }
@@ -478,7 +535,7 @@ internal sealed class ConversationCompactionMaintenance(
                    gl.revision, gl.ledger::text, cc.completed_at,
                    EXISTS (SELECT 1 FROM subagent_tasks task
                        WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id),
-                   scope.id, COALESCE(r.provider_reasoning_effort, c.reasoning_effort), c.agent_id
+                   scope.id, COALESCE(r.provider_reasoning_effort, c.reasoning_effort), c.agent_id, scope.evidence_epoch
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={scopeSelection} AND scope.kind<>'legacy_unknown'
@@ -544,6 +601,7 @@ internal sealed class ConversationCompactionMaintenance(
         var scopeId = reader.GetGuid(15);
         var effort = reader.IsDBNull(16) ? null : reader.GetString(16);
         var agentId = reader.GetGuid(17);
+        var evidenceEpoch = reader.GetInt64(18);
         var systemPrompt = reader.GetString(0);
         if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
         var active = ActiveConversationCompaction.Read(reader, 1);
@@ -573,7 +631,7 @@ internal sealed class ConversationCompactionMaintenance(
             cancellationToken, connection, snapshot,
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
-        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills);
+        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch);
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -744,6 +802,8 @@ internal sealed class ConversationCompactionMaintenance(
         Guid? triggerRunId,
         int sourceGroupCount,
         string expectedSourceDigest,
+        ProviderConfig contextProvider, string expectedConfiguration, string expectedContext,
+        string expectedSettings, bool goalSystemRole, bool byteAnalysis,
         CancellationToken cancellationToken)
     {
         const string sql = """
@@ -769,7 +829,9 @@ internal sealed class ConversationCompactionMaintenance(
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
-        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
+        await using (var fence = new NpgsqlCommand("SET LOCAL lock_timeout='5s'", connection, transaction))
+            await fence.ExecuteNonQueryAsync(cancellationToken);
         await using (var lockConversation = new NpgsqlCommand(
             "SELECT id FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction))
         {
@@ -778,11 +840,39 @@ internal sealed class ConversationCompactionMaintenance(
             if (await lockConversation.ExecuteScalarAsync(cancellationToken) is null)
                 throw new InvalidOperationException("The conversation disappeared before compaction completed.");
         }
+        await using (var scopeFence = new NpgsqlCommand("""
+            SELECT id FROM execution_scopes WHERE owner_user_id=@owner AND conversation_id=@conversation
+              AND id=COALESCE((SELECT execution_scope_id FROM runs WHERE id=@run AND owner_user_id=@owner),
+                  (SELECT id FROM execution_scopes WHERE conversation_id=@conversation
+                    AND owner_user_id=@owner AND kind='ordinary')) FOR UPDATE;
+            """, connection, transaction))
+        {
+            scopeFence.Parameters.AddWithValue("owner", ownerUserId);
+            scopeFence.Parameters.AddWithValue("conversation", conversationId);
+            scopeFence.Parameters.Add("run", NpgsqlDbType.Uuid).Value = (object?)triggerRunId ?? DBNull.Value;
+            if (await scopeFence.ExecuteScalarAsync(cancellationToken) is null) throw new CompactionContextChangedException();
+        }
         var current = await LoadAsync(ownerUserId, conversationId, triggerRunId,
-            cancellationToken, connection, transaction);
+            cancellationToken, connection, transaction, contextProvider);
         if (current is null || current.ActiveCompaction?.Id != expectedParentId)
             throw new InvalidOperationException("The active run or compaction changed before completion.");
         var projected = ConversationCompactionProjection.Apply(current.Messages, current.Tools, current.ActiveCompaction);
+        var configuration = await CompactionPublicationGuard.ConfigurationAsync(_connectionString,
+            ownerUserId, conversationId, contextProvider.Id, cancellationToken, connection, transaction);
+        var settings = await runtimeSettings.GetAsync(cancellationToken);
+        var frames = GoalGuidance.Retained(current.GoalState, contextProvider,
+            current.ReasoningEffort, current.SystemPrompt, current.ActiveCompaction?.Id);
+        var currentGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId);
+        var canonicalCurrent = byteAnalysis
+            ? CreateMaintenanceTranscript(HarnessTranscript.CreateConversation(current.SystemPrompt,
+                current.ActiveCompaction, [], []), currentGroups, current.GoalLedger, frames, goalSystemRole, current.Skills)
+            : CreateProjectedTranscript(current.SystemPrompt, current.ActiveCompaction,
+                projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills);
+        if (configuration != expectedConfiguration
+            || CompactionPublicationGuard.SettingsFingerprint(settings) != expectedSettings
+            || CompactionPublicationGuard.PromptFingerprint(canonicalCurrent,
+                current.EvidenceEpoch, current.ReasoningEffort) != expectedContext)
+            throw new CompactionContextChangedException();
         var sourceGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId)
             .Take(sourceGroupCount).ToArray();
         if (sourceGroups.Length != sourceGroupCount || DigestSource(current.ActiveCompaction,
@@ -848,7 +938,7 @@ internal sealed class ConversationCompactionMaintenance(
         }
         catch (Exception exception)
         {
-            logger.LogWarning(exception,
+            if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception,
                 "Could not mark conversation compaction {CompactionId} failed", id);
         }
     }
@@ -927,7 +1017,7 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         GoalLedgerProjection? GoalLedger,
         bool IsSubagent, GoalGuidanceState? GoalState, string? ReasoningEffort,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills);
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch);
 
     private sealed record PreparedPrefix(
         int GroupCount,

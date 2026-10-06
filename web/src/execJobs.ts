@@ -1,6 +1,7 @@
 import { createElement, type ReactNode } from 'react'
 import { InteractiveTerminalPanel } from './InteractiveTerminalPanel.ts'
 import type { ExecJob, ExecJobStatus, InteractiveSession } from './appTypes.ts'
+import { execJobReadiness } from './execJobScheduling.ts'
 
 export type { ExecJob, InteractiveSession } from './appTypes.ts'
 
@@ -33,7 +34,7 @@ export function execJobDetailRequestMatches(
 
 export function execJobDetailRevision(job: ExecJob | null): string {
   return job
-    ? `${job.id}:${job.status}:${job.startedAt ?? ''}:${job.completedAt ?? ''}:${job.stdoutBytes}:${job.stderrBytes}`
+    ? `${job.id}:${job.status}:${job.startedAt ?? ''}:${job.completedAt ?? ''}:${job.stdoutBytes}:${job.stderrBytes}:${job.scheduling?.settlement ?? ''}`
     : ''
 }
 
@@ -48,6 +49,14 @@ export function execJobsPath(conversationId: string): string {
 
 function execJobCancelPath(conversationId: string, jobId: string): string {
   return `${execJobDetailPath(conversationId, jobId)}/cancel`
+}
+
+export function requestExecJobSettlement<T>(
+  request: (path: string, init: RequestInit) => Promise<T>,
+  conversationId: string,
+  jobId: string,
+): Promise<T> {
+  return request(`${execJobDetailPath(conversationId, jobId)}/settle`, { method: 'POST' })
 }
 
 export function requestExecJobCancellation<T>(
@@ -106,6 +115,8 @@ type RuntimeInspectorProps = {
   onToggle: () => void
   onSelect: (jobId: string) => void
   onCancel: (job: ExecJob) => void
+  onSettle?: (job: ExecJob) => void
+  notice?: string | null
 }
 
 export function RuntimeInspector({
@@ -121,6 +132,8 @@ export function RuntimeInspector({
   onToggle,
   onSelect,
   onCancel,
+  onSettle,
+  notice,
 }: RuntimeInspectorProps) {
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const duration = selectedJob ? formatDuration(selectedJob) : null
@@ -147,6 +160,7 @@ export function RuntimeInspector({
   ),
   open && createElement('div', { className: 'jobs-inspector-body' },
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),
+    notice && createElement('p', { className: 'job-inspector-error', role: 'status' }, notice),
     createElement('section', { 'aria-labelledby': 'interactive-sessions-heading', className: 'runtime-section' },
       createElement('h3', { id: 'interactive-sessions-heading' },
         `Interactive terminals · ${activeInteractiveSessions} active`),
@@ -216,10 +230,25 @@ export function RuntimeInspector({
           onClick: () => onCancel(selectedJob),
           type: 'button',
         }, cancellingJobId === selectedJob.id ? 'Cancelling…' : 'Cancel'),
+        onSettle && !canCancelExecJob(selectedJob.status) && selectedJob.scheduling?.leaseHeld && createElement('button', {
+          disabled: cancellingJobId !== null,
+          onClick: () => onSettle(selectedJob),
+          type: 'button',
+        }, cancellingJobId === selectedJob.id ? 'Confirming settlement…' : 'Confirm stopped processes'),
       ),
       createElement('dl', { className: 'job-metadata' },
         value('Job ID', createElement('code', null, selectedJob.id)),
         value('Created', createElement('time', { dateTime: selectedJob.createdAt }, new Date(selectedJob.createdAt).toLocaleString())),
+        value('Readiness', execJobReadiness(selectedJob)),
+        selectedJob.scheduling ? value('Lane', selectedJob.scheduling.lane === 'service' ? 'Unlimited service' : 'Finite command') : null,
+        selectedJob.scheduling ? value('Lane capacity', selectedJob.scheduling.lane === 'service'
+          ? `${selectedJob.scheduling.capacity.serviceRunning} / ${selectedJob.scheduling.capacity.serviceLimit} running; ${selectedJob.scheduling.capacity.serviceOutstanding} reserved`
+          : `${selectedJob.scheduling.capacity.finiteRunning} / ${selectedJob.scheduling.capacity.finiteLimit} running`) : null,
+        selectedJob.scheduling ? value('Queue', `${selectedJob.scheduling.capacity.queued} / ${selectedJob.scheduling.capacity.queuedLimit} waiting`) : null,
+        selectedJob.scheduling?.waitingReason ? value('Waiting for', selectedJob.scheduling.waitingReason.replaceAll('_', ' ')) : null,
+        selectedJob.scheduling?.settlement ? value('Process settlement', selectedJob.scheduling.settlement.replaceAll('_', ' ')) : null,
+        selectedJob.scheduling?.capacity.finiteQuarantined !== undefined ? value('Held finite leases', selectedJob.scheduling.capacity.finiteQuarantined) : null,
+        selectedJob.scheduling?.capacity.serviceQuarantined !== undefined ? value('Held service leases', selectedJob.scheduling.capacity.serviceQuarantined) : null,
         value('Started', selectedJob.startedAt
           ? createElement('time', { dateTime: selectedJob.startedAt }, new Date(selectedJob.startedAt).toLocaleString())
           : 'Not started'),

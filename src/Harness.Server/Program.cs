@@ -172,6 +172,8 @@ builder.Services.AddHostedService<ConversationWakeWorker>();
 builder.Services.AddHostedService<CronJobWorker>();
 builder.Services.AddHostedService<UserNotificationWorker>();
 builder.Services.AddSingleton<ExecJobWakeSignal>();
+var execScheduling = ExecJobSchedulingPolicy.Read(builder.Configuration);
+builder.Services.AddSingleton(execScheduling);
 builder.Services.AddSingleton<ExecJobCancellationCoordinator>();
 builder.Services.AddSingleton<ExecJobStore>();
 builder.Services.AddSingleton<IExecRuntime, ExecRuntimeClient>();
@@ -207,7 +209,15 @@ app.MapGet("/api/runtime", async (IExecRuntime execution, CancellationToken canc
             buffered = snapshot.Events.Length,
             dropped_oldest = snapshot.DroppedOldest
         },
-        workers = new { runs = RunWorker.ReadMaxConcurrency(app.Configuration), background_exec = ExecJobWorker.MaxConcurrency }
+        workers = new
+        {
+            runs = RunWorker.ReadMaxConcurrency(app.Configuration),
+            background_exec = execScheduling.TotalConcurrency,
+            background_exec_finite = execScheduling.FiniteConcurrency,
+            background_exec_service = execScheduling.ServiceConcurrency,
+            background_exec_queued_limit = execScheduling.MaxQueued,
+            background_exec_owner_limit = execScheduling.MaxOutstandingPerOwner
+        }
     });
 });
 

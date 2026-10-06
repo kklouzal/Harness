@@ -21,6 +21,25 @@ public sealed class ExecStatusToolTests
         var tail = parameters.GetProperty("properties").GetProperty("tail_bytes");
         Assert.Equal(0, tail.GetProperty("minimum").GetInt32());
         Assert.Equal(ExecJobStore.TailBytes, tail.GetProperty("maximum").GetInt32());
+        Assert.Equal(new[] { "terminal", "started" }, parameters.GetProperty("properties").GetProperty("wait_until")
+            .GetProperty("enum").EnumerateArray().Select(value => value.GetString()!).ToArray());
+    }
+
+    [Fact]
+    public void StartedWaitIsExplicitAndRejectsInvalidOrDuplicateTargets()
+    {
+        var id = Guid.NewGuid();
+        Assert.True(ExecStatusTool.TryParseArguments(
+            $"{{\"job_id\":\"{id}\",\"wait_until\":\"started\",\"wait_seconds\":30}}", out var arguments, out _));
+        Assert.True(arguments!.WaitForStart);
+        Assert.True(ExecStatusTool.TryParseArguments($"{{\"job_id\":\"{id}\"}}", out arguments, out _));
+        Assert.False(arguments!.WaitForStart);
+        foreach (var target in new[] { "\"ready\"", "true", "null" })
+            Assert.False(ExecStatusTool.TryParseArguments($"{{\"job_id\":\"{id}\",\"wait_until\":{target}}}", out _, out _));
+        Assert.False(ExecStatusTool.TryParseArguments(
+            $"{{\"job_id\":\"{id}\",\"wait_until\":\"started\",\"wait_until\":\"terminal\"}}", out _, out _));
+        Assert.False(ExecStatusTool.TryParseJobIdArguments(
+            $"{{\"job_id\":\"{id}\",\"wait_until\":\"started\"}}", out _, out _, "cancel"));
     }
 
     [Fact]

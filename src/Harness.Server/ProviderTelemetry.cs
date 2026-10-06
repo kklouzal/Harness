@@ -24,7 +24,13 @@ internal sealed record HarnessProviderMetrics(
     double? MeanInterTokenLatencyMilliseconds = null,
     double? InputTokensPerSecond = null,
     double? OutputTokensPerSecond = null,
-    double? OverallOutputTokensPerSecond = null);
+    double? OverallOutputTokensPerSecond = null,
+    // Client-observed elapsed time begins after request preparation and ends at
+    // the first validated output fragment, before subscriber callbacks.
+    double? ClientTimeToFirstTokenMilliseconds = null,
+    // Same-call phase averages; these are distinct from provider-reported rates.
+    double? DerivedInputTokensPerSecond = null,
+    double? DerivedOutputTokensPerSecond = null);
 
 internal static class ProviderTelemetryContract
 {
@@ -75,6 +81,16 @@ internal static class ProviderTelemetryContract
             || !ValidOptionalMetric(metrics.InputTokensPerSecond)
             || !ValidOptionalMetric(metrics.OutputTokensPerSecond)
             || !ValidOptionalMetric(metrics.OverallOutputTokensPerSecond)
+            || !ValidOptionalMetric(metrics.ClientTimeToFirstTokenMilliseconds)
+            || !ValidOptionalMetric(metrics.DerivedInputTokensPerSecond)
+            || !ValidOptionalMetric(metrics.DerivedOutputTokensPerSecond)
+            || metrics.DerivedInputTokensPerSecond is double inputRate
+                && (metrics.InputTokens is not long inputTokens
+                    || metrics.CachedInputTokens is not long cachedTokens
+                    || inputRate != PhaseAverage(inputTokens - cachedTokens, metrics.InputProcessingMilliseconds))
+            || metrics.DerivedOutputTokensPerSecond is double outputRate
+                && (metrics.OutputTokens is not long outputTokens
+                    || outputRate != PhaseAverage(outputTokens, metrics.GenerationMilliseconds))
             || metrics is
             {
                 InputTokens: null,
@@ -87,7 +103,10 @@ internal static class ProviderTelemetryContract
                 MeanInterTokenLatencyMilliseconds: null,
                 InputTokensPerSecond: null,
                 OutputTokensPerSecond: null,
-                OverallOutputTokensPerSecond: null
+                OverallOutputTokensPerSecond: null,
+                ClientTimeToFirstTokenMilliseconds: null,
+                DerivedInputTokensPerSecond: null,
+                DerivedOutputTokensPerSecond: null
             })
         {
             throw new ProviderProtocolException(
@@ -124,6 +143,14 @@ internal static class ProviderTelemetryContract
         {
             throw new InvalidOperationException("Stored provider metrics were invalid.", exception);
         }
+    }
+
+    internal static double? PhaseAverage(long tokens, double? milliseconds)
+    {
+        if (tokens < 0 || tokens > MaxJsonSafeInteger
+            || milliseconds is not > 0 || !double.IsFinite(milliseconds.Value)) return null;
+        var rate = tokens * 1000d / milliseconds.Value;
+        return double.IsFinite(rate) ? rate : null;
     }
 
     private static bool ValidOptionalMetric(double? value) =>

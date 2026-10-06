@@ -11,6 +11,10 @@ public sealed class ToolPairAccountingTests
         CheckAsync(assistantBytes: 15_000, resultBytes: 2_000, expectedSummaries: 2);
 
     [PostgreSqlFact]
+    public Task StrictUserTemplateAcceptsEveryToolPairMeasurementWindow() =>
+        CheckAsync(assistantBytes: 15_000, resultBytes: 2_000, expectedSummaries: 2);
+
+    [PostgreSqlFact]
     public Task SharedAssistantTextIsCountedOnlyOnce() =>
         CheckAsync(assistantBytes: 5_000, resultBytes: 2_000, expectedSummaries: 0);
 
@@ -176,6 +180,7 @@ public sealed class ToolPairAccountingTests
             HarnessToolChoice toolChoice, CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
+            Assert.Contains(messages, message => message.Kind == HarnessMessageKind.User);
             Counted.Add(messages.ToArray());
             return Task.FromResult(1 + HarnessTranscript.MeasureUtf8(messages));
         }

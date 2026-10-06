@@ -12,9 +12,10 @@ internal sealed class ExecJobWorker(
     ILogger<ExecJobWorker> logger,
     ConversationWakeStore? conversationWakeStore = null,
     ConversationWakeSignal? conversationWakeSignal = null,
-    RuntimeRecoveryReadiness? runtimeRecoveryReadiness = null) : BackgroundService
+    RuntimeRecoveryReadiness? runtimeRecoveryReadiness = null,
+    ExecJobSchedulingPolicy? schedulingPolicy = null) : BackgroundService
 {
-    internal const int MaxConcurrency = 2;
+    private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
     private static readonly TimeSpan PollInterval = TimeSpan.FromSeconds(2);
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
@@ -30,13 +31,24 @@ internal sealed class ExecJobWorker(
         try
         {
             await readiness.WaitAsync(stoppingToken);
-            var recoveryBoundary = await InterruptRunningAsync(stoppingToken);
+            // Exactly one hosted scheduler exists (one Recreate replica). Fence
+            // old RPC arrivals and join native children before recovering rows.
+            var recoveryCutoff = await ReadDatabaseClockAsync(stoppingToken);
+            var recovery = await execRuntime.RecoverFileExecutionsAsync(stoppingToken);
+            if (!recovery.SettlementConfirmed || recovery.Fence.RuntimeInstanceId == Guid.Empty || recovery.Fence.Generation <= 0)
+                throw new InvalidOperationException(recovery.Error ?? "Background runtime recovery did not confirm process settlement.");
+            var recoveryBoundary = await InterruptRunningAsync(stoppingToken, recovery, recoveryCutoff);
             runtimeRecoveryReadiness?.MarkJobsRecovered();
             while (!stoppingToken.IsCancellationRequested)
             {
                 await ObserveRuntimeAsync(stoppingToken);
-                active.RemoveWhere(task => task.IsCompleted);
-                while (active.Count < MaxConcurrency)
+                foreach (var completed in active.Where(task => task.IsCompleted).ToArray())
+                {
+                    // Persistence failures cannot silently discard a durable lease.
+                    await completed;
+                    active.Remove(completed);
+                }
+                while (active.Count < _scheduling.TotalConcurrency)
                 {
                     var claim = await ClaimAsync(stoppingToken);
                     if (claim is null) break;
@@ -114,13 +126,31 @@ internal sealed class ExecJobWorker(
         }
     }
 
-    internal async Task<DateTime> InterruptRunningAsync(CancellationToken token = default)
+    private async Task<DateTime> ReadDatabaseClockAsync(CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection);
+        return (DateTime)(await clock.ExecuteScalarAsync(token))!;
+    }
+
+    internal async Task<DateTime> InterruptRunningAsync(CancellationToken token = default,
+        ExecFileControlResult? recovery = null, DateTime? cutoff = null)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
         await using var clock = new NpgsqlCommand("SELECT clock_timestamp()", connection, transaction);
         var recoveryBoundary = (DateTime)(await clock.ExecuteScalarAsync(token))!;
+        if (recovery is { SettlementConfirmed: true } && cutoff is { } boundary)
+        {
+            await using var settle = new NpgsqlCommand("""
+                UPDATE exec_jobs SET process_settled_at=clock_timestamp()
+                WHERE started_at<=@cutoff AND process_settled_at IS NULL;
+                """, connection, transaction);
+            settle.Parameters.AddWithValue("cutoff", boundary);
+            await settle.ExecuteNonQueryAsync(token);
+        }
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs SET status = 'interrupted',
                 completed_at = GREATEST(clock_timestamp(), started_at),
@@ -162,21 +192,57 @@ internal sealed class ExecJobWorker(
         return recoveryBoundary;
     }
 
-    internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(token);
-        await using var transaction = await connection.BeginTransactionAsync(token);
-        await using var command = new NpgsqlCommand("""
-            WITH candidate AS (
-                SELECT id FROM exec_jobs WHERE status = 'queued'
-                ORDER BY created_at, id FOR UPDATE SKIP LOCKED LIMIT 1
+    internal const string ClaimSql = $$"""
+            WITH capacity AS (
+                SELECT count(*) FILTER (WHERE timeout_seconds<>-1) AS finite,
+                       count(*) FILTER (WHERE timeout_seconds=-1) AS service
+                FROM exec_jobs WHERE {{ExecJobSchedulingPolicy.OccupiedSql}}
+            ), waiting AS MATERIALIZED (
+                (SELECT id,owner_user_id,conversation_id,created_at,timeout_seconds
+                 FROM exec_jobs WHERE status='queued' AND timeout_seconds<>-1
+                 ORDER BY created_at,id LIMIT @queue_limit)
+                UNION ALL
+                (SELECT id,owner_user_id,conversation_id,created_at,timeout_seconds
+                 FROM exec_jobs WHERE status='queued' AND timeout_seconds=-1
+                 ORDER BY created_at,id LIMIT @queue_limit)
+            ), candidate AS (
+                SELECT job.id FROM waiting job JOIN exec_jobs locked ON locked.id=job.id
+                CROSS JOIN capacity
+                LEFT JOIN LATERAL (
+                    SELECT started_at FROM exec_jobs previous
+                    WHERE previous.owner_user_id=job.owner_user_id AND previous.started_at IS NOT NULL
+                      AND (previous.timeout_seconds=-1)=(job.timeout_seconds=-1)
+                    ORDER BY started_at DESC,id DESC LIMIT 1
+                ) owner_dispatch ON true
+                LEFT JOIN LATERAL (
+                    SELECT started_at FROM exec_jobs previous
+                    WHERE previous.conversation_id=job.conversation_id AND previous.started_at IS NOT NULL
+                      AND (previous.timeout_seconds=-1)=(job.timeout_seconds=-1)
+                    ORDER BY started_at DESC,id DESC LIMIT 1
+                ) conversation_dispatch ON true
+                WHERE locked.status='queued'
+                  AND ((job.timeout_seconds<>-1 AND capacity.finite<@finite_limit)
+                       OR (job.timeout_seconds=-1 AND capacity.service<@service_limit))
+                ORDER BY owner_dispatch.started_at NULLS FIRST,
+                         conversation_dispatch.started_at NULLS FIRST,job.created_at,job.id
+                FOR UPDATE OF locked SKIP LOCKED LIMIT 1
             )
             UPDATE exec_jobs job SET status = 'running', started_at = clock_timestamp()
             FROM candidate WHERE job.id = candidate.id
             RETURNING job.id, job.owner_user_id, job.agent_id, job.conversation_id, job.command,
                       job.timeout_policy, job.timeout_seconds;
-            """, connection, transaction);
+            """;
+
+    internal async Task<JobClaim?> ClaimAsync(CancellationToken token = default)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await ExecJobSchedulingPolicy.LockAsync(connection, transaction, token);
+        await using var command = new NpgsqlCommand(ClaimSql, connection, transaction);
+        command.Parameters.AddWithValue("queue_limit", _scheduling.MaxQueued);
+        command.Parameters.AddWithValue("finite_limit", _scheduling.FiniteConcurrency);
+        command.Parameters.AddWithValue("service_limit", _scheduling.ServiceConcurrency);
         await using var reader = await command.ExecuteReaderAsync(token);
         JobClaim? claim = await reader.ReadAsync(token)
             ? new(reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetGuid(3),
@@ -184,7 +250,11 @@ internal sealed class ExecJobWorker(
             : null;
         await reader.DisposeAsync();
         await transaction.CommitAsync(token);
-        if (claim is not null) deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
+        if (claim is not null)
+        {
+            wakeSignal.SignalStarted(claim.Id);
+            deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
+        }
         return claim;
     }
 
@@ -201,6 +271,9 @@ internal sealed class ExecJobWorker(
         long stdoutBytes = 0;
         long stderrBytes = 0;
         var outputMeasured = false;
+        var dispatched = false;
+        var processSettled = false;
+        ExecFileFence? fence = null;
         string status;
         int? exitCode = null;
         string? error = null;
@@ -214,10 +287,14 @@ internal sealed class ExecJobWorker(
             timeoutWasApplied = !unlimited;
             workspace = workspaceSettings.EnsureAgentWorkspace(claim.AgentId);
             _ = ExecJobStore.EnsureJobDirectory(workspace, claim.ConversationId, claim.Id);
+            fence = execRuntime.FileExecutionFence
+                ?? throw new InvalidOperationException("Background execution has no confirmed runtime generation; command was not dispatched.");
             await PersistOutputPathsAsync(
-                claim, stdoutRelative, stderrRelative, jobToken);
-            var result = await execRuntime.ExecuteToFilesAsync(
+                claim, stdoutRelative, stderrRelative, fence, jobToken);
+            dispatched = true;
+            var result = await execRuntime.ExecuteBackgroundAsync(
                 claim.AgentId,
+                claim.Id, fence,
                 ExecTool.WithConversationBrowserSession(
                     claim.Command, claim.ConversationId),
                 stdoutRelative,
@@ -229,7 +306,10 @@ internal sealed class ExecJobWorker(
             error = result.Error;
             stdoutBytes = result.StdoutBytes;
             stderrBytes = result.StderrBytes;
-            outputMeasured = true;
+            outputMeasured = result.OutputDrainConfirmed;
+            if (result.Fence != fence || result.ExecutionId != claim.Id)
+                throw new InvalidOperationException("Background result does not match its execution fence; settlement remains unconfirmed.");
+            processSettled = result.ProcessSettlementConfirmed;
         }
         catch (OperationCanceledException) when (hostToken.IsCancellationRequested)
         {
@@ -247,8 +327,26 @@ internal sealed class ExecJobWorker(
         }
         catch (Exception exception)
         {
-            logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
+            if (logger.IsEnabled(LogLevel.Warning))
+                logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
             status = "execution_failed"; error = Bound(exception.Message, 1000);
+        }
+
+        if (!dispatched) processSettled = true; // No native request could create a child.
+        else if (!processSettled)
+        {
+            using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(25));
+            try
+            {
+                var proof = await execRuntime.CancelFileExecutionAsync(fence!, claim.Id, cleanupDeadline.Token);
+                processSettled = proof.SettlementConfirmed && proof.Fence == fence && proof.ExecutionId == claim.Id;
+                if (!processSettled) error = Bound((error ?? "Background command ended.") + " Process settlement is unconfirmed; lease remains held. " + proof.Error, 1000);
+                else if (proof.Error is not null) error = Bound((error ?? "Background command ended.") + " Cleanup warning: " + proof.Error, 1000);
+            }
+            catch (Exception cleanupFailure)
+            {
+                error = Bound((error ?? "Background command ended.") + " Process cleanup could not be confirmed; lease remains held. " + cleanupFailure.Message, 1000);
+            }
         }
 
         if (!outputMeasured && workspace is not null)
@@ -265,6 +363,7 @@ internal sealed class ExecJobWorker(
                 stdoutBytes,
                 stderrBytes,
                 outputMeasured,
+                processSettled,
                 CancellationToken.None);
         }
         finally
@@ -277,13 +376,15 @@ internal sealed class ExecJobWorker(
         JobClaim claim,
         string stdoutRelativePath,
         string stderrRelativePath,
+        ExecFileFence fence,
         CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
         await using var command = new NpgsqlCommand("""
             UPDATE exec_jobs
-            SET stdout_path=@stdout_path, stderr_path=@stderr_path
+            SET stdout_path=@stdout_path, stderr_path=@stderr_path,
+                execution_runtime_instance_id=@instance,execution_runtime_generation=@generation
             WHERE id=@id AND owner_user_id=@owner AND conversation_id=@conversation
               AND status='running';
             """, connection);
@@ -292,8 +393,11 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("conversation", claim.ConversationId);
         command.Parameters.AddWithValue("stdout_path", stdoutRelativePath);
         command.Parameters.AddWithValue("stderr_path", stderrRelativePath);
-        if (await command.ExecuteNonQueryAsync(token) == 1)
-            deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
+        command.Parameters.AddWithValue("instance", fence.RuntimeInstanceId);
+        command.Parameters.AddWithValue("generation", fence.Generation);
+        if (await command.ExecuteNonQueryAsync(token) != 1)
+            throw new OperationCanceledException("Background job is no longer active; no command was dispatched.", token);
+        deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);
     }
 
     private async Task RunObservedAsync(JobClaim claim, CancellationToken token)
@@ -301,12 +405,15 @@ internal sealed class ExecJobWorker(
         try { await RunAsync(claim, token); }
         catch (Exception exception)
         {
-            logger.LogError(exception, "Background exec worker task for job {JobId} failed unexpectedly", claim.Id);
+            if (logger.IsEnabled(LogLevel.Error))
+                logger.LogError(exception, "Background exec worker task for job {JobId} failed unexpectedly", claim.Id);
+            throw;
         }
     }
 
     private async Task CompleteAsync(JobClaim claim, string status, int? exitCode, string? error,
-        string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, bool outputDrained, CancellationToken token)
+        string stdoutPath, string stderrPath, long stdoutBytes, long stderrBytes, bool outputDrained,
+        bool processSettled, CancellationToken token)
     {
         await using var connection = new NpgsqlConnection(_connectionString); await connection.OpenAsync(token);
         await using var transaction = await connection.BeginTransactionAsync(token);
@@ -316,7 +423,8 @@ internal sealed class ExecJobWorker(
                 exit_code=CASE WHEN status='cancelled' THEN NULL ELSE @exit END,
                 error=CASE WHEN status='cancelled' THEN error ELSE @error END,
                 stdout_path=@stdout_path, stderr_path=@stderr_path,
-                stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes, output_drained=@drained
+                stdout_bytes=@stdout_bytes, stderr_bytes=@stderr_bytes, output_drained=@drained,
+                process_settled_at=CASE WHEN @settled THEN COALESCE(process_settled_at,clock_timestamp()) ELSE process_settled_at END
             WHERE id=@id AND status IN ('running', 'cancelled') AND started_at IS NOT NULL
             RETURNING status, completed_at, exit_code, error, stdout_bytes, stderr_bytes;
             """, connection, transaction);
@@ -327,6 +435,7 @@ internal sealed class ExecJobWorker(
         command.Parameters.AddWithValue("stdout_path", stdoutPath); command.Parameters.AddWithValue("stderr_path", stderrPath);
         command.Parameters.AddWithValue("stdout_bytes", stdoutBytes); command.Parameters.AddWithValue("stderr_bytes", stderrBytes);
         command.Parameters.AddWithValue("drained", outputDrained);
+        command.Parameters.AddWithValue("settled", processSettled);
         CompletedJob? completed = null;
         await using (var reader = await command.ExecuteReaderAsync(token))
         {
@@ -359,7 +468,8 @@ internal sealed class ExecJobWorker(
             catch (Exception exception) when (!token.IsCancellationRequested &&
                 exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
             {
-                logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
+                if (logger.IsEnabled(LogLevel.Warning))
+                    logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
             }
         }
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);

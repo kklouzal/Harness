@@ -4,7 +4,7 @@ Harness adds a native `tensorfold` provider. Configure its Base URL as
 `http://192.168.1.50:8888/v1` and select `Qwen3.8-Flash-Next` through model discovery.
 See [provider contracts and flags](../../docs/providers.md#tensorfold).
 
-The audited running TensorFold 0.6.1 CUDA image has two missing prerequisites:
+The initially audited TensorFold 0.6.1 CUDA base image lacked two prerequisites:
 generation-free token counting and the optional JSON-schema grammar dependency.
 The [owned launcher](../../scripts/tensorfold_harness.py) and
 [derivative Dockerfile](Dockerfile) supply these without editing installed
@@ -50,9 +50,11 @@ not select the new command correctly. Use a project-owned launch override with
 `serve MODEL` or replace the executable in an owned deployment definition;
 do not modify the recipe's vendor code to accommodate the image.
 
-The integration work did not replace or restart the running inference container,
-deploy Harness, or alter provider/default records. Keep the current image and
-launch definition as rollback inputs when applying the container change.
+The initial integration's candidate-image verification did not itself replace the
+running inference container or deploy Harness. The subsequent 2026-10-06 audit
+confirmed the running container uses the owned counting launcher. Source-only
+remediation does not restart it or redeploy Harness. Keep the actual current
+image and launch definition as rollback inputs for any later container change.
 
 ## Verification
 
@@ -74,3 +76,21 @@ The reusable opt-in production-transport tests are
 `TensorFoldLiveProviderTests`; set `HARNESS_TEST_TENSORFOLD_BASE_URL` and
 `HARNESS_TEST_TENSORFOLD_MODEL` explicitly. They exercise real chat and private
 function transport and do not certify admission without the tokenizer launcher.
+
+## Flash Next CUDA cache and statistics
+
+The current TensorFold 0.6.1 parallel CUDA engine retains eight shared exact-prefix
+checkpoints, with memory-pressure eviction. No per-request `cache_prompt` switch,
+Flash Next `--checkpoint-slots` capacity setting or CUDA disk-snapshot/spill path is
+implemented. `--prompt-cache-gib`, `--snapshot-dir`, `--max-snapshots` and
+`--spill-gib` are MLX controls; adding them does not tune this deployment.
+`--vision` alone does not disable text caching, but visual requests and requests
+disabling drafts bypass reuse. Keep required context/goal/skill semantics intact;
+changes in early prompt history and competing requests can reduce hits.
+
+Completed responses report cached-token usage and native prefill/decode durations.
+Parallel CUDA omits native `decode_tps` and per-response TTFT. Harness's source
+enhancement displays exact same-call counts, separately labeled derived phase-average
+rates and client-observed first-output timing; these are not native engine metrics
+or cumulative run throughput. See the [statistics contract](../../docs/providers.md#tensorfold).
+Source development does not rebuild or restart this container or redeploy Harness.

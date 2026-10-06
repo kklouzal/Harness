@@ -34,8 +34,20 @@ public sealed class TensorFoldLiveProviderTests(ITestOutputHelper output)
         Assert.True(turn.ProviderMetrics.InputProcessingMilliseconds >= 0);
         Assert.True(turn.ProviderMetrics.GenerationMilliseconds >= 0);
         // Parallel CUDA returns phase durations without a decode_tps field.
-        // Missing throughput stays unknown rather than being fabricated.
+        // Native throughput stays unknown when omitted; same-call arithmetic
+        // and client observations occupy distinct fields with distinct meaning.
         Assert.True(turn.ProviderMetrics.OutputTokensPerSecond is null or >= 0);
+        Assert.Equal(turn.Usage.PromptTokens, turn.ProviderMetrics.InputTokens);
+        Assert.Equal(turn.Usage.CachedPromptTokens, turn.ProviderMetrics.CachedInputTokens);
+        Assert.Equal(turn.Usage.CompletionTokens, turn.ProviderMetrics.OutputTokens);
+        Assert.True(turn.ProviderMetrics.ClientTimeToFirstTokenMilliseconds >= 0);
+        Assert.Equal(turn.ProviderMetrics.GenerationMilliseconds is > 0
+            ? turn.Usage.CompletionTokens * 1000d / turn.ProviderMetrics.GenerationMilliseconds
+            : null, turn.ProviderMetrics.DerivedOutputTokensPerSecond);
+        Assert.Equal(turn.ProviderMetrics.InputProcessingMilliseconds is > 0
+            && turn.Usage.CachedPromptTokens is long cached
+                ? (turn.Usage.PromptTokens - cached) * 1000d / turn.ProviderMetrics.InputProcessingMilliseconds
+                : null, turn.ProviderMetrics.DerivedInputTokensPerSecond);
         output.WriteLine("stream_transport_completed; prompt_tokens={0}; completion_tokens={1}; prefill_ms={2}; decode_ms={3}; decode_tps={4}",
             turn.Usage.PromptTokens, turn.Usage.CompletionTokens,
             turn.ProviderMetrics.InputProcessingMilliseconds, turn.ProviderMetrics.GenerationMilliseconds,

@@ -1696,6 +1696,15 @@ internal sealed class DatabaseInitializer(
         );
         ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS memory_id uuid;
         ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS lease_id uuid;
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS failure_attempts integer NOT NULL DEFAULT 0
+            CHECK(failure_attempts BETWEEN 0 AND 8);
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS failure_kind text
+            CHECK(failure_kind IN ('transient','permanent','configuration','protocol','unexpected'));
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS failure_code text
+            CHECK(failure_code IS NULL OR failure_code ~ '^[a-z_0-9]{1,80}$');
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS quarantined_at timestamp with time zone;
+        ALTER TABLE memory_index_jobs ADD COLUMN IF NOT EXISTS provider_fingerprint bytea
+            CHECK(provider_fingerprint IS NULL OR octet_length(provider_fingerprint)=32);
         UPDATE memory_index_jobs SET lease_id=gen_random_uuid()
         WHERE locked_at IS NOT NULL AND lease_id IS NULL;
         UPDATE memory_index_jobs SET lease_id=NULL WHERE locked_at IS NULL;
@@ -3514,6 +3523,19 @@ internal sealed class DatabaseInitializer(
 
         -- NULL predates or awaits worker settlement; false means completion/output is unknown.
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS output_drained boolean;
+        -- Output drain is not proof that owned descendants stopped. Legacy
+        -- uncertain dispatches require authenticated fenced runtime recovery.
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS process_settled_at timestamptz;
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS execution_runtime_instance_id uuid;
+        ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS execution_runtime_generation bigint;
+        DO $exec_runtime_fence$
+        BEGIN
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conname='exec_jobs_runtime_fence_check') THEN
+                ALTER TABLE exec_jobs ADD CONSTRAINT exec_jobs_runtime_fence_check CHECK (
+                    (execution_runtime_instance_id IS NULL) = (execution_runtime_generation IS NULL)
+                    AND (execution_runtime_generation IS NULL OR execution_runtime_generation >= 0));
+            END IF;
+        END $exec_runtime_fence$;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS learning_evidence jsonb;
         ALTER TABLE exec_jobs ADD COLUMN IF NOT EXISTS learning_evidence_at timestamptz;
         CREATE INDEX IF NOT EXISTS exec_jobs_learning_pending_idx
@@ -3552,6 +3574,17 @@ internal sealed class DatabaseInitializer(
             ON exec_jobs (created_at, id) WHERE status = 'queued';
         CREATE INDEX IF NOT EXISTS exec_jobs_conversation_idx
             ON exec_jobs (conversation_id, created_at DESC, id DESC);
+        CREATE INDEX IF NOT EXISTS exec_jobs_unsettled_capacity_idx
+            ON exec_jobs ((timeout_seconds=-1), owner_user_id)
+            WHERE status='queued' OR (started_at IS NOT NULL AND process_settled_at IS NULL);
+        CREATE INDEX IF NOT EXISTS exec_jobs_queued_lane_idx
+            ON exec_jobs ((timeout_seconds=-1), created_at, id) WHERE status='queued';
+        CREATE INDEX IF NOT EXISTS exec_jobs_owner_dispatch_idx
+            ON exec_jobs (owner_user_id, (timeout_seconds=-1), started_at DESC, id DESC)
+            WHERE started_at IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS exec_jobs_conversation_dispatch_idx
+            ON exec_jobs (conversation_id, (timeout_seconds=-1), started_at DESC, id DESC)
+            WHERE started_at IS NOT NULL;
 
         CREATE TABLE IF NOT EXISTS memory_maintenance_runs (
             id uuid PRIMARY KEY,
@@ -5761,6 +5794,10 @@ internal sealed class DatabaseInitializer(
         await using (var subagents = new NpgsqlCommand(SubagentStore.SchemaSql, connection, transaction))
             await subagents.ExecuteNonQueryAsync(cancellationToken);
         await ExecutionScopes.MigrateAsync(connection, transaction, cancellationToken);
+        await using (var maintenanceFailures = new NpgsqlCommand(ConversationMaintenanceFailures.SchemaSql, connection, transaction))
+            await maintenanceFailures.ExecuteNonQueryAsync(cancellationToken);
+        await using (var memoryIndex = new NpgsqlCommand(MemoryIndexSchema.Sql, connection, transaction))
+            await memoryIndex.ExecuteNonQueryAsync(cancellationToken);
         await using (var subagentScopes = new NpgsqlCommand("""
             DO $subagent_scope$ BEGIN
                 IF NOT EXISTS(SELECT 1 FROM pg_constraint WHERE conrelid='subagent_tasks'::regclass

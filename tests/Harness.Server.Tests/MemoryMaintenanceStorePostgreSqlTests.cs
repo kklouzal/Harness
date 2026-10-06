@@ -1977,16 +1977,28 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
 
             run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync());
             Assert.Equal(agent, run.AgentId);
-            var providerIdentity = Guid.NewGuid().ToString("D");
+            await using (var configure = new NpgsqlConnection(connectionString))
+            {
+                await configure.OpenAsync();
+                await using var update = new NpgsqlCommand("""
+                    UPDATE providers p SET model='embedding-model',embedding_dimensions=2
+                    FROM provider_defaults d WHERE d.owner_user_id=@owner AND p.id=d.default_embedding_provider_id;
+                    """, configure);
+                update.Parameters.AddWithValue("owner", owner.Id); await update.ExecuteNonQueryAsync();
+            }
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(
+                PostgresTestSupport.Configuration(connectionString, "ignored", "Ignored")).GetDefaultEmbeddingAsync(owner.Id, CancellationToken.None));
+            var providerIdentity = provider.Id.ToString("D");
+            var providerFingerprint = EmbeddingIndexProfile.Fingerprint(provider);
             var batch = await store.LoadConsolidationEmbeddingBatchAsync(
-                run, providerIdentity, "embedding-model", 2);
+                run, providerIdentity, "embedding-model", 2, providerFingerprint);
             Assert.Equal(22, batch.Count);
             var registered = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(
                 await store.RegisterProviderCallAsync(run));
             Assert.True(await store.ApplyConsolidationEmbeddingsAsync(
                 registered, batch,
-                batch.Select(_ => new[] { 0.25f, 0.75f }).ToArray(),
-                providerIdentity, "embedding-model", 2));
+                batch.Select(_ => (IReadOnlyList<float[]>)new[] { new[] { 0.25f, 0.75f }, new[] { 0.75f, 0.25f } }).ToArray(),
+                providerIdentity, "embedding-model", 2, providerFingerprint));
 
             run = Assert.IsType<MemoryMaintenanceStore.MaintenanceRun>(await store.ClaimAsync());
             var neighborhood = Assert.IsType<MemoryMaintenanceStore.ConsolidationNeighborhood>(
@@ -1998,6 +2010,11 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
 
             await using var connection = new NpgsqlConnection(connectionString);
             await connection.OpenAsync();
+            await using (var chunks = new NpgsqlCommand("SELECT count(*) FROM memory_consolidation_embedding_chunks WHERE owner_user_id=@owner AND agent_id=@agent", connection))
+            {
+                chunks.Parameters.AddWithValue("owner", owner.Id); chunks.Parameters.AddWithValue("agent", agent);
+                Assert.Equal(22L, await chunks.ExecuteScalarAsync());
+            }
             await using var verify = new NpgsqlCommand("""
                 SELECT count(*), min(embedding_dimensions), max(embedding_dimensions)
                 FROM memory_consolidation_page_state
@@ -2081,7 +2098,7 @@ public sealed class MemoryMaintenanceStorePostgreSqlTests
             Assert.Equal(MemoryMaintenanceStore.MaintenanceKind.Consolidate, rebuild.Kind);
             Assert.Equal(agent, rebuild.AgentId);
             var pending = await store.LoadConsolidationEmbeddingBatchAsync(
-                rebuild, "ignored", "ignored", 4);
+                rebuild, "ignored", "ignored", 4, new byte[32]);
             Assert.Single(pending);
             Assert.Equal(page.Id, pending[0].PageId);
         }

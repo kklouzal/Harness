@@ -311,6 +311,7 @@ internal sealed class MemoryMaintenanceCoordinator(
             var embeddingPages = await store.LoadConsolidationEmbeddingBatchAsync(
                 run, embeddingProvider.Provider.Id.ToString("D"),
                 embeddingProvider.Provider.Model, embeddingProvider.Dimensions,
+                EmbeddingIndexProfile.Fingerprint(embeddingProvider.Provider),
                 cancellationToken);
             if (embeddingPages.Count > 0)
             {
@@ -322,22 +323,23 @@ internal sealed class MemoryMaintenanceCoordinator(
                     var values = await providerAdapters
                         .ResolveCapability<IProviderEmbeddingCapability>(
                             embeddingProvider.Provider.Type)
-                        .EmbedBatchAsync(
+                        .EmbedBatchChunksAsync(
                             embeddingProvider.Provider,
                             embeddingPages.Select(page => page.RoutingText).ToArray(),
                             embeddingProvider.Dimensions, cancellationToken);
                     if (values.Count != embeddingPages.Count)
                         throw new ProviderProtocolException(
                             "Consolidation embedding returned the wrong number of vectors.");
-                    var embeddings = values.Select(value =>
-                        ProviderResultContract.ValidateEmbedding(
-                            value, embeddingProvider.Dimensions)).ToArray();
+                    if (values.Any(chunks => chunks.Count is < 1 or > HarnessProviderLimits.MaxEmbeddingChunks))
+                        throw new ProviderProtocolException("Consolidation embedding returned an invalid chunk count.");
+                    var embeddings = values.Select(chunks => (IReadOnlyList<float[]>)chunks.Select(value =>
+                        ProviderResultContract.ValidateEmbedding(value, embeddingProvider.Dimensions)).ToArray()).ToArray();
                     await RequireTransitionAsync(
                         store.ApplyConsolidationEmbeddingsAsync(
                             registered, embeddingPages, embeddings,
                             embeddingProvider.Provider.Id.ToString("D"),
                             embeddingProvider.Provider.Model,
-                            embeddingProvider.Dimensions, cancellationToken), run.Id);
+                            embeddingProvider.Dimensions, EmbeddingIndexProfile.Fingerprint(embeddingProvider.Provider), cancellationToken), run.Id);
                 }
                 catch (ConsolidationProjectionChangedException)
                 {

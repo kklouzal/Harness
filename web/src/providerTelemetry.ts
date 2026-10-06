@@ -11,6 +11,9 @@ export type ProviderMetrics = {
   inputTokensPerSecond: number | null
   outputTokensPerSecond: number | null
   overallOutputTokensPerSecond: number | null
+  clientTimeToFirstTokenMilliseconds?: number | null
+  derivedInputTokensPerSecond?: number | null
+  derivedOutputTokensPerSecond?: number | null
 }
 
 export type ProviderProgress = {
@@ -48,6 +51,12 @@ const metricKeys: readonly (keyof ProviderMetrics)[] = [
   'overallOutputTokensPerSecond',
 ]
 
+const optionalMetricKeys: readonly (keyof ProviderMetrics)[] = [
+  'clientTimeToFirstTokenMilliseconds',
+  'derivedInputTokensPerSecond',
+  'derivedOutputTokensPerSecond',
+]
+
 const isNullableNonnegativeInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
 const isNullableNonnegativeNumber = (value: unknown): value is number | null =>
@@ -59,9 +68,20 @@ export function isProviderMetrics(value: unknown): value is ProviderMetrics {
       !isNullableNonnegativeInteger(value.cachedInputTokens) ||
       !isNullableNonnegativeInteger(value.outputTokens) ||
       !metricKeys.slice(3).every((key) => isNullableNonnegativeNumber(value[key])) ||
-      metricKeys.every((key) => value[key] === null)) return false
-  return value.cachedInputTokens === null ||
-    (typeof value.inputTokens === 'number' && value.cachedInputTokens <= value.inputTokens)
+      optionalMetricKeys.some((key) => key in value && !isNullableNonnegativeNumber(value[key])) ||
+      (metricKeys.every((key) => value[key] === null) &&
+        optionalMetricKeys.every((key) => value[key] == null))) return false
+  if (value.cachedInputTokens !== null &&
+      (typeof value.inputTokens !== 'number' || value.cachedInputTokens > value.inputTokens)) return false
+  if (value.derivedInputTokensPerSecond != null &&
+      (typeof value.inputTokens !== 'number' || typeof value.cachedInputTokens !== 'number' ||
+        typeof value.inputProcessingMilliseconds !== 'number' || value.inputProcessingMilliseconds <= 0 ||
+        value.derivedInputTokensPerSecond !==
+          (value.inputTokens - value.cachedInputTokens) * 1000 / value.inputProcessingMilliseconds)) return false
+  return value.derivedOutputTokensPerSecond == null ||
+    (typeof value.outputTokens === 'number' && typeof value.generationMilliseconds === 'number' &&
+      value.generationMilliseconds > 0 &&
+      value.derivedOutputTokensPerSecond === value.outputTokens * 1000 / value.generationMilliseconds)
 }
 
 export function isProviderProgress(
@@ -108,8 +128,16 @@ export function providerProgressLabel(progress: ProviderProgress): string {
 
 export function providerMetricsLabel(metrics: ProviderMetrics): string {
   const parts: string[] = ['Latest provider call']
+  if (metrics.inputTokens !== null)
+    parts.push(`input ${metrics.inputTokens.toLocaleString()} tokens`)
+  if (metrics.cachedInputTokens !== null)
+    parts.push(`cached ${metrics.cachedInputTokens.toLocaleString()} tokens`)
+  if (metrics.outputTokens !== null)
+    parts.push(`output ${metrics.outputTokens.toLocaleString()} tokens`)
   if (metrics.timeToFirstTokenMilliseconds !== null)
     parts.push(`TTFT ${duration(metrics.timeToFirstTokenMilliseconds)}`)
+  if (metrics.clientTimeToFirstTokenMilliseconds != null)
+    parts.push(`client-observed TTFT ${duration(metrics.clientTimeToFirstTokenMilliseconds)}`)
   if (metrics.queueTimeMilliseconds !== null)
     parts.push(`queue ${duration(metrics.queueTimeMilliseconds)}`)
   if (metrics.inputProcessingMilliseconds !== null)
@@ -124,5 +152,9 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
     parts.push(`output ${rate(metrics.outputTokensPerSecond)}`)
   if (metrics.overallOutputTokensPerSecond !== null)
     parts.push(`overall ${rate(metrics.overallOutputTokensPerSecond)}`)
+  if (metrics.derivedInputTokensPerSecond != null)
+    parts.push(`derived input phase average ${rate(metrics.derivedInputTokensPerSecond)}`)
+  if (metrics.derivedOutputTokensPerSecond != null)
+    parts.push(`derived output phase average ${rate(metrics.derivedOutputTokensPerSecond)}`)
   return parts.join(' · ')
 }

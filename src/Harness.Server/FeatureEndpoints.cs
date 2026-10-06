@@ -15,6 +15,7 @@ internal static class FeatureEndpoints
     internal static void MapHarnessFeatures(this WebApplication app)
     {
         app.MapGet("/api/agents", ListAgentsAsync);
+        app.MapMemoryIndex();
         app.MapPost("/api/agents", CreateAgentAsync);
         app.MapPut("/api/agents/{agentId:guid}", UpdateAgentAsync);
         app.MapDelete("/api/agents/{agentId:guid}", DeleteAgentAsync);
@@ -25,6 +26,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
+        app.MapConversationMaintenanceFailures();
         app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/context-reset", ResetConversationContextAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/messages", CreateMessageAsync);
@@ -40,6 +42,7 @@ internal static class FeatureEndpoints
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}", GetExecJobAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
+        app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/settle", SettleExecJobAsync);
         app.MapGet("/api/runs/{runId:guid}", GetRunAsync);
         app.MapPost("/api/runs/{runId:guid}/cancel", CancelRunAsync);
         app.MapPost("/api/runs/{runId:guid}/steer", SteerRunAsync);
@@ -1112,7 +1115,8 @@ internal static class FeatureEndpoints
                 UNION ALL
                 SELECT 1 FROM exec_jobs j
                 WHERE j.agent_id = @agent_id AND j.owner_user_id = @owner_user_id
-                  AND j.status IN ('queued', 'running')
+                  AND (j.status IN ('queued', 'running')
+                       OR (j.started_at IS NOT NULL AND j.process_settled_at IS NULL))
                 UNION ALL SELECT 1 FROM subagent_tasks t JOIN conversations c ON c.id=t.child_conversation_id
                 WHERE c.agent_id=@agent_id AND c.owner_user_id=@owner_user_id AND t.settled_at IS NULL);
             """;
@@ -1146,7 +1150,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("agent_id", agentId);
             command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
             if ((bool)(await command.ExecuteScalarAsync(cancellationToken))!)
-                return Results.Conflict(new { error = "Cannot delete an agent while one of its conversations has a queued or running run or background exec job." });
+                return Results.Conflict(new { error = "Cannot delete an agent while a conversation has an active run or queued, running, or process-unsettled background exec job." });
         }
         await using (var command = new NpgsqlCommand("DELETE FROM agents WHERE id = @agent_id AND owner_user_id = @owner_user_id", connection, transaction))
         {
@@ -1440,7 +1444,8 @@ internal static class FeatureEndpoints
                    EXISTS (SELECT 1 FROM runs WHERE conversation_id=c.id
                        AND owner_user_id=c.owner_user_id AND status IN ('queued','running'))
                    OR EXISTS (SELECT 1 FROM exec_jobs WHERE conversation_id=c.id
-                       AND owner_user_id=c.owner_user_id AND status IN ('queued','running')),
+                       AND owner_user_id=c.owner_user_id AND (status IN ('queued','running')
+                           OR (started_at IS NOT NULL AND process_settled_at IS NULL))),
                    EXISTS (SELECT 1 FROM conversation_compactions WHERE conversation_id=c.id
                        AND owner_user_id=c.owner_user_id AND status='pending'),
                    (SELECT m.id FROM messages m WHERE m.conversation_id=c.id
@@ -1667,12 +1672,14 @@ internal static class FeatureEndpoints
                 WHERE conversation_id = @conversation_id AND status IN ('queued', 'running')
                 UNION ALL
                 SELECT 1 FROM exec_jobs
-                WHERE conversation_id = @conversation_id AND status IN ('queued', 'running')),
+                WHERE conversation_id = @conversation_id AND (status IN ('queued', 'running')
+                    OR (started_at IS NOT NULL AND process_settled_at IS NULL))),
                 EXISTS (SELECT 1 FROM subagent_tasks t JOIN runs child ON child.id=t.id
                 WHERE t.child_conversation_id=@conversation_id OR (t.parent_conversation_id=@conversation_id
                     AND (child.status IN ('queued','running') OR t.settled_at IS NULL OR t.reported_at IS NULL
                         OR EXISTS(SELECT 1 FROM exec_jobs job WHERE job.conversation_id=t.child_conversation_id
-                            AND job.status IN ('queued','running')))));
+                            AND (job.status IN ('queued','running')
+                                OR (job.started_at IS NOT NULL AND job.process_settled_at IS NULL))))));
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
@@ -1702,7 +1709,7 @@ internal static class FeatureEndpoints
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             await reader.ReadAsync(cancellationToken);
             if (reader.GetBoolean(0))
-                return Results.Conflict(new { error = "Cannot delete a conversation while it has a queued or running run or background exec job." });
+                return Results.Conflict(new { error = "Cannot delete a conversation while it has an active run or queued, running, or process-unsettled background exec job." });
             if (reader.GetBoolean(1))
                 return Results.Conflict(new { error = "Delegated task transcripts are retained with their parent. Parent deletion requires all child execution and background jobs to be settled." });
         }
@@ -2198,16 +2205,17 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> ListExecJobsAsync(
         Guid conversationId, IConfiguration configuration, CurrentIdentity identity,
-        CancellationToken cancellationToken)
+        ExecJobStore execJobStore, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT EXISTS (SELECT 1 FROM conversations WHERE id=@conversation AND owner_user_id=@owner);
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
             FROM exec_jobs WHERE conversation_id=@conversation AND owner_user_id=@owner
             ORDER BY created_at DESC, id DESC LIMIT 100;
             """;
         var rows = new List<ExecJobResponse>();
+        var capacity = await execJobStore.ReadCapacityAsync(identity.User.Id, cancellationToken);
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -2217,28 +2225,29 @@ internal static class FeatureEndpoints
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(cancellationToken);
-        while (await reader.ReadAsync(cancellationToken)) rows.Add(ReadExecJob(reader, conversationId));
+        while (await reader.ReadAsync(cancellationToken)) rows.Add(ReadExecJob(reader, conversationId, capacity));
         return Results.Ok(rows);
     }
 
     private static async Task<IResult> GetExecJobAsync(
         Guid conversationId, Guid jobId, IConfiguration configuration, CurrentIdentity identity,
-        WorkspaceSettings workspaceSettings, CancellationToken cancellationToken)
+        WorkspaceSettings workspaceSettings, ExecJobStore execJobStore, CancellationToken cancellationToken)
     {
         const string sql = """
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id, timeout_seconds, process_settled_at
             FROM exec_jobs WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner;
             """;
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
+        var capacity = await execJobStore.ReadCapacityAsync(identity.User.Id, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue("id", jobId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("owner", identity.User.Id);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
-        var response = ReadExecJob(reader, conversationId);
+        var response = ReadExecJob(reader, conversationId, capacity);
         var agentWorkspace = workspaceSettings.EnsureAgentWorkspace(reader.GetGuid(12));
         var stdoutTail = ExecJobStore.ReadTail(
             agentWorkspace, conversationId, jobId, response.StdoutPath, "stdout.log");
@@ -2279,10 +2288,21 @@ internal static class FeatureEndpoints
             ExecJobStore.VisibleOutputPath(
                 conversationId, jobId, result.StderrPath, "stderr.log"),
             "", "", result.StdoutBytes > ExecJobStore.TailBytes,
-            result.StderrBytes > ExecJobStore.TailBytes));
+            result.StderrBytes > ExecJobStore.TailBytes,
+            ExecJobSchedulingPolicy.Describe(result.Status, result.StartedAt is not null, result.TimeoutSeconds!.Value, result.Capacity!, result.ProcessSettledAt is not null)));
     }
 
-    private static ExecJobResponse ReadExecJob(NpgsqlDataReader reader, Guid conversationId)
+    private static async Task<IResult> SettleExecJobAsync(Guid conversationId, Guid jobId, CurrentIdentity identity,
+        ExecJobStore store, CancellationToken token)
+    {
+        var result = await store.SettleAsync(identity.User.Id, conversationId, jobId, token);
+        if (!result.Found) return Results.NotFound();
+        if (!result.Confirmed) return Results.Conflict(new
+        { code = "background_execution_settlement_unconfirmed", error = result.Error, jobId, settlementConfirmed = false });
+        return Results.Ok(new { jobId, settlementConfirmed = true });
+    }
+
+    private static ExecJobResponse ReadExecJob(NpgsqlDataReader reader, Guid conversationId, ExecJobSchedulingPolicy.Capacity capacity)
     {
         var jobId = reader.GetGuid(0);
         return new(
@@ -2292,7 +2312,9 @@ internal static class FeatureEndpoints
         reader.GetInt64(8), reader.GetInt64(9),
         ExecJobStore.VisibleOutputPath(conversationId, jobId, reader.IsDBNull(10) ? null : reader.GetString(10), "stdout.log"),
         ExecJobStore.VisibleOutputPath(conversationId, jobId, reader.IsDBNull(11) ? null : reader.GetString(11), "stderr.log"), "", "",
-        reader.GetInt64(8) > ExecJobStore.TailBytes, reader.GetInt64(9) > ExecJobStore.TailBytes);
+        reader.GetInt64(8) > ExecJobStore.TailBytes, reader.GetInt64(9) > ExecJobStore.TailBytes,
+        ExecJobSchedulingPolicy.Describe(reader.GetString(2), !reader.IsDBNull(4), reader.GetInt32(reader.GetOrdinal("timeout_seconds")), capacity,
+            !reader.IsDBNull(reader.GetOrdinal("process_settled_at"))));
     }
 
     private static async Task<IReadOnlyList<AttachmentMetadata>> ReadMessageAttachmentsAsync(
@@ -2431,5 +2453,6 @@ internal static class FeatureEndpoints
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
         string? StdoutPath, string? StderrPath, string StdoutTail = "", string StderrTail = "",
-        bool StdoutTruncated = false, bool StderrTruncated = false);
+        bool StdoutTruncated = false, bool StderrTruncated = false,
+        ExecJobSchedulingPolicy.Scheduling? Scheduling = null);
 }

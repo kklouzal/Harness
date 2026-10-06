@@ -10,6 +10,7 @@ public sealed class ThinkingControlDiscoveryTests
     [Theory]
     [InlineData("vllm", "thinking")]
     [InlineData("llama.cpp", "enable_thinking")]
+    [InlineData("tensorfold", "enable_thinking")]
     public async Task DiscoversBooleanControlAndCachesWithoutGeneration(string type, string keyword)
     {
         var count = 0;
@@ -19,9 +20,11 @@ public sealed class ThinkingControlDiscoveryTests
             if (request.Method == HttpMethod.Get)
                 return JsonSerializer.Serialize(new { chat_template = "{% if " + keyword + " %} reasoning {% endif %}" });
             Assert.DoesNotContain("completions", request.RequestUri!.AbsolutePath);
+            Assert.NotNull(request.Content!.Headers.ContentLength);
+            Assert.False(request.Headers.TransferEncodingChunked == true);
             using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
             var enabled = body.RootElement.GetProperty("chat_template_kwargs").GetProperty(keyword).GetBoolean();
-            return type == "vllm" ? JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : 2 } })
+            return type is "vllm" or "tensorfold" ? JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : 2 } })
                 : JsonSerializer.Serialize(new { prompt = enabled ? "<think>" : "</think>" });
         });
         var discovery = new ThinkingControlDiscovery(factory);
@@ -30,7 +33,7 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Equal(keyword, result.Keyword);
         Assert.Equal("template-probe", result.Source);
         Assert.Equal(result, await discovery.ResolveAsync(provider, CancellationToken.None));
-        Assert.Equal(5, count);
+        Assert.Equal(type == "tensorfold" ? 4 : 5, count);
     }
 
     [Fact]
@@ -148,6 +151,7 @@ public sealed class ThinkingControlDiscoveryTests
     [Theory]
     [InlineData(ProviderTypes.Vllm)]
     [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.TensorFold)]
     public async Task DiscoversOnlyStableDistinctReasoningEffortsAndCaches(string type)
     {
         var requests = 0;
@@ -167,7 +171,7 @@ public sealed class ThinkingControlDiscoveryTests
                 "max" => 3,
                 _ => -1
             };
-            return type == ProviderTypes.Vllm
+            return type is ProviderTypes.Vllm or ProviderTypes.TensorFold
                 ? JsonSerializer.Serialize(new { tokens = new[] { rendering } })
                 : JsonSerializer.Serialize(new { prompt = $"render-{rendering}" });
         }));

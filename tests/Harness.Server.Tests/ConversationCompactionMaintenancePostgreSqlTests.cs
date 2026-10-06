@@ -84,6 +84,18 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         => VerifyManualCompactionAsync(changeSource: false);
 
     [PostgreSqlFact]
+    public Task StrictUserTemplateCompactsWithValidMeasurementsAndExactFinalAdmission()
+        => VerifyManualCompactionAsync(changeSource: false, requireUser: true);
+
+    [PostgreSqlTheory]
+    [InlineData("system")]
+    [InlineData("steering")]
+    [InlineData("provider")]
+    [InlineData("settings")]
+    public Task CountedContextChangesDuringSummaryPreventPublication(string mutation)
+        => VerifyManualCompactionAsync(changeSource: true, mutation: mutation);
+
+    [PostgreSqlFact]
     public Task ManualCompactionRetainsProjectionWhenSourceChangesDuringSummary()
         => VerifyManualCompactionAsync(changeSource: true);
 
@@ -96,17 +108,18 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         => VerifyManualCompactionAsync(changeSource: false, cancelDuringSummary: true);
 
     private static async Task VerifyManualCompactionAsync(bool changeSource, bool cancelDuringSummary = false,
-        bool ordinaryScope = false)
+        bool ordinaryScope = false, bool requireUser = false, string? mutation = null)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
         var configuration = CompactionConfiguration(
             connectionString, $"manual-compaction-{Guid.NewGuid():N}", "Manual owner");
         var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        var changedSettings = false;
         try
         {
             var registry = new ProviderRegistryStore(configuration);
             var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000);
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 10_000) { RequireUser = requireUser };
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 10, 16);
             var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
@@ -134,9 +147,19 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 {
                     await using var connection = new NpgsqlConnection(connectionString);
                     await connection.OpenAsync();
-                    await using var command = new NpgsqlCommand("UPDATE messages SET content='Changed requirement' WHERE conversation_id=@conversation AND run_id IS NULL", connection);
+                    var sql = mutation switch
+                    {
+                        "system" => "UPDATE agents SET system_prompt='Changed counted instruction' WHERE id=(SELECT agent_id FROM conversations WHERE id=@conversation)",
+                        "steering" => "UPDATE messages SET content=content || ' New steering requirement' WHERE conversation_id=@conversation AND run_id IS NOT NULL AND run_sequence=0",
+                        "provider" => "UPDATE providers SET model='changed-model' WHERE id=@provider",
+                        "settings" => "UPDATE runtime_settings SET reserved_completion_tokens=reserved_completion_tokens+1,revision=revision+1 WHERE singleton",
+                        _ => "UPDATE messages SET content='Changed requirement' WHERE conversation_id=@conversation AND run_id IS NULL"
+                    };
+                    await using var command = new NpgsqlCommand(sql, connection);
                     command.Parameters.AddWithValue("conversation", conversationId);
+                    command.Parameters.AddWithValue("provider", provider.Id);
                     Assert.True(await command.ExecuteNonQueryAsync() > 0);
+                    changedSettings = mutation == "settings";
                 };
             }
             using var cancellation = new CancellationTokenSource();
@@ -191,7 +214,17 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.Equal(DBNull.Value, await trigger.ExecuteScalarAsync());
             }
         }
-        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+        finally
+        {
+            if (changedSettings)
+            {
+                await using var restore = new NpgsqlConnection(connectionString);
+                await restore.OpenAsync();
+                await using var reset = new NpgsqlCommand("UPDATE runtime_settings SET reserved_completion_tokens=reserved_completion_tokens-1,revision=revision+1 WHERE singleton", restore);
+                await reset.ExecuteNonQueryAsync();
+            }
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
     }
 
     [PostgreSqlFact]
@@ -267,7 +300,15 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             var registry = new ProviderRegistryStore(configuration);
             var provider = Assert.IsType<ProviderConfig>(
                 await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
-            var plugin = new ExactCompactionPlugin(provider.Type);
+            // This tests publication and receipt savings, not a summary-provider
+            // capacity failure. Size summary admission from its actual contract
+            // and fixture source while retaining the 200-token foreground model.
+            const int historyRepetitions = 4;
+            var summaryInput = ProviderCompactionService.BuildRecentConversationMessages(
+                FixtureSummarySource(historyRepetitions),
+                RuntimeSettingsDefaults.DefaultRecentSummaryTargetCharacters);
+            var plugin = new ExactCompactionPlugin(provider.Type,
+                summaryContextMaximum: ExactCompactionPlugin.Count(summaryInput) + 16);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var compactionService = new ProviderCompactionService(
                 new CompactionPolicySettings(30, 10, 16),
@@ -285,7 +326,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 NullLogger<ConversationCompactionMaintenance>.Instance);
 
             var (conversationId, runId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id);
+                connectionString, owner.Id, historyRepetitions: historyRepetitions);
 
             await maintenance.TryMaintainConversationAsync(
                 owner.Id, conversationId, runId, provider, CancellationToken.None);
@@ -299,7 +340,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                        cc.completed_at IS NOT NULL,
                        c.active_compaction_id = cc.id,
                        c.provider_continuation_id, c.provider_continuation_fingerprint,
-                       cc.protected_suffix_rendered_tokens
+                       cc.protected_suffix_rendered_tokens, cc.error
                 FROM conversation_compactions cc
                 INNER JOIN execution_scopes c ON c.conversation_id = cc.conversation_id AND c.kind='ordinary'
                 WHERE cc.owner_user_id = @owner AND cc.conversation_id = @conversation
@@ -308,7 +349,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             command.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
-            Assert.Equal("succeeded", reader.GetString(0));
+            Assert.True(reader.GetString(0) == "succeeded",
+                reader.IsDBNull(13) ? "Maintenance did not publish a successful candidate." : reader.GetString(13));
             Assert.Equal("", reader.GetString(1));
             Assert.Equal(ExactCompactionPlugin.Summary, reader.GetString(2));
             Assert.True(reader.GetInt64(3) > 0);
@@ -413,19 +455,36 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 // Receipt savings is the boundary in this branch, not summarizer
                 // admission. Leave room for the real prompt as its instructions evolve.
                 limitedContextMaximum: insufficientSavings ? 16_384 : 210 + DefaultSummaryReserveIncrease,
-                contextMaximum: 400,
-                measurementLimit: measurementOverflow ? 194 : null);
+                contextMaximum: 400);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(30, 10, 16);
             var compactionService = new ProviderCompactionService(
                 policy, registry, new CurrentIdentity(owner), adapters);
+            if (!insufficientSavings)
+            {
+                var compactionProvider = Assert.IsType<ProviderConfig>(
+                    await registry.GetDefaultCompactionAsync(owner.Id, CancellationToken.None));
+                // Admit a representative bounded fragment through the production
+                // translator and exact counter. A former magic 194-token room
+                // no longer fits the fragment's evolving fixed instructions.
+                var calibration = await compactionService.TryPrepareChunkedRecentConversationAsync(
+                    compactionProvider,
+                    new RecentConversationSummarySource([HarnessMessage.User(new string('x', 1_024))]),
+                    new ConversationSummaryAdmission(int.MaxValue),
+                    RuntimeSettingsDefaults.DefaultRecentSummaryTargetCharacters,
+                    CancellationToken.None);
+                Assert.NotNull(calibration);
+                Assert.Null(calibration.Chunks);
+                plugin.LimitedContextMaximum = checked(calibration.PromptTokens + calibration.RequestedCompletionTokens);
+                if (measurementOverflow) plugin.MeasurementLimit = calibration.PromptTokens;
+            }
             using var broadcaster = new AssistantDeltaBroadcaster();
             var maintenance = new ConversationCompactionMaintenance(
                 configuration, policy, new StaticRuntimeSettingsAccessor(16),
                 adapters, compactionService, broadcaster,
                 NullLogger<ConversationCompactionMaintenance>.Instance);
             var (conversationId, runId) = await InsertConversationHistoryAsync(
-                connectionString, owner.Id, new string('s', 1_600), historyRepetitions: insufficientSavings ? 1 : 3);
+                connectionString, owner.Id, new string('s', 1_600), historyRepetitions: insufficientSavings ? 1 : 20);
             if (oversizedRun)
             {
                 await using var connection = new NpgsqlConnection(connectionString);
@@ -471,7 +530,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             verify.Parameters.AddWithValue("owner", owner.Id);
             verify.Parameters.AddWithValue("conversation", conversationId);
             await using var reader = await verify.ExecuteReaderAsync();
-            Assert.True(await reader.ReadAsync());
+            Assert.True(await reader.ReadAsync(), "An admitted full-prefix candidate must be retained for inspection.");
             if (insufficientSavings)
             {
                 Assert.Equal("failed", reader.GetString(0));
@@ -493,6 +552,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             Assert.Contains(plugin.CompletionSources, source => source.Contains("answer one", StringComparison.Ordinal));
             Assert.Contains(plugin.CompletionSources, source => source.Contains("answer two", StringComparison.Ordinal));
             Assert.DoesNotContain("CHRONOLOGICAL PART", plugin.LastCompletionSource, StringComparison.Ordinal);
+            Assert.InRange(plugin.CompletionSources.Count, 2, 64);
+            Assert.All(plugin.CompletionBudgets, budget =>
+                Assert.True((long)budget.PromptTokens + budget.RequestedTokens <= plugin.LimitedContextMaximum));
             if (measurementOverflow)
             {
                 await reader.DisposeAsync();
@@ -682,11 +744,11 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 owner.Id, conversationId, runId, provider, CancellationToken.None);
 
             Assert.Equal(2, plugin.CompletionSources.Count);
-            Assert.Contains("OLDER ARCHIVE SUMMARY:\nLegacy single-slot summary.",
-                plugin.CompletionSources[0], StringComparison.Ordinal);
-            Assert.Contains("within 4096 characters", plugin.CompletionSources[0],
+            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[0],
                 StringComparison.Ordinal);
-            Assert.Contains("NEW VERBATIM CONTEXT TO SUMMARIZE", plugin.CompletionSources[1],
+            Assert.Contains("OLDER ARCHIVE SUMMARY:\nLegacy single-slot summary.",
+                plugin.CompletionSources[1], StringComparison.Ordinal);
+            Assert.Contains("within 4096 characters", plugin.CompletionSources[1],
                 StringComparison.Ordinal);
 
             await using var verifyConnection = new NpgsqlConnection(connectionString);
@@ -1011,8 +1073,6 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         var agentId = Guid.NewGuid();
         var conversationId = Guid.NewGuid();
         var runId = Guid.NewGuid();
-        const string oldContent =
-            "Preserve this older requirement and its material implementation decision across compaction. ";
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
         await using var command = new NpgsqlCommand("""
@@ -1042,7 +1102,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         command.Parameters.AddWithValue("owner", ownerId);
         command.Parameters.AddWithValue("conversation", conversationId);
         command.Parameters.AddWithValue("run", runId);
-        command.Parameters.AddWithValue("old", string.Concat(Enumerable.Repeat(oldContent, historyRepetitions)));
+        command.Parameters.AddWithValue("old", string.Concat(Enumerable.Repeat(OlderRequirement, historyRepetitions)));
         command.Parameters.AddWithValue("system_prompt", systemPrompt);
         await command.ExecuteNonQueryAsync();
         return (conversationId, runId);
@@ -1142,6 +1202,18 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         return (conversationId, toolId);
     }
 
+    private const string OlderRequirement =
+        "Preserve this older requirement and its material implementation decision across compaction. ";
+
+    private static RecentConversationSummarySource FixtureSummarySource(int historyRepetitions)
+    {
+        var old = string.Concat(Enumerable.Repeat(OlderRequirement, historyRepetitions));
+        return new([
+            HarnessMessage.User(old + "one"), HarnessMessage.Assistant(old + "answer one"),
+            HarnessMessage.User(old + "two"), HarnessMessage.Assistant(old + "answer two"),
+            HarnessMessage.User(old + "three"), HarnessMessage.Assistant(old + "answer three")]);
+    }
+
     // Preserve the original fixture input room when replacing its 16-token reserve.
     private const int DefaultSummaryReserveIncrease = 9421 - 16;
 
@@ -1173,9 +1245,14 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         internal string? LastCompletionSource { get; private set; }
         internal IReadOnlyList<HarnessMessage>? LastCountedMessages { get; private set; }
         internal List<string> CompletionSources { get; } = [];
+        internal List<(int PromptTokens, int RequestedTokens)> CompletionBudgets { get; } = [];
         internal List<int> PromptCounts { get; } = [];
         internal string SummaryContent { get; set; } = Summary;
         internal Func<Task>? BeforeCompletion { get; set; }
+        internal bool RequireUser { get; set; }
+        internal Action<IReadOnlyList<HarnessMessage>>? BeforePromptCount { get; set; }
+        internal int LimitedContextMaximum { get; set; } = limitedContextMaximum;
+        internal int? MeasurementLimit { get; set; } = measurementLimit;
 
         public ProviderPluginDescriptor Descriptor { get; } = new(
             providerType,
@@ -1189,7 +1266,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 new ProviderContextCapability(
                     ProviderContextState.Available,
                     provider.Id == limitedProviderId
-                        ? limitedContextMaximum
+                        ? LimitedContextMaximum
                         : provider.Model == "test-summary-model"
                             ? (summaryContextMaximum ?? contextMaximum) + DefaultSummaryReserveIncrease
                             : contextMaximum),
@@ -1206,6 +1283,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
+            if (RequireUser && !messages.Any(message => message.Kind == HarnessMessageKind.User))
+                throw new ProviderContextDiagnosticException("Native template rejected a request without a user query.");
+            BeforePromptCount?.Invoke(messages);
             LastCountedMessages = messages.ToArray();
             var count = Count(messages);
             PromptCounts.Add(count);
@@ -1218,7 +1298,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
-            if (measurementLimit is int limit && Count(messages) > limit)
+            if (MeasurementLimit is int limit && Count(messages) > limit)
                 throw new ProviderPromptMeasurementTooLargeException("Test measurement response exceeded its limit.");
             return Task.FromResult(Count(messages));
         }
@@ -1233,6 +1313,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             var prompt = Count(messages);
+            CompletionBudgets.Add((prompt, maxCompletionTokens));
             LastCompletionSource = messages.Last().Content;
             CompletionSources.Add(LastCompletionSource!);
             if (BeforeCompletion is not null) await BeforeCompletion();
@@ -1243,7 +1324,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 new HarnessTextUsage(prompt, completion, prompt + completion));
         }
 
-        private static int Count(IReadOnlyList<HarnessMessage> messages)
+        internal static int Count(IReadOnlyList<HarnessMessage> messages)
         {
             var bytes = messages.Sum(message =>
                 Encoding.UTF8.GetByteCount(message.Content ?? "")

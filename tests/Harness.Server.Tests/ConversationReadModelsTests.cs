@@ -38,6 +38,44 @@ public sealed class ConversationReadModelsTests
         });
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RunMetricsRehydrateSparseStorageAndKeepCallProvenanceOnTheWebWire(bool legacy)
+    {
+        var metrics = legacy ? new HarnessProviderMetrics(GenerationMilliseconds: 25)
+            : new HarnessProviderMetrics(InputTokens: 100, CachedInputTokens: 20, OutputTokens: 40,
+                InputProcessingMilliseconds: 400, GenerationMilliseconds: 2000,
+                OutputTokensPerSecond: 19, ClientTimeToFirstTokenMilliseconds: 25,
+                DerivedInputTokensPerSecond: 200, DerivedOutputTokensPerSecond: 20);
+        var stored = ProviderTelemetryContract.SerializeMetrics(metrics);
+        WithRow([Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), "succeeded", Created, Created, Created,
+            null, 100000L, 90000L, 190000L, 50000L, null, stored, Guid.NewGuid(), "Provider", "model", null, null], reader =>
+        {
+            var result = global::RunResponse.Read(reader);
+            Assert.Equal(metrics, result.ProviderMetrics);
+            Assert.Equal(100000, result.PromptTokens);
+            using var wire = JsonDocument.Parse(JsonSerializer.Serialize(result, WebJson));
+            var latest = wire.RootElement.GetProperty("providerMetrics");
+            Assert.Equal(legacy ? JsonValueKind.Null : JsonValueKind.Number,
+                latest.GetProperty("clientTimeToFirstTokenMilliseconds").ValueKind);
+            if (!legacy)
+            {
+                Assert.Equal(100, latest.GetProperty("inputTokens").GetInt64());
+                Assert.Equal(20, latest.GetProperty("cachedInputTokens").GetInt64());
+                Assert.Equal(40, latest.GetProperty("outputTokens").GetInt64());
+                Assert.Equal(19, latest.GetProperty("outputTokensPerSecond").GetDouble());
+                Assert.Equal(200, latest.GetProperty("derivedInputTokensPerSecond").GetDouble());
+                Assert.Equal(20, latest.GetProperty("derivedOutputTokensPerSecond").GetDouble());
+            }
+            else
+            {
+                Assert.Equal(JsonValueKind.Null, latest.GetProperty("derivedInputTokensPerSecond").ValueKind);
+                Assert.Equal(JsonValueKind.Null, latest.GetProperty("derivedOutputTokensPerSecond").ValueKind);
+            }
+        });
+    }
+
     [Fact]
     public void MessageAndReasoningDecodersKeepCompletionUsageAndEmptyAttachmentList()
     {

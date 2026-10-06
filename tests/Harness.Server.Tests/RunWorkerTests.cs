@@ -1751,6 +1751,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 runtimeContextStatusService: new RuntimeContextStatusService(),
                 providerRuntimeSystemMessage: capability);
 
+            Assert.NotEmpty(metrics.MeasuredEfforts);
+            Assert.All(metrics.MeasuredEfforts, effort => Assert.Equal("high", effort));
             Assert.Equal(2, observed.Count);
             var runtimeMessages = observed.Select(request => Assert.Single(
                 request.Messages,
@@ -1833,6 +1835,134 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
+    }
+
+    [PostgreSqlFact]
+    public async Task TensorFoldLatestCallMetricsDoNotUseAccumulatedRunTokenTotals()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var streams = new[]
+            {
+                TensorFoldWorkerTelemetryStream(
+                    """{"tool_calls":[{"index":0,"id":"context_1","type":"function","function":{"name":"context_status","arguments":"{}"}}]}""",
+                    "tool_calls", """{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":40}}""",
+                    """{"prefill_s":0.05,"decode_s":0.02}"""),
+                TensorFoldWorkerTelemetryStream("""{"content":"completed"}""", "stop",
+                    """{"prompt_tokens":200,"completion_tokens":20,"total_tokens":220,"prompt_tokens_details":{"cached_tokens":120}}""",
+                    """{"prefill_s":0.1,"decode_s":2,"decode_tps":999}""")
+            };
+            var calls = 0;
+            var factory = new TensorFoldTestHttpClientFactory((request, _) =>
+            {
+                Assert.EndsWith("/v1/chat/completions", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+                return Task.FromResult(TensorFoldTestHttpClientFactory.Sse(streams[calls++]));
+            });
+            var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = ProviderTypes.TensorFold,
+                ProviderConfigurationJson = ThinkingTestConfiguration.Boolean
+            };
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                providerTurnExecutor: adapter.TurnExecutor,
+                providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                providerCapabilities: adapter.Descriptor.Capabilities,
+                providerDisplayName: "TensorFold",
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64));
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal(2, calls);
+            Assert.Equal((300L, 30L, 330L, 160L),
+                (state.PromptTokens, state.CompletionTokens, state.TotalTokens, state.CachedPromptTokens));
+            var metrics = (await ReadWorkerProviderMetricsAsync(fixture))!;
+            Assert.Equal(200, metrics.InputTokens);
+            Assert.Equal(120, metrics.CachedInputTokens);
+            Assert.Equal(20, metrics.OutputTokens);
+            Assert.Equal(100, metrics.InputProcessingMilliseconds);
+            Assert.Equal(2000, metrics.GenerationMilliseconds);
+            Assert.Equal(999, metrics.OutputTokensPerSecond);
+            Assert.Equal(800, metrics.DerivedInputTokensPerSecond);
+            Assert.Equal(10, metrics.DerivedOutputTokensPerSecond);
+            Assert.NotNull(metrics.ClientTimeToFirstTokenMilliseconds);
+            Assert.True(metrics.ClientTimeToFirstTokenMilliseconds >= 0);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TensorFoldCompletionLimitRetainsFinalMetricsWithoutInventingUsage(bool reportedUsage)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var stream = TensorFoldWorkerTelemetryStream("""{"content":"partial"}""", "length",
+                reportedUsage
+                    ? """{"prompt_tokens":100,"completion_tokens":10,"total_tokens":110,"prompt_tokens_details":{"cached_tokens":40}}"""
+                    : null,
+                """{"prefill_s":0.05,"decode_s":0.02}""");
+            var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+                TensorFoldTestHttpClientFactory.Sse(stream)));
+            var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = ProviderTypes.TensorFold,
+                ProviderConfigurationJson = ThinkingTestConfiguration.Boolean
+            };
+            var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderCompletionLimitException>(() =>
+                ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: adapter.TurnExecutor,
+                    providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                    providerCapabilities: adapter.Descriptor.Capabilities,
+                    providerDisplayName: "TensorFold",
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64)));
+            await RunWorker.MarkFailedAsync(fixture.ConnectionString, claim.Id, RunWorker.FailureText(failure));
+
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Contains("partial", state.Messages);
+            Assert.Equal(reportedUsage ? 100L : null, state.PromptTokens);
+            Assert.Equal(reportedUsage ? 10L : null, state.CompletionTokens);
+            Assert.Equal(reportedUsage ? 40L : null, state.CachedPromptTokens);
+            var metrics = (await ReadWorkerProviderMetricsAsync(fixture))!;
+            Assert.Equal(failure.ProviderMetrics, metrics);
+            Assert.Equal(50, metrics.InputProcessingMilliseconds);
+            Assert.Equal(20, metrics.GenerationMilliseconds);
+            Assert.Equal(reportedUsage ? 100L : null, metrics.InputTokens);
+            Assert.Equal(reportedUsage ? 10L : null, metrics.OutputTokens);
+            Assert.Equal(reportedUsage ? 1200d : null, metrics.DerivedInputTokensPerSecond);
+            Assert.Equal(reportedUsage ? 500d : null, metrics.DerivedOutputTokensPerSecond);
+            Assert.NotNull(metrics.ClientTimeToFirstTokenMilliseconds);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    private static string TensorFoldWorkerTelemetryStream(
+        string delta, string finish, string? usage, string timings) =>
+        "data: {\"choices\":[{\"index\":0,\"delta\":" + delta + ",\"finish_reason\":null}]}\n\n"
+        + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish + "\"}]"
+        + (usage is null ? "" : ",\"usage\":" + usage) + ",\"tensorfold\":" + timings + "}\n\n"
+        + "data: [DONE]\n\n";
+
+    private static async Task<HarnessProviderMetrics?> ReadWorkerProviderMetricsAsync(Fixture fixture)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT provider_metrics::text FROM runs WHERE id=@run AND owner_user_id=@owner", connection);
+        command.Parameters.AddWithValue("run", fixture.RunId);
+        command.Parameters.AddWithValue("owner", fixture.UserId);
+        return ProviderTelemetryContract.DeserializeMetrics((string?)await command.ExecuteScalarAsync());
     }
 
     [PostgreSqlFact]
@@ -6095,6 +6225,18 @@ public sealed partial class RunWorkerPostgreSqlTests
         public int CountCalls { get; private set; }
         public int ImageCountCalls { get; private set; }
         public int VideoCountCalls { get; private set; }
+        internal List<string?> MeasuredEfforts { get; } = [];
+
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages, HarnessToolChoice toolChoice,
+            IReadOnlyList<HarnessToolDefinition> tools, HarnessPromptMeasurementOptions options,
+            CancellationToken cancellationToken)
+        {
+            Assert.Same(HarnessToolCatalog.All, tools);
+            Assert.True(options.ReasoningEffort is null or "high");
+            MeasuredEfforts.Add(options.ReasoningEffort);
+            return CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken);
+        }
 
         public Task<ProviderMetadata> GetMetadataAsync(
             ProviderConfig provider,

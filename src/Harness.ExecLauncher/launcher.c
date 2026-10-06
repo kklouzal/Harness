@@ -65,13 +65,29 @@ static volatile sig_atomic_t stop_signal = 0;
 static pid_t cleanup_child = -1;
 static int cleanup_master = -1;
 static pid_t interactive_owner = -1;
+static pid_t proof_owner = -1;
+static int proof_fd = -1;
 
 static void terminate_session(pid_t session_id);
 static int confirm_interactive_cleanup(pid_t session_id);
+static int signal_session(pid_t session_id, int signal_number);
+static int signal_children(pid_t parent_pid, int signal_number);
+
+static void write_process_proof(int confirmed)
+{
+    if (proof_fd < 0 || proof_owner != getpid()) return;
+    unsigned char value = confirmed ? 1 : 0;
+    ssize_t count;
+    do { count = write(proof_fd, &value, 1); } while (count < 0 && errno == EINTR);
+    (void)count; /* A missing/partial byte is unconfirmed, never a success default. */
+    close(proof_fd);
+    proof_fd = -1;
+}
 
 static void fail(const char *operation)
 {
     int error = errno;
+    pid_t owned_session = cleanup_child;
     if (cleanup_child > 0) {
         pid_t child = cleanup_child;
         int master = cleanup_master;
@@ -90,6 +106,8 @@ static void fail(const char *operation)
         fprintf(stderr, INTERACTIVE_CLEANUP_CONFIRMED "\n");
     }
     fprintf(stderr, "Harness execution sandbox failed: %s (errno %d).\n", operation, error);
+    write_process_proof(owned_session <= 0 ||
+        (signal_session(owned_session, 0) == 0 && signal_children(getpid(), 0) == 0));
     exit(125);
 }
 
@@ -516,6 +534,10 @@ static int command_exit_code(int status)
 // Playwright intentionally has a separate, longer-lived daemon contract.
 static int run_supervised_command(const char *command_text)
 {
+    // The untrusted child must not ptrace this same-UID supervisor to write its
+    // already-open proof descriptor. exec restores the child's normal dumpability.
+    if (proof_fd >= 0 && proof_owner == getpid() && prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0)
+        fail("could not protect process proof supervisor");
     if (prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) != 0)
         fail("could not configure command descendant cleanup");
     install_shutdown_handlers();
@@ -531,6 +553,7 @@ static int run_supervised_command(const char *command_text)
     if (stop_requested) {
         if (sigprocmask(SIG_SETMASK, &previous_mask, NULL) != 0)
             fail("could not restore command shutdown signals");
+        write_process_proof(1); /* No child was created. */
         return stop_signal > 0 ? 128 + stop_signal : 125;
     }
 
@@ -538,6 +561,7 @@ static int run_supervised_command(const char *command_text)
     if (child < 0)
         fail("could not fork command");
     if (child == 0) {
+        if (proof_fd >= 0) { close(proof_fd); proof_fd = -1; }
         restore_child_shutdown_signals(&previous_mask);
         if (setsid() < 0)
             fail("could not create child command session");
@@ -582,6 +606,7 @@ static int run_supervised_command(const char *command_text)
     while (waitpid(-1, &adopted_status, WNOHANG) > 0) { }
     cleanup_child = -1;
     int unresolved = signal_session(child, 0) != 0 || signal_children(getpid(), 0) != 0;
+    write_process_proof(!unresolved);
     if (unresolved)
         fprintf(stderr, "Harness command cleanup could not confirm all owned descendants stopped.\n");
     else if (leftovers)
@@ -847,19 +872,34 @@ static int run_interactive(const char *workspace, const char *rows_text,
 
 int main(int argc, char **argv)
 {
+    int proof_mode = argc == 5 && strcmp(argv[1], "--settlement-proof") == 0;
+    if (proof_mode) {
+        const char *prefix = "/run/harness-exec/process-proofs/";
+        const char *path = argv[2];
+        if (strncmp(path, prefix, strlen(prefix)) != 0 || strlen(path + strlen(prefix)) != 32) {
+            errno = EINVAL; fail("invalid process proof path");
+        }
+        for (const char *p = path + strlen(prefix); *p; p++)
+            if (!((*p >= '0' && *p <= '9') || (*p >= 'a' && *p <= 'f'))) {
+                errno = EINVAL; fail("invalid process proof identity");
+            }
+        proof_fd = open(path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (proof_fd < 0) fail("could not create protected process proof");
+        proof_owner = getpid();
+    }
     int interactive = argc == 6 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0;
     if (interactive)
         interactive_owner = getpid();
     int playwright = argc >= 4 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0;
-    if ((!interactive && !playwright && argc != 3) ||
+    if ((!interactive && !playwright && !proof_mode && argc != 3) ||
         (argc > 1 && strcmp(argv[1], INTERACTIVE_ARGUMENT) == 0 && !interactive) ||
         (argc > 1 && strcmp(argv[1], PLAYWRIGHT_ARGUMENT) == 0 && !playwright)) {
         errno = EINVAL;
         fail("invalid invocation");
     }
 
-    const char *requested_workspace = interactive || playwright ? argv[2] : argv[1];
-    const char *command_text = interactive ? argv[5] : argv[2];
+    const char *requested_workspace = proof_mode ? argv[3] : interactive || playwright ? argv[2] : argv[1];
+    const char *command_text = proof_mode ? argv[4] : interactive ? argv[5] : argv[2];
     char workspace[4096];
     enter_workspace(requested_workspace, workspace);
 

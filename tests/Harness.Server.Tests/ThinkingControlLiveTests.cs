@@ -11,7 +11,7 @@ public sealed class ThinkingControlLiveTests(ITestOutputHelper output)
         var model = Environment.GetEnvironmentVariable("HARNESS_TEST_THINKING_MODEL");
         var type = Environment.GetEnvironmentVariable("HARNESS_TEST_THINKING_PROVIDER_TYPE");
         if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(model)
-            || type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp))
+            || type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold))
             Assert.Skip("Set HARNESS_TEST_THINKING_BASE_URL, MODEL, and PROVIDER_TYPE for a tokenization-only discovery test.");
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Discovery test", type!,
             new Uri(endpoint!), model!, TimeSpan.FromSeconds(10), true, 0);

@@ -1374,7 +1374,8 @@ internal static class ChannelManagementEndpoints
                  AND j.owner_user_id=sc.owner_user_id
                 WHERE sc.owner_user_id=@owner_user_id
                   AND sc.binding_id=@binding_id
-                  AND j.status IN ('queued','running'));
+                  AND (j.status IN ('queued','running')
+                      OR (j.started_at IS NOT NULL AND j.process_settled_at IS NULL)));
             """, connection, transaction);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("binding_id", bindingId);

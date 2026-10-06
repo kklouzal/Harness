@@ -34,7 +34,8 @@ internal sealed record ConversationWakeBoundaryDelivery(
 
 internal sealed class ConversationWakeStore(
     IConfiguration configuration,
-    ConversationWakeSignal wakeSignal)
+    ConversationWakeSignal wakeSignal,
+    ExecJobSchedulingPolicy? schedulingPolicy = null)
 {
     internal const int MaximumBatchSize = 16;
     internal const int MaximumContentCharacters = 2_000;
@@ -101,6 +102,7 @@ internal sealed class ConversationWakeStore(
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
             "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
+    private readonly ExecJobSchedulingPolicy _execScheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
 
     internal async Task EnqueueRuntimeEventsAsync(IReadOnlyList<RuntimeLifecycleEvent> items, CancellationToken token)
     {
@@ -946,7 +948,8 @@ internal sealed class ConversationWakeStore(
     {
         return $"[Harness events: {wakes.Count} ready; oldest ready {wakes.Min(w => w.WakeAt):O}; assembled {DateTime.UtcNow:O}]\n" +
                $"Flush: due event, max {MaximumBatchSize}/batch; scheduler poll 5s, then steering/provider boundary or idle run admission. " +
-               $"Workers: {RunWorker.ReadMaxConcurrency(configuration)} runs / {ExecJobWorker.MaxConcurrency} background jobs. " +
+               $"Workers: {RunWorker.ReadMaxConcurrency(configuration)} runs / {_execScheduling.TotalConcurrency} background jobs " +
+               $"({_execScheduling.FiniteConcurrency} finite + {_execScheduling.ServiceConcurrency} unlimited services). " +
                "No wall-clock delivery guarantee while blocked/busy; excess events remain queued, not dropped.\n\n" +
                string.Join("\n\n---\n\n", wakes.Select(wake => wake.Content)) +
                "\n\nHandle relevant events together; do not merely acknowledge them.";

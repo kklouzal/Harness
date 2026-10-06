@@ -1,4 +1,3 @@
-using System.Net.Http.Json;
 using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
@@ -375,10 +374,13 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         CancellationToken cancellationToken)
     {
         using var client = httpClientFactory.CreateClient(OpenAiCompatibleContextService.HttpClientName);
-        using var request = new HttpRequestMessage(payload is null ? HttpMethod.Get : HttpMethod.Post,
-            new Uri(provider.Type == ProviderTypes.TensorFold
-                ? TensorFoldEndpoint.Root(provider) : provider.RequireBaseUrl(), endpoint));
-        if (payload is not null) request.Content = JsonContent.Create(payload);
+        // These small probes contain only the validated model identity and scalar controls.
+        // Use the same length-known JSON transport as counting: TensorFold's bounded
+        // tokenizer deliberately requires Content-Length and does not accept chunked bodies.
+        using var request = payload is null
+            ? new HttpRequestMessage(HttpMethod.Get, new Uri(provider.RequireBaseUrl(), endpoint))
+            : OpenAiCompatibleRequestBuilder.JsonPost(provider, endpoint,
+                JsonSerializer.SerializeToUtf8Bytes(payload));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode) return null;
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);

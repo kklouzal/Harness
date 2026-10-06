@@ -10,11 +10,14 @@ internal sealed class ExecJobStore(
     AssistantDeltaBroadcaster deltaBroadcaster,
     ExecJobCancellationCoordinator cancellationCoordinator,
     ConversationWakeStore? conversationWakeStore = null,
-    ConversationWakeSignal? conversationWakeSignal = null)
+    ConversationWakeSignal? conversationWakeSignal = null,
+    ExecJobSchedulingPolicy? schedulingPolicy = null,
+    IExecRuntime? execRuntime = null)
 {
     internal const int TailBytes = 32_768;
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
+    private readonly ExecJobSchedulingPolicy _scheduling = schedulingPolicy ?? ExecJobSchedulingPolicy.Read(configuration);
 
     // Resolve authority without moving the job or its output files. Delegation
     // adds access only within the parent's current durable execution scope.
@@ -47,6 +50,10 @@ internal sealed class ExecJobStore(
         string timeoutPolicy, int timeoutSeconds, bool steerOnComplete,
         NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
     {
+        await ExecJobSchedulingPolicy.LockAsync(connection, transaction, token);
+        var capacity = await _scheduling.ReadCapacityAsync(connection, transaction, claim.OwnerUserId, token);
+        if (_scheduling.AdmissionFailure(capacity, timeoutSeconds) is { } reason)
+            throw new ExecJobAdmissionException(reason, capacity);
         var id = Guid.NewGuid();
         await using var insert = new NpgsqlCommand("""
             INSERT INTO exec_jobs (
@@ -85,7 +92,7 @@ internal sealed class ExecJobStore(
             WHERE id=@id AND conversation_id=@conversation AND owner_user_id=@owner
               AND status IN ('queued', 'running')
             RETURNING id, command, status, created_at, started_at, completed_at, exit_code, error,
-                      stdout_bytes, stderr_bytes, stdout_path, stderr_path;
+                      stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at;
             """, connection, transaction))
         {
             command.Parameters.AddWithValue("id", jobId);
@@ -96,6 +103,9 @@ internal sealed class ExecJobStore(
         }
         if (result is not null)
         {
+            // Keep acknowledgement and metadata in the same transaction; do not
+            // add a fallible database read after cancellation has committed.
+            result = result with { Capacity = await _scheduling.ReadCapacityAsync(connection, transaction, ownerId, token) };
             if (conversationWakeStore is not null)
             {
                 await conversationWakeStore.EnqueueExecCompletionAsync(
@@ -147,12 +157,28 @@ internal sealed class ExecJobStore(
         reader.IsDBNull(7) ? null : reader.GetString(7),
         reader.GetInt64(8), reader.GetInt64(9),
         reader.IsDBNull(10) ? null : reader.GetString(10),
-        reader.IsDBNull(11) ? null : reader.GetString(11));
+        reader.IsDBNull(11) ? null : reader.GetString(11), reader.GetInt32(12),
+        reader.IsDBNull(13) ? null : reader.GetDateTime(13));
 
     internal void NotifyQueued(Guid ownerId, Guid conversationId)
     {
         wakeSignal.Signal();
         deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
+    }
+
+    internal async Task<object> QueuedProviderPayloadAsync(
+        Guid ownerId, Guid jobId, int timeoutSeconds, bool steerOnComplete,
+        NpgsqlConnection connection, NpgsqlTransaction transaction, CancellationToken token)
+    {
+        var capacity = await _scheduling.ReadCapacityAsync(connection, transaction, ownerId, token);
+        return new
+        {
+            status = "queued",
+            background = true,
+            job_id = jobId,
+            steer_on_complete = steerOnComplete,
+            scheduling = ExecJobSchedulingPolicy.Describe("queued", false, timeoutSeconds, capacity).ProviderPayload()
+        };
     }
 
     internal async Task<object> GetProviderPayloadAsync(
@@ -161,9 +187,10 @@ internal sealed class ExecJobStore(
         Guid jobId,
         CancellationToken token,
         TimeSpan waitTimeout = default,
-        int tailBytes = TailBytes) =>
+        int tailBytes = TailBytes,
+        bool waitForStart = false) =>
         (await GetProviderPayloadReadAsync(
-            ownerId, conversationId, jobId, token, waitTimeout, tailBytes)).Payload;
+            ownerId, conversationId, jobId, token, waitTimeout, tailBytes, waitForStart)).Payload;
 
     internal async Task<ProviderPayloadRead> GetProviderPayloadReadAsync(
         Guid ownerId,
@@ -171,7 +198,8 @@ internal sealed class ExecJobStore(
         Guid jobId,
         CancellationToken token,
         TimeSpan waitTimeout = default,
-        int tailBytes = TailBytes)
+        int tailBytes = TailBytes,
+        bool waitForStart = false)
     {
         if (waitTimeout < TimeSpan.Zero
             || waitTimeout > TimeSpan.FromSeconds(ExecStatusTool.MaxWaitSeconds))
@@ -181,14 +209,14 @@ internal sealed class ExecJobStore(
 
         var current = await ReadProviderPayloadAsync(
             ownerId, conversationId, jobId, tailBytes, token);
-        if (waitTimeout == TimeSpan.Zero || !IsActive(current.Status)) return current;
+        if (waitTimeout == TimeSpan.Zero || !ShouldWait(current.Status, waitForStart)) return current;
 
         // Register between two reads so completion cannot be lost in the read/register race.
         // SignalCompleted runs only after the terminal database update is visible.
-        using var registration = wakeSignal.RegisterCompletion(jobId);
+        using var registration = waitForStart ? wakeSignal.RegisterStarted(jobId) : wakeSignal.RegisterCompletion(jobId);
         current = await ReadProviderPayloadAsync(
             ownerId, conversationId, jobId, tailBytes, token);
-        if (!IsActive(current.Status)) return current;
+        if (!ShouldWait(current.Status, waitForStart)) return current;
         try
         {
             await registration.Completion.WaitAsync(waitTimeout, token);
@@ -207,6 +235,7 @@ internal sealed class ExecJobStore(
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
+        var capacity = await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
         await using var command = new NpgsqlCommand($$"""
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path, agent_id,
@@ -216,7 +245,7 @@ internal sealed class ExecJobStore(
                                'at', wake.delivered_at, 'run_id', wake.delivered_run_id)::text
                     FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id
-                      AND wake.owner_user_id=job.owner_user_id)
+                      AND wake.owner_user_id=job.owner_user_id), timeout_seconds, process_settled_at
             FROM exec_jobs job
             WHERE id = @id AND owner_user_id = @owner AND conversation_id = @conversation;
             """, connection);
@@ -257,11 +286,82 @@ internal sealed class ExecJobStore(
             stdout_path = stdoutPath,
             stderr_path = stderrPath,
             steer_on_complete = reader.GetBoolean(13),
+            scheduling = ExecJobSchedulingPolicy.Describe(status, !reader.IsDBNull(4), reader.GetInt32(15), capacity, !reader.IsDBNull(16)).ProviderPayload(),
             completion_notice_at_read = ReadCompletionNotice(reader, 14)
         }, status);
     }
 
     private static bool IsActive(string? status) => status is "queued" or "running";
+    private static bool ShouldWait(string? status, bool waitForStart) => waitForStart ? status == "queued" : IsActive(status);
+
+    internal async Task<ExecJobSchedulingPolicy.Capacity> ReadCapacityAsync(Guid ownerId, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        return await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
+    }
+
+    internal async Task<SettlementResult> SettleAsync(Guid ownerId, Guid conversationId, Guid jobId, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        ExecFileFence? fence;
+        await using (var read = new NpgsqlCommand("""
+            SELECT status,started_at,process_settled_at,execution_runtime_instance_id,execution_runtime_generation
+            FROM exec_jobs WHERE id=@job AND owner_user_id=@owner AND conversation_id=@conversation;
+            """, connection))
+        {
+            read.Parameters.AddWithValue("job", jobId);
+            read.Parameters.AddWithValue("owner", ownerId);
+            read.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await read.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return new(false, false, "Job not found.");
+            if (reader.GetString(0) is "queued" or "running") return new(true, false, "Cancel an active job before requesting settlement recovery.");
+            if (reader.IsDBNull(1) || !reader.IsDBNull(2)) return new(true, true, null);
+            fence = reader.IsDBNull(3) || reader.IsDBNull(4) ? null : new(reader.GetGuid(3), reader.GetInt64(4));
+        }
+        if (fence is null || execRuntime is null)
+            return new(true, false, "No matching authenticated execution fence is available; controlled isolated-runtime/server startup recovery is required. No command was replayed.");
+        ExecFileControlResult proof;
+        try { proof = await execRuntime.CancelFileExecutionAsync(fence, jobId, token); }
+        catch (JsonException)
+        { return new(true, false, "The runtime returned invalid process-settlement metadata; the durable lease was not released."); }
+        catch (Exception exception) when (exception is HttpRequestException or IOException or InvalidOperationException)
+        { return new(true, false, "Authenticated runtime cleanup is unavailable or unconfirmed; the durable lease was not released."); }
+        if (!proof.SettlementConfirmed || proof.Fence != fence || proof.ExecutionId != jobId)
+            return new(true, false, proof.Error ?? "Matching process settlement remains unconfirmed; lease is held.");
+        await using var update = new NpgsqlCommand("""
+            UPDATE exec_jobs SET process_settled_at=clock_timestamp()
+            WHERE id=@job AND owner_user_id=@owner AND conversation_id=@conversation
+              AND status NOT IN ('queued','running') AND process_settled_at IS NULL
+              AND execution_runtime_instance_id=@instance AND execution_runtime_generation=@generation;
+            """, connection);
+        update.Parameters.AddWithValue("job", jobId);
+        update.Parameters.AddWithValue("owner", ownerId);
+        update.Parameters.AddWithValue("conversation", conversationId);
+        update.Parameters.AddWithValue("instance", fence.RuntimeInstanceId);
+        update.Parameters.AddWithValue("generation", fence.Generation);
+        if (await update.ExecuteNonQueryAsync(token) != 1)
+        {
+            await using var verify = new NpgsqlCommand("""
+                SELECT process_settled_at,execution_runtime_instance_id,execution_runtime_generation
+                FROM exec_jobs WHERE id=@job AND owner_user_id=@owner AND conversation_id=@conversation;
+                """, connection);
+            verify.Parameters.AddWithValue("job", jobId);
+            verify.Parameters.AddWithValue("owner", ownerId);
+            verify.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await verify.ExecuteReaderAsync(token);
+            if (!await reader.ReadAsync(token)) return new(false, true, "Process cleanup was confirmed, but the job record no longer exists.");
+            if (reader.IsDBNull(0) || reader.IsDBNull(1) || reader.IsDBNull(2)
+                || reader.GetGuid(1) != fence.RuntimeInstanceId || reader.GetInt64(2) != fence.Generation)
+                return new(true, false, "Process cleanup was confirmed for the original fence, but the durable job fence changed; no replacement lease was released.");
+        }
+        wakeSignal.Signal();
+        deltaBroadcaster.NotifyDurableStateChanged(ownerId, conversationId);
+        return new(true, true, null);
+    }
+
+    internal sealed record SettlementResult(bool Found, bool Confirmed, string? Error);
 
     internal async Task<object> ListProviderPayloadAsync(
         Guid ownerId,
@@ -274,6 +374,7 @@ internal sealed class ExecJobStore(
             throw new ArgumentException("The parent claim must match the requested job owner and conversation.", nameof(parentClaim));
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(token);
+        var capacity = await _scheduling.ReadCapacityAsync(connection, null, ownerId, token);
         await using var command = new NpgsqlCommand($$"""
             SELECT id, status, created_at, started_at, completed_at, exit_code,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path,
@@ -284,7 +385,7 @@ internal sealed class ExecJobStore(
                     FROM conversation_wakes wake
                     WHERE wake.kind='exec_job' AND wake.source_id=job.id
                       AND wake.owner_user_id=job.owner_user_id),
-                   job.conversation_id
+                   job.conversation_id, timeout_seconds, process_settled_at
             FROM exec_jobs job
             WHERE owner_user_id = @owner AND (conversation_id = @conversation OR EXISTS (
                 SELECT 1 FROM subagent_tasks child JOIN runs parent
@@ -333,6 +434,7 @@ internal sealed class ExecJobStore(
                     reader.GetGuid(13), id, reader.IsDBNull(9) ? null : reader.GetString(9), "stderr.log"),
                 steer_on_complete = reader.GetBoolean(10),
                 error = reader.IsDBNull(11) ? null : reader.GetString(11),
+                scheduling = ExecJobSchedulingPolicy.Describe(reader.GetString(1), !reader.IsDBNull(3), reader.GetInt32(14), capacity, !reader.IsDBNull(15)).ProviderPayload(),
                 completion_notice_at_read = ReadCompletionNotice(reader, 12)
             });
         }
@@ -422,5 +524,8 @@ internal sealed class ExecJobStore(
         long StdoutBytes = 0,
         long StderrBytes = 0,
         string? StdoutPath = null,
-        string? StderrPath = null);
+        string? StderrPath = null,
+        int? TimeoutSeconds = null,
+        DateTime? ProcessSettledAt = null,
+        ExecJobSchedulingPolicy.Capacity? Capacity = null);
 }

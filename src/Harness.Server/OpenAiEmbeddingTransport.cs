@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFactory)
+internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFactory, TimeProvider? timeProvider = null)
 {
     internal const string HttpClientName = "openai.embeddings";
 
@@ -48,8 +48,18 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         using var response = await client.SendAsync(
             request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
         if (!response.IsSuccessStatusCode)
-            throw new ProviderUnavailableException(
-                $"Embedding provider returned HTTP {(int)response.StatusCode} ({response.StatusCode}).");
+        {
+            await using var errorStream = await response.Content.ReadAsStreamAsync(timeout.Token);
+            var errorBytes = new byte[16_384];
+            var count = 0;
+            while (count < errorBytes.Length)
+            {
+                var read = await errorStream.ReadAsync(errorBytes.AsMemory(count), timeout.Token);
+                if (read == 0) break;
+                count += read;
+            }
+            throw EmbeddingProviderFailure.FromBody(response.StatusCode, errorBytes[..count]);
+        }
         if (response.Content.Headers.ContentLength > MemoryTools.MaxProviderResponseBytes)
             throw new ProviderProtocolException("Embedding provider response exceeded the 1 MiB limit.");
 
@@ -61,7 +71,8 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
 
     private static async Task<JsonDocument> ReadBoundedJsonAsync(
         Stream stream,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        int maxBytes = MemoryTools.MaxProviderResponseBytes)
     {
         await using var buffer = new MemoryStream();
         var chunk = new byte[8_192];
@@ -69,9 +80,9 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
         {
             var read = await stream.ReadAsync(chunk, cancellationToken);
             if (read == 0) break;
-            if (buffer.Length + read > MemoryTools.MaxProviderResponseBytes)
+            if (buffer.Length + read > maxBytes)
                 throw new ProviderProtocolException(
-                    "Embedding provider response exceeded the 1 MiB limit.");
+                    "Embedding provider response exceeded its bounded response limit.");
             await buffer.WriteAsync(chunk.AsMemory(0, read), cancellationToken);
         }
         try
@@ -79,6 +90,7 @@ internal sealed class OpenAiEmbeddingTransport(IHttpClientFactory httpClientFact
             return JsonDocument.Parse(buffer.ToArray(), new JsonDocumentOptions
             {
                 AllowTrailingCommas = false,
+                AllowDuplicateProperties = false,
                 CommentHandling = JsonCommentHandling.Disallow,
                 MaxDepth = 16
             });

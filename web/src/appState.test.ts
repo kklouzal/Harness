@@ -9,6 +9,8 @@ import {
   applyToolCallStart,
   conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
+  decodeRunProviderMetrics,
+  decodeRunsProviderMetrics,
   emptyErrors,
   initialConversationLoad,
   isConversationState,
@@ -19,6 +21,7 @@ import {
   reconcileConversationResource,
   releaseRequest,
   relevantError,
+  RunProviderMetricsDecodeError,
   selectionMatches,
   setErrorChannel,
   shouldSubmitComposerKey,
@@ -314,6 +317,47 @@ const representativeConversationState = () => ({
   goalLedger: null,
 })
 
+test('REST run telemetry decoding preserves null, missing, and legacy metrics without changing DTOs', () => {
+  const run = representativeConversationState().runs[0]
+  assert.equal(decodeRunProviderMetrics(run), run)
+  const { providerMetrics, ...legacy } = run
+  assert.equal(providerMetrics, null)
+  assert.equal(decodeRunProviderMetrics(legacy), legacy)
+  assert.equal('providerMetrics' in decodeRunProviderMetrics(legacy), false)
+  const reported = { ...run, providerMetrics: {
+    inputTokens: 100, cachedInputTokens: 20, outputTokens: 40,
+    timeToFirstTokenMilliseconds: 10, queueTimeMilliseconds: null,
+    inputProcessingMilliseconds: 400, generationMilliseconds: 2000,
+    meanInterTokenLatencyMilliseconds: null, inputTokensPerSecond: null,
+    outputTokensPerSecond: 19, overallOutputTokensPerSecond: null,
+  } }
+  assert.equal(decodeRunProviderMetrics(reported), reported)
+  const rows = [run, legacy, reported]
+  assert.equal(decodeRunsProviderMetrics(rows), rows)
+  assert.equal(isConversationState({ ...representativeConversationState(), runs: [legacy] }, 'conversation-a'), true)
+})
+
+test('REST run telemetry decoding rejects malformed same-call rates and present invalid metrics', () => {
+  const run = representativeConversationState().runs[0]
+  const reported = {
+    inputTokens: 100, cachedInputTokens: 20, outputTokens: 40,
+    timeToFirstTokenMilliseconds: null, queueTimeMilliseconds: null,
+    inputProcessingMilliseconds: 400, generationMilliseconds: 2000,
+    meanInterTokenLatencyMilliseconds: null, inputTokensPerSecond: null,
+    outputTokensPerSecond: null, overallOutputTokensPerSecond: null,
+    derivedInputTokensPerSecond: 200, derivedOutputTokensPerSecond: 20,
+  }
+  assert.doesNotThrow(() => decodeRunProviderMetrics({ ...run, providerMetrics: reported }))
+  for (const invalid of [undefined, {}, { ...reported, derivedInputTokensPerSecond: 999 },
+    { ...reported, derivedOutputTokensPerSecond: 999 }, { ...reported, clientTimeToFirstTokenMilliseconds: undefined }]) {
+    const malformed = { ...run, providerMetrics: invalid }
+    assert.throws(() => decodeRunProviderMetrics(malformed), RunProviderMetricsDecodeError)
+    assert.throws(() => decodeRunsProviderMetrics([run, malformed]), RunProviderMetricsDecodeError)
+  }
+  assert.throws(() => decodeRunsProviderMetrics(null), RunProviderMetricsDecodeError)
+  assert.throws(() => decodeRunProviderMetrics(null), RunProviderMetricsDecodeError)
+})
+
 const withMessage = (field: string, value: unknown) => {
   const state = representativeConversationState()
   return { ...state, messages: [{ ...state.messages[0], [field]: value }] }
@@ -574,6 +618,25 @@ test('conversation-state validation rejects malformed exec job metadata', () => 
   assert.equal(isConversationState(withExecJob('status', 'unknown'), 'conversation-a'), false)
   assert.equal(isConversationState(withExecJob('stdoutBytes', -1), 'conversation-a'), false)
   assert.equal(isConversationState(withExecJob('createdAt', 'not-a-timestamp'), 'conversation-a'), false)
+})
+
+test('conversation-state validates optional scheduler and maintenance contracts without requiring them on legacy snapshots', () => {
+  const state = representativeConversationState()
+  const scheduling = { lane: 'finite', state: 'dispatched', started: true, serviceReady: null,
+    readiness: 'application_check_required', waitingReason: null, leaseHeld: true, settlement: 'pending',
+    capacity: { finiteRunning: 1, finiteLimit: 2, serviceRunning: 0, serviceLimit: 2, serviceOutstanding: 0,
+      queued: 0, queuedLimit: 64, ownerOutstanding: 1, ownerLimit: 16,
+      finiteOccupied: 1, serviceOccupied: 0, finiteQuarantined: 0, serviceQuarantined: 0 } }
+  const maintenanceFailures = [{ executionScopeId: 'scope-a', kind: 'conversation', state: 'failed', phase: 'measurement',
+    providerId: null, providerName: null, providerModel: null, diagnostic: 'Native count rejected.', failureCount: 18,
+    firstFailedAt: '2026-01-01T00:00:01Z', lastFailedAt: '2026-01-01T00:00:02Z', resolvedAt: null }]
+  const expanded = { ...state, execJobs: [{ ...state.execJobs[0], scheduling }], maintenanceFailures }
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+  assert.equal(isConversationState(expanded, 'conversation-a'), true)
+  assert.equal(isConversationState({ ...expanded, execJobs: [{ ...expanded.execJobs[0],
+    scheduling: { ...scheduling, serviceReady: true } }] }, 'conversation-a'), false)
+  assert.equal(isConversationState({ ...expanded, maintenanceFailures: maintenanceFailures.map(row => ({ ...row, failureCount: -1 })) }, 'conversation-a'), false)
+  assert.equal(isConversationState({ ...expanded, maintenanceFailures: [...maintenanceFailures, ...maintenanceFailures] }, 'conversation-a'), false)
 })
 
 test('conversation-state validation accepts tool executions from prior included runs', () => {

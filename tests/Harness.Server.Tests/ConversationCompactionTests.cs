@@ -573,14 +573,19 @@ public sealed class ConversationCompactionPostgreSqlTests
                 await setup.ExecuteNonQueryAsync();
             }
 
+            await using var readScope = new NpgsqlCommand("SELECT execution_scope_id FROM runs WHERE id=@run", connection);
+            readScope.Parameters.AddWithValue("run", run);
+            var scope = Assert.IsType<Guid>(await readScope.ExecuteScalarAsync());
+            var expected = new ToolPairMaintenanceSnapshot("exec", "succeeded", "{}", "raw result",
+                "call-before-compaction", run, scope);
             Assert.True(await ToolPairCompactionMaintenance
                 .PersistSummaryAndInvalidateContinuationAsync(
                     connectionString, owner.Id, conversation, tool, "compact summary",
-                    compactedAt, CancellationToken.None));
+                    compactedAt, expected, CancellationToken.None));
             Assert.False(await ToolPairCompactionMaintenance
                 .PersistSummaryAndInvalidateContinuationAsync(
                     connectionString, owner.Id, conversation, tool, "replacement",
-                    compactedAt.AddMinutes(1), CancellationToken.None));
+                    compactedAt.AddMinutes(1), expected, CancellationToken.None));
 
             await using var check = new NpgsqlCommand("""
                 SELECT c.provider_continuation_id, c.provider_continuation_fingerprint,

@@ -16,6 +16,10 @@
 | `TrustedLan:IdentityKey` | `HARNESS_TRUSTED_LAN_IDENTITY_KEY` | stable trusted-LAN identity key |
 | `TrustedLan:DisplayName` | `HARNESS_TRUSTED_LAN_DISPLAY_NAME` | current display name for that identity |
 | `RunWorker:MaxConcurrency` | `HARNESS_RUN_WORKER_MAX_CONCURRENCY` | concurrent conversation-run workers, integer 1–64 (default 4); the database still enforces one active run per conversation |
+| `ExecJobs:FiniteConcurrency` | direct backend key only | finite background slots, integer 1–32, default 2 |
+| `ExecJobs:ServiceConcurrency` | direct backend key only | indefinite-service slots, integer 1–32, default 2; combined concurrency must not exceed 32 |
+| `ExecJobs:MaxQueued` | direct backend key only | installation-wide waiting-job capacity, integer 1–4096, default 64 |
+| `ExecJobs:MaxOutstandingPerOwner` | direct backend key only | queued plus unconfirmed dispatched leases per owner, integer 1–4096, default 16; cannot exceed queue plus combined slots |
 | `LlamaCpp:BaseUrl` | `HARNESS_LLAMACPP_BASE_URL` | one-time default-chat registry import: absolute HTTP(S) base URL; a trailing slash is normalized; no query/fragment/user info |
 | `LlamaCpp:Model` | `HARNESS_LLAMACPP_MODEL` | one-time default-chat registry import model |
 | `LlamaCpp:RequestTimeoutSeconds` | `HARNESS_LLAMACPP_TIMEOUT_SECONDS` | one-time default-chat registry import inactivity timeout, integer 1–600 |

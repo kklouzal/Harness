@@ -20,6 +20,7 @@ internal static class ConversationEvents
         AssistantDeltaBroadcaster deltaBroadcaster,
         SseBaselineIdGenerator baselineIds,
         IExecRuntime execRuntime,
+        ExecJobSchedulingPolicy schedulingPolicy,
         ILoggerFactory loggerFactory)
     {
         var logger = loggerFactory.CreateLogger("ConversationEvents");
@@ -43,6 +44,7 @@ internal static class ConversationEvents
             conversationId,
             currentIdentity.User.Id,
             execRuntime,
+            schedulingPolicy,
             logger,
             cancellationToken);
         if (snapshot is null)
@@ -138,6 +140,7 @@ internal static class ConversationEvents
                         conversationId,
                         currentIdentity.User.Id,
                         execRuntime,
+                        schedulingPolicy,
                         logger,
                         cancellationToken,
                         snapshot.InteractiveSessions);
@@ -350,6 +353,7 @@ internal static class ConversationEvents
         Guid conversationId,
         Guid ownerUserId,
         IExecRuntime execRuntime,
+        ExecJobSchedulingPolicy schedulingPolicy,
         ILogger logger,
         CancellationToken cancellationToken,
         IReadOnlyList<InteractiveSessionSummary>? interactiveFallback = null)
@@ -435,10 +439,10 @@ internal static class ConversationEvents
             ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
 
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                   stdout_bytes, stderr_bytes, stdout_path, stderr_path
+                   stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
             FROM (
                 SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
-                       stdout_bytes, stderr_bytes, stdout_path, stderr_path
+                       stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
                 FROM exec_jobs
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC LIMIT 20
@@ -516,6 +520,7 @@ internal static class ConversationEvents
         await connection.OpenAsync(cancellationToken);
         await using var transaction = await connection.BeginTransactionAsync(
             IsolationLevel.RepeatableRead, cancellationToken);
+        var capacity = await schedulingPolicy.ReadCapacityAsync(connection, transaction, ownerUserId, cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.Add("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid).Value = DBNull.Value;
         command.Parameters.AddWithValue("conversation_id", conversationId);
@@ -568,7 +573,9 @@ internal static class ConversationEvents
                 reader.IsDBNull(6) ? null : reader.GetInt32(6),
                 reader.IsDBNull(7) ? null : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9),
                 reader.IsDBNull(10) ? null : reader.GetString(10),
-                reader.IsDBNull(11) ? null : reader.GetString(11)));
+                reader.IsDBNull(11) ? null : reader.GetString(11),
+                ExecJobSchedulingPolicy.Describe(reader.GetString(2), !reader.IsDBNull(4),
+                    reader.GetInt32(12), capacity, !reader.IsDBNull(13))));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -598,6 +605,8 @@ internal static class ConversationEvents
         }
 
         await reader.DisposeAsync();
+        var maintenanceFailures = await ConversationMaintenanceFailures.ReadAsync(
+            connection, transaction, ownerUserId, conversationId, null, cancellationToken);
         if (goalLedger is not null && goalScope is { } deliveryScope)
         {
             var delivery = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, deliveryScope, cancellationToken);
@@ -612,6 +621,7 @@ internal static class ConversationEvents
         return new ConversationStateSnapshot(
             conversationId, agentId, messages, reasoningMessages, runs, tools,
             execJobs, interactiveSessions, compactions, goalLedger,
+            MaintenanceFailures: maintenanceFailures,
             InteractiveSessionsAvailable: listedInteractiveSessions is not null);
     }
 
@@ -655,6 +665,7 @@ internal static class ConversationEvents
         IReadOnlyList<InteractiveSessionSummary> InteractiveSessions,
         IReadOnlyList<ConversationCompactionResponse> Compactions,
         GoalLedgerState? GoalLedger,
+        IReadOnlyList<ConversationMaintenanceFailureResponse> MaintenanceFailures,
         [property: System.Text.Json.Serialization.JsonIgnore]
         bool InteractiveSessionsAvailable);
 
@@ -681,6 +692,6 @@ internal static class ConversationEvents
     private sealed record ExecJobState(
         Guid Id, string Command, string Status, DateTime CreatedAt, DateTime? StartedAt,
         DateTime? CompletedAt, int? ExitCode, string? Error, long StdoutBytes, long StderrBytes,
-        string? StdoutPath, string? StderrPath);
+        string? StdoutPath, string? StderrPath, ExecJobSchedulingPolicy.Scheduling Scheduling);
 
 }

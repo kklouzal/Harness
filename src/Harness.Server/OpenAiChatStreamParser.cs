@@ -28,7 +28,8 @@ internal static class OpenAiChatStreamParser
         string providerLabel = "llama.cpp",
         Func<ProviderToolCallStart, CancellationToken, ValueTask>? onToolCallStarted = null,
         Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress = null,
-        OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard)
+        OpenAiChatTelemetryDialect telemetryDialect = OpenAiChatTelemetryDialect.Standard,
+        Func<double>? onFirstOutput = null)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxStreamBytes);
         var content = new StringBuilder();
@@ -61,7 +62,7 @@ internal static class OpenAiChatStreamParser
                 {
                     if (!state.SawDone && lineBytes.Count != 0)
                     {
-                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel);
+                        await ProcessLine(DecodeLine(lineBytes, providerLabel), frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                     }
                     break;
                 }
@@ -85,7 +86,7 @@ internal static class OpenAiChatStreamParser
                     {
                         var line = DecodeLine(lineBytes, providerLabel);
                         lineBytes.Clear();
-                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel);
+                        await ProcessLine(line, frame, state, content, reasoning, calls, onContentDelta, onReasoningDelta, onToolCallStarted, onProviderProgress, telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
                     }
                     else
                     {
@@ -113,8 +114,11 @@ internal static class OpenAiChatStreamParser
                 state.Usage = usage with { CachedPromptTokens = cachedPromptTokens };
             }
 
+            if (telemetryDialect == OpenAiChatTelemetryDialect.TensorFold)
+                EnrichTensorFoldMetrics(state, providerLabel);
+
             if (state.FinishReason == "length")
-                throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage);
+                throw new ProviderCompletionLimitException(providerLabel, Partial(content, reasoning), state.Usage, state.ProviderMetrics);
 
             var hasContent = content.Length != 0;
             var hasCalls = calls.Count != 0;
@@ -180,7 +184,8 @@ internal static class OpenAiChatStreamParser
         Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress,
         OpenAiChatTelemetryDialect telemetryDialect,
         CancellationToken cancellationToken,
-        string providerLabel)
+        string providerLabel,
+        Func<double>? onFirstOutput)
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (state.SawDone)
@@ -201,7 +206,7 @@ internal static class OpenAiChatStreamParser
             }
             await ParseChunk(data, state, content, reasoning, calls, onContentDelta,
                 onReasoningDelta, onToolCallStarted, onProviderProgress,
-                telemetryDialect, cancellationToken, providerLabel);
+                telemetryDialect, cancellationToken, providerLabel, onFirstOutput);
             return;
         }
 
@@ -227,7 +232,8 @@ internal static class OpenAiChatStreamParser
         Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProviderProgress,
         OpenAiChatTelemetryDialect telemetryDialect,
         CancellationToken cancellationToken,
-        string providerLabel)
+        string providerLabel,
+        Func<double>? onFirstOutput)
     {
         JsonDocument document;
         try
@@ -245,7 +251,7 @@ internal static class OpenAiChatStreamParser
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 throw Protocol(providerLabel, "returned an invalid streaming chunk shape.");
-            ParseProviderMetrics(root, state, telemetryDialect, providerLabel);
+            var frameMetrics = ParseProviderMetrics(root, state, telemetryDialect, providerLabel);
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() > 1)
                 throw Protocol(providerLabel, "returned an invalid streaming choices shape.");
@@ -254,6 +260,8 @@ internal static class OpenAiChatStreamParser
                 if (!state.SawFinish || state.Usage is not null || !root.TryGetProperty("usage", out var usage))
                     throw Protocol(providerLabel, "returned an invalid streaming choices shape or usage-only chunk.");
                 state.Usage = ParseUsage(usage, telemetryDialect, providerLabel);
+                if (telemetryDialect == OpenAiChatTelemetryDialect.TensorFold)
+                    state.TensorFoldUsageMetrics = frameMetrics;
                 return;
             }
             if (state.SawFinish) throw Protocol(providerLabel, "returned a choice chunk after its finish reason.");
@@ -273,6 +281,7 @@ internal static class OpenAiChatStreamParser
                     || terminal.GetString() is not ("stop" or "length" or "tool_calls"))
                     throw Protocol(providerLabel, "returned usage on a nonterminal choice streaming chunk.");
                 state.Usage = ParseUsage(choiceUsage, telemetryDialect, providerLabel);
+                state.TensorFoldUsageMetrics = frameMetrics;
             }
             if (!choice.TryGetProperty("index", out var choiceIndex) || choiceIndex.ValueKind != JsonValueKind.Number
                 || !choiceIndex.TryGetInt32(out var index) || index != 0)
@@ -314,6 +323,7 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, $"assistant content exceeded the {HarnessProviderLimits.MaxAssistantContentBytes}-byte UTF-8 limit.");
                 content.Append(value);
                 state.ContentBytes += valueBytes;
+                if (value.Length != 0) ObserveFirstOutput(state, onFirstOutput);
                 if (value.Length != 0 && onContentDelta is not null)
                     await onContentDelta(value, cancellationToken);
             }
@@ -333,6 +343,7 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, $"reasoning content exceeded the {HarnessProviderLimits.MaxReasoningContentBytes}-byte UTF-8 limit.");
                 reasoning.Append(value);
                 state.ReasoningBytes += valueBytes;
+                if (value.Length != 0) ObserveFirstOutput(state, onFirstOutput);
                 if (value.Length != 0 && onReasoningDelta is not null)
                     await onReasoningDelta(value, cancellationToken);
             }
@@ -343,7 +354,8 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, "returned an invalid streaming tool_calls delta.");
                 foreach (var item in toolCalls.EnumerateArray())
                 {
-                    var started = ParseToolCallDelta(item, calls, providerLabel);
+                    var started = ParseToolCallDelta(item, calls, providerLabel, out var hasOutput);
+                    if (hasOutput) ObserveFirstOutput(state, onFirstOutput);
                     if (started is not null && onToolCallStarted is not null)
                         await onToolCallStarted(started, cancellationToken);
                 }
@@ -399,7 +411,7 @@ internal static class OpenAiChatStreamParser
         return progress;
     }
 
-    private static void ParseProviderMetrics(
+    private static HarnessProviderMetrics? ParseProviderMetrics(
         JsonElement root,
         ParserState state,
         OpenAiChatTelemetryDialect telemetryDialect,
@@ -428,6 +440,44 @@ internal static class OpenAiChatStreamParser
             {
                 throw Protocol(providerLabel, "returned invalid performance metrics.", exception);
             }
+        }
+        return metrics;
+    }
+
+    private static void ObserveFirstOutput(ParserState state, Func<double>? observer)
+    {
+        if (observer is null || state.ClientTimeToFirstTokenMilliseconds is not null) return;
+        var elapsed = observer();
+        if (!double.IsFinite(elapsed) || elapsed < 0)
+            throw new InvalidOperationException("Client first-output timing was invalid.");
+        state.ClientTimeToFirstTokenMilliseconds = elapsed;
+    }
+
+    private static void EnrichTensorFoldMetrics(ParserState state, string providerLabel)
+    {
+        if (state.ProviderMetrics is null && state.Usage is null
+            && state.ClientTimeToFirstTokenMilliseconds is null) return;
+        var usage = state.Usage;
+        // Native phase durations can precede usage in some streams. Preserve
+        // them, but derive rates only from a usage-bearing event's own durations.
+        var paired = state.TensorFoldUsageMetrics;
+        var metrics = (state.ProviderMetrics ?? new HarnessProviderMetrics()) with
+        {
+            InputTokens = usage?.PromptTokens,
+            CachedInputTokens = usage?.CachedPromptTokens,
+            OutputTokens = usage?.CompletionTokens,
+            ClientTimeToFirstTokenMilliseconds = state.ClientTimeToFirstTokenMilliseconds,
+            DerivedInputTokensPerSecond = usage?.CachedPromptTokens is long cached
+                ? ProviderTelemetryContract.PhaseAverage(usage.PromptTokens - cached, paired?.InputProcessingMilliseconds)
+                : null,
+            DerivedOutputTokensPerSecond = usage is not null
+                ? ProviderTelemetryContract.PhaseAverage(usage.CompletionTokens, paired?.GenerationMilliseconds)
+                : null
+        };
+        try { state.ProviderMetrics = ProviderTelemetryContract.ValidateMetrics(metrics); }
+        catch (ProviderProtocolException exception)
+        {
+            throw Protocol(providerLabel, "returned invalid performance metrics.", exception);
         }
     }
 
@@ -630,8 +680,10 @@ internal static class OpenAiChatStreamParser
     private static ProviderToolCallStart? ParseToolCallDelta(
         JsonElement item,
         List<ToolCallBuilder> calls,
-        string providerLabel)
+        string providerLabel,
+        out bool hasOutput)
     {
+        hasOutput = false;
         if (item.ValueKind != JsonValueKind.Object || !item.TryGetProperty("index", out var indexValue)
             || indexValue.ValueKind != JsonValueKind.Number || !indexValue.TryGetInt32(out var index) || index < 0)
             throw Protocol(providerLabel, "returned a missing or invalid tool-call index.");
@@ -652,9 +704,12 @@ internal static class OpenAiChatStreamParser
         {
             if (function.ValueKind != JsonValueKind.Object) throw Protocol(providerLabel, "returned an invalid function tool-call delta.");
             if (function.TryGetProperty("name", out var name))
+            {
                 SetStable(ref call.Name, ReadBoundedString(
                     name, "tool name", HarnessProviderLimits.MaxToolNameLength, providerLabel),
                     "tool name", providerLabel);
+                hasOutput = true;
+            }
             if (function.TryGetProperty("arguments", out var arguments))
             {
                 if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
@@ -664,6 +719,7 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, $"tool arguments exceeded the {MaxToolArgumentsBytes}-byte limit.");
                 call.Arguments.Append(fragment);
                 call.ArgumentBytes += fragmentBytes;
+                hasOutput |= fragment.Length != 0;
             }
         }
 
@@ -723,6 +779,8 @@ internal static class OpenAiChatStreamParser
         internal ProviderUsage? Usage;
         internal HarnessProviderProgress? LastProgress;
         internal HarnessProviderMetrics? ProviderMetrics;
+        internal HarnessProviderMetrics? TensorFoldUsageMetrics;
+        internal double? ClientTimeToFirstTokenMilliseconds;
         internal int ContentBytes;
         internal int ReasoningBytes;
     }
@@ -794,16 +852,19 @@ internal static class OpenAiChatStreamParser
         internal ProviderCompletionLimitException(
             string providerLabel,
             PartialProviderTurn partialTurn,
-            ProviderUsage? usage)
+            ProviderUsage? usage,
+            HarnessProviderMetrics? providerMetrics = null)
             : base($"{providerLabel} exhausted its completion-token budget (finish_reason 'length').")
         {
             PartialTurn = partialTurn;
             Usage = usage;
+            ProviderMetrics = providerMetrics;
         }
 
         public string FinishReason => "length";
         public PartialProviderTurn PartialTurn { get; }
         public ProviderUsage? Usage { get; }
+        public HarnessProviderMetrics? ProviderMetrics { get; }
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
             new(PartialTurn.Content, PartialTurn.ReasoningContent);
         HarnessTurnUsage? IHarnessCompletionLimitFailure.Usage => Usage is null

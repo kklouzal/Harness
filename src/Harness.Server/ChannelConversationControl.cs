@@ -399,7 +399,8 @@ internal sealed class ChannelConversationControl(IConfiguration configuration)
                 SELECT 1 FROM exec_jobs
                 WHERE owner_user_id = @owner_user_id
                   AND conversation_id = @conversation_id
-                  AND status IN ('queued', 'running'));
+                  AND (status IN ('queued', 'running')
+                      OR (started_at IS NOT NULL AND process_settled_at IS NULL)));
             """, connection, transaction);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
         command.Parameters.AddWithValue("conversation_id", conversationId);

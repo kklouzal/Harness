@@ -83,12 +83,24 @@ Test fresh bootstrap and repeat upgrades, active-run exclusion, request/attachme
 
 ### Browser and provider checks
 
+The provider-telemetry browser smoke uses isolated HTTP/SSE fixtures and blocks
+external requests. It verifies actual-App latest-call counts, native versus derived
+rates, client-observed timing, legacy DTOs and TensorFold Help; it does not query a
+running inference service or mutate production conversation/provider state.
+
+The same smoke now covers optional execution-lane/readiness/process-settlement
+metadata, pre-summary maintenance failures/resolution, scoped memory-index recovery,
+and acknowledged cleanup/recovery followed by a failing canonical read. These are
+actual rendered-App contracts, with assertions and nonzero failures; they are not
+proof that a model completed a browser task or that production jobs were recovered.
+
 With existing Chromium/FFmpeg and installed browser-runtime dependencies:
 
 ```bash
 npm --prefix web run test:media
 npm --prefix web run test:skills
 npm --prefix web run test:wiki-search
+npm --prefix web run test:provider-telemetry
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.

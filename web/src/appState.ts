@@ -13,6 +13,29 @@ import type {
   ToolExecution as SnapshotToolExecution,
 } from './appTypes.ts'
 import { isProviderMetrics } from './providerTelemetry.ts'
+import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
+import { isMaintenanceFailures } from './maintenanceFailures.ts'
+
+export class RunProviderMetricsDecodeError extends Error {
+  constructor(message = 'Provider call metrics are invalid.') {
+    super(message)
+    this.name = 'RunProviderMetricsDecodeError'
+  }
+}
+
+// Validate the telemetry boundary without changing the existing run DTO shape.
+export function decodeRunProviderMetrics(value: unknown): SnapshotRun {
+  if (!isRecord(value)) throw new RunProviderMetricsDecodeError('Run telemetry returned an invalid response.')
+  if ('providerMetrics' in value && value.providerMetrics !== null && !isProviderMetrics(value.providerMetrics))
+    throw new RunProviderMetricsDecodeError()
+  return value as SnapshotRun
+}
+
+export function decodeRunsProviderMetrics(value: unknown): SnapshotRun[] {
+  if (!Array.isArray(value)) throw new RunProviderMetricsDecodeError('Run telemetry returned an invalid response.')
+  for (const run of value) decodeRunProviderMetrics(run)
+  return value as SnapshotRun[]
+}
 
 export type EditRevision = Readonly<{ id: string; revision: number }>
 
@@ -304,14 +327,12 @@ type ValidConversationState = {
   interactiveSessions: SnapshotInteractiveSession[]
   compactions: SnapshotConversationCompaction[]
   goalLedger: SnapshotConversationGoalLedger | null
+  maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
 const toolStatuses = new Set([
   'pending', 'running', 'succeeded', 'failed', 'timed_out', 'malformed_arguments', 'execution_failed',
-])
-const execJobStatuses = new Set([
-  'queued', 'running', 'succeeded', 'failed', 'timed_out', 'cancelled', 'execution_failed', 'interrupted',
 ])
 const interactiveSessionStatuses = new Set([
   'running', 'succeeded', 'failed', 'terminated', 'timed_out',
@@ -522,7 +543,8 @@ export function isConversationState(
       !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
       !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
       !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
-      !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger)) return false
+      !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
+      ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures))) return false
 
   const messagesValid = value.messages.every((message) => isRecord(message) &&
     isId(message.id) && message.conversationId === conversationId &&
@@ -555,7 +577,7 @@ export function isConversationState(
     isNullableInteger(run.totalTokens) &&
     isNullableInteger(run.cachedPromptTokens) &&
     isNullableInteger(run.cacheWritePromptTokens) &&
-    (run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
+    (!('providerMetrics' in run) || run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
     isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
     isNullableString(run.providerReasoningEffort) &&
     ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
@@ -573,14 +595,8 @@ export function isConversationState(
     typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
     message.runSequence >= 0 && typeof message.content === 'string' &&
     message.content.length > 0 && typeof message.createdAt === 'string')
-  const execJobsValid = value.execJobs.every((job) => isRecord(job) && isId(job.id) &&
-    typeof job.command === 'string' && typeof job.status === 'string' && execJobStatuses.has(job.status) &&
-    isTimestamp(job.createdAt) && isNullableTimestamp(job.startedAt) &&
-    isNullableTimestamp(job.completedAt) && isNullableInteger(job.exitCode) &&
-    isNullableString(job.error) && typeof job.stdoutBytes === 'number' &&
-    Number.isSafeInteger(job.stdoutBytes) && job.stdoutBytes >= 0 &&
-    typeof job.stderrBytes === 'number' && Number.isSafeInteger(job.stderrBytes) &&
-    job.stderrBytes >= 0 && isNullableString(job.stdoutPath) && isNullableString(job.stderrPath))
+  const execJobsValid = value.execJobs.every((job) => isExecJobBase(job) &&
+    (!('scheduling' in job) || job.scheduling === null || isExecJobScheduling(job.scheduling, job.status, job.startedAt)))
   const interactiveSessionsValid = value.interactiveSessions.every((session) =>
     isRecord(session) && isId(session.sessionId) && session.agentId === value.agentId &&
     isId(session.runId) && typeof session.command === 'string' && session.command.trim() !== '' &&

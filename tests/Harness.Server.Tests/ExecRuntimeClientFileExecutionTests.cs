@@ -1,0 +1,539 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using System.Text.Json.Nodes;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ExecRuntimeClientFileExecutionTests
+{
+    private static readonly Guid Instance = Guid.Parse("dc2d62a0-d1da-4f8a-80c2-071c341c39ca");
+    private static readonly Guid Execution = Guid.Parse("e4c627f1-2061-4e9e-ae12-7d6aa9f17be4");
+    private static readonly ExecFileFence Fence = new(Instance, 7);
+    private static readonly TimeSpan Deadline = TimeSpan.FromSeconds(5);
+
+    [Fact]
+    public async Task RecoveryPublishesOnlyMatchingConfirmedGenerationAndNeverExecutesCommands()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            _ => throw new Xunit.Sdk.XunitException("Unexpected runtime route.")
+        }));
+        Assert.Null(fixture.Client.FileExecutionFence);
+        var result = await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None);
+        Assert.True(result.SettlementConfirmed);
+        Assert.Equal(Fence with { Generation = 8 }, fixture.Client.FileExecutionFence);
+        Assert.Equal(new[] { "/v1/file-executions/state", "/v1/file-executions/reset" }, fixture.Handler.Requests.Select(request => request.Path));
+        var reset = fixture.Handler.Requests[1];
+        Assert.Equal(HttpMethod.Post, reset.Method);
+        using var document = JsonDocument.Parse(reset.Body!);
+        Assert.Equal(Instance, document.RootElement.GetProperty("fence").GetProperty("runtimeInstanceId").GetGuid());
+        Assert.Equal(7, document.RootElement.GetProperty("fence").GetProperty("generation").GetInt64());
+    }
+
+    [Theory]
+    [InlineData(7)]
+    [InlineData(8)]
+    public async Task AlreadyResettingStateCanJoinCurrentGenerationOrRetryNextGeneration(long generation)
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path == "/v1/file-executions/state"
+            ? State(resetting: true) : Proof(Fence with { Generation = generation })));
+        var result = await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None);
+        Assert.True(result.SettlementConfirmed);
+        Assert.Equal(Fence with { Generation = generation }, fixture.Client.FileExecutionFence);
+        Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    [Theory]
+    [InlineData(0, 0, 1)]
+    [InlineData(1, 1, 1)]
+    [InlineData(32, 65_536, 65_536)]
+    public async Task ValidStateCounterBoundsRemainRecoverable(int occupied, int retained, int capacity)
+    {
+        var state = JsonSerializer.Serialize(new ExecFileRuntimeState(Fence, false, occupied, retained, capacity), JsonSerializerOptions.Web);
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path == "/v1/file-executions/state"
+            ? state : Proof(Fence with { Generation = 8 })));
+        Assert.True((await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None)).SettlementConfirmed);
+        Assert.Equal(Fence with { Generation = 8 }, fixture.Client.FileExecutionFence);
+    }
+
+    [Fact]
+    public async Task InitialZeroGenerationIsAValidRuntimeEpoch()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path == "/v1/file-executions/state"
+            ? State(generation: 0) : Proof(Fence with { Generation = 1 })));
+        Assert.True((await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None)).SettlementConfirmed);
+        Assert.Equal(Fence with { Generation = 1 }, fixture.Client.FileExecutionFence);
+    }
+
+    [Fact]
+    public async Task UnconfirmedRecoveryCannotPublishFenceOrAutomaticallyRetryMutation()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path == "/v1/file-executions/state"
+            ? State() : Proof(Fence with { Generation = 8 }, confirmed: false)));
+        var result = await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None);
+        Assert.False(result.SettlementConfirmed);
+        Assert.Null(fixture.Client.FileExecutionFence);
+        Assert.Equal(2, fixture.Handler.Requests.Count);
+        Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task StartupRefusalRetriesOnlyReadOnlyStateThenResetsExactlyOnce()
+    {
+        var stateAttempts = 0;
+        using var fixture = new RuntimeFixture(request =>
+        {
+            if (request.Path == "/v1/file-executions/state")
+            {
+                if (++stateAttempts == 1) throw new HttpRequestException("Controlled fixture startup refusal.");
+                return JsonResponse(State());
+            }
+            Assert.Equal("/v1/file-executions/reset", request.Path);
+            return JsonResponse(Proof(Fence with { Generation = 8 }));
+        });
+        var recovery = await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None).WaitAsync(Deadline);
+        Assert.True(recovery.SettlementConfirmed);
+        Assert.Equal(Fence with { Generation = 8 }, fixture.Client.FileExecutionFence);
+        Assert.Equal(2, stateAttempts);
+        Assert.Equal(new[] { "/v1/file-executions/state", "/v1/file-executions/state", "/v1/file-executions/reset" },
+            fixture.Handler.Requests.Select(request => request.Path));
+        Assert.Single(fixture.Handler.Requests, request => request.Method == HttpMethod.Post);
+    }
+
+    [Fact]
+    public async Task CancellationDuringStartupRefusalBackoffPreventsRetryAndReset()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var refused = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var fixture = new RuntimeFixture(_ =>
+        {
+            refused.TrySetResult();
+            throw new HttpRequestException("Controlled fixture startup refusal.");
+        });
+        var recovery = fixture.Client.RecoverFileExecutionsAsync(cancellation.Token);
+        await refused.Task.WaitAsync(Deadline);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recovery.WaitAsync(Deadline));
+        Assert.Null(fixture.Client.FileExecutionFence);
+        var request = Assert.Single(fixture.Handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Equal("/v1/file-executions/state", request.Path);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("null_fence")]
+    [InlineData("empty_instance")]
+    [InlineData("negative_generation")]
+    [InlineData("exhausted_generation")]
+    [InlineData("fractional_generation")]
+    [InlineData("missing_occupied")]
+    [InlineData("missing_resetting")]
+    [InlineData("negative_occupied")]
+    [InlineData("too_many_occupied")]
+    [InlineData("occupied_above_retained")]
+    [InlineData("negative_retained")]
+    [InlineData("retained_above_capacity")]
+    [InlineData("zero_capacity")]
+    [InlineData("oversized_capacity")]
+    [InlineData("duplicate_state")]
+    [InlineData("duplicate_fence")]
+    [InlineData("malformed_json")]
+    public async Task InvalidStateFailsClosedBeforeResetMutation(string failure)
+    {
+        using var fixture = new RuntimeFixture(_ => JsonResponse(InvalidState(failure)));
+        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None));
+        Assert.Null(fixture.Client.FileExecutionFence);
+        var request = Assert.Single(fixture.Handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Equal("/v1/file-executions/state", request.Path);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task OversizedStateIsBoundedAndCannotCauseResetEvenWithoutContentLength(bool knownLength)
+    {
+        using var stream = new ObservedReadStream(Encoding.UTF8.GetBytes(State().TrimEnd('}') + ",\"untrustedPadding\":\"" + new string('x', 262_144) + "\"}"));
+        using var fixture = new RuntimeFixture(_ => knownLength
+            ? JsonResponse(Encoding.UTF8.GetString(stream.Bytes))
+            : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) });
+        var failure = await Record.ExceptionAsync(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None));
+        Assert.True(failure is JsonException or HttpRequestException, failure?.GetType().Name ?? "Oversized state was accepted.");
+        Assert.Null(fixture.Client.FileExecutionFence);
+        Assert.Single(fixture.Handler.Requests);
+        if (!knownLength)
+        {
+            Assert.True(stream.Disposed);
+            Assert.Equal(ExecRuntimeClient.MaximumFileControlResponseBytes + 1, stream.BytesRead);
+        }
+    }
+
+    [Theory]
+    [InlineData("invalid_utf8")]
+    [InlineData("excessive_depth")]
+    public async Task InvalidEncodingAndNestingFailBeforeResetMutation(string failure)
+    {
+        var content = failure == "invalid_utf8" ? new byte[] { 0x7b, 0xc3, 0x28, 0x7d }
+            : Encoding.UTF8.GetBytes(State().TrimEnd('}') + ",\"extension\":" + new string('[', 9) + "0" + new string(']', 9) + "}");
+        using var fixture = new RuntimeFixture(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new ByteArrayContent(content)
+        });
+        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None));
+        Assert.Single(fixture.Handler.Requests);
+        Assert.Null(fixture.Client.FileExecutionFence);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("null_fence")]
+    [InlineData("wrong_instance")]
+    [InlineData("same_generation")]
+    [InlineData("skipped_generation")]
+    [InlineData("negative_generation")]
+    [InlineData("missing_confirmation")]
+    [InlineData("null_confirmation")]
+    [InlineData("unexpected_execution")]
+    [InlineData("duplicate_confirmation")]
+    [InlineData("duplicate_fence")]
+    public async Task InvalidResetProofCannotPublishLocalAdmissionOrReplayReset(string failure)
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path == "/v1/file-executions/state"
+            ? State() : InvalidProof(failure, cancellation: false)));
+        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None));
+        Assert.Null(fixture.Client.FileExecutionFence);
+        Assert.Equal(2, fixture.Handler.Requests.Count);
+        Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("null_fence")]
+    [InlineData("wrong_instance")]
+    [InlineData("wrong_generation")]
+    [InlineData("wrong_execution")]
+    [InlineData("missing_execution")]
+    [InlineData("missing_confirmation")]
+    [InlineData("null_confirmation")]
+    [InlineData("duplicate_confirmation")]
+    [InlineData("duplicate_fence")]
+    public async Task InvalidCancellationProofCannotClaimJoinOrReplayCancellation(string failure)
+    {
+        using var fixture = new RuntimeFixture(_ => JsonResponse(InvalidProof(failure, cancellation: true)));
+        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.CancelFileExecutionAsync(Fence, Execution, CancellationToken.None));
+        var request = Assert.Single(fixture.Handler.Requests);
+        Assert.Equal(HttpMethod.Post, request.Method);
+        Assert.Equal("/v1/file-executions/cancel", request.Path);
+        Assert.Null(fixture.Client.FileExecutionFence);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CancellationReturnsOnlyExplicitMatchingSettlementAndDoesNotAlterGeneration(bool confirmed)
+    {
+        using var fixture = new RuntimeFixture(_ => JsonResponse(Proof(Fence, confirmed, Execution)));
+        var result = await fixture.Client.CancelFileExecutionAsync(Fence, Execution, CancellationToken.None);
+        Assert.Equal(confirmed, result.SettlementConfirmed);
+        Assert.Equal(Fence, result.Fence);
+        Assert.Equal(Execution, result.ExecutionId);
+        Assert.Null(fixture.Client.FileExecutionFence);
+        var request = Assert.Single(fixture.Handler.Requests);
+        using var document = JsonDocument.Parse(request.Body!);
+        Assert.Equal(Execution, document.RootElement.GetProperty("executionId").GetGuid());
+        Assert.Equal(Instance, document.RootElement.GetProperty("fence").GetProperty("runtimeInstanceId").GetGuid());
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailedRecoveryClearsPreviouslyPublishedFence(bool malformed)
+    {
+        var resetNumber = 0;
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path == "/v1/file-executions/state"
+            ? State(generation: resetNumber == 0 ? 7 : 8)
+            : ++resetNumber == 1 ? Proof(Fence with { Generation = 8 })
+            : malformed ? "null" : Proof(Fence with { Generation = 9 }, confirmed: false)));
+        Assert.True((await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None)).SettlementConfirmed);
+        Assert.NotNull(fixture.Client.FileExecutionFence);
+        if (malformed)
+            await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None));
+        else
+            Assert.False((await fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None)).SettlementConfirmed);
+        Assert.Null(fixture.Client.FileExecutionFence);
+        Assert.Equal(2, fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post));
+    }
+
+    [Fact]
+    public async Task LostResetResponseHasAmbiguousOutcomeAndMustNotBeReplayed()
+    {
+        using var fixture = new RuntimeFixture(request => request.Path == "/v1/file-executions/state"
+            ? JsonResponse(State()) : throw new HttpRequestException("Fixture connection lost after reset admission."));
+        await Assert.ThrowsAsync<HttpRequestException>(() => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None));
+        Assert.Null(fixture.Client.FileExecutionFence);
+        Assert.Equal(1, fixture.Handler.Requests.Count(request => request.Path == "/v1/file-executions/reset"));
+    }
+
+    [Theory]
+    [InlineData("state")]
+    [InlineData("reset")]
+    [InlineData("cancel")]
+    [InlineData("execute")]
+    public async Task ControlHttpFailureDoesNotReadRemoteBodyOrReplayMutation(string operation)
+    {
+        using var body = new ObservedReadStream(Encoding.UTF8.GetBytes("private remote body " + new string('x', 16_384)));
+        using var fixture = new RuntimeFixture(request => operation == "reset" && request.Path == "/v1/file-executions/state"
+            ? JsonResponse(State()) : new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
+            {
+                Content = new StreamContent(body)
+            });
+        var error = await Assert.ThrowsAsync<InvalidOperationException>(() => operation switch
+        {
+            "state" or "reset" => fixture.Client.RecoverFileExecutionsAsync(CancellationToken.None),
+            "cancel" => fixture.Client.CancelFileExecutionAsync(Fence, Execution, CancellationToken.None),
+            _ => fixture.Client.ExecuteBackgroundAsync(Guid.NewGuid(), Execution, Fence, "fixture-command", "stdout.log", "stderr.log", null, CancellationToken.None)
+        });
+        Assert.DoesNotContain("private remote body", error.Message, StringComparison.Ordinal);
+        Assert.Equal(0, body.BytesRead);
+        Assert.True(body.Disposed);
+        Assert.Null(fixture.Client.FileExecutionFence);
+        Assert.Equal(operation == "reset" ? 2 : 1, fixture.Handler.Requests.Count);
+        Assert.InRange(fixture.Handler.Requests.Count(request => request.Method == HttpMethod.Post), 0, 1);
+    }
+
+    [Theory]
+    [InlineData("succeeded", 0, true, true)]
+    [InlineData("failed", 1, true, true)]
+    [InlineData("cancelled", null, false, false)]
+    [InlineData("timed_out", null, true, true)]
+    [InlineData("execution_failed", null, true, true)]
+    [InlineData("succeeded", 0, false, false)]
+    public async Task BackgroundResultKeepsExplicitSettlementAndDrainWithoutReplayingCommand(
+        string status, int? exitCode, bool settled, bool drained)
+    {
+        using var fixture = new RuntimeFixture(_ => JsonResponse(ExecutionResult(status, exitCode, settled, drained)));
+        var result = await fixture.Client.ExecuteBackgroundAsync(Guid.NewGuid(), Execution, Fence,
+            "fixture-command", "stdout.log", "stderr.log", TimeSpan.FromMilliseconds(501), CancellationToken.None);
+        Assert.Equal(status, result.Status);
+        Assert.Equal(exitCode, result.ExitCode);
+        Assert.Equal(settled, result.ProcessSettlementConfirmed);
+        Assert.Equal(drained, result.OutputDrainConfirmed);
+        Assert.Equal(Fence, result.Fence);
+        Assert.Equal(Execution, result.ExecutionId);
+        var request = Assert.Single(fixture.Handler.Requests);
+        Assert.Equal("/v1/execute", request.Path);
+        using var document = JsonDocument.Parse(request.Body!);
+        Assert.Equal(Execution, document.RootElement.GetProperty("executionId").GetGuid());
+        Assert.Equal(1, document.RootElement.GetProperty("timeoutSeconds").GetInt32());
+        Assert.Equal(Instance, document.RootElement.GetProperty("fileFence").GetProperty("runtimeInstanceId").GetGuid());
+        Assert.Null(fixture.Client.FileExecutionFence);
+    }
+
+    [Theory]
+    [InlineData("wrong_execution")]
+    [InlineData("wrong_fence")]
+    [InlineData("negative_stdout")]
+    [InlineData("negative_stderr")]
+    [InlineData("unknown_status")]
+    [InlineData("wrong_exit")]
+    [InlineData("missing_settlement")]
+    [InlineData("null_settlement")]
+    [InlineData("missing_drain")]
+    [InlineData("duplicate_status")]
+    public async Task MalformedBackgroundResultDoesNotClaimSettlementOrReplayCommand(string failure)
+    {
+        var value = ExecutionResult("succeeded", 0, true, true);
+        var result = (JsonObject)JsonNode.Parse(value)!;
+        switch (failure)
+        {
+            case "wrong_execution": result["executionId"] = Guid.NewGuid().ToString(); break;
+            case "wrong_fence": ((JsonObject)result["fence"]!)["generation"] = 8; break;
+            case "negative_stdout": result["stdoutBytes"] = -1; break;
+            case "negative_stderr": result["stderrBytes"] = -1; break;
+            case "unknown_status": result["status"] = "pending"; break;
+            case "wrong_exit": result["exitCode"] = 1; break;
+            case "missing_settlement": result.Remove("processSettlementConfirmed"); break;
+            case "null_settlement": result["processSettlementConfirmed"] = null; break;
+            case "missing_drain": result.Remove("outputDrainConfirmed"); break;
+            case "duplicate_status": value = value.TrimEnd('}') + ",\"Status\":\"succeeded\"}"; break;
+        }
+        using var fixture = new RuntimeFixture(_ => JsonResponse(failure == "duplicate_status" ? value : result.ToJsonString()));
+        await Assert.ThrowsAnyAsync<JsonException>(() => fixture.Client.ExecuteBackgroundAsync(Guid.NewGuid(), Execution, Fence,
+            "fixture-command", "stdout.log", "stderr.log", null, CancellationToken.None));
+        Assert.Single(fixture.Handler.Requests);
+        Assert.Null(fixture.Client.FileExecutionFence);
+    }
+
+    [Fact]
+    public async Task CallerCancellationDuringStateReadDoesNotProceedToReset()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        using var fixture = new RuntimeFixture(async (_, token) =>
+        {
+            entered.TrySetResult();
+            await Task.Delay(Timeout.InfiniteTimeSpan, token);
+            throw new Xunit.Sdk.XunitException("Canceled state read continued.");
+        });
+        var recovery = fixture.Client.RecoverFileExecutionsAsync(cancellation.Token);
+        await entered.Task.WaitAsync(Deadline);
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => recovery);
+        Assert.Single(fixture.Handler.Requests);
+        Assert.Null(fixture.Client.FileExecutionFence);
+    }
+
+    private static string State(bool resetting = false, long generation = 7) => JsonSerializer.Serialize(
+        new ExecFileRuntimeState(new(Instance, generation), resetting, 0, 0, 65_536), JsonSerializerOptions.Web);
+
+    private static string Proof(ExecFileFence fence, bool confirmed = true, Guid? executionId = null) => JsonSerializer.Serialize(
+        new ExecFileControlResult(fence, confirmed, executionId), JsonSerializerOptions.Web);
+
+    private static string ExecutionResult(string status, int? exitCode, bool settled, bool drained) => JsonSerializer.Serialize(
+        new ExecFileResult(status, exitCode, null, 11, 2, settled, Fence, Execution, drained), JsonSerializerOptions.Web);
+
+    private static string InvalidState(string failure)
+    {
+        if (failure == "null") return "null";
+        if (failure == "malformed_json") return "{";
+        var state = (JsonObject)JsonNode.Parse(State())!;
+        var fence = (JsonObject)state["fence"]!;
+        switch (failure)
+        {
+            case "null_fence": state["fence"] = null; break;
+            case "empty_instance": fence["runtimeInstanceId"] = Guid.Empty.ToString(); break;
+            case "negative_generation": fence["generation"] = -1; break;
+            case "exhausted_generation": fence["generation"] = long.MaxValue; break;
+            case "fractional_generation": fence["generation"] = 7.1; break;
+            case "missing_occupied": state.Remove("occupied"); break;
+            case "missing_resetting": state.Remove("resetting"); break;
+            case "negative_occupied": state["occupied"] = -1; break;
+            case "too_many_occupied": state["occupied"] = 33; state["retained"] = 33; break;
+            case "occupied_above_retained": state["occupied"] = 1; break;
+            case "negative_retained": state["retained"] = -1; break;
+            case "retained_above_capacity": state["retained"] = 65_537; break;
+            case "zero_capacity": state["capacity"] = 0; break;
+            case "oversized_capacity": state["capacity"] = 65_537; break;
+            case "duplicate_state": return State().TrimEnd('}') + ",\"occupied\":0}";
+            case "duplicate_fence": return State().Replace("\"generation\":7", "\"generation\":7,\"Generation\":7", StringComparison.Ordinal);
+            default: throw new ArgumentOutOfRangeException(nameof(failure));
+        }
+        return state.ToJsonString();
+    }
+
+    private static string InvalidProof(string failure, bool cancellation)
+    {
+        if (failure == "null") return "null";
+        var value = Proof(Fence with { Generation = cancellation ? 7 : 8 }, executionId: cancellation ? Execution : null);
+        var proof = (JsonObject)JsonNode.Parse(value)!;
+        var fence = (JsonObject)proof["fence"]!;
+        switch (failure)
+        {
+            case "null_fence": proof["fence"] = null; break;
+            case "wrong_instance": fence["runtimeInstanceId"] = Guid.NewGuid().ToString(); break;
+            case "same_generation": fence["generation"] = 7; break;
+            case "skipped_generation": fence["generation"] = 9; break;
+            case "wrong_generation": fence["generation"] = 8; break;
+            case "negative_generation": fence["generation"] = -1; break;
+            case "missing_confirmation": proof.Remove("settlementConfirmed"); break;
+            case "null_confirmation": proof["settlementConfirmed"] = null; break;
+            case "unexpected_execution": proof["executionId"] = Execution.ToString(); break;
+            case "wrong_execution": proof["executionId"] = Guid.NewGuid().ToString(); break;
+            case "missing_execution": proof.Remove("executionId"); break;
+            case "duplicate_confirmation": return value.TrimEnd('}') + ",\"settlementConfirmed\":true}";
+            case "duplicate_fence":
+                return value.Replace("\"generation\":" + (cancellation ? "7" : "8"),
+                "\"generation\":" + (cancellation ? "7" : "8") + ",\"Generation\":7", StringComparison.Ordinal);
+            default: throw new ArgumentOutOfRangeException(nameof(failure));
+        }
+        return proof.ToJsonString();
+    }
+
+    private static HttpResponseMessage JsonResponse(string json) => new(HttpStatusCode.OK)
+    {
+        Content = new StringContent(json, Encoding.UTF8, "application/json")
+    };
+
+    private sealed class RuntimeFixture : IDisposable
+    {
+        private readonly string _tokenPath;
+        internal readonly RecordingHandler Handler;
+        internal readonly ExecRuntimeClient Client;
+
+        internal RuntimeFixture(Func<RecordedRequest, HttpResponseMessage> send)
+            : this((request, _) => Task.FromResult(send(request))) { }
+
+        internal RuntimeFixture(Func<RecordedRequest, CancellationToken, Task<HttpResponseMessage>> send)
+        {
+            _tokenPath = Path.GetTempFileName();
+            File.WriteAllText(_tokenPath, new string('t', 32)); // Owned non-secret fixture token only.
+            Handler = new(send);
+            Client = new(new HttpClient(Handler)
+            {
+                BaseAddress = new Uri("http://fixture-runtime.invalid/"),
+                Timeout = Timeout.InfiniteTimeSpan,
+                MaxResponseContentBufferSize = 1_048_576
+            }, _tokenPath);
+        }
+
+        public void Dispose()
+        {
+            Client.Dispose();
+            File.Delete(_tokenPath);
+        }
+    }
+
+    private sealed record RecordedRequest(HttpMethod Method, string Path, string? Body);
+
+    private sealed class RecordingHandler(Func<RecordedRequest, CancellationToken, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        internal readonly List<RecordedRequest> Requests = [];
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token)
+        {
+            Assert.Equal("Bearer", request.Headers.Authorization?.Scheme);
+            Assert.Equal(new string('t', 32), request.Headers.Authorization?.Parameter);
+            var recorded = new RecordedRequest(request.Method, request.RequestUri!.AbsolutePath,
+                request.Content is null ? null : await request.Content.ReadAsStringAsync(token));
+            Requests.Add(recorded);
+            return await send(recorded, token);
+        }
+    }
+
+    private sealed class ObservedReadStream(byte[] bytes) : Stream
+    {
+        private int _offset;
+        internal byte[] Bytes => bytes;
+        internal int BytesRead { get; private set; }
+        internal bool Disposed { get; private set; }
+        public override bool CanRead => true;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position { get => _offset; set => throw new NotSupportedException(); }
+        public override int Read(byte[] buffer, int offset, int count) => Read(buffer.AsSpan(offset, count));
+        public override int Read(Span<byte> buffer)
+        {
+            var count = Math.Min(buffer.Length, bytes.Length - _offset);
+            bytes.AsSpan(_offset, count).CopyTo(buffer);
+            _offset += count;
+            BytesRead += count;
+            return count;
+        }
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken token = default)
+        {
+            token.ThrowIfCancellationRequested();
+            return ValueTask.FromResult(Read(buffer.Span));
+        }
+        protected override void Dispose(bool disposing) { Disposed = true; base.Dispose(disposing); }
+        public override void Flush() => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+    }
+}

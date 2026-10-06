@@ -95,8 +95,47 @@ TensorFold's prefix cache is engine-owned. Its API has no per-request reuse togg
 background reuse switches do not disable it. Native
 `usage.prompt_tokens_details.cached_tokens` records cache reads. Harness reads
 `tensorfold.prefill_s`, `decode_s`, and `decode_tps`, converting native seconds to milliseconds
-for timing displays. The current parallel CUDA path omits `decode_tps`; throughput remains
-unknown when absent. Cache-read tokens still occupy context.
+for timing displays. The current parallel CUDA path omits `decode_tps`; native throughput
+remains unknown when absent. Cache-read tokens still occupy context.
+
+The latest-call display also records the same response's reported input, cached-input and
+completion token counts. TensorFold terminal events supply statistics only after that model
+call finishes; an active call has no native live progress/rate feed. Run token/cache totals
+accumulate all model calls, while the displayed timing statistics describe only the latest
+completed call. Never divide those run totals by the latest call's duration.
+
+Optional statistics with explicit provenance are kept separate from native fields:
+
+- `derivedInputTokensPerSecond`: `(prompt_tokens - known cached_tokens) / prefill_s`.
+- `derivedOutputTokensPerSecond`: `completion_tokens / decode_s`.
+- `clientTimeToFirstTokenMilliseconds`: client-monotonic elapsed time from request dispatch
+  (after template/control discovery) to the first nonempty validated content, reasoning, or
+  tool-function name/argument delta, before subscriber callbacks. Role/ID-only/control
+  chunks do not count. This includes network, queue and client parsing overhead, not the
+  provider's own TTFT.
+
+The API calculation uses double-precision `tokens * 1000 / reportedPhaseMilliseconds`
+after the native seconds-to-milliseconds conversion. Both stored-value and frontend
+coherence checks use that operation order; displayed rates are rounded for readability.
+
+Derived rates require usage and native durations from the same terminal event and a positive
+finite denominator and a finite representable result. Missing inputs, zero-duration phases
+and an unrepresentable derived rate leave that rate unknown without discarding reported
+counts/durations; known zero token counts remain zero. Completion usage includes provider-counted reasoning/stop
+tokens, and parallel phase durations can include shared work, scheduling and replay. These
+are labeled arithmetic phase averages, not GPU-exclusive speed or end-to-end throughput.
+Native `decode_tps`, when supplied, retains its own meaning. Completion-limit failures retain
+their validated final counts/timings; cancelled, disconnected or invalid streams do not
+invent a complete response. Older persisted metrics without the optional fields remain valid.
+
+For Flash Next on CUDA in TensorFold 0.6.1, prefix reuse is automatic for drafted text/tool
+requests. Eight exact-token-prefix checkpoints are shared by all requests/purposes, with
+memory-pressure eviction; a prompt can contribute multiple checkpoints. Reuse requires a
+surviving complete matching checkpoint, not an arbitrary partially matching token prefix.
+Visual requests and requests disabling drafts bypass this cache, and restarts discard it.
+New human-turn runtime envelopes, changed tools/thinking/history and required compaction can
+reduce reuse; ordinary tool exchanges retain their runtime envelope. A low hit count is not
+proof that caching is disabled, and a high hit count does not establish workload performance.
 
 Additional supported launch controls are:
 
@@ -105,17 +144,22 @@ Additional supported launch controls are:
 | `--thinking` / `--no-thinking` | Enable or disable the server's reasoning default. |
 | `--reasoning-effort low\|medium\|high\|xhigh` | Set the default reasoning effort. |
 | `--thinking-budget 0` | Required by the Harness launcher: native `0` is unlimited, and Harness selects the per-request budget. |
-| `--prompt-cache-gib GiB` | Bound engine prompt-cache memory; `0` disables it. |
-| `--checkpoint-slots N` | Configure prefix checkpoint capacity. |
-| `--snapshot-dir path\|none` | Select the disk-snapshot directory, or disable snapshots with `none`. |
-| `--spill-gib GiB` | Bound disk spilling; requires a snapshot directory. |
+| `--prompt-cache-gib GiB` | MLX retained-prefix memory budget; not used by Flash Next CUDA 0.6.1. |
+| `--checkpoint-slots N` | MLX checkpoint capacity and supported CUDA families such as Qwen3.8-27B; not wired into Flash Next CUDA 0.6.1's fixed eight-checkpoint cache. |
+| `--snapshot-dir path\|none`, `--max-snapshots N` | MLX disk-snapshot persistence/startup loading; not available on Flash Next CUDA 0.6.1. |
+| `--spill-gib GiB` | MLX disk spilling; not available on Flash Next CUDA 0.6.1. |
 | `--vision-urls` | Permit public HTTP(S) image retrieval when needed. |
 
 Tools and structured output are API features; vLLM-specific auto-tool-choice, parser, and
 token-metrics flags are not TensorFold flags. Cache sizing, concurrency, KV dtype, speculative
 decoding, and disk placement are deployment choices. Validate them against the served model and
 hardware rather than treating them as client compatibility requirements. The web **Help** tab
-also documents TensorFold setup and launch controls.
+also documents TensorFold setup and launch controls. Generic CLI acceptance does not prove
+that a flag is implemented by the selected backend/model family. Adding the MLX-only cache
+flags or `--checkpoint-slots` does not tune this site's Flash Next CUDA cache. Improving its
+retention policy requires a supported upstream change or a deliberately maintained fork,
+with correctness, memory/concurrency and representative cache/latency verification—not an
+in-place edit of installed TensorFold dependencies.
 
 ## Native Codex
 

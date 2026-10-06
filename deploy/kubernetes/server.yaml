@@ -104,6 +104,8 @@ spec:
               value: http://+:8080
             - name: HttpsAutomation__Enabled
               value: "true"
+            - name: HttpsAutomation__ApiBaseUrl
+              value: https://172.16.0.10:6443/
             - name: HttpsAutomation__Namespace
               value: harness
             - name: HttpsAutomation__IngressClassName

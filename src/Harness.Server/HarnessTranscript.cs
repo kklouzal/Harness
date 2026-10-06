@@ -55,6 +55,8 @@ internal static class HarnessProviderLimits
     internal const int MaxToolNameLength = 100;
     internal const int MaxToolArgumentsBytes = 65_536;
     internal const int MaxEmbeddingDimensions = 4_096;
+    internal const int MaxEmbeddingChunks = 32;
+    internal const int MaxEmbeddingInputTokens = 1_048_576;
     internal const int MaxAssistantContentBytes = 1_048_576;
     internal const int MaxReasoningContentBytes = 1_048_576;
     internal const int MaxAggregateContextContentBytes = 1_048_576;
@@ -235,6 +237,7 @@ internal interface IHarnessProviderStreamFailure
 internal interface IHarnessCompletionLimitFailure : IHarnessProviderStreamFailure
 {
     HarnessTurnUsage? Usage { get; }
+    HarnessProviderMetrics? ProviderMetrics => null;
 }
 
 internal interface IHarnessProviderStreamCancellation;
@@ -402,7 +405,7 @@ internal sealed record HarnessDurableToolExecution(
 internal static class HarnessTranscript
 {
     internal const string CompactionAwarenessInstruction =
-        "History/tool results may be summarized. Save useful facts. Goal/skill notices are advisory, not proof or permission; absence does not retract requirements. Tool errors may follow effects: inspect before retrying. Use context_status/context_compact when useful, not on a deadline. For code, build early, inspect failures and check edited artifacts with applicable tests/type checks.";
+        "History/tools may be summarized; save facts. Goal/skill notices: advisory, not proof or permission; absence does not retract requirements. Tool errors can follow effects: inspect before retrying. Use context_status/context_compact as useful. For code, build early; test edited artifacts with assertions that fail. Stubs/syntax are not browser proof. Report checks and gaps.";
     internal const string ArchivedConversationSummaryPrefix =
         "Durable archive summary of the oldest conversation context:\n";
     internal const string RecentConversationSummaryPrefix =

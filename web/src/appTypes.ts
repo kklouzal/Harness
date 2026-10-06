@@ -289,6 +289,32 @@ export type ExecJobStatus =
   | 'execution_failed'
   | 'interrupted'
 
+export type ExecJobScheduling = {
+  lane: 'finite' | 'service'
+  state: 'queued' | 'dispatched' | 'terminal'
+  started: boolean
+  serviceReady: null
+  readiness: 'not_started' | 'application_check_required' | 'terminal'
+  waitingReason: 'finite_capacity' | 'service_capacity' | 'fair_queue' | null
+  leaseHeld?: boolean
+  settlement?: 'not_dispatched' | 'pending' | 'confirmed' | 'unconfirmed'
+  capacity: {
+    finiteRunning: number
+    finiteLimit: number
+    serviceRunning: number
+    serviceLimit: number
+    serviceOutstanding: number
+    queued: number
+    queuedLimit: number
+    ownerOutstanding: number
+    ownerLimit: number
+    finiteOccupied?: number
+    serviceOccupied?: number
+    finiteQuarantined?: number
+    serviceQuarantined?: number
+  }
+}
+
 export type ExecJob = {
   id: string
   command: string
@@ -302,6 +328,8 @@ export type ExecJob = {
   stderrBytes: number
   stdoutPath: string | null
   stderrPath: string | null
+  /** Optional on older server snapshots; dispatch never establishes application readiness. */
+  scheduling?: ExecJobScheduling | null
 }
 
 export type InteractiveSession = {
@@ -351,6 +379,21 @@ export type ConversationCompaction = {
   active: boolean
   /** Browser-local certainty; API values omit this and are known at read time. */
   activeKnown?: boolean
+}
+
+export type MaintenanceFailure = {
+  executionScopeId: string
+  kind: 'conversation' | 'toolPair'
+  state: 'failed' | 'resolved'
+  phase: 'measurement' | 'preparation' | 'summarization' | 'persistence'
+  providerId: string | null
+  providerName: string | null
+  providerModel: string | null
+  diagnostic: string
+  firstFailedAt: string
+  lastFailedAt: string
+  failureCount: number
+  resolvedAt: string | null
 }
 
 export type GoalLedgerDetail = {
@@ -436,6 +479,7 @@ export type ConversationState = {
   runs: Run[]
   toolExecutions: ToolExecution[]
   execJobs: ExecJob[]
+  maintenanceFailures?: MaintenanceFailure[]
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null

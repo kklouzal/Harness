@@ -1,0 +1,36 @@
+using System.Globalization;
+using System.Security.Cryptography;
+using System.Text;
+using Npgsql;
+using NpgsqlTypes;
+
+internal static class EmbeddingIndexProfile
+{
+    internal const string PolicyVersion = "exact-native-token-windows-v1";
+    // Registry snapshots retain PostgreSQL's canonical configuration::text.
+    // Length prefixes make field boundaries unambiguous even with control text.
+    // No configuration or credentials are duplicated in durable fingerprint rows.
+    internal static byte[] Fingerprint(ProviderConfig provider)
+    {
+        string[] fields = [provider.Id.ToString("D"), provider.Type,
+            provider.BaseUrl?.OriginalString ?? "", provider.Model,
+            provider.EmbeddingDimensions?.ToString(CultureInfo.InvariantCulture) ?? "",
+            provider.ConfigurationJson, ((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture), PolicyVersion];
+        var value = string.Concat(fields.Select(field => Encoding.UTF8.GetByteCount(field)
+            .ToString(CultureInfo.InvariantCulture) + ":" + field));
+        return SHA256.HashData(Encoding.UTF8.GetBytes(value));
+    }
+
+    internal static async Task<bool> LockCurrentAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, byte[] fingerprint, CancellationToken token)
+    {
+        await using var current = new NpgsqlCommand("""
+            SELECT p.id FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
+                AND p.owner_user_id=d.owner_user_id AND p.enabled
+            WHERE d.owner_user_id=@owner AND harness_embedding_profile_fingerprint(p)=@fingerprint
+            FOR SHARE OF p,d;
+            """, connection, transaction);
+        current.Parameters.AddWithValue("owner", owner); current.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+        return await current.ExecuteScalarAsync(token) is Guid;
+    }
+}

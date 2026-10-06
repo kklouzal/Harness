@@ -35,6 +35,7 @@ try {
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname==='/api/agents') return route.fulfill({json:[{id:agentId,ownerUserId:'fixture-user',name:'Fixture agent',systemPrompt:''}]})
     if (pathname==='/api/agents/'+agentId+'/conversations') return route.fulfill({json:[]})
+    if (pathname==='/api/agents/'+agentId+'/memory-index') return route.fulfill({json:{pending:0,running:0,retrying:0,quarantined:0,maxAttempts:8,failures:[]}})
     if (pathname.startsWith(wikiBase)) {
       wikiRequests.push(url)
       if(pathname.endsWith('/maintenance'))return route.fulfill({status:503,json:{error:'Maintenance unavailable in fixture'}})

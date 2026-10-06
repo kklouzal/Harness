@@ -23,6 +23,10 @@ import {
 import { useChatHistory } from './useChatHistory.ts'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { compareCompactions, loadCompactionPage, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
+import { MemoryIndexPanel } from './MemoryIndexPanel.tsx'
+import { decodeExecJobScheduling, decodeExecJobsScheduling, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
+import { isRecord } from './jsonValues.ts'
 import {
   appendQueuedTurn,
   composerActionLabel,
@@ -138,6 +142,7 @@ import {
   execJobsPath,
   reconcileExecJobs,
   requestExecJobCancellation,
+  requestExecJobSettlement,
   type ExecJob,
   type ExecJobDetail,
   type ExecJobDetailRequest,
@@ -230,6 +235,7 @@ import type {
   Attachment,
   Conversation,
   ConversationCompaction,
+  MaintenanceFailure,
   ConversationGoalLedger,
   ConversationState,
   CurrentUser,
@@ -255,6 +261,8 @@ import {
   applyToolCallStart,
   conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
+  decodeRunProviderMetrics,
+  decodeRunsProviderMetrics,
   emptyErrors,
   initialConversationLoad,
   isConversationState,
@@ -266,6 +274,7 @@ import {
   reconcileConversationResource,
   releaseRequest,
   relevantError,
+  RunProviderMetricsDecodeError,
   setErrorChannel,
   shouldSubmitComposerKey,
   transitionConversationDeletion,
@@ -463,6 +472,7 @@ export function App() {
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [compactions, setCompactions] = useState<ConversationCompaction[]>([])
+  const [maintenanceFailures, setMaintenanceFailures] = useState<MaintenanceFailure[]>([])
   const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
   const [goalLedgerDeployment, setGoalLedgerDeployment] = useState<GoalLedgerDeploymentStatus | null>(null)
   const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
@@ -512,6 +522,7 @@ export function App() {
   const [execJobDetail, setExecJobDetail] = useState<ExecJobDetail | null>(null)
   const [execJobDetailLoading, setExecJobDetailLoading] = useState(false)
   const [execJobError, setExecJobError] = useState<string | null>(null)
+  const [execJobNotice, setExecJobNotice] = useState<{ conversationId: string; jobId: string; text: string } | null>(null)
   const [cancellingExecJobId, setCancellingExecJobId] = useState<string | null>(null)
   const execJobDetailRequestRef = useRef<ExecJobDetailRequest | null>(null)
   const [agentName, setAgentName] = useState('')
@@ -1597,6 +1608,7 @@ export function App() {
     setCompactions([])
     compactionPagingRef.current = null
     compactionSnapshotRef.current = null
+    setMaintenanceFailures([])
     setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
@@ -1607,6 +1619,7 @@ export function App() {
     setSelectedExecJobId(null)
     setExecJobDetail(null)
     setExecJobError(null)
+    setExecJobNotice(null)
     setPartialAssistant(null)
     setPartialReasoning(null)
     if (!selectedAgentId) return
@@ -1680,6 +1693,7 @@ export function App() {
     setCompactions([])
     compactionPagingRef.current = null
     compactionSnapshotRef.current = null
+    setMaintenanceFailures([])
     setHasEarlierCompactions(false)
     setGoalLedger(null)
     setToolCallStarts([])
@@ -1691,6 +1705,7 @@ export function App() {
     setExecJobDetail(null)
     setExecJobDetailLoading(false)
     setExecJobError(null)
+    setExecJobNotice(null)
     setCancellingExecJobId(null)
     execJobDetailRequestRef.current = null
     setPartialAssistant(null)
@@ -1718,6 +1733,7 @@ export function App() {
         : snapshot.toolExecutions)
       compactionSnapshotRef.current = snapshot.compactions
       setCompactions((current) => reconcileCompactionSnapshot(merge ? current : [], snapshot.compactions))
+      setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setGoalLedger(snapshot.goalLedger)
       setToolCallStarts((current) => reconcileToolCallStarts(
         current, snapshot.toolExecutions, snapshot.runs,
@@ -1874,15 +1890,15 @@ export function App() {
           api<ReasoningMessage[]>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages`, {
             signal: controller.signal,
           }),
-          api<Run[]>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
             signal: controller.signal,
-          }),
+          }).then(decodeRunsProviderMetrics),
           api<ToolExecution[]>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions`, {
             signal: controller.signal,
           }),
-          api<ExecJob[]>(execJobsPath(conversationId), {
+          api<unknown>(execJobsPath(conversationId), {
             signal: controller.signal,
-          }),
+          }).then(decodeExecJobsScheduling),
           loadRecentCompactions(conversationId, controller.signal),
           api<Attachment[]>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
             signal: controller.signal,
@@ -1969,6 +1985,7 @@ export function App() {
     setExecJobError(null)
     api<ExecJobDetail>(execJobDetailPath(conversationId, jobId), { signal: controller.signal })
       .then((detail) => {
+        decodeExecJobScheduling(detail)
         if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
           setExecJobDetail(detail)
         }
@@ -2545,15 +2562,25 @@ export function App() {
       }))
       if (selectedConversationIdRef.current === conversationId) {
         forceMessagesScrollToBottom()
-        // A fast provider can stream before this creation response returns. Preserve
-        // live state already received for this run while discarding unrelated residue.
-        setPartialAssistant((current) => retainPartialAssistantForRun(current, created.run.id))
-        setPartialReasoning((current) => retainPartialAssistantForRun(current, created.run.id))
-        setToolCallStarts((current) => retainToolCallStartsForRun(current, created.run.id))
-        setProviderProgress((current) => current?.runId === created.run.id ? current : null)
         setMessages((current) => current.some((message) => message.id === created.message.id)
           ? current : mergeOrdered(current, [created.message]))
-        setRuns((current) => reconcileRuns(current, [created.run]))
+        let acceptedRun: Run
+        try {
+          acceptedRun = decodeRunProviderMetrics(created.run)
+        } catch (reason) {
+          if (!(reason instanceof RunProviderMetricsDecodeError)) throw reason
+          setChannelError('mutation',
+            'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.',
+            { conversationId })
+          return
+        }
+        // A fast provider can stream before this creation response returns. Preserve
+        // live state for the validated run while discarding unrelated residue.
+        setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+        setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+        setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
+        setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
+        setRuns((current) => reconcileRuns(current, [acceptedRun]))
         setChannelError('mutation', null)
       }
     }).catch((reason: unknown) => {
@@ -2562,7 +2589,8 @@ export function App() {
       if (conflict) {
         const wakePending = reason.code === 'conversation_wake_pending'
         const conflictedRunId = latestRun?.id ?? null
-        return api<Run[]>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`).then((observedRuns) => {
+        return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`)
+          .then(decodeRunsProviderMetrics).then((observedRuns) => {
           const observedLatest = observedRuns.at(-1) ?? null
           const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
           if (selectedConversationIdRef.current === conversationId) {
@@ -2768,6 +2796,7 @@ export function App() {
         `/api/runs/${encodeURIComponent(runId)}/steer`,
         jsonRequest({ content: turn.content, requestId: turn.id }),
       )
+      let metricsRefreshError: string | null = null
       if (result.disposition === 'steered') {
         setQueuedTurnsByConversation((current) => ({
           ...current,
@@ -2789,12 +2818,16 @@ export function App() {
           ),
         }))
         try {
-          const cancelled = await api<Run>(`/api/runs/${encodeURIComponent(runId)}`)
+          const cancelled = await api<unknown>(`/api/runs/${encodeURIComponent(runId)}`)
+            .then(decodeRunProviderMetrics)
           if (selectedConversationIdRef.current === conversationId)
             setRuns((current) => reconcileRuns(current, [cancelled]))
-        } catch { /* The accepted restart and durable SSE snapshot remain authoritative. */ }
+        } catch (reason) {
+          // The restart is acknowledged; failed telemetry must not requeue its effects.
+          if (reason instanceof RunProviderMetricsDecodeError) metricsRefreshError = reason.message
+        }
       }
-      setChannelError('mutation', null)
+      setChannelError('mutation', metricsRefreshError, { conversationId })
     } catch (reason) {
       const sendAsNextTurn = reason instanceof ApiError
         && reason.status === 409
@@ -2815,10 +2848,14 @@ export function App() {
         ),
       }))
       try {
-        const observed = await api<Run>(`/api/runs/${encodeURIComponent(runId)}`)
+        const observed = await api<unknown>(`/api/runs/${encodeURIComponent(runId)}`)
+          .then(decodeRunProviderMetrics)
         if (selectedConversationIdRef.current === conversationId)
           setRuns((current) => reconcileRuns(current, [observed]))
-      } catch { /* SSE or the normal refresh remains the fallback. */ }
+      } catch (refreshReason) {
+        if (refreshReason instanceof RunProviderMetricsDecodeError && selectedConversationIdRef.current === conversationId)
+          setChannelError('mutation', refreshReason.message, { conversationId })
+      }
     } finally {
       setSteeringQueuedTurnId((current) => current === turn.id ? null : current)
     }
@@ -3622,7 +3659,8 @@ export function App() {
     setCancellingRunId(runId)
     setChannelError('mutation', null)
     try {
-      const cancelled = await api<Run>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' })
+      const cancelled = await api<unknown>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' })
+        .then(decodeRunProviderMetrics)
       if (selectedConversationIdRef.current === conversationId) {
         setPartialAssistant(null)
         setPartialReasoning(null)
@@ -3633,7 +3671,9 @@ export function App() {
       if (selectedConversationIdRef.current === conversationId) {
         setChannelError(
           'mutation',
-          reason instanceof Error ? reason.message : 'Could not cancel assistant run.',
+          reason instanceof RunProviderMetricsDecodeError
+            ? 'Cancellation accepted, but returned provider metrics are invalid; awaiting refreshed run state.'
+            : reason instanceof Error ? reason.message : 'Could not cancel assistant run.',
           { conversationId },
         )
       }
@@ -3647,10 +3687,20 @@ export function App() {
     const conversationId = selectedConversationId
     setCancellingExecJobId(job.id)
     setExecJobError(null)
+    setExecJobNotice(null)
     try {
       const cancelled = await requestExecJobCancellation<ExecJob>(api, conversationId, job.id)
       if (selectedConversationIdRef.current === conversationId) {
-        setExecJobs((current) => reconcileExecJobs(current, [cancelled]))
+        try {
+          const receipt = decodeExecJobScheduling(cancelled)
+          setExecJobs((current) => reconcileExecJobs(current, [receipt]))
+        } catch (reason) {
+          if (!(reason instanceof ExecJobSchedulingDecodeError)) throw reason
+          if (reason.receipt?.id === job.id && reason.receipt.status === 'cancelled')
+            setExecJobs((current) => reconcileExecJobs(current, [reason.receipt!]))
+          setExecJobError('Cancellation was acknowledged, but scheduling metadata was invalid. Waiting for canonical state; do not repeat the cancellation.')
+          setExecJobNotice({ conversationId, jobId: job.id, text: 'Cancellation was acknowledged; invalid returned scheduling metadata was discarded. The command was not replayed.' })
+        }
       }
     } catch (reason) {
       if (selectedConversationIdRef.current === conversationId) {
@@ -3658,7 +3708,7 @@ export function App() {
         if (conflict) {
           setExecJobError('This job is already terminal. Refreshing its durable state…')
           try {
-            const durable = await api<ExecJob>(execJobDetailPath(conversationId, job.id))
+            const durable = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
             if (selectedConversationIdRef.current === conversationId) {
               setExecJobs((current) => reconcileExecJobs(current, [durable]))
             }
@@ -3669,6 +3719,36 @@ export function App() {
           setExecJobError(reason instanceof Error ? reason.message : 'Could not cancel background job.')
         }
       }
+    } finally {
+      if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
+    }
+  }
+
+  async function settleExecJob(job: ExecJob) {
+    if (!selectedConversationId || cancellingExecJobId) return
+    const conversationId = selectedConversationId
+    setCancellingExecJobId(job.id)
+    setExecJobError(null)
+    setExecJobNotice(null)
+    try {
+      const result = await requestExecJobSettlement<unknown>(api, conversationId, job.id)
+      if (selectedConversationIdRef.current !== conversationId) return
+      setExecJobNotice({ conversationId, jobId: job.id, text: 'Settlement request acknowledged; refreshing canonical process state. The command was not replayed.' })
+      if (!isRecord(result) || result.jobId !== job.id || result.settlementConfirmed !== true)
+        throw new Error('Settlement request was acknowledged, but its confirmation metadata is invalid. Refresh canonical state; do not repeat automatically.')
+      setExecJobNotice({ conversationId, jobId: job.id, text: 'Process settlement confirmed. The command was not replayed.' })
+      try {
+        const receipt = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
+        if (selectedConversationIdRef.current !== conversationId) return
+        if (receipt.id !== job.id) throw new ExecJobSchedulingDecodeError()
+        setExecJobs((current) => reconcileExecJobs(current, [receipt]))
+      } catch (reason) {
+        if (selectedConversationIdRef.current === conversationId)
+          setExecJobError(`Process settlement was confirmed, but canonical state refresh failed: ${reason instanceof Error ? reason.message : 'unavailable'}. The command was not replayed.`)
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId)
+        setExecJobError(reason instanceof Error ? reason.message : 'Process settlement could not be confirmed; its capacity lease remains held.')
     } finally {
       if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
     }
@@ -3800,6 +3880,7 @@ export function App() {
                   title="Memory Wiki"
                   titleId="memory-wiki-title"
                 />
+                {selectedAgent && <MemoryIndexPanel agentId={selectedAgent.id} key={selectedAgent.id} request={api} />}
                 {selectedAgent && <details className="wiki-maintenance" aria-label="Memory maintenance status">
                   <summary><span><strong>Maintenance</strong><small>{wikiMaintenance ? `${wikiMaintenance.pageCount} pages · ${wikiMaintenance.dreamBacklog} awaiting review` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'}</small></span></summary>
                   <div className="wiki-maintenance-body">
@@ -4775,6 +4856,7 @@ export function App() {
               {!pendingCompaction && latestFailedCompaction && (
                 <ConversationCompactionBubble compaction={latestFailedCompaction} />
               )}
+              <MaintenanceFailureNotices failures={maintenanceFailures} />
               {providerActivityVisible && activeRun && (
                 <article className="provider-activity" aria-label="Assistant working" role="status">
                   <div className="message-header"><strong>Assistant working…</strong></div>
@@ -4895,7 +4977,8 @@ export function App() {
                   </span>
                 )}
                 {latestRun?.providerMetrics && (
-                  <span className="provider-metrics-status" role="status">
+                  <span className="provider-metrics-status" role="status"
+                    title="Counts and native timings describe the latest provider call. Client-observed TTFT runs from request dispatch to the first meaningful text, reasoning, or tool-call output. Derived rates are backend-computed phase averages for that same call; derived input excludes cached tokens.">
                     {providerMetricsLabel(latestRun.providerMetrics)}
                   </span>
                 )}
@@ -5000,6 +5083,8 @@ export function App() {
           jobs={visibleExecJobs}
           interactiveSessions={interactiveSessions}
           onCancel={(job) => void cancelExecJob(job)}
+          onSettle={(job) => void settleExecJob(job)}
+          notice={execJobNotice?.conversationId === selectedConversationId && execJobNotice.jobId === selectedExecJobId ? execJobNotice.text : null}
           onSelect={setSelectedExecJobId}
           onToggle={() => setExecJobsOpen((open) => !open)}
           open={execJobsOpen}

@@ -345,7 +345,9 @@ internal sealed class SubagentStore(
                 ELSE COALESCE(t.cancellation_reason,r.error) END,(SELECT content FROM messages m WHERE m.run_id=t.id AND m.role='assistant'
                 ORDER BY m.run_sequence DESC,m.id DESC LIMIT 1),
                 ARRAY(SELECT j.id FROM exec_jobs j WHERE j.conversation_id=t.child_conversation_id
-                    AND (j.status IN ('queued','running') OR EXISTS(SELECT 1 FROM conversation_wakes w
+                    AND (j.status IN ('queued','running')
+                        OR (j.started_at IS NOT NULL AND j.process_settled_at IS NULL)
+                        OR EXISTS(SELECT 1 FROM conversation_wakes w
                         WHERE w.kind='exec_job' AND w.source_id=j.id AND w.conversation_id=t.child_conversation_id
                             AND w.delivered_at IS NULL AND w.steering_run_id IS NOT NULL))
                     ORDER BY j.created_at,j.id LIMIT 16),

@@ -1,3 +1,5 @@
+using System.Security.Cryptography;
+using System.Text;
 using System.Text.Json;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
@@ -6,8 +8,469 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class ExecJobPostgreSqlTests
+public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
 {
+    [PostgreSqlFact]
+    public async Task ClaimPlanBoundsWaitingAndUsesIndexedDispatchHistoryWithoutExecutingCommands()
+    {
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(120));
+        var token = deadline.Token;
+        var fixtures = new List<Fixture>();
+        const int history = 1000;
+        const int queued = 64;
+        const int owners = 4;
+        var policy = new ExecJobSchedulingPolicy(2, 2, queued, 16);
+        try
+        {
+            for (var i = 0; i < owners; i++) fixtures.Add(await CreateFixture());
+            await using var connection = new NpgsqlConnection(fixtures[0].ConnectionString);
+            await connection.OpenAsync(token);
+            await using var transaction = await connection.BeginTransactionAsync(token);
+            await ExecJobSchedulingPolicy.LockAsync(connection, transaction, token);
+            await using (var vacant = new NpgsqlCommand($$"""
+                SELECT count(*) FROM exec_jobs WHERE status='queued' OR {{ExecJobSchedulingPolicy.OccupiedSql}};
+                """, connection, transaction))
+                Assert.Equal(0L, await vacant.ExecuteScalarAsync(token));
+
+            var count = history + queued;
+            var selected = Enumerable.Range(0, count).Select(i => fixtures[i % owners]).ToArray();
+            await using (var seed = new NpgsqlCommand("""
+                WITH source AS (
+                    SELECT *, ordinal<=@history AS historical,
+                           CASE WHEN ordinal<=@history THEN (ordinal-1)%8>=4 ELSE ordinal-@history<=2 END AS service,
+                           '2026-10-01T00:00:00Z'::timestamptz+ordinal*interval '1 millisecond' AS created
+                    FROM unnest(@jobs::uuid[],@tools::uuid[],@owners::uuid[],@agents::uuid[],
+                                @conversations::uuid[],@runs::uuid[]) WITH ORDINALITY
+                         AS synthetic(job,tool,owner,agent,conversation,run,ordinal)
+                ), tools AS (
+                    INSERT INTO tool_executions(id,owner_user_id,agent_id,conversation_id,run_id,
+                        sequence,run_sequence,provider_call_id,command,status,stdout,stderr,exit_code,
+                        requested_at,completed_at)
+                    SELECT tool,owner,agent,conversation,run,ordinal::int,ordinal::int,
+                           'plan_'||ordinal,'synthetic plan fixture; never executed','succeeded','{}','',0,
+                           created,created FROM source RETURNING id
+                )
+                INSERT INTO exec_jobs(id,owner_user_id,agent_id,conversation_id,originating_run_id,
+                    tool_execution_id,command,timeout_policy,timeout_seconds,status,created_at,
+                    started_at,completed_at,exit_code,output_drained,process_settled_at)
+                SELECT job,owner,agent,conversation,run,tool,'synthetic plan fixture; never executed',
+                       CASE WHEN service THEN 'unlimited' ELSE 'default' END,
+                       CASE WHEN service THEN -1 ELSE 3600 END,
+                       CASE WHEN historical THEN 'succeeded' ELSE 'queued' END,created,
+                       CASE WHEN historical THEN created+interval '1 millisecond' END,
+                       CASE WHEN historical THEN created+interval '2 milliseconds' END,
+                       CASE WHEN historical THEN 0 END,
+                       CASE WHEN historical THEN true END,
+                       CASE WHEN historical THEN created+interval '2 milliseconds' END
+                FROM source JOIN tools ON tools.id=source.tool;
+                ANALYZE exec_jobs;
+                """, connection, transaction) { CommandTimeout = 30 })
+            {
+                seed.Parameters.AddWithValue("history", history);
+                seed.Parameters.AddWithValue("jobs", Enumerable.Range(0, count).Select(_ => Guid.NewGuid()).ToArray());
+                seed.Parameters.AddWithValue("tools", Enumerable.Range(0, count).Select(_ => Guid.NewGuid()).ToArray());
+                seed.Parameters.AddWithValue("owners", selected.Select(fixture => fixture.UserId).ToArray());
+                seed.Parameters.AddWithValue("agents", selected.Select(fixture => fixture.AgentId).ToArray());
+                seed.Parameters.AddWithValue("conversations", selected.Select(fixture => fixture.ConversationId).ToArray());
+                seed.Parameters.AddWithValue("runs", selected.Select(fixture => fixture.RunId).ToArray());
+                await seed.ExecuteNonQueryAsync(token);
+            }
+            output.WriteLine("postgres={0}; runtime={1}; history={2}; queued={3}; finite_queued={4}; service_queued=2; owners={5}; lanes={6}+{7}; query_sha256={8}; no command execution or speedup claim",
+                connection.PostgreSqlVersion, Environment.Version, history, queued, queued - 2, owners,
+                policy.FiniteConcurrency, policy.ServiceConcurrency,
+                Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(ExecJobWorker.ClaimSql))));
+            for (var sample = 0; sample < 3; sample++)
+            {
+                await transaction.SaveAsync("claim_plan_sample", token);
+                await using var explain = new NpgsqlCommand("EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) " + ExecJobWorker.ClaimSql,
+                    connection, transaction)
+                { CommandTimeout = 30 };
+                explain.Parameters.AddWithValue("queue_limit", policy.MaxQueued);
+                explain.Parameters.AddWithValue("finite_limit", policy.FiniteConcurrency);
+                explain.Parameters.AddWithValue("service_limit", policy.ServiceConcurrency);
+                var raw = Assert.IsType<string>(await explain.ExecuteScalarAsync(token));
+                using var plan = JsonDocument.Parse(raw);
+                var root = plan.RootElement[0];
+                output.WriteLine("sample={0}; cache={1}; planning_ms={2}; execution_ms={3}; plan={4}", sample,
+                    sample == 0 ? "uncontrolled-after-seeding" : "warm-after-query",
+                    root.GetProperty("Planning Time").GetDouble(), root.GetProperty("Execution Time").GetDouble(), raw);
+                var nodes = Walk(root.GetProperty("Plan")).ToArray();
+                Assert.Equal(1d, root.GetProperty("Plan").GetProperty("Actual Rows").GetDouble());
+                var waiting = Assert.Single(nodes, node => node.TryGetProperty("Subplan Name", out var name)
+                    && name.GetString() == "CTE waiting");
+                Assert.InRange(waiting.GetProperty("Actual Rows").GetDouble(), 1, 2 * policy.MaxQueued);
+                var previous = nodes.Where(node => node.TryGetProperty("Alias", out var alias)
+                    && alias.GetString() is { } name && name.StartsWith("previous", StringComparison.Ordinal)
+                    && node.TryGetProperty("Relation Name", out var relation) && relation.GetString() == "exec_jobs").ToArray();
+                Assert.NotEmpty(previous);
+                Assert.All(previous, node =>
+                {
+                    Assert.True(node.TryGetProperty("Index Cond", out var condition), "Dispatch history lookup must be owner/conversation-keyed.");
+                    Assert.True(condition.GetString()!.Contains("owner_user_id", StringComparison.Ordinal)
+                        || condition.GetString()!.Contains("conversation_id", StringComparison.Ordinal));
+                    Assert.InRange(node.GetProperty("Actual Rows").GetDouble(), 0, 1);
+                });
+                await using (var claimed = new NpgsqlCommand("""
+                    SELECT count(*) FROM exec_jobs WHERE status='running';
+                    """, connection, transaction))
+                    Assert.Equal(1L, await claimed.ExecuteScalarAsync(token));
+                await transaction.RollbackAsync("claim_plan_sample", token);
+            }
+            await transaction.RollbackAsync(token);
+            await using var persisted = new NpgsqlCommand("SELECT count(*) FROM exec_jobs WHERE owner_user_id=ANY(@owners)", connection);
+            persisted.Parameters.AddWithValue("owners", fixtures.Select(fixture => fixture.UserId).ToArray());
+            Assert.Equal(0L, await persisted.ExecuteScalarAsync(token));
+        }
+        finally { await DeleteSchedulingFixtures(fixtures.ToArray()); }
+
+        static IEnumerable<JsonElement> Walk(JsonElement node)
+        {
+            yield return node;
+            if (!node.TryGetProperty("Plans", out var plans)) yield break;
+            foreach (var child in plans.EnumerateArray())
+                foreach (var descendant in Walk(child)) yield return descendant;
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task CancelledPendingLeaseSurvivesMetadataRecoveryUntilActualFencedProcessJoin()
+    {
+        var fixture = await CreateFixture();
+        var workspace = Workspace(fixture);
+        var runtime = new TestExecRuntime(workspace);
+        Task<ExecFileResult>? execution = null;
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, workspace, wake, broadcaster, cancellations, execRuntime: runtime);
+            using var worker = Worker(fixture, workspace, wake, cancellations, broadcaster, runtime: runtime);
+            var job = await InsertJob(fixture, "printf native-ready; while :; do sleep 1; done", "unlimited", -1);
+            Assert.Equal(job, (await worker.ClaimAsync())!.Id);
+            var fence = runtime.FileExecutionFence;
+            var stdout = ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stdout.log");
+            var stderr = ExecJobStore.JobOutputPath(fixture.ConversationId, job, "stderr.log");
+            await PersistFixtureFence(fixture, job, fence);
+            execution = runtime.ExecuteBackgroundAsync(fixture.AgentId, job, fence,
+                "printf native-ready; while :; do sleep 1; done", stdout, stderr, null, TestContext.Current.CancellationToken);
+            var output = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), stdout);
+            using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10)))
+                while (!File.Exists(output) || new FileInfo(output).Length == 0)
+                    await Task.Delay(20, deadline.Token);
+            Assert.False(execution.IsCompleted);
+            await store.CancelAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken);
+            await Scalar<int>(fixture.ConnectionString,
+                "UPDATE exec_jobs SET output_drained=false WHERE id=@id RETURNING 1", job);
+            await worker.InterruptRunningAsync(TestContext.Current.CancellationToken);
+            var held = await store.ReadCapacityAsync(fixture.UserId, TestContext.Current.CancellationToken);
+            Assert.Equal(1, held.ServiceOccupied);
+            Assert.Equal(1, held.ServiceQuarantined);
+            Assert.False(await Scalar<bool>(fixture.ConnectionString,
+                "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
+            var cutoff = await Scalar<DateTime>(fixture.ConnectionString, "SELECT clock_timestamp() WHERE @id IS NOT NULL", job);
+            var proof = await runtime.RecoverFileExecutionsAsync(TestContext.Current.CancellationToken);
+            Assert.True(proof.SettlementConfirmed);
+            Assert.True((await execution.WaitAsync(TimeSpan.FromSeconds(10))).ProcessSettlementConfirmed);
+            await worker.InterruptRunningAsync(TestContext.Current.CancellationToken, proof, cutoff);
+            Assert.True(await Scalar<bool>(fixture.ConnectionString,
+                "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
+            Assert.Equal("cancelled", await Scalar<string>(fixture.ConnectionString, "SELECT status FROM exec_jobs WHERE id=@id", job));
+            Assert.Equal(0, (await store.ReadCapacityAsync(fixture.UserId, TestContext.Current.CancellationToken)).ServiceOccupied);
+        }
+        finally
+        {
+            await runtime.RecoverFileExecutionsAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(25));
+            if (execution is not null) await execution.WaitAsync(TimeSpan.FromSeconds(10));
+            await DeleteSchedulingFixtures(fixture);
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task OwnerScopedSettlementFencesUnregisteredArrivalAndNeverUsesOutputDrainAsProof()
+    {
+        var fixture = await CreateFixture();
+        var foreign = await CreateFixture();
+        try
+        {
+            var runtime = new TestExecRuntime(Workspace(fixture));
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations, execRuntime: runtime);
+            using var worker = Worker(fixture, Workspace(fixture), wake, cancellations, broadcaster, runtime: runtime);
+            var job = await InsertJob(fixture, "printf no-replay");
+            await worker.ClaimAsync();
+            await PersistFixtureFence(fixture, job, runtime.FileExecutionFence);
+            await store.CancelAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken);
+            await Scalar<int>(fixture.ConnectionString, "UPDATE exec_jobs SET output_drained=true WHERE id=@id RETURNING 1", job);
+            Assert.Equal(1, (await store.ReadCapacityAsync(fixture.UserId, TestContext.Current.CancellationToken)).FiniteOccupied);
+            Assert.False((await store.SettleAsync(foreign.UserId, foreign.ConversationId, job, TestContext.Current.CancellationToken)).Found);
+            Assert.Equal(0, runtime.FileState.Retained);
+            var settled = await store.SettleAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken);
+            Assert.True(settled.Found);
+            Assert.True(settled.Confirmed);
+            Assert.Equal(1, runtime.FileState.Retained);
+            Assert.True((await store.SettleAsync(fixture.UserId, fixture.ConversationId, job, TestContext.Current.CancellationToken)).Confirmed);
+            Assert.Equal(1, runtime.FileState.Retained);
+            Assert.Equal(0, (await store.ReadCapacityAsync(fixture.UserId, TestContext.Current.CancellationToken)).FiniteOccupied);
+            Assert.True(await Scalar<bool>(fixture.ConnectionString,
+                "SELECT process_settled_at IS NOT NULL FROM exec_jobs WHERE id=@id", job));
+        }
+        finally { await DeleteSchedulingFixtures(fixture, foreign); }
+    }
+
+    private static async Task PersistFixtureFence(Fixture fixture, Guid job, ExecFileFence fence)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            UPDATE exec_jobs SET execution_runtime_instance_id=@instance,execution_runtime_generation=@generation
+            WHERE id=@job AND owner_user_id=@owner AND conversation_id=@conversation;
+            """, connection);
+        command.Parameters.AddWithValue("instance", fence.RuntimeInstanceId);
+        command.Parameters.AddWithValue("generation", fence.Generation);
+        command.Parameters.AddWithValue("job", job);
+        command.Parameters.AddWithValue("owner", fixture.UserId);
+        command.Parameters.AddWithValue("conversation", fixture.ConversationId);
+        Assert.Equal(1, await command.ExecuteNonQueryAsync());
+    }
+    [PostgreSqlFact]
+    public async Task ConcurrentClaimsReserveIndependentFiniteAndServiceSlotsGlobally()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            using var first = Worker(fixture, Workspace(fixture), wake, cancellations, broadcaster);
+            using var second = Worker(fixture, Workspace(fixture), wake, cancellations, broadcaster);
+            for (var i = 0; i < 3; i++) await InsertJob(fixture, "printf service", "unlimited", -1);
+            for (var i = 0; i < 4; i++) await InsertJob(fixture, "printf finite");
+            var claims = await Task.WhenAll(Enumerable.Range(0, 10).Select(i => (i % 2 == 0 ? first : second).ClaimAsync()));
+            Assert.Equal(4, claims.Count(claim => claim is not null));
+            Assert.Equal(2, claims.Count(claim => claim?.TimeoutSeconds == -1));
+            Assert.Equal(2, claims.Count(claim => claim is { TimeoutSeconds: > 0 }));
+            Assert.Equal(4L, await Scalar<long>(fixture.ConnectionString,
+                "SELECT count(*) FROM exec_jobs WHERE owner_user_id=@id AND status='running'", fixture.UserId));
+            Assert.Null(await second.ClaimAsync());
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ConcurrentServiceAdmissionsRejectExhaustionWithoutCreatingJobs()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var policy = new ExecJobSchedulingPolicy(1, 1, 8, 8);
+            var store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations, schedulingPolicy: policy);
+            var tools = new List<Guid>();
+            for (var i = 0; i < 8; i++) tools.Add(await PrepareAdmissionTool(fixture));
+            var results = await Task.WhenAll(tools.Select(tool => AdmitForTest(store, fixture, tool, -1)));
+            Assert.Single(results, result => result is null);
+            Assert.All(results.Where(result => result is not null), result => Assert.Equal("service_capacity", result!.Reason));
+            Assert.Equal(1L, await Scalar<long>(fixture.ConnectionString,
+                "SELECT count(*) FROM exec_jobs WHERE owner_user_id=@id", fixture.UserId));
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
+    [PostgreSqlFact]
+    public async Task FiniteAdmissionEnforcesGlobalQueueAndOwnerBoundsAtomically()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations,
+                schedulingPolicy: new ExecJobSchedulingPolicy(1, 1, 2, 4));
+            var tools = new List<Guid>();
+            for (var i = 0; i < 8; i++) tools.Add(await PrepareAdmissionTool(fixture));
+            var results = await Task.WhenAll(tools.Select(tool => AdmitForTest(store, fixture, tool, 3600)));
+            Assert.Equal(2, results.Count(result => result is null));
+            Assert.All(results.Where(result => result is not null), result => Assert.Equal("global_queue", result!.Reason));
+            store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations,
+                schedulingPolicy: new ExecJobSchedulingPolicy(1, 1, 64, 2));
+            var rejected = await AdmitForTest(store, fixture, tools[0], 3600);
+            Assert.NotNull(rejected);
+            Assert.Equal("owner_outstanding", rejected.Reason);
+            Assert.Equal(2L, await Scalar<long>(fixture.ConnectionString,
+                "SELECT count(*) FROM exec_jobs WHERE owner_user_id=@id", fixture.UserId));
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
+    [PostgreSqlFact]
+    public async Task FairClaimsGiveAnotherOwnerAndConversationTheirTurn()
+    {
+        var first = await CreateFixture();
+        var otherOwner = await CreateFixture();
+        var otherConversation = first with { ConversationId = Guid.NewGuid(), RunId = Guid.NewGuid() };
+        try
+        {
+            await using (var connection = new NpgsqlConnection(first.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Fairness');
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status) VALUES(@run,@owner,@conversation,'queued');
+                    """, connection);
+                command.Parameters.AddWithValue("conversation", otherConversation.ConversationId);
+                command.Parameters.AddWithValue("owner", first.UserId);
+                command.Parameters.AddWithValue("agent", first.AgentId);
+                command.Parameters.AddWithValue("run", otherConversation.RunId);
+                await command.ExecuteNonQueryAsync();
+            }
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            using var worker = Worker(first, Workspace(first), wake, cancellations, broadcaster,
+                schedulingPolicy: new ExecJobSchedulingPolicy(4, 1, 64, 16));
+            var firstJob = await InsertJob(first, "printf oldest");
+            await InsertJob(first, "printf same-conversation");
+            var otherConversationJob = await InsertJob(otherConversation, "printf another-conversation");
+            var otherOwnerJob = await InsertJob(otherOwner, "printf another-owner");
+            Assert.Equal(firstJob, (await worker.ClaimAsync())!.Id);
+            Assert.Equal(otherOwnerJob, (await worker.ClaimAsync())!.Id);
+            Assert.Equal(otherConversationJob, (await worker.ClaimAsync())!.Id);
+        }
+        finally { await DeleteSchedulingFixtures(first, otherOwner); }
+    }
+
+    [PostgreSqlFact]
+    public async Task CancellationRetainsLeaseUntilSettlementAndStartedWaitDoesNotClaimServiceReadiness()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var policy = new ExecJobSchedulingPolicy(1, 1, 64, 16);
+            var store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations, schedulingPolicy: policy);
+            using var worker = Worker(fixture, Workspace(fixture), wake, cancellations, broadcaster, schedulingPolicy: policy);
+            var first = await InsertJob(fixture, "printf cancelled-before-runtime");
+            var second = await InsertJob(fixture, "printf queued");
+            var wait = store.GetProviderPayloadAsync(fixture.UserId, fixture.ConversationId, first,
+                TestContext.Current.CancellationToken, TimeSpan.FromSeconds(10), 0, waitForStart: true);
+            var claim = (await worker.ClaimAsync())!;
+            Assert.Equal(first, claim.Id);
+            var payload = JsonSerializer.SerializeToElement(await wait.WaitAsync(TimeSpan.FromSeconds(10)));
+            Assert.Equal("running", payload.GetProperty("status").GetString());
+            Assert.Equal("application_check_required", payload.GetProperty("scheduling").GetProperty("readiness").GetString());
+            Assert.Equal(JsonValueKind.Null, payload.GetProperty("scheduling").GetProperty("service_ready").ValueKind);
+            var terminalWait = store.GetProviderPayloadAsync(fixture.UserId, fixture.ConversationId, first,
+                TestContext.Current.CancellationToken, TimeSpan.FromSeconds(10), 0);
+            await store.CancelAsync(fixture.UserId, fixture.ConversationId, first, TestContext.Current.CancellationToken);
+            Assert.Equal("cancelled", JsonSerializer.SerializeToElement(await terminalWait).GetProperty("status").GetString());
+            Assert.Null(await worker.ClaimAsync());
+            await worker.RunAsync(claim);
+            Assert.Equal(second, (await worker.ClaimAsync())!.Id);
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
+    private static async Task<Guid> PrepareAdmissionTool(Fixture fixture)
+    {
+        var job = await InsertJob(fixture, "printf admission-fixture");
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("DELETE FROM exec_jobs WHERE id=@id RETURNING tool_execution_id", connection);
+        command.Parameters.AddWithValue("id", job);
+        return (Guid)(await command.ExecuteScalarAsync())!;
+    }
+
+    [PostgreSqlFact]
+    public async Task AdmissionFailureIsPersistedAsStructuredToolErrorWithoutAnotherJob()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            using var cancellations = new ExecJobCancellationCoordinator();
+            using var wake = new ExecJobWakeSignal();
+            var store = Store(fixture, Workspace(fixture), wake, broadcaster, cancellations,
+                schedulingPolicy: new ExecJobSchedulingPolicy(1, 1, 64, 16));
+            // Accepted background work belongs to an earlier completed run;
+            // the next claimed run starts its own tool sequence at one.
+            var serviceRun = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync();
+                await using var insert = new NpgsqlCommand("""
+                    INSERT INTO runs(id,owner_user_id,conversation_id,status)
+                        VALUES(@run,@owner,@conversation,'succeeded');
+                    """, connection);
+                insert.Parameters.AddWithValue("run", serviceRun);
+                insert.Parameters.AddWithValue("owner", fixture.UserId);
+                insert.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                await insert.ExecuteNonQueryAsync();
+            }
+            await InsertJob(fixture with { RunId = serviceRun }, "printf reserved-service", "unlimited", -1);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            { ProviderConfigurationJson = ThinkingTestConfiguration.Boolean };
+            var calls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++calls == 1
+                ? Sse(ToolStream("rejected_service", ExecTool.Name,
+                    "{\"command\":\"printf rejected-service\",\"background\":true,\"timeout_seconds\":-1}"))
+                : Sse(TextStream("Admission rejected; no service was started.")))));
+            var factory = new FixedClientFactory(client);
+            var adapter = new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+            await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString, Workspace(fixture), claim,
+                adapter.TurnExecutor, adapter, ProviderCapabilities.DeferredToolExecution,
+                execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096));
+            var payload = JsonSerializer.Deserialize<JsonElement>(await Scalar<string>(fixture.ConnectionString,
+                "SELECT provider_result_content FROM tool_executions WHERE owner_user_id=@id AND status='execution_failed'", fixture.UserId));
+            Assert.Equal("background_exec_capacity_exhausted", payload.GetProperty("code").GetString());
+            Assert.Equal("service_capacity", payload.GetProperty("reason").GetString());
+            Assert.False(payload.TryGetProperty("job_id", out _));
+            Assert.Equal(1L, await Scalar<long>(fixture.ConnectionString,
+                "SELECT count(*) FROM exec_jobs WHERE owner_user_id=@id", fixture.UserId));
+            Assert.Equal(2, calls);
+        }
+        finally { await DeleteSchedulingFixtures(fixture); }
+    }
+
+    private static async Task<ExecJobAdmissionException?> AdmitForTest(ExecJobStore store, Fixture fixture, Guid tool, int timeout)
+    {
+        await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+        await connection.OpenAsync();
+        await using var transaction = await connection.BeginTransactionAsync();
+        try
+        {
+            var claim = new RunWorker.RunClaim(fixture.RunId, fixture.UserId, fixture.ConversationId,
+                Guid.NewGuid(), "Fixture", "llamacpp", new Uri("http://stub/"), "fixture", null, TimeSpan.FromSeconds(30));
+            await store.EnqueueAsync(claim, fixture.AgentId, tool, "printf admission-fixture",
+                timeout == -1 ? "unlimited" : "override", timeout, false, connection, transaction, TestContext.Current.CancellationToken);
+            await transaction.CommitAsync();
+            return null;
+        }
+        catch (ExecJobAdmissionException failure)
+        {
+            await transaction.RollbackAsync();
+            return failure;
+        }
+    }
+
+    private static async Task DeleteSchedulingFixtures(params Fixture[] fixtures)
+    {
+        foreach (var fixture in fixtures)
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+            Directory.Delete(Workspace(fixture).RootPath, true);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task JobReadsReportNoticeDispositionWithoutAcknowledgingIt()
     {
@@ -766,26 +1229,30 @@ public sealed class ExecJobPostgreSqlTests
         ExecJobWakeSignal wake, AssistantDeltaBroadcaster broadcaster,
         ExecJobCancellationCoordinator cancellations,
         ConversationWakeStore? conversationWakeStore = null,
-        ConversationWakeSignal? conversationWakeSignal = null) => new(
+        ConversationWakeSignal? conversationWakeSignal = null,
+        ExecJobSchedulingPolicy? schedulingPolicy = null,
+        IExecRuntime? execRuntime = null) => new(
         PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
         workspace, wake, broadcaster, cancellations,
-        conversationWakeStore, conversationWakeSignal);
+        conversationWakeStore, conversationWakeSignal, schedulingPolicy, execRuntime);
 
     private static ExecJobWorker Worker(Fixture fixture, WorkspaceSettings workspace,
         ExecJobWakeSignal wake, ExecJobCancellationCoordinator cancellations,
         AssistantDeltaBroadcaster broadcaster,
         ConversationWakeStore? conversationWakeStore = null,
-        ConversationWakeSignal? conversationWakeSignal = null)
+        ConversationWakeSignal? conversationWakeSignal = null,
+        ExecJobSchedulingPolicy? schedulingPolicy = null,
+        TestExecRuntime? runtime = null)
     {
         var readiness = new DatabaseInitializationReadiness();
         readiness.MarkReady();
         return new ExecJobWorker(
             PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
             workspace, wake, cancellations, readiness, broadcaster,
-            new TestExecRuntime(workspace),
+            runtime ?? new TestExecRuntime(workspace),
             NullLogger<ExecJobWorker>.Instance,
             conversationWakeStore,
-            conversationWakeSignal);
+            conversationWakeSignal, schedulingPolicy: schedulingPolicy);
     }
 
     private static WorkspaceSettings Workspace(Fixture fixture)
@@ -800,6 +1267,18 @@ public sealed class ExecJobPostgreSqlTests
         Func<Task<RuntimeLifecycleSnapshot?>>? lifecycle = null,
         Func<CancellationToken, Task<ExecFileResult>>? fileExecution = null) : IExecRuntime
     {
+        private readonly TrackedFileExecutionRegistry _files = new(Guid.NewGuid());
+        internal ExecFileRuntimeState FileState => _files.State();
+        public ExecFileFence FileExecutionFence => _files.State().Fence;
+        public Task<ExecFileControlResult> RecoverFileExecutionsAsync(CancellationToken token) =>
+            _files.ResetAsync(FileExecutionFence, token);
+        public Task<ExecFileControlResult> CancelFileExecutionAsync(ExecFileFence fence, Guid id, CancellationToken token) =>
+            _files.CancelAndJoinAsync(fence, id, token);
+        public Task<ExecFileResult> ExecuteBackgroundAsync(Guid agentId, Guid id, ExecFileFence fence, string command,
+            string stdoutPath, string stderrPath, TimeSpan? timeout, CancellationToken token) =>
+            _files.DispatchAsync(fence, id, (owner, lifetime) => fileExecution?.Invoke(lifetime)
+                ?? ExecFileExecution.ExecuteAsync(command, workspaces.EnsureAgentWorkspace(agentId), stdoutPath, stderrPath,
+                    timeout, lifetime, false, owner), CancellationToken.None).WaitAsync(token);
         public Task<RuntimeLifecycleSnapshot?> GetLifecycleAsync(CancellationToken cancellationToken) =>
             lifecycle?.Invoke() ?? Task.FromResult<RuntimeLifecycleSnapshot?>(null);
 
