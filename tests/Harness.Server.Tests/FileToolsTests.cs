@@ -604,7 +604,11 @@ public sealed class FileToolsTests : IDisposable
         Directory.CreateDirectory(Path("dir"));
 
         Assert.Equal("invalid_utf8", (await Read("binary.bin")).Code);
-        Assert.Equal("invalid_path", (await Read(Path("binary.bin"))).Code);
+        // An absolute path inside this workspace names the same confined file; others stay invalid.
+        var absolute = await Read(Path("binary.bin"));
+        Assert.Equal(("invalid_utf8", "binary.bin"), (absolute.Code, absolute.Path));
+        Assert.NotNull(absolute.Note);
+        Assert.Equal("invalid_path", (await Read("/etc/hostname")).Code);
         Assert.Equal("path_outside_workspace", (await Read("../outside")).Code);
         Assert.Equal("not_file", (await Read("dir")).Code);
         Assert.Equal("not_found", (await Read("missing")).Code);
@@ -714,7 +718,7 @@ public sealed class FileToolsTests : IDisposable
         var missing = await Edit("missing.txt", "target", "changed", staleExpectedHash);
         Assert.Equal(("conflict", "missing_match", "unique_relocation", false, Sha(missingBefore)),
             (missing.Outcome, missing.Code, missing.Strategy, missing.Changed, missing.CurrentSha256));
-        Assert.Contains("read the current file", missing.Error, StringComparison.Ordinal);
+        Assert.Contains("file has changed since expected_sha256 was read", missing.Error, StringComparison.Ordinal);
         Assert.Equal(missingBefore, await File.ReadAllBytesAsync(Path("missing.txt")));
 
         await File.WriteAllTextAsync(Path("duplicate.txt"), "target target", new UTF8Encoding(false));
@@ -722,7 +726,8 @@ public sealed class FileToolsTests : IDisposable
         var duplicate = await Edit("duplicate.txt", "target", "changed", staleExpectedHash);
         Assert.Equal(("conflict", "duplicate_match", "unique_relocation", false, Sha(duplicateBefore)),
             (duplicate.Outcome, duplicate.Code, duplicate.Strategy, duplicate.Changed, duplicate.CurrentSha256));
-        Assert.Contains("longer exact unique target", duplicate.Error, StringComparison.Ordinal);
+        Assert.Contains("matches exactly once", duplicate.Error, StringComparison.Ordinal);
+        Assert.Contains("file has changed since expected_sha256 was read", duplicate.Error, StringComparison.Ordinal);
         Assert.Equal(duplicateBefore, await File.ReadAllBytesAsync(Path("duplicate.txt")));
     }
 
@@ -783,7 +788,8 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(("error", "invalid_utf8", false), (invalid.Outcome, invalid.Code, invalid.Changed));
         Assert.Equal(new byte[] { 0xff, 0x00 }, await File.ReadAllBytesAsync(Path("bad.bin")));
 
-        Assert.Equal("invalid_path", (await Edit(Path("bad.bin"), "x", "y", new string('a', 64))).Code);
+        Assert.Equal("invalid_utf8", (await Edit(Path("bad.bin"), "x", "y", new string('a', 64))).Code);
+        Assert.Equal("invalid_path", (await Edit("/etc/hostname", "x", "y", new string('a', 64))).Code);
         Assert.Equal("path_outside_workspace", (await Edit("../bad", "x", "y", new string('a', 64))).Code);
     }
 
@@ -926,7 +932,8 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(before, await File.ReadAllBytesAsync(Path("bad.bin")));
 
         Directory.CreateDirectory(Path("directory"));
-        Assert.Equal("invalid_path", (await Create(Path("bad.bin"), "x")).Code);
+        Assert.Equal("already_exists", (await Create(Path("bad.bin"), "x")).Code);
+        Assert.Equal("invalid_path", (await Create("/etc/harness-file-tool-test", "x")).Code);
         Assert.Equal("path_outside_workspace", (await Create("../bad", "x")).Code);
         Assert.Equal("not_file", (await Create("directory", "x")).Code);
     }

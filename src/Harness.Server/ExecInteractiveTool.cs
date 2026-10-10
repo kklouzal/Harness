@@ -18,6 +18,15 @@ internal static class ExecInteractiveTool
     internal static readonly TimeSpan InputObservationQuietPeriod = TimeSpan.FromMilliseconds(250);
     internal static readonly TimeSpan MaxSessionLifetime = TimeSpan.FromHours(1);
 
+    // Argument-name aliases (alias -> canonical top-level property) for the central argument
+    // normalizer; this parser stays strict. 'session' was observed in production (2026-09-05)
+    // and can only mean the session_id returned by start.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["session"] = "session_id" };
+
+    private static readonly string[] Properties =
+        ["action", "command", "session_id", "input", "input_hex", "raw", "wait_seconds", "rows", "columns"];
+
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Control interactive CLIs/REPLs in a run-scoped PTY; exec is for one-shot commands. start: command, no " +
@@ -30,7 +39,8 @@ internal static class ExecInteractiveTool
                 action = new
                 {
                     type = "string",
-                    @enum = new[] { "start", "interact", "close" }
+                    @enum = new[] { "start", "interact", "close" },
+                    description = "start: run command; interact: send input and/or read new output (no input polls); close: end session."
                 },
                 command = new
                 {
@@ -43,7 +53,7 @@ internal static class ExecInteractiveTool
                 {
                     type = "string",
                     format = "uuid",
-                    description = "interact/close: ID returned by start."
+                    description = "interact/close: ID returned by start in this run."
                 },
                 input = new
                 {
@@ -185,12 +195,14 @@ internal static class ExecInteractiveTool
                         columns = parsedColumns;
                         break;
                     default:
-                        return Invalid($"Interactive exec arguments contain unsupported property '{Bound(property.Name)}'.");
+                        return Invalid(FileTools.UnsupportedPropertyError("Interactive exec", property.Name, Properties));
                 }
             }
 
             if (action is not ("start" or "interact" or "close"))
-                return Invalid("Interactive exec argument 'action' must be 'start', 'interact', or 'close'.");
+                return Invalid("Interactive exec argument 'action' must be 'start' (run command in a new PTY), " +
+                               "'interact' (send input and/or read new output; omit input to poll), or 'close' " +
+                               "(end the session).");
             if (command is not null
                 && (string.IsNullOrWhiteSpace(command) || !TextBounds.IsPersistable(command)
                     || command.Length > ExecTool.MaxCommandLength))
@@ -232,7 +244,7 @@ internal static class ExecInteractiveTool
                 return Invalid("Interactive exec action 'close' does not accept 'input', 'input_hex', 'raw', 'rows', 'columns', or 'wait_seconds'.");
 
             if (seen.Contains("raw") && string.IsNullOrEmpty(input))
-                return Invalid("Interactive exec argument 'raw' requires nonempty 'input'.");
+                return Invalid("Interactive exec argument 'raw' requires nonempty 'input'; omit 'raw' when polling.");
 
             if (input?.Length == 0) input = null;
 
@@ -248,9 +260,14 @@ internal static class ExecInteractiveTool
                 columns);
             return true;
         }
-        catch (Exception exception) when (exception is JsonException or InvalidOperationException)
+        catch (JsonException exception)
         {
-            return Invalid("Interactive exec arguments were not valid JSON.");
+            return Invalid($"Interactive exec arguments were not valid JSON ({FileTools.JsonFailureReason(exception)}). " +
+                           "Send one JSON object and escape quotes, backslashes and newlines inside strings.");
+        }
+        catch (InvalidOperationException)
+        {
+            return Invalid("Interactive exec arguments must contain valid Unicode.");
         }
         finally
         {

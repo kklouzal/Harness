@@ -254,8 +254,17 @@ internal sealed class InteractiveSessionManager(
             if (_sessions.TryGetValue(sessionId, out var requested)
                 && requested.AgentId == agentId && requested.RunId == runId)
                 return (requested, null);
-            return (null, Error(sessionId,
-                "Interactive session was not found for this run."));
+            // Sessions are run-scoped: an ID from an earlier run (or another agent) is never adopted.
+            var current = _sessions.Values
+                .Where(session => session.AgentId == agentId && session.RunId == runId && !session.IsStopping)
+                .OrderBy(session => session.StartedAt)
+                .Select(session => session.SessionId)
+                .ToArray();
+            return (null, Error(sessionId, current.Length == 0
+                ? "Interactive session was not found for this run. Sessions end with the run that started " +
+                  "them; use action 'start' to open a new one."
+                : "Interactive session was not found for this run. Active sessions in this run: " +
+                  string.Join(", ", current) + "."));
         }
 
         var sessions = _sessions.Values

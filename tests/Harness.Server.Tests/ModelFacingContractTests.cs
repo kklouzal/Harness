@@ -222,7 +222,8 @@ public sealed class ModelFacingContractTests
     {
         Assert.Contains("incomplete", FileTools.ListToolDefinition.Description);
         Assert.Contains("not proof of absence", FileTools.SearchToolDefinition.Description);
-        Assert.Contains("copy expected_sha256 from file_read", FileTools.EditToolDefinition.Description);
+        Assert.Contains("copied from file_read, whitespace included", FileTools.EditToolDefinition.Description);
+        Assert.Contains("expected_sha256 optional", FileTools.EditToolDefinition.Description);
         Assert.Contains("require_sha256_match=true", FileTools.EditToolDefinition.Description);
         Assert.Contains("Ranked subset, not proof of absence", MemoryTools.SearchToolDefinition.Description);
         Assert.Contains("ranking not guaranteed", MemoryTools.EditToolDefinition.Description);

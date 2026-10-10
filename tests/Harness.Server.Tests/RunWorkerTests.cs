@@ -2341,7 +2341,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 fixture.ConnectionString, fixture.RunId));
             Assert.Equal("timed_out", execution.Status);
             Assert.Equal(
-                "Foreground command exceeded the configured 1 second timeout.",
+                ExecTool.ForegroundTimeoutMessage(TimeSpan.FromSeconds(1)),
                 execution.Error);
             foreach (var request in requests) request.Dispose();
         }
@@ -2476,7 +2476,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 fixture.ConnectionString, fixture.RunId));
             Assert.Equal("timed_out", execution.Status);
             Assert.Equal(
-                "Foreground command exceeded the configured 1 second timeout.",
+                ExecTool.ForegroundTimeoutMessage(TimeSpan.FromSeconds(1)),
                 execution.Error);
             using var result = JsonDocument.Parse(execution.ProviderResultContent!);
             Assert.Equal("timed_out", result.RootElement.GetProperty("status").GetString());
@@ -2835,7 +2835,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(0, executions[0].ExitCode);
             Assert.Null(executions[0].Error);
             Assert.Null(executions[1].ExitCode);
-            Assert.Contains("create-only mode does not overwrite", executions[1].Error,
+            Assert.Contains("without expected_sha256 only creates new files", executions[1].Error,
                 StringComparison.Ordinal);
             Assert.Equal(0, executions[2].ExitCode);
             Assert.Null(executions[2].Error);
@@ -3004,8 +3004,9 @@ public sealed partial class RunWorkerPostgreSqlTests
                     result.RootElement.GetProperty("before_sha256").GetString());
                 Assert.Equal(JsonValueKind.Null,
                     result.RootElement.GetProperty("after_sha256").ValueKind);
-                Assert.Contains("read the file", result.RootElement.GetProperty("error").GetString(),
+                Assert.Contains("copy old_text exactly", result.RootElement.GetProperty("error").GetString(),
                     StringComparison.Ordinal);
+                Assert.False(string.IsNullOrWhiteSpace(result.RootElement.GetProperty("hint").GetString()));
             }
             var duplicateFollowup = requests[2].RootElement.GetProperty("messages").EnumerateArray().ToArray();
             using (var result = JsonDocument.Parse(duplicateFollowup[^1].GetProperty("content").GetString()!))
@@ -3017,7 +3018,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     .ToLowerInvariant(), result.RootElement.GetProperty("before_sha256").GetString());
                 Assert.Equal(JsonValueKind.Null,
                     result.RootElement.GetProperty("after_sha256").ValueKind);
-                Assert.Contains("longer exact unique target", result.RootElement.GetProperty("error").GetString(),
+                Assert.Contains("matches exactly once", result.RootElement.GetProperty("error").GetString(),
                     StringComparison.Ordinal);
             }
             Assert.Equal(missingBefore, await File.ReadAllBytesAsync(Path.Combine(workspace, "missing.txt")));
@@ -3031,8 +3032,8 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("execution_failed", execution.Status);
                 Assert.Null(execution.ExitCode);
             });
-            Assert.Contains("read the file", executions[0].Error, StringComparison.Ordinal);
-            Assert.Contains("longer exact unique target", executions[1].Error, StringComparison.Ordinal);
+            Assert.Contains("copy old_text exactly", executions[0].Error, StringComparison.Ordinal);
+            Assert.Contains("matches exactly once", executions[1].Error, StringComparison.Ordinal);
             foreach (var request in requests) request.Dispose();
         }
         finally

@@ -135,14 +135,17 @@ internal sealed class AssistantAttachmentService(
         AttachFileArguments arguments,
         CancellationToken cancellationToken)
     {
+        var path = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var pathNote);
+        if (Path.IsPathFullyQualified(path))
+            throw new IOException(WorkspacePathNormalization.OutsideWorkspaceMessage(workspace));
         var bytes = await ReadWorkspaceFileAsync(
-            workspace, arguments.Path, cancellationToken);
-        var fileName = Path.GetFileName(arguments.Path);
+            workspace, path, cancellationToken);
+        var fileName = Path.GetFileName(path);
         if (!AttachmentEndpoints.TryFileName(fileName, out fileName))
             throw new IOException("The workspace file name is invalid for an attachment.");
         return await PersistAsync(
             claim, agentId, toolExecutionId, workspace, AttachFileTool.Name,
-            fileName, arguments.MediaType, bytes, cancellationToken);
+            fileName, arguments.MediaType, bytes, cancellationToken, note: pathNote);
     }
 
     internal async Task<string> SynthesizeAsync(
@@ -215,7 +218,8 @@ internal sealed class AssistantAttachmentService(
         string? declaredMediaType,
         byte[] bytes,
         CancellationToken cancellationToken,
-        ProviderGeneratedImage? image = null)
+        ProviderGeneratedImage? image = null,
+        string? note = null)
     {
         if (bytes.LongLength > AttachmentLimits.MaxFileBytes)
             throw new IOException("Attachments may not exceed 25 MiB.");
@@ -242,6 +246,7 @@ internal sealed class AssistantAttachmentService(
             payload["generation"] = new { requested_width = image.Width, requested_height = image.Height, seed = image.Seed };
             payload["inspection"] = "You have not seen the pixels. To inspect or critique, call media_view with workspace_path as path (requires supported vision input).";
         }
+        if (note is not null) payload["note"] = note;
         var providerContent = JsonSerializer.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(

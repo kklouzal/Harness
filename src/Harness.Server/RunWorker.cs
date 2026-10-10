@@ -2328,7 +2328,7 @@ internal sealed class RunWorker(
                     call.Interactive,
                     activeSessionLimit,
                     cancellationToken);
-                content = JsonSerializer.Serialize(
+                content = ModelInputJson.Serialize(
                     ExecInteractiveTool.ToProviderPayload(result));
                 EnsureProviderToolResultBound(content);
                 var auditResult = InteractiveAuditResult(result);
@@ -2391,7 +2391,7 @@ internal sealed class RunWorker(
                     call.ExecStatusTailBytes,
                     call.ExecStatusWaitForStart);
                 if (read.ObservedTerminal) observedExecJobId = statusJobId;
-                content = JsonSerializer.Serialize(read.Payload);
+                content = ModelInputJson.Serialize(read.Payload);
                 status = "succeeded";
                 error = null;
             }
@@ -2404,7 +2404,7 @@ internal sealed class RunWorker(
                     context.Claim.ConversationId,
                     call.ExecHistory,
                     cancellationToken, context.Claim.IsSubagent ? null : context.Claim);
-                content = JsonSerializer.Serialize(payload);
+                content = ModelInputJson.Serialize(payload);
                 status = "succeeded";
                 error = null;
             }
@@ -4234,7 +4234,7 @@ internal sealed class RunWorker(
             claim, agentId, executionId, commandText, timeoutPolicy, timeoutSeconds,
             steerOnComplete,
             connection, transaction, cancellationToken);
-        var providerContent = JsonSerializer.Serialize(await store.QueuedProviderPayloadAsync(
+        var providerContent = ModelInputJson.Serialize(await store.QueuedProviderPayloadAsync(
             claim.OwnerUserId, jobId, timeoutSeconds, steerOnComplete, connection, transaction, cancellationToken));
         await using var complete = new NpgsqlCommand("""
             UPDATE tool_executions
@@ -4280,7 +4280,7 @@ internal sealed class RunWorker(
             observedExecJobId, mediaPreview);
 
     private static string ProviderToolResultContent(ExecTool.ExecResult result) =>
-        JsonSerializer.Serialize(ExecTool.ToProviderPayload(result));
+        ExecTool.ProviderContent(result);
 
     private static void AddToolIdentityParameters(
         NpgsqlCommand command,
