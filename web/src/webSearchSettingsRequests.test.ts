@@ -13,7 +13,7 @@ assert.ok(begin > 0 && end > begin)
 const methods = source.slice(begin, end)
 const keys = ['data', 'enabled', 'safeSearch', 'country', 'language', 'apiKey', 'active', 'synchronousBusy',
   'setData', 'setEnabled', 'setSafeSearch', 'setCountry', 'setLanguage', 'setApiKey', 'setBusy', 'setMessage', 'setError',
-  'request', 'readWebSearchSettings', 'webSearchSaveBody', 'jsonRequest', 'window']
+  'request', 'readWebSearchSettings', 'webSearchSaveBody', 'jsonRequest']
 const create = new Function(stripTypeScriptTypes(`function create({${keys.join(',')}}) { ${methods}\nreturn { perform }; }`, { mode: 'strip' }) + '\nreturn create;')() as
   (env: Record<string, any>) => { perform(action: string): Promise<void> }
 function fixture() {
@@ -23,7 +23,7 @@ function fixture() {
   const state: Record<string, any> = { data, enabled: false, safeSearch: 'moderate', country: 'US', language: 'en', apiKey: '', busy: false, message: null, error: null }
   const refs = { active: { current: null as AbortController | null }, synchronousBusy: { current: false } }
   const calls: Array<{ path: string; init: RequestInit; resolve(value: unknown): void; reject(error: Error): void }> = []
-  const shared: Record<string, any> = { ...refs, readWebSearchSettings, webSearchSaveBody, jsonRequest, window: { confirm: () => true },
+  const shared: Record<string, any> = { ...refs, readWebSearchSettings, webSearchSaveBody, jsonRequest,
     request: (path: string, init: RequestInit) => new Promise((resolve, reject) => calls.push({ path, init, resolve, reject })) }
   for (const key of Object.keys(state)) shared['set' + key[0]!.toUpperCase() + key.slice(1)] = (value: unknown) => { state[key] = value }
   return { state, refs, calls, render: () => create({ ...state, ...shared }), result: () => structuredClone(data) }

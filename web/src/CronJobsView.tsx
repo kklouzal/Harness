@@ -27,6 +27,7 @@ import {
   type ProviderRecord,
 } from './providerRegistry.ts'
 import {
+  ConfirmButton,
   CountBadge,
   WorkspaceBody,
   WorkspaceContent,
@@ -38,6 +39,23 @@ import {
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
+import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
+
+// Poll often only while an occurrence is queued or running; otherwise re-read
+// shortly after the earliest scheduled run, and at least once a minute.
+const CRON_ACTIVE_POLL_MS = 10_000
+const CRON_IDLE_POLL_MS = 60_000
+
+function cronPollDelay(jobs: readonly CronJob[], now: number): number {
+  const due = jobs.map((job) => Date.parse(job.nextRunAt)).filter(Number.isFinite)
+  return statusPollDelay({
+    active: jobs.some(cronJobIsActive),
+    nextDueAt: due.length ? Math.min(...due) : null,
+    now,
+    activeMs: CRON_ACTIVE_POLL_MS,
+    idleMs: CRON_IDLE_POLL_MS,
+  })
+}
 
 type ApiRequest = <T,>(path: string, init?: RequestInit) => Promise<T>
 type AgentSummary = { id: string; name: string }
@@ -107,6 +125,7 @@ export function CronJobsView({
   const catalogGeneration = useRef(0)
   const defaultSelectionOnCatalog = useRef(false)
   const selectedJobIdRef = useRef<string | null>(null)
+  const jobsRef = useRef<CronJob[]>([])
   const currentAgentIdRef = useRef<string | null>(agent?.id ?? null)
   const currentAgentGenerationRef = useRef(0)
   const editorGenerationRef = useRef(0)
@@ -158,6 +177,10 @@ export function CronJobsView({
     selectedJobIdRef.current = selectedJobId
   }, [selectedJobId])
 
+  useEffect(() => {
+    jobsRef.current = jobs
+  }, [jobs])
+
   useLayoutEffect(() => {
     const agentId = agent?.id ?? null
     if (currentAgentIdRef.current !== agentId) {
@@ -182,15 +205,17 @@ export function CronJobsView({
     if (!agent) return
 
     const controller = new AbortController()
-    let timer: number | null = null
-    const refresh = async (announceLoading: boolean) => {
+    let announceLoading = true
+    const refresh = async () => {
       const isCurrent = latestRequestGuard(loadGenerationRef, controller.signal)
       if (announceLoading) setLoading(true)
+      announceLoading = false
       try {
         const loaded = await request<CronJob[]>(
           `/api/agents/${encodeURIComponent(agent.id)}/cron-jobs`, { signal: controller.signal })
         if (!isCurrent()) return
         setJobs(loaded)
+        jobsRef.current = loaded // read by the next poll delay before the commit
         setLoadError(null)
         if (selectedJobIdRef.current
             && !loaded.some((job) => job.id === selectedJobIdRef.current)) {
@@ -203,17 +228,11 @@ export function CronJobsView({
           setLoadError(reason instanceof Error ? reason.message : 'Scheduled jobs could not be loaded.')
         }
       } finally {
-        if (!controller.signal.aborted) {
-          if (isCurrent()) setLoading(false)
-          timer = window.setTimeout(() => void refresh(false), 10_000)
-        }
+        if (!controller.signal.aborted && isCurrent()) setLoading(false)
       }
     }
-    void refresh(true)
-    return () => {
-      controller.abort()
-      if (timer !== null) window.clearTimeout(timer)
-    }
+    pollWhileVisible(refresh, () => cronPollDelay(jobsRef.current, Date.now()), controller.signal)
+    return () => controller.abort()
   }, [agent?.id, request])
 
   useEffect(() => {
@@ -452,8 +471,7 @@ export function CronJobsView({
   }
 
   async function remove(job: CronJob) {
-    if (mutatingJobId || !agent || !window.confirm(
-      `Delete this scheduled job and its execution history? This cannot be undone.`)) return
+    if (mutatingJobId || !agent) return
     const agentId = agent.id
     const agentGeneration = currentAgentGenerationRef.current
     const editorGeneration = editorGenerationRef.current
@@ -545,13 +563,13 @@ export function CronJobsView({
               {selectedJob && cronJobIsActive(selectedJob) && <p className="muted" id="cron-active-note">A run of this job is queued or in progress. Changes can be saved, and the job deleted, after it finishes or is cancelled.</p>}
               <section aria-labelledby="cron-prompt-title" className={workspaceClasses.surface}>
                 <WorkspaceSurfaceHeader description="Sent as a user turn in this job’s private execution history." meta={`${prompt.length.toLocaleString()} / 20,000`} title="Prompt" titleId="cron-prompt-title" />
-                <label className="agent-visually-hidden" htmlFor="cron-prompt">Scheduled prompt</label>
+                <label className="visually-hidden" htmlFor="cron-prompt">Scheduled prompt</label>
                 <textarea aria-describedby={shownPromptError ? 'cron-prompt-error' : undefined} aria-invalid={Boolean(shownPromptError)} id="cron-prompt" maxLength={20_000} required rows={10} value={prompt} onChange={(event) => { setPrompt(event.target.value); setPromptEdited(true); setError(null) }} />
                 {shownPromptError && <small className="field-error" id="cron-prompt-error">{shownPromptError}</small>}
               </section>
               <section aria-labelledby="cron-provider-title" className={`${workspaceClasses.surface} cron-provider-controls`}>
                 <WorkspaceSurfaceHeader description="Provider, model, and thinking are snapshotted when each run is queued." title="Provider" titleId="cron-provider-title" />
-                <label>Provider<select aria-describedby={selectionError ? 'cron-provider-error' : undefined} aria-invalid={selectionError !== null && selectionErrorTarget === 'cron-provider'} disabled={saving} id="cron-provider" value={selection?.providerId ?? ''} onChange={(event) => chooseProvider(event.target.value)}><option disabled value="">Select provider</option>{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select></label>
+                <label>Provider<select aria-describedby={selectionError ? 'cron-provider-error' : undefined} aria-invalid={selectionError !== null && selectionErrorTarget === 'cron-provider'} disabled={saving} id="cron-provider" value={selection?.providerId ?? ''} onChange={(event) => chooseProvider(event.target.value)}><option disabled value="">Select provider</option>{selection && !eligibleProviders.some((provider) => provider.id === selection.providerId) && <option value={selection.providerId}>{providers.find((provider) => provider.id === selection.providerId)?.name ?? selectedJob?.providerName ?? 'Saved provider'} (unavailable)</option>}{eligibleProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}</select></label>
                 <label>Model<select aria-describedby={selectionError ? 'cron-provider-error' : undefined} aria-invalid={selectionError !== null && selectionErrorTarget === 'cron-model'} disabled={saving || catalogLoading || catalog?.availability !== 'available'} id="cron-model" value={selection?.model ?? ''} onChange={(event) => chooseModel(event.target.value)}>{selection && !selectedModel && <option value={selection.model}>{selection.model}{catalogLoading ? ' (loading…)' : ' (unavailable)'}</option>}{catalog?.availability === 'available' && catalog.models.map((model) => <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>)}</select></label>
                 <label>Thinking<select aria-describedby={selectionError ? 'cron-provider-error' : undefined} aria-invalid={selectionError !== null && selectionErrorTarget === 'cron-thinking'} disabled={saving || !selectedModel?.supportedReasoningEfforts?.length} id="cron-thinking" value={selection?.reasoningEffort ?? ''} onChange={(event) => { if (selection) setSelection({ ...selection, reasoningEffort: event.target.value || null }); setError(null) }}><option value="">Provider default</option>{selectedModel?.supportedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}</select></label>
                 {selectionLoading && <small className="muted" role="status">Loading provider models…</small>}
@@ -583,7 +601,9 @@ export function CronJobsView({
                 <dl className="job-metadata"><div><dt>Started</dt><dd>{selectedJob.lastRun.startedAt ? new Date(selectedJob.lastRun.startedAt).toLocaleString() : 'Waiting'}</dd></div><div><dt>Completed</dt><dd>{selectedJob.lastRun.completedAt ? new Date(selectedJob.lastRun.completedAt).toLocaleString() : 'Not yet'}</dd></div></dl>
                 {selectedJob.lastRun.error && <p className="job-error">{selectedJob.lastRun.error}</p>}
               </section>}
-              {selectedJob && <section className="cron-danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><button className="danger-button" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null} onClick={() => void remove(selectedJob)} type="button">{mutatingJobId === selectedJob.id ? 'Deleting…' : 'Delete cron job'}</button></section>}
+              {selectedJob && <section className="cron-danger-zone"><div><strong>Delete cron job</strong><p>Removes the schedule and its private execution history. Active jobs must be cancelled or allowed to finish first.</p></div><ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={cronJobIsActive(selectedJob) || mutatingJobId !== null}
+                message="Delete this scheduled job and its execution history? This cannot be undone."
+                onConfirm={() => void remove(selectedJob)}>{mutatingJobId === selectedJob.id ? 'Deleting…' : 'Delete cron job'}</ConfirmButton></section>}
             </WorkspaceBody>
           </form>
         )}

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
-import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { ConfirmButton, WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { readWebSearchSettings, webSearchSaveBody, type WebSearchSettingsData } from './webSearchSettings.ts'
 
@@ -27,7 +27,6 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
   async function perform(action: 'load' | 'save' | 'remove' | 'test') {
     if (synchronousBusy.current) return
     if (action !== 'load' && data === null) return
-    if (action === 'remove' && !window.confirm('Remove the saved Brave key and disable Web Search for all your agents? Unsaved defaults will not be applied.')) return
     const controller = new AbortController()
     active.current = controller
     synchronousBusy.current = true
@@ -84,29 +83,31 @@ export function WebSearchSettings({ request = api }: { request?: typeof api }) {
     {busy && <p role="status">{data ? 'Processing Web Search request…' : 'Loading Web Search settings…'}</p>}
     {!data && !busy && <button type="button" onClick={() => void perform('load')}>Reload Web Search settings</button>}
     {data && <form className="settings-form" onSubmit={event => { event.preventDefault(); void perform('save') }}>
-      <fieldset disabled={busy}>
+      <fieldset className="settings-timeouts" disabled={busy}>
         <legend>Search access and defaults</legend>
         <label><input type="checkbox" checked={enabled} onChange={event => setEnabled(event.target.checked)} /> Enable web_search for all agents</label>
-        <label htmlFor="web-search-key">{data.settings.keyConfigured ? 'Replace Brave API key (optional)' : 'Brave API key'}</label>
-        <input id="web-search-key" type="password" maxLength={4096} value={apiKey} autoComplete="new-password"
-          autoCapitalize="none" spellCheck={false} onChange={event => setApiKey(event.target.value)} aria-describedby="web-search-key-help" />
+        <label>{data.settings.keyConfigured ? 'Replace Brave API key (optional)' : 'Brave API key'}
+          <input id="web-search-key" type="password" maxLength={4096} value={apiKey} autoComplete="new-password"
+            autoCapitalize="none" spellCheck={false} onChange={event => setApiKey(event.target.value)} aria-describedby="web-search-key-help" /></label>
         <small id="web-search-key-help">{data.settings.keyConfigured ? 'A key is configured. Leave this blank to retain it.' : 'No key is configured.'} The saved key is never returned to this page or the model.</small>
-        <label htmlFor="web-search-safe">SafeSearch</label>
-        <select id="web-search-safe" value={safeSearch} onChange={event => setSafeSearch(event.target.value)}>
-          <option value="moderate">Moderate</option><option value="strict">Strict</option><option value="off">Off</option>
-        </select>
-        <label htmlFor="web-search-country">Default result country</label>
-        <select id="web-search-country" value={country} onChange={event => setCountry(event.target.value)}>
-          {data.settings.countries.map(code => <option key={code} value={code}>{code}</option>)}
-        </select>
-        <label htmlFor="web-search-language">Default search language</label>
-        <select id="web-search-language" value={language} onChange={event => setLanguage(event.target.value)}>
-          {data.settings.languages.map(code => <option key={code} value={code}>{code}</option>)}
-        </select>
+        <label>SafeSearch
+          <select id="web-search-safe" value={safeSearch} onChange={event => setSafeSearch(event.target.value)}>
+            <option value="moderate">Moderate</option><option value="strict">Strict</option><option value="off">Off</option>
+          </select></label>
+        <label>Default result country
+          <select id="web-search-country" value={country} onChange={event => setCountry(event.target.value)}>
+            {data.settings.countries.map(code => <option key={code} value={code}>{code}</option>)}
+          </select></label>
+        <label>Default search language
+          <select id="web-search-language" value={language} onChange={event => setLanguage(event.target.value)}>
+            {data.settings.languages.map(code => <option key={code} value={code}>{code}</option>)}
+          </select></label>
         <div className="settings-actions">
           <button type="submit" disabled={!dirty}>Save Web Search settings</button>
           <button type="button" disabled={!data.settings.keyConfigured || dirty} onClick={() => void perform('test')}>Test saved connection</button>
-          <button type="button" disabled={!data.settings.keyConfigured} onClick={() => void perform('remove')}>Remove key</button>
+          <ConfirmButton className="danger" confirmLabel="Confirm removal" disabled={!data.settings.keyConfigured}
+            message="Remove the saved Brave key and disable Web Search for all your agents? Unsaved defaults will not be applied."
+            onConfirm={() => void perform('remove')}>Remove key</ConfirmButton>
           <button type="button" onClick={() => { setApiKey(''); void perform('load') }}>Reload settings</button>
         </div>
         <small>Testing makes one fixed search and may consume quota. It uses saved settings and also works while agent search is disabled. Unsaved changes must be saved first.</small>

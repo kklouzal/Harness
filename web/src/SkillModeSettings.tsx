@@ -65,7 +65,7 @@ export function SkillModeSettings({ onContextChange }: { onContextChange?: () =>
     return () => { request.current?.abort(); request.current = null }
   }, [])
 
-  return <fieldset aria-busy={busy}>
+  return <fieldset aria-busy={busy} className="settings-timeouts">
     <legend>Dynamic skills</legend>
     <SkillModeControl mode={pendingMode ?? mode} disabled={busy} onChange={nextMode => void perform(nextMode)} />
     {busy && <p role="status">{pendingMode === null ? 'Loading skill mode…' : 'Saving skill mode…'}</p>}

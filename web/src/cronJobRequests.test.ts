@@ -65,7 +65,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
     durationSeconds, durationParts, cronAgentRequestIsCurrent, captureEditRevision, latestRequestGuard,
     jsonRequest: (body: unknown, method: string) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }),
     request: (path: string, init?: RequestInit) => new Promise((resolve, reject) => pending.push({ path, init, resolve, reject })),
-    window: { confirm: () => true, requestAnimationFrame: (fn: () => void) => fn() },
+    window: { requestAnimationFrame: (fn: () => void) => fn() },
     document: { getElementById: () => ({ focus() {} }) },
   }
   for (const key of Object.keys(state)) env[`set${key[0].toUpperCase()}${key.slice(1)}`] = (value: unknown) => {

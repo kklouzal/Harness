@@ -7,6 +7,7 @@ import {
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
+import { KeyboardScrollable } from './keyboardScrollable.ts'
 
 const vllmCore = `--enable-prefix-caching
 --enable-prompt-tokens-details
@@ -54,8 +55,8 @@ export function HelpView() {
   return (
     <WorkspaceFrame labelledBy="help-title" view="help" rail={<HelpNavigation />}>
       <WorkspaceContent label="Harness help">
-        <WorkspaceHeader eyebrow="Provider compatibility" title="Run providers with full Harness support" meta="Use flags supported by the exact server build and parsers appropriate for the served model." />
-        <WorkspaceBody as="article" className="help-content">
+        <WorkspaceHeader eyebrow="Provider compatibility" title="Run providers with full Harness support" titleId="help-content-title" meta="Use flags supported by the exact server build and parsers appropriate for the served model." />
+        <WorkspaceBody as="article" className="help-content" labelledBy="help-content-title" scrollFocusable>
           <section className={workspaceClasses.surface} id="provider-setup">
             <WorkspaceSurfaceHeader title="Provider setup contract" description="Harness probes capabilities, but server launch policy still controls what is available." />
             <p>Serve the OpenAI-compatible API at the Base URL configured in Settings. The model catalog, health endpoint, exact tokenizer/template endpoint, chat completions, and any embedding endpoint you select must be reachable from Harness.</p>
@@ -65,7 +66,7 @@ export function HelpView() {
 
           <section className={workspaceClasses.surface} id="vllm-launch">
             <WorkspaceSurfaceHeader title="vLLM generation server" description="Full chat, tool, reasoning, cache reuse, and telemetry support." />
-            <pre><code>{vllmCore}</code></pre>
+            <KeyboardScrollable as="pre" label="vLLM launch flags"><code>{vllmCore}</code></KeyboardScrollable>
             <dl className="help-flag-list">
               <div><dt><code>--enable-prefix-caching</code></dt><dd>Enables engine-owned automatic prefix reuse. Harness does not send llama.cpp cache fields to vLLM.</dd></div>
               <div><dt><code>--enable-prompt-tokens-details</code></dt><dd>Adds cached-token details to OpenAI usage responses so Harness can record cache reads.</dd></div>
@@ -80,7 +81,7 @@ export function HelpView() {
 
           <section className={workspaceClasses.surface} id="llama-launch">
             <WorkspaceSurfaceHeader title="llama.cpp generation server" description="Full chat and tool support with isolated foreground and maintenance cache lanes." />
-            <pre><code>{llamaCore}</code></pre>
+            <KeyboardScrollable as="pre" label="llama.cpp launch flags"><code>{llamaCore}</code></KeyboardScrollable>
             <dl className="help-flag-list">
               <div><dt><code>--jinja</code></dt><dd>Required for tool-aware model chat templates and template arguments.</dd></div>
               <div><dt><code>--ctx-size</code></dt><dd>Total runtime context across slots. With two isolated slots, reserve enough KV capacity for both.</dd></div>
@@ -95,7 +96,7 @@ export function HelpView() {
           <section className={workspaceClasses.surface} id="tensorfold-launch">
             <WorkspaceSurfaceHeader title="TensorFold generation server" description="Configure the TensorFold plugin and check the capabilities of the installed server build." />
             <p>Select <strong>TensorFold</strong> in Settings. The Base URL can be the server root or its <code>/v1</code> API URL, such as <code>http://192.168.1.50:8888/v1</code>. Discover models and select the served model name.</p>
-            <pre><code>{tensorFoldCore}</code></pre>
+            <KeyboardScrollable as="pre" label="TensorFold launch command"><code>{tensorFoldCore}</code></KeyboardScrollable>
             <dl className="help-flag-list">
               <div><dt><code>--context</code></dt><dd>Sets the deployed context capacity. The current Qwen3.8-Flash-Next deployment uses 262,144 tokens; reserve memory for the actual workload and concurrency.</dd></div>
               <div><dt><code>--thinking</code>, <code>--reasoning-effort</code>, and <code>--thinking-budget 0</code></dt><dd>Set the server's reasoning defaults. Effort accepts low, medium, high, and xhigh. The Harness launcher requires the server budget to be 0, meaning unlimited, so Harness can select each request's budget. Harness disables thinking for its zero budget and maps unrestricted reasoning to TensorFold's native 0.</dd></div>

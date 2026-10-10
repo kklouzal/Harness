@@ -35,11 +35,13 @@ import {
   type ProviderRecord,
 } from './providerRegistry.ts'
 import {
+  ConfirmButton,
   WorkspaceEmptyState,
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { captureEditRevision, latestRequestGuard, type EditRevision } from './appState.ts'
+import { pollWhileVisible, statusPollDelay } from './visiblePolling.ts'
 
 type AgentOption = { id: string; name: string }
 type Request = <T>(path: string, init?: RequestInit) => Promise<T>
@@ -104,6 +106,15 @@ const emptyBinding = (
     enabled: true,
   }
 }
+
+// Runtime and voice status are polled (no push channel exists): quickly while
+// an adapter is changing state or has queued work, slowly while it is settled.
+const CHANNEL_ACTIVE_POLL_MS = 5_000
+const CHANNEL_IDLE_POLL_MS = 30_000
+
+const runtimeSettled = (runtime: ChannelRuntime | null): boolean => runtime !== null
+  && (runtime.status === 'ready' || runtime.status === 'stopped')
+  && runtime.pendingInbound === 0 && runtime.queuedOutbound === 0 && runtime.pendingMaintenance === 0
 
 const authenticationLabels: Record<ChannelAccount['authenticationState'], string> = {
   notRequired: 'No sign-in required',
@@ -313,6 +324,7 @@ export function ChannelSettings({
     ? bindingsByAccount.get(selectedAccountId) ?? []
     : []
   const voiceBindingId = selectedBindings.find((binding) => binding.channelMode === 'voice')?.id ?? null
+  const voiceConnected = voiceSession?.status === 'connected'
   const draftPlugin = plugins.find((plugin) => plugin.type === accountDraft.type)
   const supportsAuthentication = selectedPlugin?.capabilityNames.includes('authentication') === true
   const credentialFields = selectedPlugin?.configurationFields.filter((field) => field.kind === 'secret') ?? []
@@ -423,7 +435,7 @@ export function ChannelSettings({
   useEffect(() => {
     if (!active || !selectedAccountId) return
     const controller = new AbortController()
-    let timer: number | null = null
+    let latest: ChannelRuntime | null = null
     const refresh = async () => {
       try {
         const value = decodeChannelRuntime(await request<unknown>(
@@ -431,28 +443,25 @@ export function ChannelSettings({
           { signal: controller.signal },
         ))
         if (!controller.signal.aborted && value.accountId === selectedAccountId) {
+          latest = value
           setRuntime(value)
           setRuntimeError(null)
         }
       } catch (reason) {
+        latest = null
         if (!controller.signal.aborted) setRuntimeError(reason instanceof Error
           ? reason.message
           : 'Channel runtime status could not be refreshed.')
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(), 5_000)
       }
     }
-    void refresh()
-    return () => {
-      controller.abort()
-      if (timer !== null) window.clearTimeout(timer)
-    }
+    pollWhileVisible(refresh, () => statusPollDelay({ active: !runtimeSettled(latest), now: Date.now(),
+      activeMs: CHANNEL_ACTIVE_POLL_MS, idleMs: CHANNEL_IDLE_POLL_MS }), controller.signal)
+    return () => controller.abort()
   }, [active, request, selectedAccountId, selectedAccount?.revision])
 
   useEffect(() => {
     if (!active || !voiceBindingId) { setVoiceSession(null); setVoiceError(null); return }
     const controller = new AbortController()
-    let timer: number | null = null
     const refresh = async () => {
       try {
         const value = decodeChannelVoiceSession(await request<unknown>(
@@ -466,16 +475,13 @@ export function ChannelSettings({
       } catch (reason) {
         if (!controller.signal.aborted) setVoiceError(reason instanceof Error
           ? reason.message : 'Voice session status could not be refreshed.')
-      } finally {
-        if (!controller.signal.aborted) timer = window.setTimeout(() => void refresh(), 5_000)
       }
     }
-    void refresh()
-    return () => {
-      controller.abort()
-      if (timer !== null) window.clearTimeout(timer)
-    }
-  }, [active, request, voiceBindingId])
+    // A join/leave (from a poll or a control) restarts polling at the new cadence.
+    pollWhileVisible(refresh, () => statusPollDelay({ active: voiceConnected, now: Date.now(),
+      activeMs: CHANNEL_ACTIVE_POLL_MS, idleMs: CHANNEL_IDLE_POLL_MS }), controller.signal)
+    return () => controller.abort()
+  }, [active, request, voiceBindingId, voiceConnected])
 
   useEffect(() => {
     // Reading authentication probes the adapter. Probe once per selected account
@@ -574,7 +580,6 @@ export function ChannelSettings({
 
   function clearAuthentication() {
     if (!selectedAccount) return
-    if (!window.confirm(`Clear authentication for “${selectedAccount.name}”? The account will be disabled immediately.`)) return
     void mutate(async () => {
       await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}/authentication`, {
         method: 'DELETE',
@@ -596,7 +601,7 @@ export function ChannelSettings({
   }
 
   function deleteAccount() {
-    if (!selectedAccount || !window.confirm(`Delete channel account “${selectedAccount.name}”? Its bindings will be removed, but canonical Harness conversations and transcripts will be preserved.`)) return
+    if (!selectedAccount) return
     void mutate(async () => {
       await request(`/api/channel-accounts/${encodeURIComponent(selectedAccount.id)}`, { method: 'DELETE' })
       setSelectedAccountId(null)
@@ -746,7 +751,6 @@ export function ChannelSettings({
   }
 
   function deleteBinding(binding: ChannelBinding) {
-    if (!window.confirm(`Remove routing for “${binding.displayName}”? Its Harness conversations and transcripts will be preserved.`)) return
     void mutate(async () => {
       await request(`/api/channel-bindings/${encodeURIComponent(binding.id)}`, { method: 'DELETE' })
     }, 'Channel binding removed; its Harness transcripts were preserved.')
@@ -765,7 +769,6 @@ export function ChannelSettings({
   }
 
   function startFreshConversation(binding: ChannelBinding) {
-    if (!window.confirm(`Start a fresh Harness conversation for “${binding.displayName}”? The current conversation and transcript will be preserved.`)) return
     void mutate(async () => {
       const rotation = decodeChannelConversationRotation(await request<unknown>(
         `/api/channel-bindings/${encodeURIComponent(binding.id)}/conversation`,
@@ -816,7 +819,7 @@ export function ChannelSettings({
               <span><strong>{account.name}</strong><small>{plugins.find((plugin) => plugin.type === account.type)?.displayName ?? account.type} · {authenticationLabels[account.authenticationState]}</small></span>
               <span className={`status-chip ${account.enabled ? 'reachable' : 'unavailable'}`}>{account.enabled ? 'enabled' : 'disabled'}</span>
             </button>
-            <button aria-controls={bindingsId} aria-expanded={expanded} aria-label={`${expanded ? 'Collapse' : 'Expand'} bindings for ${account.name}`} className="channel-account-disclosure" onClick={() => setExpandedAccountIds((current) => current.includes(account.id)
+            <button aria-controls={bindingsId} aria-expanded={expanded} aria-label={`Bindings for ${account.name}`} className="channel-account-disclosure" onClick={() => setExpandedAccountIds((current) => current.includes(account.id)
               ? current.filter((id) => id !== account.id)
               : [...current, account.id])} type="button">
               <span className="row-arrow" aria-hidden="true">›</span>
@@ -848,7 +851,9 @@ export function ChannelSettings({
 
   const actions = selectedAccount ? <>
     <button aria-label={`${selectedAccount.enabled ? 'Disable' : 'Enable'} ${selectedAccount.name}`} disabled={mutation || !selectedAccount.enabled && !accountAuthenticationReady(selectedAccount)} onClick={() => setAccountEnabled(!selectedAccount.enabled)} type="button">{selectedAccount.enabled ? 'Disable' : 'Enable'}</button>
-    <button aria-label={`Delete ${selectedAccount.name}`} className="danger" disabled={mutation} onClick={deleteAccount} type="button">Delete</button>
+    <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={mutation} label={`Delete ${selectedAccount.name}`}
+      message={`Delete channel account “${selectedAccount.name}”? Its bindings will be removed, but canonical Harness conversations and transcripts will be preserved.`}
+      onConfirm={deleteAccount}>Delete</ConfirmButton>
   </> : null
 
   const detail = <>
@@ -863,7 +868,9 @@ export function ChannelSettings({
               <ConfigurationFields fields={credentialFields} values={credentialValues} onChange={(key, value) => setCredentialValues({ ...credentialValues, [key]: value })} />
               {selectedAccount.enabled && <small>Disable the account before replacing credentials so only one adapter process can use its durable identity.</small>}
               <div className={workspaceClasses.toolbar}>
-                {selectedAccount.authenticationState === 'authenticated' && <button className="danger" disabled={mutation} onClick={clearAuthentication} type="button">Clear authentication</button>}
+                {selectedAccount.authenticationState === 'authenticated' && <ConfirmButton className="danger" confirmLabel="Confirm clear" disabled={mutation}
+                  message={`Clear authentication for “${selectedAccount.name}”? The account will be disabled immediately.`}
+                  onConfirm={clearAuthentication}>Clear authentication</ConfirmButton>}
                 <button disabled={mutation || selectedAccount.enabled} type="submit">{selectedAccount.authenticationState === 'authenticated' ? 'Replace credentials' : 'Authenticate'}</button>
               </div>
             </form>}
@@ -943,12 +950,16 @@ export function ChannelSettings({
                   <dl><div><dt>{selectedPlugin?.displayName ?? 'Native'} address</dt><dd>{address}</dd></div><div><dt>{binding.channelMode === 'voice' ? 'Allowed speakers' : 'Allowed users'}</dt><dd>{binding.allowedUsers.filter((user) => user.enabled).length}</dd></div><div><dt>{binding.routingMode === 'subconversation' ? 'New-child defaults' : 'Provider'}</dt><dd>{binding.providerName} · {binding.selectedModel} · {binding.reasoningEffort ?? 'provider-default thinking'}</dd></div>{binding.channelMode === 'text' && supportsRichResponses && <div><dt>Rich response details</dt><dd>{binding.showThinking ? 'thinking on' : 'thinking off'} · {binding.showTokenUsage ? 'token usage on' : 'token usage off'}</dd></div>}<div><dt>{binding.routingMode === 'subconversation' ? 'Defaults template' : binding.channelMode === 'voice' ? 'Voice transcript' : 'Harness conversation'}</dt><dd>{binding.conversationId}</dd></div>{binding.channelMode === 'voice' && <div><dt>Voice session</dt><dd>{voiceSession === null ? voiceError ? 'status unavailable' : 'checking…' : voiceSession.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId ? `joined · ${voiceSession.participants.length} participant${voiceSession.participants.length === 1 ? '' : 's'} · ${voiceSession.canListen && voiceSession.canSpeak ? 'duplex media ready' : voiceSession.canSpeak ? 'speech output only; voice_listen not granted' : 'media unavailable'}` : voiceSession.status === 'connected' ? 'another voice channel is joined' : 'not joined'}</dd></div>}</dl>
                   <div className={workspaceClasses.toolbar}>
                     <button aria-label={`${binding.routingMode === 'subconversation' ? 'Open defaults for' : binding.channelMode === 'voice' ? 'Open voice transcript for' : 'Open chat for'} ${binding.displayName}`} disabled={mutation} onClick={() => onOpenConversation(binding.agentId, binding.conversationId)} type="button">{binding.routingMode === 'subconversation' ? 'Open defaults' : binding.channelMode === 'voice' ? 'Open voice transcript' : 'Open chat'}</button>
-                    {binding.channelMode === 'text' && binding.routingMode === 'single' && <button aria-label={`Start fresh conversation for ${binding.displayName}`} disabled={mutation} onClick={() => startFreshConversation(binding)} type="button">Start fresh</button>}
+                    {binding.channelMode === 'text' && binding.routingMode === 'single' && <ConfirmButton confirmLabel="Confirm fresh start" disabled={mutation} label={`Start fresh conversation for ${binding.displayName}`}
+                      message={`Start a fresh Harness conversation for “${binding.displayName}”? The current conversation and transcript will be preserved.`}
+                      onConfirm={() => startFreshConversation(binding)}>Start fresh</ConfirmButton>}
                     {binding.channelMode === 'voice' && (voiceSession?.status === 'connected' && voiceSession.scopeId === binding.nativeScopeId && voiceSession.conversationId === binding.nativeConversationId
                       ? <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave voice</button>
                       : <><button disabled={mutation || !binding.enabled || !binding.nativeAvailable || runtime?.status !== 'ready'} onClick={() => controlVoice(binding, 'join')} type="button">Join voice</button>{voiceSession?.status === 'connected' && <button disabled={mutation} onClick={() => controlVoice(binding, 'leave')} type="button">Leave current voice</button>}</>)}
                     <button aria-label={`Edit ${binding.displayName}`} disabled={mutation} onClick={() => openEditBinding(binding)} type="button">Edit</button>
-                    <button aria-label={`Remove ${binding.displayName}`} className="danger" disabled={mutation} onClick={() => deleteBinding(binding)} type="button">Remove</button>
+                    <ConfirmButton className="danger" confirmLabel="Confirm remove" disabled={mutation} label={`Remove ${binding.displayName}`}
+                      message={`Remove routing for “${binding.displayName}”? Its Harness conversations and transcripts will be preserved.`}
+                      onConfirm={() => deleteBinding(binding)}>Remove</ConfirmButton>
                   </div>
                 </article>
               })}

@@ -1,4 +1,4 @@
-import { createElement, useEffect, useRef, useState } from 'react'
+import { createElement, useEffect, useId, useRef, useState } from 'react'
 import type { Terminal } from '@xterm/xterm'
 import type { InteractiveSession as SnapshotInteractiveSession } from './appTypes.ts'
 import {
@@ -18,23 +18,27 @@ export function InteractiveTerminalPanel({
   session: SnapshotInteractiveSession
 }) {
   const [open, setOpen] = useState(false)
+  const surfaceId = useId()
+  // The enclosing card names the terminal; the button name is its visible text.
   return createElement('section', { className: 'interactive-terminal-panel' },
     createElement('button', {
+      'aria-controls': open ? surfaceId : undefined,
       'aria-expanded': open,
-      'aria-label': `${open ? 'Hide' : 'Show'} live terminal ${session.sessionId}`,
       className: 'interactive-terminal-toggle',
       onClick: () => setOpen((current) => !current),
       type: 'button',
     }, open ? 'Hide live terminal' : 'Show live terminal'),
-    open && createElement(InteractiveTerminalSurface, { conversationId, session }),
+    open && createElement(InteractiveTerminalSurface, { conversationId, id: surfaceId, session }),
   )
 }
 
 function InteractiveTerminalSurface({
   conversationId,
+  id,
   session,
 }: {
   conversationId: string
+  id: string
   session: SnapshotInteractiveSession
 }) {
   const containerRef = useRef<HTMLDivElement>(null)
@@ -146,7 +150,7 @@ function InteractiveTerminalSurface({
           ? 'Reconnecting terminal output…'
           : 'Connecting terminal output…'
 
-  return createElement('div', { className: 'interactive-terminal-view' },
+  return createElement('div', { className: 'interactive-terminal-view', id },
     createElement('p', {
       'aria-live': 'polite',
       className: `interactive-terminal-state ${connectionState}`,

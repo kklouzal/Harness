@@ -27,7 +27,7 @@ import { SkillLibraryView } from '/src/SkillLibraryView.tsx'
 import { SkillModeSettings } from '/src/SkillModeSettings.tsx'
 import { HelpView } from '/src/HelpView.tsx'
 import { WebSearchSettings } from '/src/WebSearchSettings.tsx'
-import { UserQuestionCard } from '/src/AppPrimitives.tsx'
+import { ConversationCompactionBubble, ToolGroupBubble, UserQuestionCard } from '/src/AppPrimitives.tsx'
 import { MaintenanceFailureNotices } from '/src/MaintenanceFailureNotices.tsx'
 const fixture = window.viewFixture
 function Wiki() {
@@ -49,8 +49,10 @@ const views = {
   'skill-mode': () => h(SkillModeSettings),
   help: () => h(HelpView),
   'web-search': () => h(WebSearchSettings),
-  question: () => h('div', null, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
-    h(MaintenanceFailureNotices, { failures: fixture.failures })),
+  question: () => h('div', { className: 'messages' }, h(UserQuestionCard, { tool: fixture.tool, interaction: 'active', onAnswer: (id, content) => { window.answers.push([id, content]); return true } }),
+    h(MaintenanceFailureNotices, { failures: fixture.failures }),
+    fixture.compactions.map((compaction) => h(ConversationCompactionBubble, { key: compaction.id, compaction })),
+    h(ToolGroupBubble, { tools: fixture.tools })),
 }
 window.answers = []
 createRoot(document.getElementById('root')).render(h(StrictMode, null, views[fixture.view]()))
@@ -79,9 +81,10 @@ function hold() {
   return { promise, release: () => { held.delete(release); release() } }
 }
 
-async function scenario(name, view, fixture, routes, body) {
+async function scenario(name, view, fixture, routes, body, { fakeClock = false } = {}) {
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 } })
   page.setDefaultTimeout(10_000)
+  if (fakeClock) await page.clock.install()
   const problems = []
   page.on('pageerror', (error) => problems.push('page error: ' + error.message))
   page.on('console', (message) => {
@@ -113,7 +116,7 @@ async function scenario(name, view, fixture, routes, body) {
   await page.waitForFunction(() => window.ready)
   const check = async (label, fn) => {
     try { await fn(); results.push({ check: `${name}: ${label}`, passed: true }) }
-    catch (error) { results.push({ check: `${name}: ${label}`, passed: false, error: error.message.split('\n')[0] }) }
+    catch (error) { results.push({ check: `${name}: ${label}`, passed: false, error: error.message.split('\n').slice(0, 8).join(' | ') }) }
   }
   try { await body({ page, requests, check }) }
   finally {
@@ -121,6 +124,18 @@ async function scenario(name, view, fixture, routes, body) {
     for (const release of [...held]) release()
     await page.close()
   }
+}
+
+// Simulates a background tab; Chromium otherwise reports the headless page as visible.
+const setHidden = (page, hidden) => page.evaluate((value) => {
+  Object.defineProperty(document, 'hidden', { configurable: true, get: () => value })
+  document.dispatchEvent(new Event('visibilitychange'))
+}, hidden)
+const countAfter = async (page, requests, predicate, milliseconds) => {
+  const before = requests.filter(predicate).length
+  await page.clock.runFor(milliseconds)
+  await page.waitForTimeout(150)
+  return requests.filter(predicate).length - before
 }
 
 const accessibleName = (locator) => locator.evaluate((element) => {
@@ -230,6 +245,13 @@ try {
       assert.equal(await pageAlert.count(), 0)
       await page.getByText('status unavailable', { exact: true }).waitFor()
     })
+    await check('the bindings disclosure keeps one name and reports its state', async () => {
+      const disclosure = rail.getByRole('button', { name: 'Bindings for Primary', exact: true })
+      assert.equal(await disclosure.getAttribute('aria-expanded'), 'false')
+      await disclosure.click()
+      assert.equal(await disclosure.getAttribute('aria-expanded'), 'true')
+      await rail.getByRole('button', { name: 'Edit binding Voice room', exact: true }).waitFor()
+    })
     const readsBeforeMutation = channelState.authenticationReads
     await check('a mutation reload neither re-probes authentication nor keeps a stale poll error', async () => {
       channelState.runtimeFails = false
@@ -326,23 +348,37 @@ try {
     })
   })
 
-  const skillId = '88888888-8888-4888-8888-888888888888'
-  const skillState = { mode: 'shadow', putHeld: null, mineResponse: { queued: 2 } }
+  const skillId = '88888888-8888-4888-8888-888888888888', laterSkillId = '99999999-9999-4999-8999-999999999999'
+  const skillState = { mode: 'shadow', putHeld: null, mineResponse: { queued: 2 }, laterStatus: 'shadow' }
   await scenario('Skill Library', 'skill-library', {}, async (request, raw) => {
     if (request.path === '/api/skills/settings') {
       if (request.method === 'PUT') { if (skillState.putHeld) await skillState.putHeld.promise; skillState.mode = raw.postDataJSON().mode }
       return { json: { mode: skillState.mode } }
     }
-    if (request.path === '/api/skills/mining') return { json: { pending: 0, completed: 0, failed: 0, stale: 0, calls: 1, promptTokens: null, completionTokens: null, unknownUsageCalls: 1 } }
+    if (request.path === '/api/skills/mining') return { json: { pending: 0, completed: 0, failed: 0, stale: 0, calls: 1, promptTokens: null, completionTokens: null, unknownUsageCalls: 1,
+      lastFailure: 'invalid_response:invalid_schema; stage=review; path=$; reason=missing_field' } }
     if (request.path === '/api/skills/mine') return { json: skillState.mineResponse }
-    if (request.path === '/api/skills') return { json: { skills: [{ id: skillId, title: 'Fixture procedure', status: 'shadow', revision: 1, retirementReason: null,
-      originAgentId: agentId, originAgentName: 'Fixture agent' }], hasMore: false, nextCursor: null } }
+    if (request.path === '/api/skills') return { json: request.search
+      ? { skills: [{ id: laterSkillId, title: 'Later procedure', status: skillState.laterStatus, revision: 1,
+        retirementReason: skillState.laterStatus === 'retired' ? 'operator' : null, originAgentId: null, originAgentName: null }],
+        hasMore: false, nextCursor: null }
+      : { skills: [{ id: skillId, title: 'Fixture procedure', status: 'shadow', revision: 1, retirementReason: null, originAgentId: agentId, originAgentName: 'Fixture agent' }],
+        hasMore: true, nextCursor: skillId } }
+    if (request.path === `/api/skills/${laterSkillId}/retire`) { skillState.laterStatus = 'retired'; return { status: 204 } }
+    if (request.path === `/api/skills/${skillId}` && request.method !== 'GET') return null
     if (request.path === `/api/skills/${skillId}`) return { json: { id: skillId, revision: 1, status: 'shadow', body: 'FIXTURE_SKILL_BODY', validation: 'evidence_reviewed',
       originAgentId: agentId, originAgentName: 'Fixture agent' } }
     return null
   }, async ({ page, requests, check }) => {
     const select = page.getByLabel('Skill use across all agents')
+    const dialogs = []
+    page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss() })
     await page.getByText('Fixture procedure', { exact: true }).waitFor()
+    await check('a mining failure code is described in words with the code kept available', async () => {
+      await page.getByText('Last mining failure: The learning provider returned a response that did not match the required format. Stage: review.', { exact: true }).waitFor()
+      await page.getByText('Diagnostic code', { exact: true }).click()
+      await page.getByText('invalid_response:invalid_schema; stage=review; path=$; reason=missing_field', { exact: true }).waitFor()
+    })
     await check('a requested mode stays displayed while its save is pending', async () => {
       skillState.putHeld = hold()
       try {
@@ -354,21 +390,39 @@ try {
       assert.equal(await select.inputValue(), 'active')
     })
     await check('a malformed mining acknowledgement is rejected instead of displayed', async () => {
-      page.once('dialog', (dialog) => dialog.accept())
       await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm mining', exact: true }).click()
       await page.getByRole('alert').filter({ hasText: 'Invalid Skill Library mining response.' }).waitFor()
       assert.equal(await page.getByText(/object Object/).count(), 0)
     })
     await check('single counts are singular', async () => {
       skillState.mineResponse = 1
-      page.once('dialog', (dialog) => dialog.accept())
       await page.getByRole('button', { name: 'Mine past conversations', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm mining', exact: true }).click()
       await page.getByText('1 conversation scope queued for mining. Refresh to check progress.', { exact: true }).waitFor()
       await page.getByText(/Usage unavailable for 1 call\./).waitFor()
+    })
+    await check('deletion confirms inline: focus stays, the warning is announced, and double-click, Escape and Cancel never delete', async () => {
+      const remove = page.getByRole('button', { name: 'Delete', exact: true })
+      await remove.dblclick()
+      const confirm = page.getByRole('button', { name: 'Confirm delete', exact: true })
+      await confirm.waitFor()
+      assert.equal(await confirm.evaluate((element) => element === document.activeElement), true, 'armed button keeps focus')
+      await page.getByRole('status').filter({ hasText: 'Active runs using it will stop across all your agents.' }).waitFor()
+      assert.match(await confirm.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? ''), /Permanently delete “Fixture procedure”/)
+      await page.keyboard.press('Escape')
+      await remove.waitFor()
+      assert.equal(await remove.evaluate((element) => element === document.activeElement), true, 'Escape keeps focus')
+      await remove.click()
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await remove.evaluate((element) => element === document.activeElement), true, 'Cancel returns focus')
+      assert.equal(requests.filter((request) => request.method === 'DELETE').length, 0)
+      assert.deepEqual(dialogs, [])
     })
     await check('an open skill can be hidden without another read', async () => {
       await page.getByRole('button', { name: 'Read skill', exact: true }).click()
       await page.getByText('FIXTURE_SKILL_BODY', { exact: true }).waitFor()
+      await page.getByText(/validation: evidence reviewed\./).waitFor()
       const reads = requests.filter((request) => request.path === `/api/skills/${skillId}`).length
       const hide = page.getByRole('button', { name: 'Hide skill', exact: true })
       assert.equal(await hide.getAttribute('aria-expanded'), 'true')
@@ -376,6 +430,16 @@ try {
       assert.equal(await page.getByText('FIXTURE_SKILL_BODY', { exact: true }).count(), 0)
       assert.equal(await page.getByRole('button', { name: 'Read skill', exact: true }).getAttribute('aria-expanded'), 'false')
       assert.equal(requests.filter((request) => request.path === `/api/skills/${skillId}`).length, reads)
+    })
+    await check('a mutation on a later page re-reads that page instead of returning to the first', async () => {
+      await page.getByRole('button', { name: 'Next page', exact: true }).click()
+      await page.getByText('Later procedure', { exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Retire', exact: true }).click()
+      await page.getByText('Skill retired from future selection across all your agents.', { exact: true }).waitFor()
+      await page.getByText('Revision 1 · retired · Learned by a removed agent', { exact: true }).waitFor()
+      await page.getByText('Retired by you.', { exact: true }).waitFor()
+      assert.equal(await page.getByText('Fixture procedure', { exact: true }).count(), 0)
+      assert.equal(requests.filter((request) => request.path === '/api/skills').at(-1).search, '?after=' + skillId)
     })
   })
 
@@ -458,13 +522,42 @@ try {
       assert.equal(await save.isDisabled(), true)
       assert.match(await save.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent ?? ''), /queued or in progress/)
     })
+    await check('a job whose provider is no longer eligible names it as unavailable', async () => {
+      assert.equal(await page.locator('#cron-provider option:checked').textContent(), 'Fixture provider (unavailable)')
+    })
   })
 
   const question = { id: 'question-1', prompt: 'Which fixture should run?', allowMultiple: false, allowCustomResponse: true,
     choices: [{ id: 'a', label: 'Alpha', description: 'First fixture' }, { id: 'b', label: 'Beta', description: null }] }
   const failure = { executionScopeId: 'scope-1', kind: 'toolPair', state: 'failed', phase: 'measurement', providerId: null, providerName: null, providerModel: null,
     diagnostic: 'Fixture measurement failed.', firstFailedAt: stamp, lastFailedAt: stamp, failureCount: 1, resolvedAt: null }
-  await scenario('Transcript notices', 'question', { tool: { id: 'tool-1', question }, failures: [failure] }, () => null, async ({ page, check }) => {
+  const compaction = (id, status) => ({ id, conversationId: 'conversation-1', parentCompactionId: null, triggerRunId: null, status, cutoffKind: 'run', cutoffSourceId: 'run-1',
+    sourceUnitCount: 2, sourceUsage: 10, outputUsage: null, contextUsageBefore: 900, contextUsageAfter: null, contextUsageMaximum: 1000, contextUsageUnit: 'tokens',
+    archiveContent: null, recentContent: null, error: status === 'failed' ? 'Fixture summary failed.' : null, createdAt: stamp, completedAt: status === 'failed' ? stamp : null,
+    providerName: 'Fixture provider', providerModel: 'fixture-model', active: false })
+  const toolRun = { id: 'tool-2', ownerUserId: 'fixture-user', agentId, conversationId: 'conversation-1', runId: 'run-1', sequence: 1, runSequence: 1, providerCallId: 'call-1',
+    providerTurnId: null, providerToolName: 'exec', command: 'ls', status: 'failed', stdout: Array.from({ length: 40 }, (_, line) => `output line ${line}`).join('\n'),
+    stderr: 'fixture failure', error: null, exitCode: 1, requestedAt: stamp, startedAt: stamp, completedAt: stamp, question: null }
+  await scenario('Transcript notices', 'question', { tool: { id: 'tool-1', question }, failures: [failure], compactions: [compaction('c-1', 'pending'), compaction('c-2', 'failed')], tools: [toolRun] },
+    () => null, async ({ page, check }) => {
+    await check('live-region roles wrap article content instead of replacing the article role', async () => {
+      assert.equal(await page.locator('article[role]').count(), 0)
+      await page.getByRole('article', { name: 'Context summarization in progress' }).getByRole('status').waitFor()
+      await page.getByRole('article', { name: 'Context summarization failed' }).getByRole('alert').waitFor()
+    })
+    await check('overflowing tool output is a named keyboard stop; short output is not', async () => {
+      const output = page.getByRole('region', { name: 'stdout', exact: true })
+      assert.equal(await output.getAttribute('tabindex'), '0')
+      assert.ok(await output.evaluate((element) => element.scrollHeight > element.clientHeight))
+      assert.equal(await page.locator('pre', { hasText: 'fixture failure' }).getAttribute('tabindex'), null)
+      await output.focus()
+      await page.keyboard.press('End')
+      await output.evaluate((element) => new Promise((resolve, reject) => {
+        const deadline = performance.now() + 2_000
+        const poll = () => element.scrollTop > 0 ? resolve() : performance.now() > deadline ? reject(new Error('End did not scroll the focused output')) : requestAnimationFrame(poll)
+        poll()
+      }))
+    })
     await check('the answer group is described by its question', async () => {
       const group = page.getByRole('group', { name: 'Select one option' })
       assert.equal(await group.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent), 'Which fixture should run?')
@@ -482,12 +575,70 @@ try {
     })
   })
 
+  const cronRead = (request) => request.path === `/api/agents/${agentId}/cron-jobs`
+  await scenario('Cron polling', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+    if (cronRead(request)) return { json: [] }
+    return null
+  }, async ({ page, requests, check }) => {
+    await page.getByText('No cron jobs yet.', { exact: true }).waitFor()
+    await page.waitForTimeout(150)
+    await check('an empty schedule list is re-read once a minute, not every ten seconds', async () => {
+      assert.equal(await countAfter(page, requests, cronRead, 15_000), 0)
+      assert.equal(await countAfter(page, requests, cronRead, 46_000), 1)
+    })
+    await check('a hidden tab stops polling and refreshes once when shown', async () => {
+      await setHidden(page, true)
+      assert.equal(await countAfter(page, requests, cronRead, 180_000), 0)
+      const before = requests.filter(cronRead).length
+      await setHidden(page, false)
+      await page.waitForTimeout(150)
+      assert.equal(requests.filter(cronRead).length - before, 1)
+    })
+  }, { fakeClock: true })
+
+  const runtimeRead = (request) => /\/runtime$/.test(request.path)
+  await scenario('Channel polling', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+    if (request.path === '/api/channel-plugins') return { json: [{ ...channelPlugin, capabilityNames: ['inboundText', 'inboundGroupMessages'] }] }
+    if (request.path === '/api/channel-accounts') return { json: [{ ...account(accountA, 'Primary', 'notRequired', true, 1), bindingCount: 0 }] }
+    if (request.path === '/api/channel-bindings') return { json: [] }
+    if (runtimeRead(request)) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null, connectedAt: null,
+      updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0, indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    return null
+  }, async ({ page, requests, check }) => {
+    await page.getByText('ready · Fixture bot', { exact: true }).waitFor()
+    await page.waitForTimeout(150)
+    await check('a settled adapter runtime is re-read every 30 seconds, not every five', async () => {
+      assert.equal(await countAfter(page, requests, runtimeRead, 20_000), 0)
+      assert.equal(await countAfter(page, requests, runtimeRead, 11_000), 1)
+    })
+    await check('a hidden tab stops runtime polling', async () => {
+      await setHidden(page, true)
+      assert.equal(await countAfter(page, requests, runtimeRead, 120_000), 0)
+      await setHidden(page, false)
+      await page.waitForTimeout(150)
+      assert.equal(requests.filter(runtimeRead).length > 0, true)
+    })
+  }, { fakeClock: true })
+
   await scenario('Help', 'help', {}, () => null, async ({ page, check }) => {
     await check('every Help section is reachable from Help topics', async () => {
       const sections = await page.locator('.help-content section[id]').evaluateAll((elements) => elements.map((element) => element.id))
       const links = await page.getByRole('navigation', { name: 'Help topics' }).getByRole('link').evaluateAll((elements) => elements.map((element) => element.getAttribute('href')))
       assert.ok(sections.length >= 7)
       assert.deepEqual(links, sections.map((id) => '#' + id))
+    })
+    await check('the scrolling Help article is a named keyboard stop; launch blocks are while they overflow', async () => {
+      const article = page.getByRole('article', { name: 'Run providers with full Harness support' })
+      assert.equal(await article.getAttribute('tabindex'), '0')
+      const blocks = () => page.locator('.help-content pre').evaluateAll((elements) => elements.map((element) => ({
+        overflows: element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight,
+        focusable: element.getAttribute('tabindex') === '0' && element.getAttribute('role') === 'region' && Boolean(element.getAttribute('aria-label')),
+      })))
+      for (const block of await blocks()) assert.equal(block.focusable, block.overflows)
+      await page.setViewportSize({ width: 390, height: 844 })
+      await page.waitForFunction(() => [...document.querySelectorAll('.help-content pre')].some((element) => element.getAttribute('tabindex') === '0'))
+      for (const block of await blocks()) assert.equal(block.focusable, block.overflows)
+      await page.getByRole('region', { name: 'TensorFold launch command', exact: true }).waitFor()
     })
   })
 } catch (error) { failures.push(error) }

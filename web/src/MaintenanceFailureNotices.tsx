@@ -4,11 +4,14 @@ const kindLabel = (kind: MaintenanceFailure['kind']) => kind === 'conversation' 
 
 export function MaintenanceFailureNotices({ failures }: { failures: MaintenanceFailure[] }) {
   return <>{failures.map((failure) => failure.state === 'failed'
-    ? <article aria-label="Context maintenance failure" className="compaction-bubble" key={`${failure.executionScopeId}:${failure.kind}`} role="alert">
-      <div className="message-header"><strong>{kindLabel(failure.kind)} failed</strong><span>{failure.phase} phase</span></div>
-      <p>{failure.diagnostic}</p>
-      <p>This notice is not a successful compaction. Inspect recorded outcomes before retrying.</p>
-      <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{new Date(failure.lastFailedAt).toLocaleString()}</time></small>
+    ? <article className="compaction-bubble" key={`${failure.executionScopeId}:${failure.kind}`}>
+      {/* alert is not a permitted role on article; the alert wraps its content. */}
+      <div aria-label="Context maintenance failure" role="alert">
+        <div className="message-header"><strong>{kindLabel(failure.kind)} failed</strong><span>{failure.phase} phase</span></div>
+        <p>{failure.diagnostic}</p>
+        <p>This notice is not a successful compaction. Inspect recorded outcomes before retrying.</p>
+        <small>{failure.failureCount} failure{failure.failureCount === 1 ? '' : 's'} · {failure.providerName ?? 'Provider not resolved'} · last observed <time dateTime={failure.lastFailedAt}>{new Date(failure.lastFailedAt).toLocaleString()}</time></small>
+      </div>
     </article>
     : <details className="compaction-bubble" key={`${failure.executionScopeId}:${failure.kind}`}>
       <summary>{kindLabel(failure.kind)} issue resolved</summary>
