@@ -27,11 +27,15 @@ internal static class ExecTool
     private static readonly TimeSpan ProcessGroupShutdownGrace = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
 
+    private static readonly string[] Properties =
+        ["command", "background", "parallel", "steer_on_complete", "timeout_seconds"];
+
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Run builds/tests/installs or CLI/network in fresh workspace-root Bash; esbuild on PATH. " +
         "HOME=.home (git-ignored); cwd/vars reset; umask 002. Use $TMPDIR; /tmp is shared volatile 1 GiB tmpfs. " +
-        "Limits: /sys/fs/cgroup/{cpu.max,memory.max}.",
+        "Limits: /sys/fs/cgroup/{cpu.max,memory.max}. Foreground processes left running (cmd &, nohup) are " +
+        "killed and fail the call; run servers with background.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -48,7 +52,7 @@ internal static class ExecTool
                 {
                     type = "boolean",
                     @default = false,
-                    description = "Job: keep servers foreground. Command exit stops children; restart interrupts."
+                    description = "Tracked job for servers/watchers/long work; returns job_id for exec_status/exec_cancel. Keep the server in this command's foreground (no &): exit stops children; restart interrupts."
                 },
                 parallel = new
                 {
@@ -173,7 +177,7 @@ internal static class ExecTool
                 if (property.Name != "command")
                 {
                     command = null;
-                    error = $"Exec arguments contain unsupported property '{Bound(property.Name, 100)}'.";
+                    error = FileTools.UnsupportedPropertyError("Exec", property.Name, Properties);
                     return false;
                 }
 
@@ -247,9 +251,11 @@ internal static class ExecTool
 
             return true;
         }
-        catch (JsonException)
+        catch (JsonException exception)
         {
-            error = "Exec arguments were not valid JSON.";
+            error = $"Exec arguments were not valid JSON ({FileTools.JsonFailureReason(exception)}). Send one " +
+                    "JSON object such as {\"command\":\"ls -la\"}; inside the command string escape quotes, " +
+                    "backslashes and newlines (\\\", \\\\, \\n).";
             return false;
         }
         catch (InvalidOperationException)
@@ -368,7 +374,11 @@ internal static class ExecTool
                     return Result(
                         "execution_failed", null,
                         Bound(
-                            $"Command left background process(es) running in process group {processGroupId}; Harness terminated them.",
+                            $"Command left background process(es) running in process group {processGroupId}; " +
+                            "Harness terminated them. A foreground exec must not leave processes behind " +
+                            "(for example `server &` or nohup): stop them before the command exits (kill $!), " +
+                            "or run servers and other long-lived work with background: true, keeping the " +
+                            "process in the foreground of that command.",
                             MaxErrorLength),
                         stdout, stderr, environment, processOwner);
                 }
@@ -383,7 +393,7 @@ internal static class ExecTool
                 var appliedTimeout = timeout ?? Timeout;
                 return Result(
                     "timed_out", null,
-                    $"Foreground command exceeded the configured {FormatTimeout(appliedTimeout)} timeout.",
+                    ForegroundTimeoutMessage(appliedTimeout),
                     stdout, stderr, environment, processOwner);
             }
             catch (OperationCanceledException)
@@ -447,6 +457,9 @@ internal static class ExecTool
             return false;
         return !string.IsNullOrWhiteSpace(command[(separator + 1)..]);
     }
+
+    // Command output is model input, not HTML: keep <, >, &, quotes and non-ASCII literal.
+    internal static string ProviderContent(ExecResult result) => ModelInputJson.Serialize(ToProviderPayload(result));
 
     internal static object ToProviderPayload(ExecResult result) => new
     {
@@ -566,6 +579,12 @@ internal static class ExecTool
         null,
         Bound(error, MaxErrorLength),
         Environment: environment);
+
+    internal static string ForegroundTimeoutMessage(TimeSpan timeout) =>
+        $"Foreground command exceeded the configured {FormatTimeout(timeout)} timeout and was stopped. " +
+        "Retry with a larger timeout_seconds (foreground maximum " +
+        $"{RuntimeSettingsDefaults.MaximumForegroundExecTimeoutSeconds}), split the work, or run it with " +
+        "background: true and follow it with exec_status.";
 
     internal static string FormatTimeout(TimeSpan timeout) =>
         $"{Math.Ceiling(timeout.TotalSeconds):0} second" + (Math.Ceiling(timeout.TotalSeconds) == 1 ? "" : "s");

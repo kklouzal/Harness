@@ -963,7 +963,9 @@ internal static class ExecFileExecution
                 return Result(
                     "execution_failed",
                     null,
-                    "Command left background processes running; Harness terminated them.",
+                    "Command left background processes running; Harness terminated them. A background job " +
+                    "ends when its command exits, so keep the long-running process in the foreground of the " +
+                    "command (for example `exec node server.js`, not `node server.js &`).",
                     stdout,
                     stderr, owner, stdoutTask.IsCompletedSuccessfully && stderrTask.IsCompletedSuccessfully);
             }

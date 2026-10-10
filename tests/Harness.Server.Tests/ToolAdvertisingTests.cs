@@ -10,7 +10,6 @@ public sealed class ToolAdvertisingTests
     public static IEnumerable<object[]> Examples()
     {
         const string id = "11111111-1111-4111-8111-111111111111";
-        var hash = new string('a', 64);
         (string Name, string Trigger, string Json)[] examples = [
             ("exec", "builds", "{\"command\":\"printf ready\"}"),
             ("playwright_page", "web UIs", "{\"action\":\"open\",\"url\":\"https://example.org\"}"),
@@ -24,7 +23,7 @@ public sealed class ToolAdvertisingTests
             ("file_list", "workspace paths", "{\"path\":\".\",\"glob\":\"*.cs\",\"recursive\":true}"),
             ("file_search", "text/code", "{\"query\":\"HandleAsync\",\"path\":\"src\"}"),
             ("file_read", "before edits", "{\"path\":\"src/app.cs\",\"start_line\":1,\"end_line\":30}"),
-            ("file_edit", "unique exact", "{\"path\":\"src/app.cs\",\"old_text\":\"old\",\"new_text\":\"new\",\"expected_sha256\":\"" + hash + "\"}"),
+            ("file_edit", "unique exact", "{\"path\":\"src/app.cs\",\"old_text\":\"old\",\"new_text\":\"new\"}"),
             ("file_create", "create/replace", "{\"path\":\"out/report.md\",\"content\":\"Verified findings.\"}"),
             ("attach_file", "attachment", "{\"path\":\"out/report.md\"}"),
             ("tts", "spoken output", "{\"text\":\"Here are the verified results.\"}"),
