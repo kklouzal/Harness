@@ -740,7 +740,15 @@ internal sealed class UserNotificationWorker(
         base.Dispose();
         // An active loop retains its signing/client resources until its finally
         // joins. Never-started or completed services have no outstanding borrow.
-        if (ExecuteTask is null || ExecuteTask.IsCompleted) _push?.Dispose();
+        // .NET 10 starts ExecuteAsync through Task.Run with the stopping token, so a
+        // service stopped before the thread pool ran it completes canceled without
+        // entering ExecuteAsync or its finally; release on completion in that case.
+        // Transport disposal is idempotent if the loop's finally released it first.
+        var execution = ExecuteTask;
+        if (execution is null || execution.IsCompleted) _push?.Dispose();
+        else if (_push is { } push)
+            _ = execution.ContinueWith(static (_, state) => ((WebPushTransport)state!).Dispose(), push,
+                CancellationToken.None, TaskContinuationOptions.ExecuteSynchronously, TaskScheduler.Default);
     }
 
     private async Task EnqueueDueRemindersAsync(CancellationToken cancellationToken)
