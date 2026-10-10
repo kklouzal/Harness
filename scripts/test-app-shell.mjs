@@ -392,6 +392,27 @@ try {
       assert.ok(requested(new RegExp(`/api/conversations/${beta}/messages`)).length >= 1)
     })
 
+    await check('browser history moves between views and a reload reopens the routed view', async () => {
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.getByRole('button', { name: 'Cron', exact: true }).click()
+      await page.locator('[data-view="cron"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/cron')
+      await page.goBack()
+      await page.locator('[data-view="chat"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/chat')
+      await page.goForward()
+      await page.locator('[data-view="cron"]').waitFor()
+      // (Help's chunk failed earlier in this session; Cron's is loaded.)
+      // An in-page fragment (skip link target) is not a route and keeps the view.
+      await page.locator('body').evaluate((body) => { body.tabIndex = -1; body.focus(); body.removeAttribute('tabindex') })
+      await page.keyboard.press('Tab'); await page.keyboard.press('Enter')
+      assert.equal(new URL(page.url()).hash, '#workspace')
+      await page.goBack()
+      assert.equal(await page.locator('[data-view="cron"]').count(), 1)
+      await page.reload()
+      await page.locator('[data-view="cron"]').waitFor()
+    })
+
     await check('no page errors in the shell session', async () => assert.deepEqual(state.errors, []))
     await context.close()
   }

@@ -29,6 +29,7 @@ import {
 import { decodeProviderPlugins, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, type WorkspaceViewId } from './viewArchitecture.ts'
+import { viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
 import {
   readWorkspaceNavigation,
   writeWorkspaceNavigation,
@@ -109,8 +110,10 @@ export function App() {
   const [providerStatus, setProviderStatus] = useState<ProviderStatus | null>(null)
   const [currentUser, setCurrentUser] = useState<CurrentUser | null>(null)
   const [agents, setAgents] = useState<Agent[]>([])
-  const [activeView, setActiveView] = useState<WorkspaceViewId>(() =>
-    initialNotificationRouteRef.current ? 'chat' : initialWorkspaceNavigationRef.current?.view ?? 'chat')
+  const [activeView, setActiveView] = useState<WorkspaceViewId>(() => initialNotificationRouteRef.current
+    ? 'chat'
+    : viewFromRouteHash(window.location.hash) ?? initialWorkspaceNavigationRef.current?.view ?? 'chat')
+  const viewRouteSyncedRef = useRef(false)
   const [selectedWikiPageId, setSelectedWikiPageId] = useState<string | null>(() =>
     initialWorkspaceNavigationRef.current?.wikiPageId ?? null)
   const [runtimeSettings, setRuntimeSettings] = useState<RuntimeSettings | null>(null)
@@ -334,7 +337,7 @@ export function App() {
         const requestedMatch = items.find((agent) => agent.id === requestedAgent)
         if (requestedAgent && !requestedMatch) {
           initialNotificationRouteRef.current = null
-          window.history.replaceState(null, '', window.location.pathname)
+          window.history.replaceState(null, '', window.location.pathname + window.location.hash)
         }
         const restored = initialWorkspaceNavigationRef.current
         if (requestedMatch) initialWorkspaceNavigationRef.current = null
@@ -418,6 +421,18 @@ export function App() {
     return () => { document.title = 'Harness' }
   }, [pendingQuestions.length])
 
+  // Each view change made in the app adds one history entry (the first only
+  // labels the initial entry); Back/Forward re-enter the routed view.
+  useEffect(() => {
+    const hash = viewRouteHash(activeView)
+    const synced = viewRouteSyncedRef.current
+    viewRouteSyncedRef.current = true
+    if (window.location.hash === hash) return
+    const url = window.location.pathname + window.location.search + hash
+    if (synced) window.history.pushState(null, '', url)
+    else window.history.replaceState(window.history.state, '', url)
+  }, [activeView])
+
   useEffect(() => {
     const receive = (event: MessageEvent) => {
       const value = event.data as { type?: unknown; conversationId?: unknown; agentId?: unknown }
@@ -473,7 +488,7 @@ export function App() {
           : null
         if (initialTarget) {
           initialNotificationRouteRef.current = null
-          window.history.replaceState(null, '', window.location.pathname)
+          window.history.replaceState(null, '', window.location.pathname + window.location.hash)
           setSelectedConversationId(initialTarget.id)
         } else if (target) setSelectedConversationId(target.conversationId)
         else if (restoredTarget) {
@@ -575,6 +590,14 @@ export function App() {
 
   const stableLoadProviders = useStableCallback((signal?: AbortSignal) => loadProviders(signal))
   const stableSelectView = useStableCallback(selectView)
+  useEffect(() => {
+    const restoreRoutedView = () => {
+      const view = viewFromRouteHash(window.location.hash)
+      if (view) stableSelectView(view)
+    }
+    window.addEventListener('popstate', restoreRoutedView)
+    return () => window.removeEventListener('popstate', restoreRoutedView)
+  }, [stableSelectView])
   const stableSelectAgent = useStableCallback(selectAgent)
   const stableSelectConversation = useStableCallback(selectConversation)
   const stableOpenChannelConversation = useStableCallback(openChannelConversation)
