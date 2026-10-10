@@ -7,6 +7,7 @@ using NpgsqlTypes;
 // Only source identities are retained: every stage reloads original evidence.
 internal sealed class SkillLearningStore(IConfiguration configuration, SkillStore catalog)
 {
+    internal const string EvidenceWindowReason = "evidence_window_bytes";
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     internal const string SchemaSql = """
@@ -558,7 +559,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
                 (source.RelatedContext ? "[Preceding user context, not new outcome evidence]\n" : "") + $"[Original source: {source.Length} Unicode characters; supplied initial offset 0]\n" + content, covered < source.Length, loaded.Value.Origin);
             bytes += JsonSerializer.SerializeToUtf8Bytes(evidence).Length + 1;
             if (bytes > SkillLearningContract.MaxInputBytes)
-                throw new ProviderContextUnavailableException("Skill evidence window exceeds its byte bound; work remains held.");
+                throw new SkillLearningCapacityException(EvidenceWindowReason, "Skill evidence window exceeds its byte bound; work remains held.");
             result.Add(evidence);
         }
         await transaction.CommitAsync(token);
@@ -617,7 +618,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
 
     internal static string ExcludeInternalAppends(string content, IReadOnlyList<GoalLedgerInputSpan> spans)
     {
-        if (spans.Count > 1024) throw new ProviderContextUnavailableException("Skill source append provenance exceeds its bound.");
+        if (spans.Count > 1024) throw new SkillLearningCapacityException("append_provenance_bound", "Skill source append provenance exceeds its bound.");
         var runes = content.EnumerateRunes().ToArray();
         var excluded = new bool[runes.Length];
         foreach (var span in spans)
@@ -713,7 +714,8 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         if (!await CurrentAsync(connection, transaction, job, token)) stage = "stale";
         if (stage is "stale" or "failed") state = state with { Candidate = null, Routines = [], Unresolved = [], Reads = [] };
         var openRefs = state.Unresolved.SelectMany(r => r.EvidenceRefs).Distinct().ToHashSet();
-        if (openRefs.Count > 8) throw new ProviderProtocolException("Open skill routines exceed the retained source-reference bound.");
+        // Discovery validation enforces this bound as a correctable submission error.
+        if (openRefs.Count > SkillLearningContract.MaxOpenEvidenceRefs) throw new ProviderProtocolException("Open skill routines exceed the retained source-reference bound.");
         var retainedSources = state.Sources.Where(s => openRefs.Contains(s.Id.ToString("D"))).ToArray();
         await using var command = new NpgsqlCommand("""
             WITH admission AS MATERIALIZED (SELECT octet_length(@state::jsonb::text)<=65536 AS fits),
@@ -732,7 +734,7 @@ internal sealed class SkillLearningStore(IConfiguration configuration, SkillStor
         command.Parameters.AddWithValue("scope", job.Scope); command.Parameters.AddWithValue("unresolved", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(state.Unresolved));
         command.Parameters.AddWithValue("open", NpgsqlDbType.Jsonb, JsonSerializer.Serialize(retainedSources));
         if (await command.ExecuteScalarAsync(token) is not true)
-            throw new ProviderContextUnavailableException("Combined skill learning state exceeds its durable capacity; original work was preserved.");
+            throw new SkillLearningCapacityException("durable_state_bytes", "Combined skill learning state exceeds its durable capacity; original work was preserved.");
         await transaction.CommitAsync(token);
     }
 

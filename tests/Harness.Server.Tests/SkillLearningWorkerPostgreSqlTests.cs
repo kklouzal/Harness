@@ -64,6 +64,238 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     public Task PreviouslySpentAttemptReducesCorrectionAllowance() => RunLearningAsync(false, 2,
         repairStage: "submit_skill_discovery", exhaustCorrections: true, initialAttempts: 1);
 
+    [PostgreSqlFact]
+    public Task ProviderContextFailureRetriesWithinTheAttemptBoundWithoutGeneration() => RunScriptedAsync(
+        ["The archive member validation and extraction passed an independent readback."],
+        (_, _) => throw new InvalidOperationException("Metadata failure must prevent generation."),
+        async (context, ct) =>
+        {
+            context.Plugin.MetadataFailure = new ProviderContextDiagnosticException("TensorFold v1/tokenize failed (HTTP 503).");
+            const string category = "provider_context_unavailable; stage=discovery; reason=provider_response";
+            for (var attempt = 1; attempt <= SkillLearningContract.MaxAttempts; attempt++)
+            {
+                Assert.True(await context.Worker.ProcessOneAsync(ct));
+                var (stage, attempts, failure, deferred) = await context.JobAsync(ct);
+                Assert.Equal(attempt < SkillLearningContract.MaxAttempts ? "discovery" : "failed", stage);
+                Assert.Equal(attempt, attempts);
+                Assert.Equal(category, failure);
+                if (attempt < SkillLearningContract.MaxAttempts)
+                {
+                    Assert.True(deferred);
+                    await context.MakeAvailableAsync(ct);
+                }
+            }
+            var status = await context.Store.GetStatusAsync(context.Owner, context.Agent, ct);
+            Assert.Equal((0L, 1L, 3L, 0L, 0L), (status.Completed, status.Failed, status.Calls, status.PromptTokens, status.UnknownUsageCalls));
+            Assert.Equal(category, status.LastFailure);
+            Assert.Equal(0, context.Plugin.Calls);
+        });
+
+    [PostgreSqlFact]
+    public Task ExhaustedReadAllowanceIsCorrectedInsteadOfHeld() => RunScriptedAsync(
+        ["The archive member validation and extraction passed an independent readback."],
+        (call, messages) =>
+        {
+            if (call == 1)
+            {
+                using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
+                Assert.Equal(0, input.RootElement.GetProperty("sourceReadsRemaining").GetInt32());
+                return Discovery(reads: [new { sourceRef = "{source0}", offset = 8192 }]);
+            }
+            using var feedback = JsonDocument.Parse(messages[^1].Content!);
+            Assert.Equal(SkillLearningContract.ReadBudgetReason, feedback.RootElement.GetProperty("reasonCode").GetString());
+            Assert.Equal(0, feedback.RootElement.GetProperty("sourceReadsRemaining").GetInt32());
+            return Discovery();
+        },
+        async (context, ct) =>
+        {
+            await context.ExecuteAsync("UPDATE skill_learning_jobs SET state=jsonb_set(state,'{ReadExpansions}','2') WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            await context.AssertCompletedAsync(2, ct);
+        });
+
+    [PostgreSqlFact]
+    public Task SourceReadThatCannotLoadIsCorrectedInsteadOfHeld() => RunScriptedAsync(
+        // Default-encoder escaping makes each 8192-character read about 48 KiB; two reads cannot fit.
+        [new string('\u00e9', 40000)],
+        (call, messages) =>
+        {
+            if (call == 1) return Discovery(reads: [new { sourceRef = "{source0}", offset = 8192 }, new { sourceRef = "{source0}", offset = 16384 }]);
+            using var feedback = JsonDocument.Parse(messages[^1].Content!);
+            Assert.Equal("read_capacity_exceeded", feedback.RootElement.GetProperty("reasonCode").GetString());
+            return Discovery();
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            await context.AssertCompletedAsync(2, ct);
+        });
+
+    [PostgreSqlFact]
+    public Task OverlongDiscoveryFieldsReceiveCountedFeedbackAndRecover() => RunScriptedAsync(
+        ["The archive member validation and extraction passed an independent readback."],
+        (call, messages) =>
+        {
+            if (call == 1) return Discovery(routines: [new { operation = new string('x', 1225), avoidedDiscovery = "Probe", evidenceRefs = new[] { "{source0}" }, unknowns = "" }]);
+            using var feedback = JsonDocument.Parse(messages[^1].Content!);
+            var violation = Assert.Single(feedback.RootElement.GetProperty("violations").EnumerateArray());
+            Assert.Equal("$.routines[0].operation", violation.GetProperty("path").GetString());
+            Assert.Equal(1225, violation.GetProperty("actualCharacters").GetInt32());
+            Assert.Equal(SkillLearningContract.MaxOperationCharacters, violation.GetProperty("maximumCharacters").GetInt32());
+            Assert.DoesNotContain("xxxx", messages[^1].Content!);
+            return Discovery();
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            await context.AssertCompletedAsync(2, ct);
+        });
+
+    [PostgreSqlFact]
+    public Task UnresolvedReferenceOverflowIsCorrectedBeforeTheStoreRejectsIt() => RunScriptedAsync(
+        Enumerable.Range(0, 10).Select(index => $"Archive readback observation {index}.").ToArray(),
+        (call, messages) =>
+        {
+            object Need(int first, int count) => new { operation = "Inspect archive", evidenceRefs = Enumerable.Range(first, count).Select(index => $"{{source{index}}}").ToArray(), missingEvidence = "Await independent readback" };
+            if (call == 1) return Discovery(unresolved: [Need(0, 5), Need(5, 5)]);
+            using var feedback = JsonDocument.Parse(messages[^1].Content!);
+            Assert.Equal("open_reference_count", feedback.RootElement.GetProperty("reasonCode").GetString());
+            return Discovery(unresolved: [Need(0, 2)]);
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            await context.AssertCompletedAsync(2, ct);
+        });
+
+    private static string Discovery(object[]? routines = null, object[]? unresolved = null, object[]? reads = null) => JsonSerializer.Serialize(new
+    {
+        routines = routines ?? [],
+        unresolved = unresolved ?? [],
+        capacityExceeded = false,
+        readRequests = reads ?? []
+    });
+
+    private sealed class ScriptedContext(NpgsqlConnection connection, SkillLearningStore store, SkillLearningWorker worker, ScriptedPlugin plugin, Guid owner, Guid agent, Guid conversation)
+    {
+        internal SkillLearningStore Store => store;
+        internal SkillLearningWorker Worker => worker;
+        internal ScriptedPlugin Plugin => plugin;
+        internal Guid Owner => owner;
+        internal Guid Agent => agent;
+
+        internal async Task ExecuteAsync(string sql, CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await command.ExecuteNonQueryAsync(ct);
+        }
+
+        internal Task MakeAvailableAsync(CancellationToken ct) => ExecuteAsync(
+            "UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", ct);
+
+        internal async Task<(string Stage, int Attempts, string? Failure, bool Deferred)> JobAsync(CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand("""
+                SELECT stage,attempts,failure_category,available_at>clock_timestamp() FROM skill_learning_jobs
+                WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)
+                """, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            await using var reader = await command.ExecuteReaderAsync(ct);
+            Assert.True(await reader.ReadAsync(ct));
+            var result = (reader.GetString(0), reader.GetInt32(1), reader.IsDBNull(2) ? null : reader.GetString(2), reader.GetBoolean(3));
+            Assert.False(await reader.ReadAsync(ct));
+            return result;
+        }
+
+        internal async Task AssertCompletedAsync(int calls, CancellationToken ct)
+        {
+            var status = await store.GetStatusAsync(owner, agent, ct);
+            Assert.Equal((1L, 0L, 0L, (long)calls), (status.Completed, status.Failed, status.Pending, status.Calls));
+            Assert.Null(status.LastFailure);
+            Assert.Equal(calls, plugin.Calls);
+            Assert.Equal("done", (await JobAsync(ct)).Stage);
+        }
+    }
+
+    // Seeds one conversation, freezes its first learning packet, then runs the scenario. "{sourceN}"
+    // in scripted output is replaced with the Nth seeded message ID before validation.
+    private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
+        Func<ScriptedContext, CancellationToken, Task> scenario)
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"skill-scripted-{Guid.NewGuid():N}", "Skill scripted test");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid();
+        var ids = messages.Select(_ => Guid.NewGuid()).ToArray();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill scripted','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill scripted');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            for (var index = 0; index < messages.Length; index++)
+            {
+                await using var insert = new NpgsqlCommand("INSERT INTO messages(id,conversation_id,role,content) VALUES(@id,@conversation,'user',@content)", connection);
+                insert.Parameters.AddWithValue("id", ids[index]); insert.Parameters.AddWithValue("conversation", conversation);
+                insert.Parameters.AddWithValue("content", messages[index]);
+                await insert.ExecuteNonQueryAsync(ct);
+            }
+            var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            await store.RequestHistoryAsync(owner.Id, agent, ct);
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
+            { RequestTimeout = TimeSpan.FromSeconds(5) };
+            string Bind(string text)
+            {
+                for (var index = ids.Length - 1; index >= 0; index--)
+                    text = text.Replace($"{{source{index}}}", ids[index].ToString("D"), StringComparison.Ordinal);
+                return text;
+            }
+            var plugin = new ScriptedPlugin(provider.Type, (call, sent) => Bind(respond(call, sent)));
+            var activity = new SkillProviderActivity();
+            using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
+                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), activity, NullLogger<SkillLearningWorker>.Instance);
+            // Freeze the packet without generation, exactly as foreground pressure would defer it.
+            using (activity.BeginForeground(provider)) Assert.True(await worker.ProcessOneAsync(ct));
+            var context = new ScriptedContext(connection, store, worker, plugin, owner.Id, agent, conversation);
+            await context.MakeAvailableAsync(ct);
+            Assert.Equal(0, plugin.Calls);
+            await scenario(context, ct);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    private sealed class ScriptedPlugin(string providerType, Func<int, IReadOnlyList<HarnessMessage>, string> respond) : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability, IProviderFunctionSubmissionCapability
+    {
+        public ProviderPluginDescriptor Descriptor { get; } = new(providerType, "Scripted learner", ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion | ProviderCapabilities.FunctionSubmission, []);
+        public int Calls { get; private set; }
+        public Exception? MetadataFailure { get; set; }
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => GetOrchestrationMetadataAsync(provider, cancellationToken);
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) => MetadataFailure is { } failure
+            ? Task.FromException<ProviderMetadata>(failure)
+            : Task.FromResult(new ProviderMetadata(new ProviderContextCapability(ProviderContextState.Available, 262144), new ProviderCompatibility(ProviderCompatibilityState.Compatible, null)));
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessToolChoice toolChoice, CancellationToken cancellationToken) => Task.FromResult(100);
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken)
+            => throw new InvalidOperationException("Private function parameters must be counted.");
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, HarnessTextCompletionOptions options, CancellationToken cancellationToken) => Task.FromResult(100);
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken) => throw new InvalidOperationException("Private function submission is required.");
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            var text = respond(++Calls, messages);
+            return Task.FromResult(new HarnessTextCompletion(text, HarnessFinishReason.Completed, new(100, 30, 130),
+                FunctionCall: new HarnessToolCall($"scripted-call-{Calls}", options.Function!.Name, text)));
+        }
+    }
+
     private static async Task RunLearningAsync(bool candidate, int expectedCalls, bool switchMode = false, bool deliver = false, bool deferDuringCount = false, bool incomplete = false, bool nullOutput = false, bool missingCall = false, bool refine = false, bool capacityExceeded = false, string? repairStage = null, bool exhaustCorrections = false, bool rejectedFunction = false, int initialAttempts = 0, bool emptyArguments = false, bool deferDuringSettings = false)
     {
         var cs = PostgreSqlFactAttribute.ConnectionString!;
@@ -335,7 +567,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
                     text = JsonSerializer.Serialize(new { routines = candidate ? new[] { new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { source.ToString("D") }, unknowns = "" } } : [], unresolved = Array.Empty<SkillUnresolved>(), capacityExceeded, readRequests = Array.Empty<SkillLearningRead>() });
                     break;
                 case "submit_skill_candidate":
-                    text = JsonSerializer.Serialize(new { candidate = predecessor is null ? SkillContractTests.Example : SkillContractTests.Example with { Title = "Inspect package containment" }, evidenceRefs = new[] { source.ToString("D") }, existingSkillId = predecessor?.Id, expectedRevision = predecessor?.Revision, readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
+                    text = JsonSerializer.Serialize(new { candidates = new[] { predecessor is null ? SkillContractTests.Example : SkillContractTests.Example with { Title = "Inspect package containment" } }, evidenceRefs = new[] { source.ToString("D") }, refinement = predecessor is null ? Array.Empty<object>() : [new { existingSkillId = predecessor.Id, expectedRevision = predecessor.Revision }], readRequests = Array.Empty<SkillLearningRead>() }, SkillContract.Json);
                     break;
                 case "submit_skill_review":
                     var payload = JsonSerializer.Deserialize<JsonElement>(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);

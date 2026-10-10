@@ -13,100 +13,101 @@ internal sealed class SkillLearningWorker(
     ILogger<SkillLearningWorker> logger,
     IRuntimeSettingsAccessor? runtimeSettings = null) : BackgroundService
 {
+    // Every top-level parameter has one JSON type: XML tool-call providers (TensorFold 0.6.1's Qwen
+    // parameter decoder) convert parameter text to JSON only for a single non-string type and pass
+    // unions or nullable type lists through as raw strings. Optional values are therefore 0..1 arrays.
     internal static readonly HarnessFunctionDefinition DistillationFunction = SkillLearningContract.Function("submit_skill_candidate",
-        "Submit one complete reusable procedure grounded in the supplied evidence, or candidate:null when unsupported or already covered. For a supported refinement, copy existingSkillId and expectedRevision from related skills; for a new skill both are null. Harness validates, renders and versions the candidate before publication.", $$"""
+        "Submit one complete reusable procedure grounded in the supplied evidence as the only candidates item, or candidates:[] when unsupported or already covered. For a supported refinement, put existingSkillId and expectedRevision copied from related skills in the only refinement item; for a new skill use refinement:[]. Harness validates, renders and versions the candidate before publication.", $$"""
         {
           "type": "object",
           "additionalProperties": false,
           "properties": {
-            "candidate": {
-              "anyOf": [
-                {
-                  "type": "null"
-                },
-                {
-                  "type": "object",
-                  "additionalProperties": false,
-                  "properties": {
-                    "title": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumTitleCharacters}}
-                    },
-                    "summary": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumSummaryCharacters}}
-                    },
-                    "useWhen": {
-                      "type": "string",
-                      "minLength": 1,
-                      "maxLength": {{SkillContract.MaximumUseWhenCharacters}}
-                    },
-                    "requires": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": {{SkillContract.MaximumItemCharacters}}
-                      },
-                      "minItems": 0,
-                      "maxItems": {{SkillContract.MaximumSectionItems}}
-                    },
-                    "procedure": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": {{SkillContract.MaximumItemCharacters}}
-                      },
-                      "minItems": 1,
-                      "maxItems": {{SkillContract.MaximumSectionItems}}
-                    },
-                    "avoid": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": {{SkillContract.MaximumItemCharacters}}
-                      },
-                      "minItems": 0,
-                      "maxItems": {{SkillContract.MaximumSectionItems}}
-                    },
-                    "verify": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": {{SkillContract.MaximumItemCharacters}}
-                      },
-                      "minItems": 1,
-                      "maxItems": {{SkillContract.MaximumSectionItems}}
-                    },
-                    "capabilityRequirements": {
-                      "type": "array",
-                      "items": {
-                        "type": "string",
-                        "minLength": 1,
-                        "maxLength": {{SkillContract.MaximumItemCharacters}}
-                      },
-                      "minItems": 0,
-                      "maxItems": {{SkillContract.MaximumSectionItems}}
-                    }
+            "candidates": {
+              "type": "array",
+              "minItems": 0,
+              "maxItems": 1,
+              "description": "[] when unsupported, already covered, redundant, unsafe or dependent on missing evidence; otherwise exactly one complete document within 8 KiB when rendered. All text must be nonblank, without outer whitespace or NUL characters.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "title": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": {{SkillContract.MaximumTitleCharacters}}
                   },
-                  "required": [
-                    "title",
-                    "summary",
-                    "useWhen",
-                    "requires",
-                    "procedure",
-                    "avoid",
-                    "verify",
-                    "capabilityRequirements"
-                  ]
-                }
-              ],
-              "description": "Complete document within 8 KiB when rendered. All text must be nonblank, without outer whitespace or NUL characters."
+                  "summary": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": {{SkillContract.MaximumSummaryCharacters}}
+                  },
+                  "useWhen": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": {{SkillContract.MaximumUseWhenCharacters}}
+                  },
+                  "requires": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumItemCharacters}}
+                    },
+                    "minItems": 0,
+                    "maxItems": {{SkillContract.MaximumSectionItems}}
+                  },
+                  "procedure": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumItemCharacters}}
+                    },
+                    "minItems": 1,
+                    "maxItems": {{SkillContract.MaximumSectionItems}}
+                  },
+                  "avoid": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumItemCharacters}}
+                    },
+                    "minItems": 0,
+                    "maxItems": {{SkillContract.MaximumSectionItems}}
+                  },
+                  "verify": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumItemCharacters}}
+                    },
+                    "minItems": 1,
+                    "maxItems": {{SkillContract.MaximumSectionItems}}
+                  },
+                  "capabilityRequirements": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": {{SkillContract.MaximumItemCharacters}}
+                    },
+                    "minItems": 0,
+                    "maxItems": {{SkillContract.MaximumSectionItems}}
+                  }
+                },
+                "required": [
+                  "title",
+                  "summary",
+                  "useWhen",
+                  "requires",
+                  "procedure",
+                  "avoid",
+                  "verify",
+                  "capabilityRequirements"
+                ]
+              }
             },
             "evidenceRefs": {
               "type": "array",
@@ -116,48 +117,35 @@ internal sealed class SkillLearningWorker(
                 "type": "string"
               }
             },
-            "existingSkillId": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "expectedRevision": {
-              "type": [
-                "integer",
-                "null"
-              ],
-              "minimum": 1
-            },
-            "readRequests": {
+            "refinement": {
               "type": "array",
-              "maxItems": 2,
+              "minItems": 0,
+              "maxItems": 1,
+              "description": "[] for a new skill. For a supported refinement, one item copying id and revision from related skills.",
               "items": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
-                  "sourceRef": {
-                    "type": "string",
-                    "description": "Exact source UUID of a supplied fragment."
+                  "existingSkillId": {
+                    "type": "string"
                   },
-                  "offset": {
+                  "expectedRevision": {
                     "type": "integer",
-                    "minimum": 8192,
-                    "description": "Unicode character offset into that source, outside already supplied content."
+                    "minimum": 1
                   }
                 },
                 "required": [
-                  "sourceRef",
-                  "offset"
+                  "existingSkillId",
+                  "expectedRevision"
                 ]
               }
-            }
+            },
+            "readRequests": {{SkillLearningContract.ReadRequestsSchema}}
           },
           "required": [
-            "candidate",
+            "candidates",
             "evidenceRefs",
-            "existingSkillId",
-            "expectedRevision",
+            "refinement",
             "readRequests"
           ]
         }
@@ -218,13 +206,7 @@ internal sealed class SkillLearningWorker(
             {
                 case "discovery":
                     {
-                        var source = ModelInputJson.Serialize(new
-                        {
-                            instruction = "Discover up to four independently useful routines. Return no routines if none are established. Carry up to four concise unresolved evidence needs for later new evidence; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
-                            unresolved = job.State.Unresolved,
-                            evidence
-                        });
-                        var submission = await CompleteAsync(job, provider, source, SkillLearningContract.DiscoveryFunction,
+                        var submission = await CompleteAsync(job, provider, DiscoveryInput(job.State, evidence), SkillLearningContract.DiscoveryFunction,
                             output => SkillLearningContract.Discovery(output, evidence), token);
                         if (await SaveExpansionAsync(job, submission.Expansion, token)) break;
                         var discovery = submission.Value!;
@@ -238,8 +220,9 @@ internal sealed class SkillLearningWorker(
                         var related = await catalog.SearchForLearningAsync(job.Owner, job.Agent, routine.Operation, token);
                         var source = ModelInputJson.Serialize(new
                         {
-                            instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidate:null if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills come from the shared library across agents; they are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply existingSkillId and expectedRevision copied from related skills; for a new method both fields are null. Include all essential operations and verification within an 8 KiB rendered body.",
+                            instruction = "Distill exactly this one routine into a complete reusable procedure. Return candidates:[] if unsupported, already covered, redundant, unsafe, or dependent on missing evidence. Related skills come from the shared library across agents; they are comparison only, never evidence. Do not reintroduce a retired method or make a cosmetic variant. For a genuine supported refinement, supply one refinement item with existingSkillId and expectedRevision copied from related skills; for a new method use refinement:[]. Include all essential operations and verification within an 8 KiB rendered body.",
                             routine,
+                            sourceReadsRemaining = SkillLearningContract.ReadsRemaining(job.State),
                             evidence,
                             related = related.Select(item => new
                             {
@@ -288,6 +271,7 @@ internal sealed class SkillLearningWorker(
                             candidate = job.State.Candidate,
                             existingSkillId = job.State.ExistingSkillId,
                             expectedRevision = job.State.ExpectedRevision,
+                            sourceReadsRemaining = SkillLearningContract.ReadsRemaining(job.State),
                             evidence,
                             related = related.Select(item => new
                             {
@@ -330,24 +314,56 @@ internal sealed class SkillLearningWorker(
         catch (Exception exception) when (exception is ProviderProtocolException or ProviderContextUnavailableException
             or ProviderUnavailableException or OperationCanceledException or HttpRequestException or ArgumentException)
         {
-            var retry = exception is HttpRequestException or OperationCanceledException;
-            var category = exception switch
-            {
-                ProviderContextUnavailableException => "capacity_unavailable",
-                SkillLearningResponseException response => response.Diagnostic(job.Stage),
-                ProviderFunctionSubmissionException submission => "invalid_response:" + submission.FailureCategory,
-                ArgumentException => "invalid_response:invalid_procedure",
-                ProviderProtocolException => "invalid_response:provider_protocol",
-                OperationCanceledException => "provider_timeout",
-                HttpRequestException => "provider_transport",
-                _ => "provider_unavailable"
-            };
+            var (category, retry) = Classify(exception, job.Stage);
             await store.FailAsync(job, category, retry, token);
             if (logger.IsEnabled(LogLevel.Warning))
-                logger.LogWarning("Skill learning job {JobId} at stage {Stage} held with category {Category}.", job.Id, job.Stage, category);
+                logger.LogWarning("Skill learning job {JobId} at stage {Stage} {Disposition} with category {Category}; exception={ExceptionType}; inner={InnerExceptionType}; diagnostic={Diagnostic}.",
+                    job.Id, job.Stage, retry ? "failed (retryable while attempts remain)" : "held", category, exception.GetType().Name,
+                    exception.InnerException?.GetType().Name ?? "none", ProjectDiagnostic(exception));
             return true;
         }
     }
+
+    internal static string DiscoveryInput(SkillLearningState state, IReadOnlyList<SkillLearningEvidence> evidence) => ModelInputJson.Serialize(new
+    {
+        instruction = "Discover up to four independently useful routines. Return no routines if none are established. Carry up to four concise unresolved evidence needs for later new evidence; do not manufacture closure. If more independent routines exist than fit, set capacityExceeded instead of silently omitting them.",
+        sourceReadsRemaining = SkillLearningContract.ReadsRemaining(state),
+        unresolved = state.Unresolved,
+        evidence
+    });
+
+    // Durable categories carry fixed codes only. Adapter metadata/count failures occur before
+    // generation and are environmental: they use the bounded attempt retry instead of the
+    // permanent hold reserved for worker-owned capacity bounds and semantic rejections.
+    internal static (string Category, bool Retry) Classify(Exception exception, string stage) => exception switch
+    {
+        SkillLearningResponseException response => (response.Diagnostic(stage), false),
+        ProviderFunctionSubmissionException submission => ("invalid_response:" + submission.FailureCategory, false),
+        SkillLearningCapacityException capacity => ($"capacity_unavailable; stage={stage}; reason={capacity.Reason}", false),
+        ProviderPromptMeasurementTooLargeException => ($"capacity_unavailable; stage={stage}; reason=prompt_measurement_limit", false),
+        ProviderContextDiagnosticException diagnostic => ($"provider_context_unavailable; stage={stage}; reason="
+            + (IsTransport(diagnostic.InnerException) ? "transport" : "provider_response"), true),
+        ProviderContextUnavailableException => ($"capacity_unavailable; stage={stage}; reason=context_unavailable", false),
+        ArgumentException => ("invalid_response:invalid_procedure", false),
+        ProviderProtocolException => ("invalid_response:provider_protocol", false),
+        OperationCanceledException => ("provider_timeout", true),
+        HttpRequestException => ("provider_transport", true),
+        ProviderTransientCompletionException => ($"provider_unavailable; stage={stage}; reason=transient_status", true),
+        ProviderUnavailableException unavailable when IsTransport(unavailable.InnerException) =>
+            ($"provider_unavailable; stage={stage}; reason=transport", true),
+        _ => ("provider_unavailable", false)
+    };
+
+    private static bool IsTransport(Exception? exception) =>
+        exception is HttpRequestException or IOException or TimeoutException or OperationCanceledException;
+
+    // Only diagnostics whose text is project-owned by contract; never model output or HTTP bodies.
+    private static string ProjectDiagnostic(Exception exception) => exception switch
+    {
+        SkillLearningResponseException response => response.Reason,
+        SkillLearningCapacityException or ProviderContextDiagnosticException or ProviderPromptMeasurementTooLargeException => exception.Message,
+        _ => "none"
+    };
 
     private static SkillLearningState? ReadExpansion(SkillLearningJob job, string output)
     {
@@ -355,7 +371,7 @@ internal sealed class SkillLearningWorker(
         string[] fields = job.Stage switch
         {
             "discovery" => ["routines", "unresolved", "capacityExceeded", "readRequests"],
-            "distill" => ["candidate", "evidenceRefs", "existingSkillId", "expectedRevision", "readRequests"],
+            "distill" => ["candidates", "evidenceRefs", "refinement", "readRequests"],
             "review" => ["workToken", "approved", "sourceFidelity", "outcomeSupported", "privacySafe", "boundedApplicability", "evidenceRefs", "issues", "readRequests"],
             _ => throw new InvalidOperationException("This stage cannot expand source evidence.")
         };
@@ -373,9 +389,13 @@ internal sealed class SkillLearningWorker(
     private async Task<(T Value, SkillLearningState? Expansion)> CompleteAsync<T>(SkillLearningJob job, ProviderConfig provider,
         string source, HarnessFunctionDefinition function, Func<string, T> validate, CancellationToken token)
     {
-        if (Encoding.UTF8.GetByteCount(source) > SkillLearningContract.MaxInputBytes + 32768)
-            throw new ProviderContextUnavailableException("Skill learning prompt exceeded its byte limit.");
+        if (Encoding.UTF8.GetByteCount(source) > SkillLearningContract.MaxInputBytes + SkillLearningContract.MaxStageOverheadBytes)
+            throw new SkillLearningCapacityException("prompt_bytes", "Skill learning prompt exceeded its byte limit.");
         IReadOnlyList<HarnessMessage> messages = [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(source)];
+        // Each correction appends one rejected call (bounded by the response limit) and one bounded
+        // feedback result. Exact token admission still gates every call against the context window.
+        var correctionLimit = HarnessTranscript.MeasureUtf8(messages) + (SkillLearningContract.MaxAttempts - 1L)
+            * (SkillLearningContract.MaxResponseBytes + SkillLearningContract.MaxCorrectionFeedbackBytes);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
         timeout.CancelAfter(provider.RequestTimeout);
         for (var attempt = job.Attempts; ; attempt++)
@@ -386,11 +406,19 @@ internal sealed class SkillLearningWorker(
             SkillLearningState? expansion = null;
             try
             {
-                await CompleteCallAsync(job, provider, messages, function, result =>
+                await CompleteCallAsync(job, provider, messages, function, async result =>
                 {
                     receivedCall = result.FunctionCall;
-                    expansion = ReadExpansion(job, result.Content);
+                    try { expansion = ReadExpansion(job, result.Content); }
+                    catch (SkillLearningResponseException rejected) when (rejected.Reason == SkillLearningContract.ReadBudgetReason)
+                    {
+                        // The same correction also names the submission's own validation defects.
+                        try { validate(result.Content); }
+                        catch (SkillLearningResponseException defect) { rejected.Violations = Defects(defect); }
+                        throw;
+                    }
                     if (expansion is null) value = validate(result.Content);
+                    else await AdmitExpansionAsync(job, expansion, token);
                 }, timeout.Token, token);
                 return (value, expansion);
             }
@@ -399,20 +427,60 @@ internal sealed class SkillLearningWorker(
                     || rejected is ProviderFunctionSubmissionException { ReceivedCalls.Count: > 0, FinishReason: not HarnessFinishReason.OutputLimit, FailureCategory: "multiple_calls" or "unexpected_call" }))
             {
                 var calls = rejected is ProviderFunctionSubmissionException submission ? submission.ReceivedCalls : [receivedCall!];
-                var response = rejected as SkillLearningResponseException;
-                var error = JsonSerializer.Serialize(new
-                {
-                    status = "error",
-                    code = response?.Category ?? "invalid_function_submission",
-                    function = function.Name,
-                    path = response?.SchemaPath ?? "$",
-                    reason = response?.Message ?? "The provider returned an invalid function submission: " + ((ProviderFunctionSubmissionException)rejected).FailureCategory,
-                    correctiveAction = $"The submission was not accepted and no learning state was changed. Call {function.Name} exactly once with a corrected complete result for this stage using the same original evidence. Fix the indicated field, honor all schema bounds, and preserve supported procedure details. Do not invent evidence or remove necessary steps merely to fit."
-                });
-                messages = PrivateToolFeedback.Append(messages, calls, error);
-                if (HarnessTranscript.MeasureUtf8(messages) > SkillLearningContract.MaxInputBytes + 32768L)
-                    throw new ProviderContextUnavailableException("Skill learning correction exceeded its unchanged prompt byte limit.");
+                messages = PrivateToolFeedback.Append(messages, calls,
+                    CorrectionFeedback(function.Name, rejected, SkillLearningContract.ReadsRemaining(job.State)));
+                if (HarnessTranscript.MeasureUtf8(messages) > correctionLimit)
+                    throw new SkillLearningCapacityException("correction_bytes", "Skill learning correction exceeded its bounded transcript allowance.");
             }
+        }
+    }
+
+    internal static IReadOnlyList<SkillLearningViolation> Defects(SkillLearningResponseException defect) =>
+        defect.Violations.Any(item => item.Path == defect.SchemaPath && item.Reason == defect.Reason)
+            ? defect.Violations
+            : [new(defect.SchemaPath ?? "$", defect.Reason), .. defect.Violations];
+
+    private static readonly JsonSerializerOptions FeedbackJson = new(JsonSerializerDefaults.Web)
+    {
+        Encoder = ModelInputJson.Options.Encoder,
+        DefaultIgnoreCondition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull
+    };
+
+    // Paired tool result for a rejected submission. Every value is a validator code, schema path,
+    // project-owned message or computed count; rejected provider text is never echoed.
+    internal static string CorrectionFeedback(string function, Exception rejected, int readsRemaining)
+    {
+        var response = rejected as SkillLearningResponseException;
+        var violations = response?.Violations ?? [];
+        var feedback = JsonSerializer.Serialize(new
+        {
+            status = "error",
+            code = response?.Category ?? "invalid_function_submission",
+            function,
+            path = response?.SchemaPath ?? "$",
+            reasonCode = response?.Reason ?? ((ProviderFunctionSubmissionException)rejected).FailureCategory,
+            reason = response?.Message ?? "The provider returned an invalid function submission: " + ((ProviderFunctionSubmissionException)rejected).FailureCategory,
+            violations = violations.Count == 0 ? null : violations,
+            sourceReadsRemaining = readsRemaining,
+            correctiveAction = $"The submission was not accepted and no learning state was changed. Call {function} exactly once with a corrected complete result for this stage using the same original evidence. Fix every listed violation and the indicated field, honor all schema bounds, and preserve supported procedure details. Do not invent evidence or remove necessary steps merely to fit."
+                + (violations.Count == 0 ? "" : " Rewrite each listed text field as a complete new value near rewriteTargetCharacters Unicode characters and never above maximumCharacters; state the essential point concisely and move secondary detail to a field with room instead of trimming a few characters. Blank fields need non-whitespace text.")
+        }, FeedbackJson);
+        if (Encoding.UTF8.GetByteCount(feedback) > SkillLearningContract.MaxCorrectionFeedbackBytes)
+            throw new SkillLearningCapacityException("correction_feedback_bytes", "Skill learning correction feedback exceeded its fixed bound.");
+        return feedback;
+    }
+
+    // Accept reads only while the expanded window still loads within its byte bound. Otherwise the
+    // model can finish from supplied evidence instead of leaving a held snapshot that cannot load.
+    private async Task AdmitExpansionAsync(SkillLearningJob job, SkillLearningState expanded, CancellationToken token)
+    {
+        try { await store.LoadEvidenceAsync(job with { State = expanded }, token); }
+        catch (SkillLearningCapacityException exception) when (exception.Reason == SkillLearningStore.EvidenceWindowReason)
+        {
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidEvidence,
+                "The requested source reads do not fit this evidence window, so none were added. Request fewer reads or submit the final result with readRequests:[]; do not assert unseen content.",
+                exception, reason: "read_capacity_exceeded")
+            { SchemaPath = "$.readRequests" };
         }
     }
 
@@ -421,7 +489,7 @@ internal sealed class SkillLearningWorker(
         or SkillLearningFailure.CandidateMismatch;
 
     private async Task CompleteCallAsync(SkillLearningJob job, ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages, HarnessFunctionDefinition function, Action<HarnessTextCompletion> validate, CancellationToken deadline, CancellationToken token)
+        IReadOnlyList<HarnessMessage> messages, HarnessFunctionDefinition function, Func<HarnessTextCompletion, Task> validate, CancellationToken deadline, CancellationToken token)
     {
         var metrics = adapters.ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
         var completion = adapters.ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
@@ -436,10 +504,10 @@ internal sealed class SkillLearningWorker(
             var metadata = ProviderResultContract.Validate(await metrics.GetOrchestrationMetadataAsync(provider, deadline));
             if (metadata.Capability.ContextMaximum is not int maximum
                 || metadata.Compatibility.State != ProviderCompatibilityState.Compatible)
-                throw new ProviderContextUnavailableException("Skill learner requires known compatible context capability.");
+                throw new SkillLearningCapacityException("context_capability_unknown", "Skill learner requires known compatible context capability.");
             var input = ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPlainPromptTokensAsync(provider, messages, options, deadline));
             if ((long)input + SkillLearningContract.CompletionTokens > maximum)
-                throw new ProviderContextUnavailableException("Skill learning prompt leaves insufficient completion reserve.");
+                throw new SkillLearningCapacityException("completion_reserve", "Skill learning prompt leaves insufficient completion reserve.");
             var promptCaching = runtimeSettings is null
                 ? HarnessPromptCaching.NoReuse
                 : RuntimePromptCaching.For(await runtimeSettings.GetAsync(deadline), HarnessBackgroundPromptWorkload.SkillLearning);
@@ -461,7 +529,7 @@ internal sealed class SkillLearningWorker(
                 throw new SkillLearningResponseException(SkillLearningFailure.InvalidUsage, "Skill learner returned invalid token usage.");
             usage = result?.Usage;
             result = ValidateCompletion(result);
-            validate(result);
+            await validate(result);
             success = true;
         }
         catch (Exception exception)
@@ -506,30 +574,36 @@ internal sealed class SkillLearningWorker(
     internal static (SkillDocument? Candidate, string[] Refs, Guid? ExistingSkillId, int? ExpectedRevision) ParseCandidate(string text, IReadOnlyList<SkillLearningEvidence> evidence)
     {
         var root = SkillLearningContract.Parse(text);
-        SkillLearningContract.Shape(root, "candidate", "evidenceRefs", "existingSkillId", "expectedRevision", "readRequests");
+        SkillLearningContract.Shape(root, "candidates", "evidenceRefs", "refinement", "readRequests");
+        foreach (var name in new[] { "candidates", "refinement" })
+            if (root.GetProperty(name) is not { ValueKind: JsonValueKind.Array } optional || optional.GetArrayLength() > 1)
+                throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill distillation requires an array of at most one item.", reason: "array_count_or_type") { SchemaPath = "$." + name };
         Guid? existing = null;
         int? revision = null;
-        var identity = root.GetProperty("existingSkillId");
-        var expected = root.GetProperty("expectedRevision");
-        if (identity.ValueKind != JsonValueKind.Null || expected.ValueKind != JsonValueKind.Null)
+        if (root.GetProperty("refinement").GetArrayLength() == 1)
         {
+            var refinement = root.GetProperty("refinement")[0];
+            SkillLearningContract.At("$.refinement[0]", () => { SkillLearningContract.Shape(refinement, "existingSkillId", "expectedRevision"); return true; });
+            var identity = refinement.GetProperty("existingSkillId");
+            var expected = refinement.GetProperty("expectedRevision");
             if (identity.ValueKind != JsonValueKind.String || !Guid.TryParseExact(SkillLearningContract.Text(identity, 36), "D", out var id)
                 || expected.ValueKind != JsonValueKind.Number || !expected.TryGetInt32(out var number) || number <= 0)
-                throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement identity must be a supplied skill and positive revision pair.");
+                throw new SkillLearningResponseException(SkillLearningFailure.CandidateMismatch, "Skill refinement identity must be a supplied skill and positive revision pair.") { SchemaPath = "$.refinement[0]" };
             existing = id; revision = number;
         }
-        var document = root.GetProperty("candidate");
-        if (document.ValueKind == JsonValueKind.Null)
+        if (root.GetProperty("candidates").GetArrayLength() == 0)
         {
-            SkillLearningContract.At("$.evidenceRefs", () => SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, false));
+            SkillLearningContract.At("$.evidenceRefs", () => SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, false, "$.evidenceRefs"));
             return (null, [], null, null);
         }
-        SkillLearningContract.At("$.candidate", () => { SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"); return true; });
+        const string prefix = "$.candidates[0]";
+        var document = root.GetProperty("candidates")[0];
+        SkillLearningContract.At(prefix, () => { SkillLearningContract.Shape(document, "title", "summary", "useWhen", "requires", "procedure", "avoid", "verify", "capabilityRequirements"); return true; });
         SkillDocument candidate;
         try { candidate = document.Deserialize<SkillDocument>(SkillContract.Json)!; }
         catch (JsonException exception)
         {
-            var path = "$.candidate";
+            var path = prefix;
             // Shape already proved these field names belong to the schema. Never retain an arbitrary JSON exception path.
             foreach (var property in document.EnumerateObject())
             {
@@ -547,10 +621,11 @@ internal sealed class SkillLearningWorker(
         try { SkillContract.Render(candidate); }
         catch (ArgumentException exception)
         {
-            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure.", reason: "invalid_procedure")
-            { SchemaPath = "$.candidate" + (exception.ParamName is { } path ? path[1..] : "") };
+            // SkillContract messages are fixed bound descriptions; they never contain candidate text.
+            throw new SkillLearningResponseException(SkillLearningFailure.InvalidSchema, "Skill learner returned an invalid procedure: " + exception.Message, reason: "invalid_procedure")
+            { SchemaPath = prefix + (exception.ParamName is { } path ? path[1..] : "") };
         }
-        return (candidate, SkillLearningContract.At("$.evidenceRefs", () => SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, true)), existing, revision);
+        return (candidate, SkillLearningContract.At("$.evidenceRefs", () => SkillLearningContract.Refs(root.GetProperty("evidenceRefs"), evidence, true, "$.evidenceRefs")), existing, revision);
     }
 }
 
