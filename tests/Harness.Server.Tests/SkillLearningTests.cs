@@ -776,4 +776,27 @@ public sealed class SkillLearningTests
         Assert.Contains(guidance, failure.Message);
         Assert.DoesNotContain("005d7025", failure.Message);
     }
+
+    [Fact]
+    public void MissingReadRequestsMeansNoReadsAndIsReportedOtherOmissionsStayErrors()
+    {
+        const string withoutReads = """{"routines":[],"unresolved":[],"capacityExceeded":false}""";
+        var corrections = new SkillLearningCorrections();
+        var defaulted = SkillLearningCorrections.DefaultReadRequests(withoutReads, corrections);
+        Assert.True(corrections.OmittedReads);
+        var (routines, unresolved) = SkillLearningContract.Discovery(defaulted, References, corrections);
+        Assert.Empty(routines); Assert.Empty(unresolved);
+        Assert.Contains(corrections.Notes()!, note => note.Contains("missing readRequests as []", StringComparison.Ordinal));
+
+        foreach (var unchanged in new[] { """{"readRequests":[],"routines":[]}""", "[]", "not json" })
+        {
+            var untouched = new SkillLearningCorrections();
+            Assert.Equal(unchanged, SkillLearningCorrections.DefaultReadRequests(unchanged, untouched));
+            Assert.False(untouched.Any);
+        }
+        // Other required fields are never invented.
+        var missingFlag = SkillLearningCorrections.DefaultReadRequests("""{"routines":[],"unresolved":[]}""", new SkillLearningCorrections());
+        Assert.Equal("invalid_response:invalid_schema",
+            Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(missingFlag, References)).Category);
+    }
 }

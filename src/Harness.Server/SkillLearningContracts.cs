@@ -407,13 +407,28 @@ internal sealed class SkillLearningReferences
 // counts and fixed notes leave this type; submitted text is never retained.
 internal sealed class SkillLearningCorrections
 {
+    // Every stage requires readRequests, but its absence can only mean "no reads": no
+    // content, approval or provenance depends on it. Other omitted fields stay errors.
+    internal static string DefaultReadRequests(string submission, SkillLearningCorrections corrections)
+    {
+        System.Text.Json.Nodes.JsonObject? root;
+        try { root = System.Text.Json.Nodes.JsonNode.Parse(submission) as System.Text.Json.Nodes.JsonObject; }
+        catch (Exception exception) when (exception is JsonException or InvalidOperationException) { return submission; }
+        if (root is null || root.ContainsKey("readRequests")) return submission;
+        root["readRequests"] = new System.Text.Json.Nodes.JsonArray();
+        corrections.OmittedReadRequests();
+        return root.ToJsonString();
+    }
+
     internal int Identifiers { get; private set; }
     internal int Spellings { get; private set; }
     internal int Duplicates { get; private set; }
-    internal bool Any => Identifiers + Spellings + Duplicates > 0;
+    internal bool OmittedReads { get; private set; }
+    internal bool Any => Identifiers + Spellings + Duplicates > 0 || OmittedReads;
     internal void Identifier() => Identifiers++;
     internal void Spelling() => Spellings++;
     internal void Duplicate() => Duplicates++;
+    internal void OmittedReadRequests() => OmittedReads = true;
 
     internal string[]? Notes()
     {
@@ -422,7 +437,8 @@ internal sealed class SkillLearningCorrections
         [
             Identifiers == 0 ? null : $"Accepted {Identifiers} full source UUID reference(s) as the matching evidence handle(s); cite the short handles from evidence[].Ref, such as e1, instead.",
             Spellings == 0 ? null : $"Accepted {Spellings} evidence handle(s) written with different letter case or surrounding spaces; copy handles exactly as shown in evidence[].Ref.",
-            Duplicates == 0 ? null : $"Removed {Duplicates} repeated reference(s) within one list; cite each handle at most once per list."
+            Duplicates == 0 ? null : $"Removed {Duplicates} repeated reference(s) within one list; cite each handle at most once per list.",
+            OmittedReads ? "Treated the missing readRequests as [] (no source reads); send readRequests: [] when you need none." : null
         ];
         return notes.OfType<string>().ToArray();
     }

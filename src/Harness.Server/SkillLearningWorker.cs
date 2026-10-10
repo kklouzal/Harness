@@ -410,21 +410,22 @@ internal sealed class SkillLearningWorker(
                 await CompleteCallAsync(job, provider, messages, function, async result =>
                 {
                     receivedCall = result.FunctionCall;
-                    try { expansion = ReadExpansion(job, result.Content, references, corrections); }
+                    var content = SkillLearningCorrections.DefaultReadRequests(result.Content, corrections);
+                    try { expansion = ReadExpansion(job, content, references, corrections); }
                     catch (SkillLearningResponseException rejected) when (rejected.Reason == SkillLearningContract.ReadBudgetReason)
                     {
                         // The same correction also names the submission's own validation defects.
-                        try { validate(result.Content, corrections); }
+                        try { validate(content, corrections); }
                         catch (SkillLearningResponseException defect) { rejected.Violations = Defects(defect); }
                         throw;
                     }
-                    if (expansion is null) value = validate(result.Content, corrections);
+                    if (expansion is null) value = validate(content, corrections);
                     else await AdmitExpansionAsync(job, expansion, token);
                 }, timeout.Token, token);
                 // An accepted submission ends the stage, so applied corrections are observable only here.
                 if (corrections.Any && logger.IsEnabled(LogLevel.Information))
-                    logger.LogInformation("Skill learning job {JobId} at stage {Stage} accepted a submission after reference corrections: identifiers={Identifiers}; spellings={Spellings}; duplicates={Duplicates}.",
-                        job.Id, job.Stage, corrections.Identifiers, corrections.Spellings, corrections.Duplicates);
+                    logger.LogInformation("Skill learning job {JobId} at stage {Stage} accepted a submission after corrections: identifiers={Identifiers}; spellings={Spellings}; duplicates={Duplicates}; omittedReadRequests={OmittedReadRequests}.",
+                        job.Id, job.Stage, corrections.Identifiers, corrections.Spellings, corrections.Duplicates, corrections.OmittedReads);
                 return (value, expansion);
             }
             catch (Exception rejected) when (attempt + 1 < SkillLearningContract.MaxAttempts
