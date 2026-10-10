@@ -173,6 +173,31 @@ function subscriptionUsesKey(subscription: PushSubscription, value: string): boo
   return bytes.length === expected.length && bytes.every((byte, index) => byte === expected[index])
 }
 
+// The service worker renews an expired/replaced browser subscription with the preferences
+// last accepted by the server; it cannot read localStorage, so they are mirrored where it
+// can (public/service-worker.js reads the same cache entry). Optional: without it the
+// next page load re-registers instead.
+const registeredPreferencesCache = 'harness-push-v1'
+const registeredPreferencesPath = '/harness-push-registered-preferences'
+
+export async function mirrorRegisteredPushPreferences(
+  preferences: PushPreferences | null,
+  storage: Pick<CacheStorage, 'open'> | undefined = globalThis.caches,
+): Promise<void> {
+  if (!storage) return
+  try {
+    const cache = await storage.open(registeredPreferencesCache)
+    if (preferences === null) await cache.delete(registeredPreferencesPath)
+    else await cache.put(registeredPreferencesPath, new Response(JSON.stringify({
+      notifyNeedsInput: preferences.notifyNeedsInput,
+      notifyTurnCompleted: preferences.notifyTurnCompleted,
+      notifyTurnFailed: preferences.notifyTurnFailed,
+    }), { headers: { 'Content-Type': 'application/json' } }))
+  } catch {
+    // Blocked or full storage: renewal falls back to next-load reconciliation.
+  }
+}
+
 async function removeSavedSubscription(subscription?: PushSubscription | null): Promise<void> {
   let id: string | null = null
   try { id = localStorage.getItem(subscriptionIdKey) } catch { /* The cache is optional. */ }
@@ -180,6 +205,7 @@ async function removeSavedSubscription(subscription?: PushSubscription | null): 
   // server cleanup may prevent the user's unsubscribe operation.
   if (subscription) await subscription.unsubscribe()
   try { localStorage.removeItem(subscriptionIdKey) } catch { /* Best-effort local cache cleanup. */ }
+  await mirrorRegisteredPushPreferences(null)
   const path = id ? pushSubscriptionPath(id) : null
   if (path) {
     const deadline = new AbortController()
@@ -205,6 +231,7 @@ async function saveSubscription(
   }))
   if (!isId(result.id) || pushSubscriptionPath(result.id) === null)
     throw new Error('The server returned an invalid push subscription.')
+  await mirrorRegisteredPushPreferences(preferences)
   try {
     localStorage.setItem(subscriptionIdKey, result.id)
     writePushPreferences(localStorage, preferences)

@@ -219,3 +219,24 @@ test('browser unsubscribe failure remains visible and does not delete the saved 
   assert.equal(cacheRemoved, false)
   assert.equal(browser.calls.includes('save'), false)
 })
+
+test('registered push preferences are mirrored where the service worker can renew with them', async () => {
+  const { mirrorRegisteredPushPreferences } = await import('./notifications.ts')
+  const entries = new Map<string, string>()
+  const storage = { async open(name: string) {
+    assert.equal(name, 'harness-push-v1')
+    return {
+      async put(path: string, response: Response) { entries.set(path, await response.text()) },
+      async delete(path: string) { return entries.delete(path) },
+    } as unknown as Cache
+  } }
+  await mirrorRegisteredPushPreferences({ notifyNeedsInput: false, notifyTurnCompleted: true, notifyTurnFailed: true,
+    extra: 'not mirrored' } as never, storage)
+  // Same path and shape the worker reads (public/service-worker.js registeredPreferences).
+  assert.deepEqual(JSON.parse(entries.get('/harness-push-registered-preferences')!),
+    { notifyNeedsInput: false, notifyTurnCompleted: true, notifyTurnFailed: true })
+  await mirrorRegisteredPushPreferences(null, storage)
+  assert.equal(entries.size, 0)
+  await mirrorRegisteredPushPreferences(null, { async open() { throw new DOMException('blocked', 'SecurityError') } })
+  await mirrorRegisteredPushPreferences(null, undefined)
+})
