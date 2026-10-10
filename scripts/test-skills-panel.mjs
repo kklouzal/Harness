@@ -87,7 +87,7 @@ try {
   await page.getByText('2 conversation scopes queued for mining.', { exact: false }).waitFor()
   await page.getByText('2 invalidated/superseded.', { exact: false }).waitFor()
   await page.getByRole('button', { name: 'Retry held mining', exact: true }).click()
-  await page.getByText('1 held mining packets queued for another attempt.', { exact: true }).waitFor()
+  await page.getByText('1 held mining packet queued for another attempt.', { exact: true }).waitFor()
   await page.getByText('0 failed · 2 invalidated/superseded.', { exact: false }).waitFor()
   assert.equal(await page.getByRole('button', { name: 'Retry held mining', exact: true }).count(), 0)
   assert.equal(await page.getByText('Last mining failure:', { exact: false }).count(), 0)

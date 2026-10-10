@@ -53,9 +53,9 @@ export function GoalHistory({ conversationId, scopeId, runId }: {
   page ? createElement(GoalLedgerTree, { ledger: { focus: 'Saved goal history', goals: page.goals }, showFocus: false }) : null,
   createElement('div', { className: 'goal-history-controls' },
     createElement('button', { type: 'button', disabled: busy || !previous.current.length,
-      onClick: () => void load(previous.current.at(-1) ?? null, 'previous') }, 'Previous'),
+      onClick: () => void load(previous.current.at(-1) ?? null, 'previous') }, 'Previous goals'),
     createElement('button', { type: 'button', disabled: busy || !page?.nextCursor,
-      onClick: () => void load(page!.nextCursor, 'next') }, 'Next'),
-    createElement('button', { type: 'button', disabled: busy, onClick: () => void load(null, 'reset') }, 'Reload'),
+      onClick: () => void load(page!.nextCursor, 'next') }, 'Next goals'),
+    createElement('button', { type: 'button', disabled: busy, onClick: () => void load(null, 'reset') }, 'Reload goals'),
   ))
 }

@@ -44,6 +44,7 @@ function HelpNavigation() {
         <a className={workspaceClasses.row} href="#tensorfold-launch"><span><strong>TensorFold</strong><small>Setup, flags, and tokenizer requirements</small></span></a>
         <a className={workspaceClasses.row} href="#reasoning-controls"><span><strong>Reasoning</strong><small>Effort and token budgets</small></span></a>
         <a className={workspaceClasses.row} href="#telemetry"><span><strong>Telemetry</strong><small>Cache and provider metrics</small></span></a>
+        <a className={workspaceClasses.row} href="#maintenance-status"><span><strong>Maintenance</strong><small>Failures, recovery, and execution status</small></span></a>
       </nav>
     </WorkspaceRail>
   )

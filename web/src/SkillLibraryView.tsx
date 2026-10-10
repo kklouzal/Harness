@@ -9,8 +9,15 @@ import {
   type SkillLibraryRequest, type SkillSummary,
 } from './skillLibrary.ts'
 
+// Mining endpoints acknowledge with a bare JSON count.
+function decodeQueuedCount(value: unknown): number {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) throw new Error('Invalid Skill Library mining response.')
+  return value as number
+}
+
 export function SkillLibraryView({ request: send = api, onContextChange }: { request?: SkillLibraryRequest; onContextChange?: () => void }) {
   const [mode, setMode] = useState<SkillMode | null>(null)
+  const [pendingMode, setPendingMode] = useState<SkillMode | null>(null)
   const [skills, setSkills] = useState<SkillSummary[]>([])
   const [mining, setMining] = useState<MiningStatus | null>(null)
   const [nextCursor, setNextCursor] = useState<string | null>(null)
@@ -62,26 +69,31 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
       <WorkspaceHeader eyebrow="Shared across your agents" title="Skill Library" titleId="skill-library-title" />
       <WorkspaceBody>
         <p>Reusable procedures learned from any of your agents are available to all of them. Facts and conversation history remain separately scoped.</p>
-        <SkillModeControl mode={mode} disabled={busy} onChange={nextMode => {
+        <SkillModeControl mode={pendingMode ?? mode} disabled={busy} onChange={nextMode => {
+          setPendingMode(nextMode)
           void perform(async signal => {
-            const settings = await send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { ...jsonRequest({ mode: nextMode }, 'PUT'), signal })
-            onContextChange?.()
-            const savedMode = decodeSkillMode(settings)
-            if (!signal.aborted) setMode(savedMode)
+            try {
+              const settings = await send<unknown>(`${SKILL_LIBRARY_PATH}/settings`, { ...jsonRequest({ mode: nextMode }, 'PUT'), signal })
+              onContextChange?.()
+              const savedMode = decodeSkillMode(settings)
+              if (!signal.aborted) setMode(savedMode)
+            } finally {
+              setPendingMode(null)
+            }
           })
         }} />
         <div className={workspaceClasses.toolbar}>
           <button type="button" disabled={busy || mode === null || mode === 'disabled'} onClick={() => {
             if (!window.confirm('Enroll eligible past conversations across all your agents for skill mining? This uses the configured learning provider.')) return
             void perform(async signal => {
-              const enrolled = await send<number>(`${SKILL_LIBRARY_PATH}/mine`, { method: 'POST', signal })
-              if (!signal.aborted) setNotice(enrolled === 0 ? 'No additional conversation scopes were eligible for historical mining.' : `${enrolled.toLocaleString()} conversation scopes queued for mining. Refresh to check progress.`)
+              const enrolled = decodeQueuedCount(await send<unknown>(`${SKILL_LIBRARY_PATH}/mine`, { method: 'POST', signal }))
+              if (!signal.aborted) setNotice(enrolled === 0 ? 'No additional conversation scopes were eligible for historical mining.' : `${enrolled.toLocaleString()} conversation ${enrolled === 1 ? 'scope' : 'scopes'} queued for mining. Refresh to check progress.`)
               await load(signal)
             })
           }}>Mine past conversations</button>
           {mining !== null && mining.failed > 0 && <button type="button" disabled={busy || mode === null || mode === 'disabled'} onClick={() => void perform(async signal => {
-            const retried = await send<number>(`${SKILL_LIBRARY_PATH}/mining/retry`, { method: 'POST', signal })
-            if (!signal.aborted) setNotice(`${retried.toLocaleString()} held mining packets queued for another attempt.`)
+            const retried = decodeQueuedCount(await send<unknown>(`${SKILL_LIBRARY_PATH}/mining/retry`, { method: 'POST', signal }))
+            if (!signal.aborted) setNotice(`${retried.toLocaleString()} held mining ${retried === 1 ? 'packet' : 'packets'} queued for another attempt.`)
             await load(signal)
           })}>Retry held mining</button>}
           <button type="button" disabled={busy} onClick={() => void perform(load)}>Refresh</button>
@@ -92,7 +104,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
           {' '}Learning call attempts: {mining.calls.toLocaleString()}.
           {mining.promptTokens !== null && <> Input tokens: {mining.promptTokens.toLocaleString()}.</>}
           {mining.completionTokens !== null && <> Output tokens: {mining.completionTokens.toLocaleString()}.</>}
-          {mining.unknownUsageCalls > 0 && <> Usage unavailable for {mining.unknownUsageCalls.toLocaleString()} calls.</>}
+          {mining.unknownUsageCalls > 0 && <> Usage unavailable for {mining.unknownUsageCalls.toLocaleString()} {mining.unknownUsageCalls === 1 ? 'call' : 'calls'}.</>}
         </p>}
         {mining?.lastFailure && <p className="error">Last mining failure: {mining.lastFailure}</p>}
       </WorkspaceBody>
@@ -111,10 +123,12 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
             <p>Revision {skill.revision} · {skill.status} · Learned by {skill.originAgentName ?? 'a removed agent'}</p>
             {skill.retirementReason && <p>{skill.retirementReason}</p>}
             <div className={workspaceClasses.toolbar}>
-              <button type="button" disabled={busy} onClick={() => void perform(async signal => {
-                const value = decodeSkillDetail(await send<unknown>(librarySkillPath(skill.id), { signal }), skill.id)
-                if (!signal.aborted) setDetail(value)
-              })}>Read skill</button>
+              {detail?.id === skill.id
+                ? <button aria-controls={`skill-detail-${skill.id}`} aria-expanded="true" type="button" disabled={busy} onClick={() => setDetail(null)}>Hide skill</button>
+                : <button aria-expanded="false" type="button" disabled={busy} onClick={() => void perform(async signal => {
+                  const value = decodeSkillDetail(await send<unknown>(librarySkillPath(skill.id), { signal }), skill.id)
+                  if (!signal.aborted) setDetail(value)
+                })}>Read skill</button>}
               {skill.status !== 'retired' && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
                 await send<void>(librarySkillPath(skill.id, 'retire'), { method: 'POST', signal })
                 onContextChange?.()
@@ -138,7 +152,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                 })
               }}>Delete</button>
             </div>
-            {detail?.id === skill.id && <div>
+            {detail?.id === skill.id && <div id={`skill-detail-${skill.id}`}>
               <p>Revision {detail.revision} · validation: {detail.validation}. Review is not a new execution or transfer test.</p>
               <pre style={{ whiteSpace: 'pre-wrap', overflowWrap: 'anywhere' }}>{detail.body}</pre>
               {canActivateSkill(mode, detail) && <button type="button" disabled={busy} onClick={() => void perform(async signal => {

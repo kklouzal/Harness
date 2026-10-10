@@ -1,4 +1,4 @@
-import { Fragment, type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -274,6 +274,19 @@ export function WorkspaceEmptyState({
   )
 }
 
+/**
+ * Visible numeric badge whose spoken form is the complete label. A name on a
+ * generic span is not read in document content, so the label is real text.
+ */
+export function CountBadge({ count, label }: { count: number; label: string }) {
+  return (
+    <span className="count-badge">
+      <span aria-hidden="true">{count}</span>
+      <span className="visually-hidden">{label}</span>
+    </span>
+  )
+}
+
 export function WorkspaceHeader({
   title,
   titleId,
@@ -376,6 +389,8 @@ export function UserQuestionCard({
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [customResponse, setCustomResponse] = useState('')
   const [submitted, setSubmitted] = useState(false)
+  const card = useRef<HTMLElement>(null)
+  const promptId = useId()
   const state = submitted ? 'queued' : interaction
   const answer = userQuestionAnswer(question, selectedIds, customResponse)
 
@@ -384,7 +399,11 @@ export function UserQuestionCard({
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (state !== 'active' || !answer || !onAnswer) return
-    if (onAnswer(tool.id, answer)) setSubmitted(true)
+    if (onAnswer(tool.id, answer)) {
+      setSubmitted(true)
+      // The focused submit control is removed once the response is queued.
+      card.current?.focus()
+    }
   }
 
   const selectChoice = (choiceId: string, checked: boolean) => {
@@ -398,18 +417,20 @@ export function UserQuestionCard({
     <article
       aria-label="Assistant question"
       className={`ask-user-card ask-user-${state}`}
+      ref={card}
+      tabIndex={-1}
     >
       <form onSubmit={submit}>
         <div className="ask-user-header">
           <strong>Assistant question</strong>
           <span>
-            {state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}
+            <span role="status">{state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
             {contextLabel && <> · {contextLabel}</>}
             {timestamp && <> · <time dateTime={timestamp}>{new Date(timestamp).toLocaleString()}</time></>}
           </span>
         </div>
-        <p className="ask-user-prompt">{question.prompt}</p>
-        <fieldset disabled={state !== 'active'}>
+        <p className="ask-user-prompt" id={promptId}>{question.prompt}</p>
+        <fieldset aria-describedby={promptId} disabled={state !== 'active'}>
           <legend>{question.allowMultiple ? 'Select one or more options' : 'Select one option'}</legend>
           <div className="ask-user-choices">
             {question.choices.map((choice) => (
