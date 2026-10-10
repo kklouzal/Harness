@@ -79,12 +79,8 @@ internal static class MediaViewTool
             if (!AttachmentToolJson.TryRequiredString(document.RootElement, Name, "path",
                     FileTools.MaxPathLength, false, out path, out error))
                 return false;
-            if (Path.IsPathFullyQualified(path!))
-            {
-                path = null;
-                error = "media_view 'path' must be relative to the agent workspace root, e.g. shots/page.png, not absolute.";
-                return false;
-            }
+            // Absolute paths are resolved against the agent workspace at read time
+            // (WorkspacePathNormalization), the same policy as the file tools.
             return true;
         }
     }
@@ -114,6 +110,9 @@ internal static class MediaViewTool
         token.ThrowIfCancellationRequested();
         if (!supportsImages && !supportsVideos)
             throw new InvalidOperationException("media_view is unavailable for this provider's visual-input/context-accounting path. No media was read or sent. Use a supported conversation provider; do not substitute base64 text or claim to have seen the media.");
+        path = WorkspacePathNormalization.Normalize(path, workspace, out var pathNote);
+        if (Path.IsPathFullyQualified(path))
+            throw new IOException(WorkspacePathNormalization.OutsideWorkspaceMessage(workspace));
         byte[] bytes;
         string mediaType;
         bool video;
@@ -142,9 +141,10 @@ internal static class MediaViewTool
         // and reject a type change rather than applying the header's stale route.
         if (DetectMediaType(bytes) != mediaType)
             throw new IOException("Media type changed while reading the workspace file; retry with a stable file.");
-        return video
+        var result = video
             ? await VideoMediaReader.ReadAsync(path, bytes, mediaType, token)
             : ReadImage(path, bytes, mediaType, token);
+        return pathNote is null ? result : result with { Content = ToolResultNote.Append(result.Content, pathNote) };
     }
 
     internal static string DetectMediaType(ReadOnlySpan<byte> bytes) =>

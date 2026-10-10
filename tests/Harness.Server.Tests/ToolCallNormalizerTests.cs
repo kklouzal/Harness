@@ -380,11 +380,28 @@ public sealed class ToolCallNormalizerTests
     }
 
     [Theory]
+    [InlineData("exec_interactive", "{\"action\":\"close\",\"session\":\"" + JobId + "\"}", "session", "session_id")]
+    [InlineData("file_edit", "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"required_sha256_match\":false}", "required_sha256_match", "require_sha256_match")]
+    [InlineData("file_edit", "{\"file_path\":\"a\",\"old_string\":\"1\",\"new_string\":\"2\"}", "old_string", "old_text")]
+    [InlineData("file_read", "{\"file_path\":\"a.txt\"}", "file_path", "path")]
+    [InlineData("media_view", "{\"workspace_path\":\"shots/a.png\"}", "workspace_path", "path")]
+    public void RegisteredToolAliasesExecuteUnderTheirCanonicalNameWithANote(string tool, string received, string alias, string canonical)
+    {
+        var admission = Admit(tool, received);
+        Assert.Null(admission.Error);
+        using var executed = System.Text.Json.JsonDocument.Parse(admission.ExecutedArgumentsJson);
+        Assert.True(executed.RootElement.TryGetProperty(canonical, out _));
+        Assert.False(executed.RootElement.TryGetProperty(alias, out _));
+        Assert.Equal(received, admission.Correction!.ReceivedArgumentsJson);
+        Assert.Contains(canonical, admission.Correction.Note, StringComparison.Ordinal);
+    }
+
+    [Theory]
     [InlineData("exec", "{\"command\":\"true\",\"timeout_timeout_seconds\":60}", "Use 'timeout_seconds' instead of 'timeout_timeout_seconds'.")]
-    [InlineData("exec_interactive", "{\"action\":\"close\",\"session\":\"" + JobId + "\"}", "Use 'session_id' instead of 'session'.")]
-    [InlineData("file_edit", "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"expected_sha256\":\"" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "\",\"required_sha256_match\":true}", "Use 'require_sha256_match' instead of 'required_sha256_match'.")]
+    [InlineData("exec_interactive", "{\"action\":\"close\",\"sesion_id\":\"" + JobId + "\"}", "Use 'session_id' instead of 'sesion_id'.")]
+    [InlineData("file_edit", "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"expected_sha256\":\"" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "\",\"require_sha256_matches\":true}", "Use 'require_sha256_match' instead of 'require_sha256_matches'.")]
     [InlineData("image_generate", "{\"prompt\":\"cup\",\"negative_prompt\":\"blur\",\"et_negative_prompt\":\"x\"}", "Remove 'et_negative_prompt'; 'negative_prompt' is already set.")]
-    [InlineData("file_read", "{\"path\":\"a.txt\",\"limit\":20}", "'limit'. Accepted properties: path, encoding, start_line, end_line, start_byte.")]
+    [InlineData("file_read", "{\"path\":\"a.txt\",\"limit\":20}", "unsupported property 'limit'. Supported properties: ")]
     [InlineData("memory_edit", "{\"action\":\"revise\",\"content\":\"x\",\"id\":\"memory:1\"}", "Accepted properties: action, content.")]
     [InlineData("playwright_page", "{\"action\":\"snapshot\",\"limit\":5}", "does not accept 'limit'. Accepted fields: action, boxes, depth, path, session, target.")]
     [InlineData("web_search", "{\"query\":\"x\",\"limit\":3}", "does not accept 'limit'; accepted fields: ")]
@@ -392,7 +409,7 @@ public sealed class ToolCallNormalizerTests
     {
         var admission = Admit(tool, received);
         Assert.Contains(expected, admission.Error, StringComparison.Ordinal);
-        Assert.Single(System.Text.RegularExpressions.Regex.Matches(admission.Error!, "accepted (properties|fields)",
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(admission.Error!, "(accepted|supported) (properties|fields)",
             System.Text.RegularExpressions.RegexOptions.IgnoreCase));
         Assert.Equal(received, admission.ExecutedArgumentsJson);
         Assert.InRange(admission.Error!.Length, 1, ExecTool.MaxErrorLength);

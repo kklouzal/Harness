@@ -293,6 +293,7 @@ internal static class ToolCallNormalizer
         // Action-style tools already list the fields their action accepts; a long
         // whole-schema list would only bury that.
         if (!parserError.Contains("accepted ", StringComparison.OrdinalIgnoreCase)
+            && !parserError.Contains("Supported properties:", StringComparison.Ordinal)
             && schema.PropertyOrder.Count <= MaxListedProperties)
             builder.Append(" Accepted properties: ").Append(string.Join(", ", schema.PropertyOrder)).Append('.');
         return builder.ToString();

@@ -14,7 +14,6 @@ public sealed class MediaViewToolTests
         Assert.False(MediaViewTool.TryParseArguments(json, out _, out _));
 
     [Theory]
-    [InlineData("{\"path\":\"/workspaces/8e2b4492/shots/a.png\"}", "relative to the agent workspace root")]
     [InlineData("{\"path\":[\"a.png\",\"b.png\"]}", "one media_view call per file")]
     [InlineData("{\"file\":\"a.png\"}", "accepts only 'path'")]
     public void RejectedArgumentsSayHowToCallMediaView(string json, string expected)
@@ -133,6 +132,35 @@ public sealed class MediaViewToolTests
                 return initialLength;
             }
         }
+    }
+
+    [Fact]
+    public async Task AbsolutePathsFollowTheSharedWorkspacePolicy()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-media-absolute-");
+        var workspace = Directory.CreateDirectory(Path.Combine(root.FullName, "8e2b4492"));
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(workspace.FullName, "shots"));
+            await File.WriteAllBytesAsync(Path.Combine(workspace.FullName, "shots", "a.png"),
+                GeneratedImageSanitizerTests.CreatePng(false, 64));
+            Assert.True(MediaViewTool.TryParseArguments("{\"path\":\"/workspaces/8e2b4492/shots/a.png\"}", out var execPath, out _));
+
+            foreach (var absolute in new[] { execPath!, Path.Combine(workspace.FullName, "shots", "a.png") })
+            {
+                var result = await MediaViewTool.ReadAsync(absolute, workspace.FullName, true, true, CancellationToken.None);
+                using var receipt = JsonDocument.Parse(result.Content);
+                Assert.Equal("shots/a.png", receipt.RootElement.GetProperty("workspace_path").GetString());
+                Assert.Contains("workspace-relative path 'shots/a.png'", receipt.RootElement.GetProperty("note").GetString());
+            }
+            foreach (var outside in new[] { "/workspaces/8e2b4492x/shots/a.png", "/workspaces/8e2b4492/../other/a.png", "/tmp/a.png" })
+            {
+                var error = await Assert.ThrowsAsync<IOException>(() =>
+                    MediaViewTool.ReadAsync(outside, workspace.FullName, true, true, CancellationToken.None));
+                Assert.Contains("relative to the agent workspace root", error.Message, StringComparison.Ordinal);
+            }
+        }
+        finally { root.Delete(true); }
     }
 
     [Fact]

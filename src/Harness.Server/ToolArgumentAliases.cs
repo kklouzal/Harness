@@ -27,6 +27,10 @@ internal static class ToolArgumentAliases
         {
             [AskUserTool.Name] = AskUserTool.ArgumentAliases,
             [CronTools.EditName] = CronTools.ArgumentAliases,
+            [ExecInteractiveTool.Name] = ExecInteractiveTool.ArgumentAliases,
+            [FileTools.CreateName] = FileTools.CreateArgumentAliases,
+            [FileTools.EditName] = FileTools.EditArgumentAliases,
+            [FileTools.ReadName] = FileTools.ReadArgumentAliases,
             [MediaViewTool.Name] = MediaViewTool.ArgumentAliases,
             [SubagentTools.CreateName] = SubagentTools.ArgumentAliases,
         };
