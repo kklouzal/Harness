@@ -26,16 +26,7 @@ function setOwnEntry<T>(record: Record<string, T>, key: string, value: T): void 
   Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true })
 }
 
-let fallbackQueueIdSequence = 0
-type QueueIdDependencies = { crypto?: { randomUUID?: () => string } | null; now?: () => number; random?: () => number }
-export function createQueueItemId(dependencies: QueueIdDependencies = {}): string {
-  const crypto = dependencies.crypto === undefined ? globalThis.crypto : dependencies.crypto
-  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
-  const now = dependencies.now ?? Date.now
-  const random = dependencies.random ?? Math.random
-  fallbackQueueIdSequence += 1
-  return [now().toString(36), fallbackQueueIdSequence.toString(36), random().toString(36).slice(2), random().toString(36).slice(2)].join('-')
-}
+export { createRequestId as createQueueItemId } from './appApi.ts'
 
 export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds' | 'answerToQuestionId' | 'resumeRunId'>): { content: string; requestId: string; attachmentIds?: string[]; answerToQuestionId?: string; resumeRunId?: string } {
   return {

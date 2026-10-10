@@ -1,8 +1,9 @@
 import { validGoalDelivery } from './goalGuidance.ts'
-import { isRecord } from './jsonValues.ts'
-import { compareTimestamps } from './timestampOrder.ts'
+import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
+import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
 import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
 import type {
+  Attachment as SnapshotAttachment,
   ConversationCompaction as SnapshotConversationCompaction,
   ConversationGoalLedger as SnapshotConversationGoalLedger,
   ExecJob as SnapshotExecJob,
@@ -118,8 +119,7 @@ export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'i
     // moves backwards; equal phases still accept refreshed output/metadata.
     if (!existing || phase(update) >= phase(existing)) merged.set(update.id, update)
   }
-  return [...merged.values()].sort((left, right) =>
-    compareTimestamps(left.requestedAt, right.requestedAt) || left.id.localeCompare(right.id))
+  return sortByTimestampThenId(merged.values(), (tool) => tool.requestedAt, (tool) => tool.id)
 }
 
 export const toolGroupPresentation = (tools: readonly { status: string }[]) => {
@@ -171,10 +171,6 @@ export function relevantError(
   if (error.scope?.conversationId !== undefined &&
       error.scope.conversationId !== selectedConversationId) return null
   return error.message
-}
-
-export function selectionMatches(targetId: string, selectedId: string | null): boolean {
-  return targetId === selectedId
 }
 
 export function shouldSubmitComposerKey(
@@ -410,7 +406,7 @@ const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
 
 const isBoundedTrimmedText = (value: unknown, maximum: number): value is string => {
-  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) return false
+  if (typeof value !== 'string' || !hasServerText(value) || !isServerTrimmed(value)) return false
   // Ledger schema limits count Unicode scalars, not UTF-16 code units.
   let characters = 0
   for (const _character of value) {
@@ -482,21 +478,21 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
 }
 
 const isUserQuestion = (value: unknown): boolean => {
-  if (!isRecord(value) || !isId(value.id) || value.id.trim() !== value.id ||
+  if (!isRecord(value) || !isId(value.id) || !isServerTrimmed(value.id) ||
       value.id.length > 50 ||
-      typeof value.prompt !== 'string' || value.prompt.trim() !== value.prompt ||
+      typeof value.prompt !== 'string' || !isServerTrimmed(value.prompt) ||
       value.prompt.length === 0 || value.prompt.length > 2_000 ||
       !Array.isArray(value.choices) || value.choices.length < 2 || value.choices.length > 12 ||
       typeof value.allowMultiple !== 'boolean' ||
       typeof value.allowCustomResponse !== 'boolean') return false
   const ids = new Set<string>()
   return value.choices.every((choice) => {
-    if (!isRecord(choice) || !isId(choice.id) || choice.id.trim() !== choice.id ||
+    if (!isRecord(choice) || !isId(choice.id) || !isServerTrimmed(choice.id) ||
         choice.id.length > 50 || ids.has(choice.id) ||
-        typeof choice.label !== 'string' || choice.label.trim() !== choice.label ||
+        typeof choice.label !== 'string' || !isServerTrimmed(choice.label) ||
         choice.label.length === 0 || choice.label.length > 200 ||
         !(choice.description === null ||
-          typeof choice.description === 'string' && choice.description.trim() === choice.description &&
+          typeof choice.description === 'string' && isServerTrimmed(choice.description) &&
           choice.description.length > 0 && choice.description.length <= 500)) return false
     ids.add(choice.id)
     return true
@@ -521,8 +517,7 @@ export function applyToolCallStart(
     item.runId === started.runId && item.providerCallId === started.providerCallId)
   if (existing) return current
   return [...current, started].sort((left, right) =>
-    left.sequence - right.sequence ||
-    left.providerCallId.localeCompare(right.providerCallId))
+    left.sequence - right.sequence || compareText(left.providerCallId, right.providerCallId))
 }
 
 export function retainToolCallStartsForRun(
@@ -546,6 +541,98 @@ export function reconcileToolCallStarts(
     !durable.has(`${started.runId}\0${started.providerCallId}`))
 }
 
+const isAttachment = (attachment: unknown): attachment is SnapshotAttachment => isRecord(attachment) &&
+  isId(attachment.id) && typeof attachment.fileName === 'string' &&
+  attachment.fileName.length > 0 && isNullableString(attachment.mediaType) &&
+  ['file', 'image', 'video', 'audio'].includes(attachment.kind as string) &&
+  typeof attachment.previewable === 'boolean' &&
+  typeof attachment.byteLength === 'number' && Number.isSafeInteger(attachment.byteLength) &&
+  attachment.byteLength >= 0 && typeof attachment.sha256 === 'string' &&
+  /^[0-9a-f]{64}$/.test(attachment.sha256) &&
+  typeof attachment.workspacePath === 'string' && attachment.workspacePath.length > 0 &&
+  typeof attachment.createdAt === 'string'
+
+const isMessage = (message: unknown, conversationId: string): message is SnapshotMessage => isRecord(message) &&
+  isId(message.id) && message.conversationId === conversationId &&
+  (message.runId === null || isId(message.runId)) &&
+  isNullableInteger(message.runSequence) &&
+  ((message.runId === null && message.runSequence === null) ||
+    (message.runId !== null && typeof message.runSequence === 'number' && message.runSequence >= 0)) &&
+  (message.role === 'user' || message.role === 'assistant') &&
+  (message.completionTokens === undefined || message.completionTokens === null ||
+    typeof message.completionTokens === 'number' && Number.isSafeInteger(message.completionTokens) &&
+    message.completionTokens >= 0) &&
+  typeof message.content === 'string' && typeof message.createdAt === 'string' &&
+  (message.attachments === undefined || Array.isArray(message.attachments) &&
+    message.attachments.every(isAttachment))
+
+const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRecord(run) && isId(run.id) &&
+  isId(run.ownerUserId) && run.conversationId === conversationId &&
+  typeof run.status === 'string' && runStatuses.has(run.status) &&
+  typeof run.createdAt === 'string' && isNullableString(run.startedAt) &&
+  isNullableString(run.completedAt) && isNullableString(run.error) &&
+  isNullableInteger(run.promptTokens) && isNullableInteger(run.completionTokens) &&
+  isNullableInteger(run.totalTokens) &&
+  isNullableInteger(run.cachedPromptTokens) &&
+  isNullableInteger(run.cacheWritePromptTokens) &&
+  (!('providerMetrics' in run) || run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
+  isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
+  isNullableString(run.providerReasoningEffort) &&
+  ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
+    (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
+     typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&
+     run.totalTokens === run.promptTokens + run.completionTokens)) &&
+  (run.cachedPromptTokens === null ||
+    (typeof run.cachedPromptTokens === 'number' && run.cachedPromptTokens >= 0 &&
+     typeof run.promptTokens === 'number' && run.cachedPromptTokens <= run.promptTokens)) &&
+  (run.cacheWritePromptTokens === null ||
+    (typeof run.cacheWritePromptTokens === 'number' && run.cacheWritePromptTokens >= 0 &&
+     typeof run.promptTokens === 'number' && run.cacheWritePromptTokens <= run.promptTokens))
+
+const isReasoningMessage = (message: unknown, conversationId: string): message is SnapshotReasoningMessage =>
+  isRecord(message) &&
+  isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
+  typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
+  message.runSequence >= 0 && typeof message.content === 'string' &&
+  message.content.length > 0 && typeof message.createdAt === 'string'
+
+// Row shape only; run ownership/linkage needs the runs of the same snapshot.
+const isToolExecution = (tool: unknown, conversationId: string): tool is SnapshotToolExecution =>
+  isRecord(tool) && isId(tool.id) && isId(tool.ownerUserId) &&
+  isId(tool.agentId) && tool.conversationId === conversationId &&
+  isId(tool.runId) &&
+  typeof tool.sequence === 'number' && Number.isInteger(tool.sequence) &&
+  typeof tool.runSequence === 'number' && Number.isInteger(tool.runSequence) && tool.runSequence >= 0 &&
+  isId(tool.providerCallId) &&
+  (tool.providerTurnId === null || isId(tool.providerTurnId)) &&
+  (tool.providerToolName === null || isId(tool.providerToolName)) &&
+  isNullableString(tool.command) &&
+  typeof tool.status === 'string' && toolStatuses.has(tool.status) &&
+  typeof tool.stdout === 'string' && typeof tool.stderr === 'string' &&
+  isNullableString(tool.error) && isNullableInteger(tool.exitCode) &&
+  isTimestamp(tool.requestedAt) && isNullableTimestamp(tool.startedAt) &&
+  isNullableTimestamp(tool.completedAt) &&
+  (tool.question === null || isUserQuestion(tool.question)) &&
+  (tool.question === null || tool.status === 'succeeded' && tool.providerToolName === 'ask_user')
+
+const decodeRows = <T,>(value: unknown, isRow: (row: unknown) => row is T, label: string): T[] => {
+  if (!Array.isArray(value) || !value.every(isRow))
+    throw new Error(`Conversation ${label} returned an invalid response.`)
+  return value
+}
+
+// The REST history reads return the same row DTOs as the live snapshot (ConversationReadModels).
+export const decodeConversationMessages = (value: unknown, conversationId: string): SnapshotMessage[] =>
+  decodeRows(value, (row): row is SnapshotMessage => isMessage(row, conversationId), 'messages')
+export const decodeConversationReasoning = (value: unknown, conversationId: string): SnapshotReasoningMessage[] =>
+  decodeRows(value, (row): row is SnapshotReasoningMessage => isReasoningMessage(row, conversationId), 'reasoning')
+export const decodeConversationRuns = (value: unknown, conversationId: string): SnapshotRun[] =>
+  decodeRows(value, (row): row is SnapshotRun => isRun(row, conversationId), 'runs')
+export const decodeConversationToolExecutions = (value: unknown, conversationId: string): SnapshotToolExecution[] =>
+  decodeRows(value, (row): row is SnapshotToolExecution => isToolExecution(row, conversationId), 'tool executions')
+export const decodeStagedAttachments = (value: unknown): SnapshotAttachment[] =>
+  decodeRows(value, isAttachment, 'attachments')
+
 export function isConversationState(
   value: unknown,
   conversationId: string,
@@ -557,60 +644,14 @@ export function isConversationState(
       !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
       ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures))) return false
 
-  const messagesValid = value.messages.every((message) => isRecord(message) &&
-    isId(message.id) && message.conversationId === conversationId &&
-    (message.runId === null || isId(message.runId)) &&
-    isNullableInteger(message.runSequence) &&
-    ((message.runId === null && message.runSequence === null) ||
-      (message.runId !== null && typeof message.runSequence === 'number' && message.runSequence >= 0)) &&
-    (message.role === 'user' || message.role === 'assistant') &&
-    (message.completionTokens === undefined || message.completionTokens === null ||
-      typeof message.completionTokens === 'number' && Number.isSafeInteger(message.completionTokens) &&
-      message.completionTokens >= 0) &&
-    typeof message.content === 'string' && typeof message.createdAt === 'string' &&
-    (message.attachments === undefined || Array.isArray(message.attachments) &&
-      message.attachments.every((attachment) => isRecord(attachment) &&
-        isId(attachment.id) && typeof attachment.fileName === 'string' &&
-        attachment.fileName.length > 0 && isNullableString(attachment.mediaType) &&
-        ['file', 'image', 'video', 'audio'].includes(attachment.kind as string) &&
-        typeof attachment.previewable === 'boolean' &&
-        typeof attachment.byteLength === 'number' && Number.isSafeInteger(attachment.byteLength) &&
-        attachment.byteLength >= 0 && typeof attachment.sha256 === 'string' &&
-        /^[0-9a-f]{64}$/.test(attachment.sha256) &&
-        typeof attachment.workspacePath === 'string' && attachment.workspacePath.length > 0 &&
-        typeof attachment.createdAt === 'string')))
-  const runsValid = value.runs.every((run) => isRecord(run) && isId(run.id) &&
-    isId(run.ownerUserId) && run.conversationId === conversationId &&
-    typeof run.status === 'string' && runStatuses.has(run.status) &&
-    typeof run.createdAt === 'string' && isNullableString(run.startedAt) &&
-    isNullableString(run.completedAt) && isNullableString(run.error) &&
-    isNullableInteger(run.promptTokens) && isNullableInteger(run.completionTokens) &&
-    isNullableInteger(run.totalTokens) &&
-    isNullableInteger(run.cachedPromptTokens) &&
-    isNullableInteger(run.cacheWritePromptTokens) &&
-    (!('providerMetrics' in run) || run.providerMetrics === null || isProviderMetrics(run.providerMetrics)) &&
-    isId(run.providerId) && isId(run.providerName) && isId(run.providerModel) &&
-    isNullableString(run.providerReasoningEffort) &&
-    ((run.promptTokens === null && run.completionTokens === null && run.totalTokens === null) ||
-      (typeof run.promptTokens === 'number' && run.promptTokens >= 0 &&
-       typeof run.completionTokens === 'number' && run.completionTokens >= 0 &&
-       run.totalTokens === run.promptTokens + run.completionTokens)) &&
-    (run.cachedPromptTokens === null ||
-      (typeof run.cachedPromptTokens === 'number' && run.cachedPromptTokens >= 0 &&
-       typeof run.promptTokens === 'number' && run.cachedPromptTokens <= run.promptTokens)) &&
-    (run.cacheWritePromptTokens === null ||
-      (typeof run.cacheWritePromptTokens === 'number' && run.cacheWritePromptTokens >= 0 &&
-       typeof run.promptTokens === 'number' && run.cacheWritePromptTokens <= run.promptTokens)))
-  const reasoningValid = value.reasoningMessages.every((message) => isRecord(message) &&
-    isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
-    typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
-    message.runSequence >= 0 && typeof message.content === 'string' &&
-    message.content.length > 0 && typeof message.createdAt === 'string')
+  const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
+  const runsValid = value.runs.every((run) => isRun(run, conversationId))
+  const reasoningValid = value.reasoningMessages.every((message) => isReasoningMessage(message, conversationId))
   const execJobsValid = value.execJobs.every((job) => isExecJobBase(job) &&
     (!('scheduling' in job) || job.scheduling === null || isExecJobScheduling(job.scheduling, job.status, job.startedAt)))
   const interactiveSessionsValid = value.interactiveSessions.every((session) =>
     isRecord(session) && isId(session.sessionId) && session.agentId === value.agentId &&
-    isId(session.runId) && typeof session.command === 'string' && session.command.trim() !== '' &&
+    isId(session.runId) && typeof session.command === 'string' && hasServerText(session.command) &&
     typeof session.status === 'string' && interactiveSessionStatuses.has(session.status) &&
     isNullableInteger(session.exitCode) && typeof session.outputBytes === 'number' &&
     Number.isSafeInteger(session.outputBytes) && session.outputBytes >= 0 &&
@@ -629,28 +670,13 @@ export function isConversationState(
   if (new Set(runs.map((run) => run.ownerUserId)).size > 1) return false
   const runById = new Map(runs.map((run) => [run.id, run]))
   const toolsValid = value.toolExecutions.every((tool) => {
-    if (!isRecord(tool) || !isId(tool.id) || !isId(tool.ownerUserId) ||
-        !isId(tool.agentId) || tool.conversationId !== conversationId ||
-        !isId(tool.runId) ||
-        typeof tool.sequence !== 'number' || !Number.isInteger(tool.sequence) ||
-        typeof tool.runSequence !== 'number' || !Number.isInteger(tool.runSequence) || tool.runSequence < 0 ||
-        !isId(tool.providerCallId) ||
-        !(tool.providerTurnId === null || isId(tool.providerTurnId)) ||
-        !(tool.providerToolName === null || isId(tool.providerToolName)) ||
-        !isNullableString(tool.command) ||
-        typeof tool.status !== 'string' || !toolStatuses.has(tool.status) ||
-        typeof tool.stdout !== 'string' || typeof tool.stderr !== 'string' ||
-        !isNullableString(tool.error) || !isNullableInteger(tool.exitCode) ||
-        !isTimestamp(tool.requestedAt) || !isNullableTimestamp(tool.startedAt) ||
-        !isNullableTimestamp(tool.completedAt) ||
-        !(tool.question === null || isUserQuestion(tool.question)) ||
-        tool.question !== null &&
-          (tool.status !== 'succeeded' || tool.providerToolName !== 'ask_user')) return false
-
+    if (!isToolExecution(tool, conversationId)) return false
     const run = runById.get(tool.runId)
     return Boolean(run && run.ownerUserId === tool.ownerUserId && tool.agentId === value.agentId)
   })
   if (!toolsValid) return false
-  return value.interactiveSessions.every((session) =>
-    (runs as SnapshotRun[]).some((run) => run.id === session.runId && run.status === 'running'))
+  // Sessions are listed for the running run, but when that runtime read fails the server
+  // reuses the previous listing, whose run may have finished since. Require the run to be
+  // present, not still running: rejecting the snapshot would stop all live updates.
+  return value.interactiveSessions.every((session) => runById.has(session.runId))
 }

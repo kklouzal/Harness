@@ -31,9 +31,6 @@ const bottomScrollTop = ({ scrollHeight, clientHeight }: ChatScrollMetrics): num
 const isFullyScrolledDown = (metrics: ChatScrollMetrics): boolean =>
   metrics.scrollTop >= bottomScrollTop(metrics)
 
-export const shouldForceChatScrollAfterSubmit = (content: string): boolean =>
-  content.trim().length > 0
-
 export function applyChatScrollLayout(
   layout: ChatScrollLayout,
   target: ChatScrollTarget,

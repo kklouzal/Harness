@@ -1,5 +1,5 @@
 import type { ExecJob } from './appTypes.ts'
-import { compareTimestamps } from './timestampOrder.ts'
+import { sortByTimestampThenId } from './timestampOrder.ts'
 
 // Both streamed and REST job snapshots enter here. An older observation must
 // not resurrect an already started or terminal job; metadata can still refresh.
@@ -17,6 +17,5 @@ export function reconcileExecJobs(current: ExecJob[], updates: ExecJob[]): ExecJ
       reconciled.set(job.id, retained)
     }
   }
-  return [...reconciled.values()].sort((left, right) =>
-    compareTimestamps(right.createdAt, left.createdAt) || right.id.localeCompare(left.id))
+  return sortByTimestampThenId(reconciled.values(), (job) => job.createdAt, (job) => job.id, true)
 }

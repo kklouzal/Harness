@@ -34,7 +34,9 @@ export function isAssistantDelta(
       (value.text !== null && typeof value.text !== 'string') ||
       typeof value.reset !== 'boolean' || typeof value.complete !== 'boolean' ||
       (value.reasoning !== undefined && typeof value.reasoning !== 'boolean')) return false
-  return !value.complete || (value.reset && value.text === null)
+  // A completion is always a reset. It normally carries no text; a subscriber whose queue
+  // overflowed receives the completion with the full retained snapshot as its text.
+  return !value.complete || value.reset
 }
 
 export function reconcilePartialAssistant(

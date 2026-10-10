@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
 export type ProviderRecord = {
   id: string
   name: string
@@ -88,7 +88,7 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
         || typeof field.required !== 'boolean'
         || (field.helpText !== null && typeof field.helpText !== 'string')
         || (typeof field.helpText === 'string'
-          && (!field.helpText.trim() || field.helpText !== field.helpText.trim()
+          && (!hasServerText(field.helpText) || !isServerTrimmed(field.helpText)
             || field.helpText.length > 500))
         || !['baseUrl', 'embeddingDimensions', null].includes(field.projectionName as never)) {
       throw new Error('Provider plugin configuration field is invalid.')
@@ -183,41 +183,23 @@ export function providerStatusRequestIsCurrent(
     && request.providerId === selectedProviderId
 }
 
-export function defaultMemoryCuratorProviderPath(providerId?: string): string {
-  return providerId
-    ? `/api/providers/default-memory-curator/${encodeURIComponent(providerId)}`
-    : '/api/providers/default-memory-curator'
+/** Default-role selection routes: PUT `/api/providers/default-<role>/<id>` selects; DELETE
+ * `/api/providers/default-<role>` clears roles that have no implicit fallback requirement. */
+export type DefaultProviderRole = 'chat' | 'compaction' | 'embedding' | 'goal-ledger' | 'image-generation'
+  | 'memory-curator' | 'skill-learning' | 'speech-to-text' | 'text-to-speech'
+
+export function defaultProviderPath(role: DefaultProviderRole, providerId?: string): string {
+  const path = `/api/providers/default-${role}`
+  return providerId ? `${path}/${encodeURIComponent(providerId)}` : path
 }
 
-export function defaultGoalLedgerProviderPath(providerId?: string): string {
-  return providerId
-    ? `/api/providers/default-goal-ledger/${encodeURIComponent(providerId)}`
-    : '/api/providers/default-goal-ledger'
-}
-
-export function defaultSkillLearningProviderPath(providerId?: string): string {
-  return providerId
-    ? `/api/providers/default-skill-learning/${encodeURIComponent(providerId)}`
-    : '/api/providers/default-skill-learning'
-}
-
-export function defaultSpeechToTextProviderPath(providerId?: string): string {
-  return providerId
-    ? `/api/providers/default-speech-to-text/${encodeURIComponent(providerId)}`
-    : '/api/providers/default-speech-to-text'
-}
-
-export function defaultTextToSpeechProviderPath(providerId?: string): string {
-  return providerId
-    ? `/api/providers/default-text-to-speech/${encodeURIComponent(providerId)}`
-    : '/api/providers/default-text-to-speech'
-}
-
-export function defaultImageGenerationProviderPath(providerId?: string): string {
-  return providerId
-    ? `/api/providers/default-image-generation/${encodeURIComponent(providerId)}`
-    : '/api/providers/default-image-generation'
-}
+// Role-specific aliases retained for existing call sites; prefer defaultProviderPath.
+export const defaultMemoryCuratorProviderPath = (providerId?: string) => defaultProviderPath('memory-curator', providerId)
+export const defaultGoalLedgerProviderPath = (providerId?: string) => defaultProviderPath('goal-ledger', providerId)
+export const defaultSkillLearningProviderPath = (providerId?: string) => defaultProviderPath('skill-learning', providerId)
+export const defaultSpeechToTextProviderPath = (providerId?: string) => defaultProviderPath('speech-to-text', providerId)
+export const defaultTextToSpeechProviderPath = (providerId?: string) => defaultProviderPath('text-to-speech', providerId)
+export const defaultImageGenerationProviderPath = (providerId?: string) => defaultProviderPath('image-generation', providerId)
 
 const requireString = (value: unknown, field: string) => {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider ${field} is invalid.`)
@@ -226,7 +208,7 @@ const requireString = (value: unknown, field: string) => {
 
 const requireBoundedString = (value: unknown, field: string, maximum: number) => {
   const text = requireString(value, field)
-  if (text !== text.trim() || text.length > maximum) throw new Error(`Provider ${field} is invalid.`)
+  if (!isServerTrimmed(text) || text.length > maximum) throw new Error(`Provider ${field} is invalid.`)
   return text
 }
 

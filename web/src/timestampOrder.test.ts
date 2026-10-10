@@ -3,7 +3,7 @@ import test from 'node:test'
 import { compareTimestamps } from './timestampOrder.ts'
 import { mergeOrdered } from './appApi.ts'
 import { reconcileRuns } from './runStatus.ts'
-import { orderedTranscriptItems } from './transcript.ts'
+import { orderedTranscriptItemsWithReasoning } from './transcript.ts'
 
 for (const [earlier, later] of [
   ['2026-09-09T10:00:00Z', '2026-09-09T10:00:00.01Z'],
@@ -48,7 +48,33 @@ test('merged history and latest run selection use timestamp values, not their sp
 test('cross-run transcript ordering retains sub-millisecond chronology', () => {
   const late = { id: 'a', runId: 'run-a', runSequence: 0, createdAt: '2026-09-09T10:00:00.0000002Z' }
   const early = { id: 'z', runId: 'run-b', runSequence: 0, createdAt: '2026-09-09T10:00:00.0000001Z' }
-  const result = orderedTranscriptItems([late, early], [])
+  const result = orderedTranscriptItemsWithReasoning([late, early], [])
   assert.equal(result[0].kind, 'message')
   assert.equal(result[0].kind === 'message' && result[0].message.id, 'z')
+})
+
+test('keyed timestamp sort matches pairwise ordering, is stable, and supports descending order', async () => {
+  const { sortByTimestampThenId, timestampKey, compareTimestampKeys } = await import('./timestampOrder.ts')
+  const rows = [
+    { id: 'b', at: '2026-09-09T10:00:00.0000002Z' },
+    { id: 'a', at: '2026-09-09T03:00:00.0000002-07:00' },
+    { id: 'c', at: 'invalid' },
+    { id: 'd', at: '2026-09-09T10:00:00.0000001Z' },
+    { id: 'B', at: '2026-09-09T10:00:00.0000002Z' },
+  ]
+  const ascending = sortByTimestampThenId(rows, (row) => row.at, (row) => row.id).map((row) => row.id)
+  // Code-unit ID order is locale independent ('B' < 'a' < 'b'); invalid text sorts last.
+  assert.deepEqual(ascending, ['d', 'B', 'a', 'b', 'c'])
+  assert.deepEqual(sortByTimestampThenId(rows, (row) => row.at, (row) => row.id, true).map((row) => row.id), [...ascending].reverse())
+  for (const left of rows) for (const right of rows)
+    assert.equal(compareTimestampKeys(timestampKey(left.at), timestampKey(right.at)), compareTimestamps(left.at, right.at))
+})
+
+test('timestamp parsing memo stays correct past its bound', async () => {
+  const { timestampKey } = await import('./timestampOrder.ts')
+  for (let index = 0; index < 70_000; index += 1) {
+    const text = new Date(Date.UTC(2026, 0, 1) + index * 1000).toISOString()
+    assert.equal(timestampKey(text).milliseconds, Date.parse(text))
+  }
+  assert.ok(Number.isNaN(timestampKey('not a timestamp').milliseconds))
 })

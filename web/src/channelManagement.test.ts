@@ -212,11 +212,18 @@ test('conversation rotations retain the active and preserved conversation identi
 })
 
 test('channel mutation IDs remain available outside a secure browser context', () => {
-  assert.equal(createChannelRequestId({
-    crypto: { randomUUID: () => 'native-random-id' },
-  }), 'native-random-id')
-  const first = createChannelRequestId({ crypto: null, now: () => 1, random: () => 0.5 })
-  const second = createChannelRequestId({ crypto: null, now: () => 1, random: () => 0.5 })
-  assert.ok(first.startsWith('channel-conversation-'))
-  assert.notEqual(first, second)
+  assert.equal(createChannelRequestId({ randomUUID: () => 'native-random-id' }), 'native-random-id')
+  const insecure = { getRandomValues: (array: Uint8Array<ArrayBuffer>) => globalThis.crypto.getRandomValues(array) }
+  assert.match(createChannelRequestId(insecure), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
+})
+
+test('runtime diagnostics accept an empty stored bridge error but keep its length bound', () => {
+  const runtime = {
+    accountId: 'account', status: 'error', botId: null, botDisplayName: null,
+    lastError: '', connectedAt: null, updatedAt: timestamp,
+    pendingInbound: 0, failedInbound: 0, queuedOutbound: 0,
+    failedOutbound: 0, indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0,
+  }
+  assert.equal(decodeChannelRuntime(runtime).lastError, '')
+  assert.throws(() => decodeChannelRuntime({ ...runtime, lastError: 'x'.repeat(1_001) }))
 })

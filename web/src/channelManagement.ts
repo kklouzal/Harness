@@ -175,28 +175,7 @@ type AllowedUserDraft = {
   enabled: boolean
 }
 
-let fallbackRequestSequence = 0
-type RequestIdDependencies = {
-  crypto?: { randomUUID?: () => string } | null
-  now?: () => number
-  random?: () => number
-}
-
-export function createChannelRequestId(
-  dependencies: RequestIdDependencies = {},
-): string {
-  const crypto = dependencies.crypto === undefined ? globalThis.crypto : dependencies.crypto
-  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
-  const now = dependencies.now ?? Date.now
-  const random = dependencies.random ?? Math.random
-  fallbackRequestSequence += 1
-  return [
-    'channel-conversation',
-    now().toString(36),
-    fallbackRequestSequence.toString(36),
-    random().toString(36).slice(2),
-  ].join('-')
-}
+export { createRequestId as createChannelRequestId } from './appApi.ts'
 
 const object = (value: unknown): Record<string, unknown> | null =>
   isRecord(value) ? value : null
@@ -385,7 +364,8 @@ export function decodeChannelRuntime(value: unknown): ChannelRuntime {
   if (!item || !string(item.accountId, 100)
       || !['stopped', 'starting', 'ready', 'reconnecting', 'error'].includes(String(item.status))
       || !nullableString(item.botId) || !nullableString(item.botDisplayName)
-      || !nullableString(item.lastError, 1_000)
+      // The runtime row stores bridge-reported text bounded only by length; '' is possible.
+      || !(item.lastError === null || typeof item.lastError === 'string' && item.lastError.length <= 1_000)
       || !(item.connectedAt === null || timestamp(item.connectedAt))
       || !(item.updatedAt === null || timestamp(item.updatedAt))
       || !integer(item.pendingInbound) || !integer(item.failedInbound)

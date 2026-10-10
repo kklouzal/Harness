@@ -180,11 +180,12 @@ export function RuntimeInspector({
     ),
     createElement('button', {
       'aria-expanded': open,
-      'aria-label': open ? 'Collapse Runtime inspector' : `Open Runtime inspector (${activityCount} items)`,
+      // A collapsed name starts with its visible text (WCAG 2.5.3 label in name).
+      'aria-label': open ? 'Collapse Runtime inspector' : `Runtime ${activityCount} activity items, open inspector`,
       className: 'jobs-inspector-toggle',
       onClick: onToggle,
       type: 'button',
-    }, open ? '›' : createElement('span', null, 'Runtime', createElement('b', null, activityCount))),
+    }, open ? '›' : createElement('span', null, 'Runtime ', createElement('b', null, activityCount))),
   ),
   open && createElement('div', { className: 'jobs-inspector-body' },
     error && createElement('p', { className: 'job-inspector-error', role: 'alert' }, error),

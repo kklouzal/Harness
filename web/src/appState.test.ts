@@ -23,7 +23,6 @@ import {
   releaseRequest,
   relevantError,
   RunProviderMetricsDecodeError,
-  selectionMatches,
   setErrorChannel,
   shouldSubmitComposerKey,
   toolBubblePresentation,
@@ -123,11 +122,6 @@ test('live attention invalidates a delayed initial snapshot without suppressing 
     controller.abort()
     assert.equal(initialIsCurrent(), false)
   }
-})
-
-test('conversation creation completion is accepted only for the still-selected agent', () => {
-  assert.equal(selectionMatches('agent-a', 'agent-a'), true)
-  assert.equal(selectionMatches('agent-a', 'agent-b'), false)
 })
 
 test('composer plain Enter submits', () => {
@@ -971,4 +965,78 @@ test('conversation-state validates persisted assistant interval token counts', (
   for (const value of [-1, 1.5, '215', Number.MAX_SAFE_INTEGER + 1, {}, NaN, Infinity]) {
     assert.equal(isConversationState(withMessage('completionTokens', value), 'conversation-a'), false)
   }
+})
+
+test('server-trimmed text keeps the server whitespace definition (U+FEFF kept, U+0085 trimmed)', () => {
+  // AskUserTool normalizes and GoalLedger validates with .NET Trim(), which keeps U+FEFF.
+  const question = {
+    id: 'question-a', prompt: '﻿Choose.',
+    choices: [
+      { id: '1', label: 'One﻿', description: '﻿First' },
+      { id: '2', label: 'Two', description: null },
+    ],
+    allowMultiple: false, allowCustomResponse: false,
+  }
+  const asked = representativeConversationState()
+  asked.toolExecutions[0].providerToolName = 'ask_user'
+  asked.toolExecutions[0].question = question
+  assert.equal(isConversationState(asked, 'conversation-a'), true)
+  asked.toolExecutions[0].question = { ...question, prompt: 'Choose.\u0085' }
+  assert.equal(isConversationState(asked, 'conversation-a'), false)
+
+  const ledgerState = (text: string) => ({ ...representativeConversationState(), goalLedger: {
+    updateId: 'ledger-update-a', attemptRevision: 1, status: 'succeeded', isolated: false,
+    attemptSourceMessageId: 'message-a', attemptSourceCreatedAt: '2026-01-01T00:00:00Z', error: null,
+    startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z', providerName: 'Observer',
+    providerModel: 'gemma', revision: 1, processedThroughMessageId: 'message-a',
+    processedThroughCreatedAt: '2026-01-01T00:00:00Z', catchUpPending: false, failureHeld: false,
+    ledger: { focus: text, goals: [{ outcome: text, state: 'active', details: [{ kind: 'progress', text }] }] },
+  } })
+  assert.equal(isConversationState(ledgerState('﻿Ship it'), 'conversation-a'), true)
+  assert.equal(isConversationState(ledgerState('Ship it '), 'conversation-a'), false)
+  assert.equal(isConversationState(ledgerState(' '), 'conversation-a'), false)
+})
+
+test('interactive sessions may outlive their run in a reused listing but must reference a snapshot run', () => {
+  // When listing the running run's sessions fails, the server reuses the previous listing,
+  // whose run can have completed in the new snapshot.
+  const state = representativeConversationState()
+  state.interactiveSessions = [{
+    sessionId: 'session-a', agentId: 'agent-a', runId: 'run-a', command: 'python3', status: 'running',
+    exitCode: null, outputBytes: 128, rows: 24, columns: 80,
+    startedAt: '2026-01-01T00:00:01Z', completedAt: null, error: null,
+  }]
+  assert.equal(state.runs[0].status, 'succeeded')
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+  assert.equal(isConversationState({
+    ...state, interactiveSessions: [{ ...state.interactiveSessions[0], runId: 'run-missing' }],
+  }, 'conversation-a'), false)
+})
+
+test('REST history reads use the same row contracts as the live snapshot', async () => {
+  const {
+    decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns,
+    decodeConversationToolExecutions, decodeStagedAttachments,
+  } = await import('./appState.ts')
+  const state = representativeConversationState()
+  const attachment = {
+    id: 'attachment-a', fileName: 'report.txt', kind: 'file', mediaType: 'text/plain', previewable: false,
+    byteLength: 12, sha256: 'a'.repeat(64), workspacePath: 'uploads/report.txt', createdAt: '2026-01-01T00:00:00Z',
+  }
+  const reasoning = { id: 'reasoning-a', conversationId: 'conversation-a', runId: 'run-a', runSequence: 1, content: 'Thinking.', createdAt: '2026-01-01T00:00:01Z' }
+  const messages = [{ ...state.messages[0], attachments: [attachment] }]
+  assert.equal(decodeConversationMessages(messages, 'conversation-a'), messages)
+  assert.deepEqual(decodeConversationReasoning([reasoning], 'conversation-a'), [reasoning])
+  assert.deepEqual(decodeConversationRuns(state.runs, 'conversation-a'), state.runs)
+  assert.deepEqual(decodeConversationToolExecutions(state.toolExecutions, 'conversation-a'), state.toolExecutions)
+  assert.deepEqual(decodeStagedAttachments([attachment]), [attachment])
+  for (const [decode, value] of [
+    [() => decodeConversationMessages({}, 'conversation-a'), 'messages'],
+    [() => decodeConversationMessages([{ ...messages[0], content: null }], 'conversation-a'), 'messages'],
+    [() => decodeConversationMessages(messages, 'conversation-b'), 'messages'],
+    [() => decodeConversationReasoning([{ ...reasoning, content: '' }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationRuns([{ ...state.runs[0], totalTokens: 13 }], 'conversation-a'), 'runs'],
+    [() => decodeConversationToolExecutions([{ ...state.toolExecutions[0], status: 'done' }], 'conversation-a'), 'tool executions'],
+    [() => decodeStagedAttachments([{ ...attachment, sha256: 'not-a-digest' }]), 'attachments'],
+  ] as const) assert.throws(decode, new RegExp(`Conversation ${value} returned an invalid response`))
 })

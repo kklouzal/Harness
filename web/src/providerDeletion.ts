@@ -1,3 +1,5 @@
+import { isRecord } from './jsonValues.ts'
+
 export type ProviderDeletionPreview = {
   providerId: string
   providerName: string
@@ -8,6 +10,25 @@ export type ProviderDeletionPreview = {
   replacementProviderName: string | null
   replacementModel: string | null
   blocker: string | null
+}
+
+const nullableText = (value: unknown): value is string | null => value === null || typeof value === 'string' && value.length > 0
+
+/** The preview supplies the expected values of a destructive DELETE, so it must describe
+ * the provider that was asked about and carry the server's exact field types. */
+export function decodeProviderDeletionPreview(value: unknown, providerId: string): ProviderDeletionPreview {
+  if (!isRecord(value) || value.providerId !== providerId || typeof value.providerName !== 'string' || !value.providerName
+      || typeof value.conversationCount !== 'number' || !Number.isSafeInteger(value.conversationCount) || value.conversationCount < 0
+      || !Array.isArray(value.defaultRoles) || !value.defaultRoles.every((role) => typeof role === 'string' && role.length > 0)
+      || typeof value.activeWork !== 'boolean' || !nullableText(value.replacementProviderId)
+      || !nullableText(value.replacementProviderName) || !nullableText(value.replacementModel) || !nullableText(value.blocker))
+    throw new Error('Provider removal preview is invalid. Refresh providers before removing one.')
+  return {
+    providerId: value.providerId, providerName: value.providerName, conversationCount: value.conversationCount,
+    defaultRoles: [...value.defaultRoles] as string[], activeWork: value.activeWork,
+    replacementProviderId: value.replacementProviderId, replacementProviderName: value.replacementProviderName,
+    replacementModel: value.replacementModel, blocker: value.blocker,
+  }
 }
 
 export function providerDeletionBlocker(preview: ProviderDeletionPreview): string | null {

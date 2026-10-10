@@ -286,7 +286,7 @@ try {
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.getByRole('alert', { name: 'Context maintenance failure' }).waitFor()
   assert.match(await page.getByRole('alert', { name: 'Context maintenance failure' }).innerText(), /18 failures/)
-  await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
+  await page.getByRole('button', { name: /^Runtime \d+ activity items, open inspector$/ }).click()
   const inspector = page.getByRole('complementary', { name: 'Runtime activity' })
   await inspector.getByText(/Queued; not started/).waitFor()
   assert.match(await inspector.innerText(), /2 \/ 2 running/)
@@ -296,7 +296,7 @@ try {
   jobOutputAvailability = { stdoutTailAvailable: false, stderrTailAvailable: true,
     stdoutTailError: 'Owned output file could not be read.', stderrTailError: null }
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
+  await page.getByRole('button', { name: /^Runtime \d+ activity items, open inspector$/ }).click()
   await inspector.getByRole('alert').filter({ hasText: 'stdout tail unavailable.' }).waitFor()
   assert.equal(await inspector.getByText('No stdout output.', { exact: true }).count(), 0)
   await inspector.getByText('No stderr output.', { exact: true }).waitFor()
@@ -331,7 +331,7 @@ try {
     scheduling: { ...job.scheduling, started: true, leaseHeld: true, settlement: 'unconfirmed' } }))
   await page.getByRole('button', { name: 'Chat', exact: true }).click()
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
+  await page.getByRole('button', { name: /^Runtime \d+ activity items, open inspector$/ }).click()
   const settlementInspector = page.getByRole('complementary', { name: 'Runtime activity' })
   await settlementInspector.getByRole('button', { name: 'Confirm stopped processes', exact: true }).click()
   await settlementInspector.getByRole('status').filter({ hasText: 'Process settlement confirmed' }).waitFor()
@@ -339,7 +339,7 @@ try {
   assert.equal(jobSettlementCount, 1)
   failJobRefresh = false
   await page.reload({ waitUntil: 'domcontentloaded' })
-  await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
+  await page.getByRole('button', { name: /^Runtime \d+ activity items, open inspector$/ }).click()
   await page.getByRole('complementary', { name: 'Runtime activity' }).getByText('confirmed', { exact: true }).waitFor()
   assert.equal(jobSettlementCount, 1)
   assert.equal(await page.getByRole('button', { name: 'Confirm stopped processes', exact: true }).count(), 0)

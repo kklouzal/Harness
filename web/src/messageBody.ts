@@ -1,44 +1,95 @@
 import { wikiLinkPath } from './wikiNavigation.ts'
-import { createElement, type ReactNode } from 'react'
-import ReactMarkdown, { defaultUrlTransform } from 'react-markdown'
+import { createElement, memo, useEffect, useRef, useState, type ReactNode } from 'react'
+import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
 type MessageBodyKind = 'assistant' | 'wiki' | 'plain'
+type MessageBodyProps = { content: string; kind: MessageBodyKind; onWikiNavigate?: (path: string) => void }
 
-function safeUrl(url: string): string {
-  return defaultUrlTransform(url)
+// ReactMarkdown parses its source on every render. Stable plugin/component inputs plus
+// memo() mean a parent re-render (for example each streamed delta) re-parses only bodies
+// whose props changed. Pass a stable onWikiNavigate to keep wiki bodies memoized too.
+const remarkPlugins = [remarkGfm]
+
+const externalLink = (href: string | undefined, props: object, children: ReactNode) =>
+  createElement('a', { ...props, ...(href ? { href } : {}), target: '_blank', rel: 'noopener noreferrer' }, children)
+
+const overflows = (element: HTMLElement) =>
+  element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight
+
+/** A block that becomes a named, keyboard-focusable region only while its content
+ * overflows (WCAG 2.1.1 scrollable regions). Overflow is read on resize via
+ * ResizeObserver and, when `contentKey` changes (a streamed block can widen without its
+ * box resizing), in the next animation frame, so commits never force a layout. */
+export function KeyboardScrollable({ as, label, className, contentKey, children, ...props }: {
+  as: 'pre' | 'div'; label: string; className?: string | undefined; contentKey?: unknown; children?: ReactNode
+} & Record<string, unknown>): ReactNode {
+  const ref = useRef<HTMLElement>(null)
+  const [scrollable, setScrollable] = useState(false)
+  useEffect(() => {
+    const element = ref.current
+    if (!element) return
+    const observer = new ResizeObserver(() => setScrollable(overflows(element)))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => {
+    const element = ref.current
+    if (!element) return
+    // One read in the next frame's own layout, coalesced across streamed commits.
+    const frame = requestAnimationFrame(() => setScrollable(overflows(element)))
+    return () => cancelAnimationFrame(frame)
+  }, [contentKey])
+  return createElement(as, {
+    ...props, ref, ...(className ? { className } : {}),
+    ...(scrollable ? { tabIndex: 0, role: 'region', 'aria-label': label } : {}),
+  }, children)
 }
 
-export function MessageBody({ content, kind, onWikiNavigate }: {
-  content: string; kind: MessageBodyKind; onWikiNavigate?: (path: string) => void
-}): ReactNode {
+const sharedComponents: Components = {
+  img: ({ alt }) => alt || 'Image',
+  pre: ({ children, node, ...props }) => createElement(KeyboardScrollable,
+    { ...props, as: 'pre', label: 'Code block', contentKey: node?.position?.end.offset }, children),
+  table: ({ children, node, ...props }) => createElement(
+    KeyboardScrollable,
+    { as: 'div', className: 'assistant-message-table-scroll', label: 'Table', contentKey: node?.position?.end.offset },
+    createElement('table', props, children),
+  ),
+}
+
+const assistantComponents: Components = {
+  ...sharedComponents,
+  a: ({ children, href, node: _node, ...props }) => externalLink(href, props, children),
+}
+
+const wikiComponents = (onWikiNavigate: ((path: string) => void) | undefined): Components => ({
+  ...sharedComponents,
+  a: ({ children, href, node: _node, ...props }) => {
+    const path = wikiLinkPath(href)
+    if (path === null) return externalLink(href, props, children)
+    return createElement('button', {
+      type: 'button', className: 'wiki-internal-link', disabled: !onWikiNavigate,
+      onClick: () => onWikiNavigate?.(path), title: path,
+    }, children)
+  },
+})
+
+const wikiUrlTransform = (url: string) => wikiLinkPath(url) !== null ? url : defaultUrlTransform(url)
+
+function MessageBodyContent({ content, kind, onWikiNavigate }: MessageBodyProps): ReactNode {
   if (kind === 'plain') {
     return createElement('p', { className: 'plain-message-body' }, content)
   }
-
+  const wiki = kind === 'wiki'
   return createElement(
     'div',
-    { className: kind === 'wiki' ? 'assistant-message-body wiki-markdown-body' : 'assistant-message-body' },
+    { className: wiki ? 'assistant-message-body wiki-markdown-body' : 'assistant-message-body' },
     createElement(ReactMarkdown, {
-      remarkPlugins: [remarkGfm],
-      urlTransform: (url) => kind === 'wiki' && wikiLinkPath(url) !== null ? url : safeUrl(url),
-      components: {
-        a: ({ children, href, node: _node, ...props }) => {
-          const path = kind === 'wiki' ? wikiLinkPath(href) : null
-          if (path !== null) return createElement('button', {
-            type: 'button', className: 'wiki-internal-link', disabled: !onWikiNavigate,
-            onClick: () => onWikiNavigate?.(path), title: path,
-          }, children)
-          return createElement('a', { ...props, ...(href ? { href } : {}),
-            target: '_blank', rel: 'noopener noreferrer' }, children)
-        },
-        img: ({ alt }) => alt || 'Image',
-        table: ({ children, node: _node, ...props }) => createElement(
-          'div',
-          { className: 'assistant-message-table-scroll' },
-          createElement('table', props, children),
-        ),
-      },
+      remarkPlugins,
+      urlTransform: wiki ? wikiUrlTransform : defaultUrlTransform,
+      components: wiki ? wikiComponents(onWikiNavigate) : assistantComponents,
     }, content),
   )
 }
+
+export const MessageBody = memo(MessageBodyContent)

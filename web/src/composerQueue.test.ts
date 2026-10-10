@@ -6,7 +6,6 @@ import {
   dispatchableHead,
   hasActiveRun,
   removeDispatchedHead,
-  removeFailedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
   queuedTurnPreview,
@@ -219,31 +218,6 @@ test('non-conflict failure blocks overtaking until explicit recovery', () => {
     runs: [terminalRun],
     latestRun: terminalRun,
   })?.id, 'first')
-})
-
-test('discard removes only the matching failed head and preserves later FIFO order', () => {
-  const queue = [queued('failed-head', 'failed'), queued('second'), queued('third')]
-  const discarded = removeFailedHead(queue, 'failed-head')
-  assert.deepEqual(discarded.map((turn) => turn.id), ['second', 'third'])
-  assert.equal(dispatchableHead(discarded, {
-    activeRun: false,
-    runs: [terminalRun],
-    latestRun: terminalRun,
-  })?.id, 'second')
-  assert.equal(dispatchableHead(discarded, {
-    activeRun: true,
-    runs: [{ id: 'run-active', status: 'running' }],
-    latestRun: { id: 'run-active', status: 'running' },
-  }), null)
-})
-
-test('discard leaves the queue unchanged for a wrong id, non-head, or non-failed head', () => {
-  const failedHead = [queued('first', 'failed'), queued('second', 'failed')]
-  assert.strictEqual(removeFailedHead(failedHead, 'missing'), failedHead)
-  assert.strictEqual(removeFailedHead(failedHead, 'second'), failedHead)
-
-  const pendingHead = [queued('first'), queued('second', 'failed')]
-  assert.strictEqual(removeFailedHead(pendingHead, 'first'), pendingHead)
 })
 
 test('local discard removes waiting head and exposes the next turn for FIFO dispatch', () => {

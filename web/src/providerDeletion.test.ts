@@ -49,3 +49,14 @@ test('provider removal binds the confirmed count and replacement to the delete r
 test('zero-conversation removal still guards against conversations appearing after confirmation', () => {
   assert.equal(providerDeletionPath(preview({ conversationCount: 0 })), '/api/providers/old?expectedConversationCount=0')
 })
+
+test('a removal preview must describe the requested provider with exact field types', async () => {
+  const { decodeProviderDeletionPreview } = await import('./providerDeletion.ts')
+  assert.deepEqual(decodeProviderDeletionPreview(preview(), 'old'), preview())
+  assert.deepEqual(decodeProviderDeletionPreview(preview({ replacementProviderId: null, replacementProviderName: null,
+    replacementModel: null, conversationCount: 0, defaultRoles: ['chat'] }), 'old').defaultRoles, ['chat'])
+  for (const invalid of [null, preview({ providerId: 'other' }), { ...preview(), conversationCount: '2' },
+    { ...preview(), conversationCount: -1 }, { ...preview(), defaultRoles: 'chat' }, { ...preview(), activeWork: 'no' },
+    { ...preview(), replacementModel: '' }, { ...preview(), blocker: 3 }])
+    assert.throws(() => decodeProviderDeletionPreview(invalid, 'old'), /preview is invalid/)
+})

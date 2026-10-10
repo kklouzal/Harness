@@ -1,4 +1,4 @@
-import { compareTimestamps } from './timestampOrder.ts'
+import { compareText, compareTimestampKeys, sortByTimestampThenId, timestampKey, type TimestampKey } from './timestampOrder.ts'
 export type SequencedMessage = {
   runId: string | null
   runSequence: number | null
@@ -44,60 +44,105 @@ type TranscriptItem<Message, Tool> =
   | { kind: 'message'; message: Message }
   | { kind: 'tool'; tool: Tool }
 
-export function orderedTranscriptItems<
-  Message extends SequencedMessage,
-  Tool extends SequencedTool,
->(messages: Message[], tools: Tool[]): TranscriptItem<Message, Tool>[] {
-  return [
-    ...messages.map((message): TranscriptItem<Message, Tool> => ({ kind: 'message', message })),
-    ...tools.map((tool): TranscriptItem<Message, Tool> => ({ kind: 'tool', tool })),
-  ].sort((left, right) => {
-    const leftRunId = left.kind === 'message' ? left.message.runId : left.tool.runId
-    const rightRunId = right.kind === 'message' ? right.message.runId : right.tool.runId
-    const leftSequence = left.kind === 'message' ? left.message.runSequence : left.tool.runSequence
-    const rightSequence = right.kind === 'message' ? right.message.runSequence : right.tool.runSequence
-    if (leftRunId !== null && leftRunId === rightRunId && leftSequence !== null && rightSequence !== null) {
-      return leftSequence - rightSequence
-    }
-    const leftAt = left.kind === 'message' ? left.message.createdAt : left.tool.requestedAt
-    const rightAt = right.kind === 'message' ? right.message.createdAt : right.tool.requestedAt
-    return compareTimestamps(leftAt, rightAt)
-  })
+type OrderedItem<Message, Tool, Reasoning, FailedRun> =
+  | TranscriptItem<Message, Tool>
+  | { kind: 'reasoning'; reasoning: Reasoning }
+  | { kind: 'failure'; run: FailedRun }
+
+type OrderEntry<Item> = {
+  item: Item
+  at: TimestampKey
+  rank: number
+  id: string
+  runId: string | null
+  sequence: number | null
 }
 
+const compareEntryTime = <Item>(left: OrderEntry<Item>, right: OrderEntry<Item>) =>
+  compareTimestampKeys(left.at, right.at) || left.rank - right.rank || compareText(left.id, right.id)
+
+/** One total, input-order-independent transcript order. Items of one run keep their
+ * durable run sequence (a failed run's diagnostic last); runs, unsequenced messages
+ * and concurrent runs interleave by each chain's next durable timestamp. A pairwise
+ * comparator mixing both rules is not transitive when a run's timestamps disagree
+ * with its sequence, so chains are merged instead of sorted together. Equal keys
+ * order message, tool, reasoning, failure, then by ID.
+ */
 export function orderedTranscriptItemsWithReasoning<
-  Message extends SequencedMessage,
-  Tool extends SequencedTool,
-  Reasoning extends SequencedReasoning,
+  Message extends SequencedMessage & { id: string },
+  Tool extends SequencedTool & { id: string },
+  Reasoning extends SequencedReasoning & { id: string },
   FailedRun extends SequencedRunError = SequencedRunError,
->(messages: Message[], tools: Tool[], reasoning: Reasoning[], failedRuns: FailedRun[] = []) {
-  const items: Array<
-    TranscriptItem<Message, Tool>
-    | { kind: 'reasoning'; reasoning: Reasoning }
-    | { kind: 'failure'; run: FailedRun }
-  > = [
-    ...orderedTranscriptItems(messages, tools),
-    ...reasoning.map((item) => ({ kind: 'reasoning' as const, reasoning: item })),
-    ...failedRuns.map((run) => ({ kind: 'failure' as const, run })),
-  ]
-  return items.sort((left, right) => {
-    const runId = (item: (typeof items)[number]) => item.kind === 'failure'
-      ? item.run.id
-      : item.kind === 'message' ? item.message.runId : item.kind === 'tool' ? item.tool.runId : item.reasoning.runId
-    const sequence = (item: (typeof items)[number]) => item.kind === 'failure'
-      ? Number.MAX_SAFE_INTEGER
-      : item.kind === 'message' ? item.message.runSequence : item.kind === 'tool' ? item.tool.runSequence : item.reasoning.runSequence
-    const leftRunId = runId(left); const rightRunId = runId(right)
-    const leftSequence = sequence(left); const rightSequence = sequence(right)
-    if (leftRunId && leftRunId === rightRunId && leftSequence !== null && rightSequence !== null)
-      return leftSequence - rightSequence
-    const at = (item: (typeof items)[number]) => item.kind === 'failure'
-      ? item.run.completedAt ?? item.run.createdAt
-      : item.kind === 'tool' ? item.tool.requestedAt : item.kind === 'message' ? item.message.createdAt : item.reasoning.createdAt
-    return compareTimestamps(at(left), at(right))
-  })
+>(
+  messages: readonly Message[],
+  tools: readonly Tool[],
+  reasoning: readonly Reasoning[] = [],
+  failedRuns: readonly FailedRun[] = [],
+): OrderedItem<Message, Tool, Reasoning, FailedRun>[] {
+  type Item = OrderedItem<Message, Tool, Reasoning, FailedRun>
+  const chains = new Map<string, OrderEntry<Item>[]>()
+  const heads: OrderEntry<Item>[][] = []
+  const add = (entry: OrderEntry<Item>) => {
+    if (entry.runId === null || entry.runId === '' || entry.sequence === null) {
+      heads.push([entry])
+      return
+    }
+    const chain = chains.get(entry.runId)
+    if (chain) chain.push(entry)
+    else chains.set(entry.runId, [entry])
+  }
+  for (const message of messages) add({ item: { kind: 'message', message }, at: timestampKey(message.createdAt),
+    rank: 0, id: message.id, runId: message.runId, sequence: message.runSequence })
+  for (const tool of tools) add({ item: { kind: 'tool', tool }, at: timestampKey(tool.requestedAt),
+    rank: 1, id: tool.id, runId: tool.runId, sequence: tool.runSequence })
+  for (const item of reasoning) add({ item: { kind: 'reasoning', reasoning: item }, at: timestampKey(item.createdAt),
+    rank: 2, id: item.id, runId: item.runId, sequence: item.runSequence })
+  for (const run of failedRuns) add({ item: { kind: 'failure', run }, at: timestampKey(run.completedAt ?? run.createdAt),
+    rank: 3, id: run.id, runId: run.id, sequence: Number.MAX_SAFE_INTEGER })
+  for (const chain of chains.values()) {
+    chain.sort((left, right) => left.sequence! - right.sequence! || left.rank - right.rank ||
+      compareTimestampKeys(left.at, right.at) || compareText(left.id, right.id))
+    heads.push(chain)
+  }
+
+  // k-way merge by each chain's head; a binary heap of chain cursors keeps it O(n log k).
+  const cursors = heads.map((chain) => ({ chain, index: 0 }))
+  const head = (cursor: { chain: OrderEntry<Item>[]; index: number }) => cursor.chain[cursor.index]!
+  const before = (a: number, b: number) => compareEntryTime(head(cursors[a]!), head(cursors[b]!)) < 0
+  const swap = (a: number, b: number) => { const held = cursors[a]!; cursors[a] = cursors[b]!; cursors[b] = held }
+  const siftDown = (start: number) => {
+    let index = start
+    for (;;) {
+      const left = index * 2 + 1
+      const right = left + 1
+      let smallest = index
+      if (left < cursors.length && before(left, smallest)) smallest = left
+      if (right < cursors.length && before(right, smallest)) smallest = right
+      if (smallest === index) return
+      swap(index, smallest)
+      index = smallest
+    }
+  }
+  for (let index = (cursors.length >> 1) - 1; index >= 0; index -= 1) siftDown(index)
+  const result: Item[] = []
+  while (cursors.length > 0) {
+    const cursor = cursors[0]!
+    result.push(head(cursor).item)
+    cursor.index += 1
+    if (cursor.index === cursor.chain.length) {
+      const last = cursors.pop()!
+      if (cursors.length === 0) break
+      cursors[0] = last
+    }
+    siftDown(0)
+  }
+  return result
 }
 
+/** Places each boundary after the last loaded item of its cutoff source, in chronological
+ * order when several share one anchor. An unanchored boundary is kept (at the start) only
+ * while it is the known-active summary; older unanchored history is omitted.
+ */
 export function insertCompactionBoundaries<
   Message extends SequencedMessage & { id: string },
   Tool extends SequencedTool & { id: string },
@@ -105,49 +150,41 @@ export function insertCompactionBoundaries<
   FailedRun extends SequencedRunError,
   Compaction extends SequencedCompaction,
 >(
-  items: Array<
-    TranscriptItem<Message, Tool>
-    | { kind: 'reasoning'; reasoning: Reasoning }
-    | { kind: 'failure'; run: FailedRun }
-  >,
-  compactions: Compaction[],
-): Array<
-  TranscriptItem<Message, Tool>
-  | { kind: 'reasoning'; reasoning: Reasoning }
-  | { kind: 'failure'; run: FailedRun }
-  | { kind: 'compaction'; compaction: Compaction }
-> {
-  const result: Array<
-    TranscriptItem<Message, Tool>
-    | { kind: 'reasoning'; reasoning: Reasoning }
-    | { kind: 'failure'; run: FailedRun }
-    | { kind: 'compaction'; compaction: Compaction }
-  > = [...items]
-  const runId = (item: (typeof result)[number]): string | null => item.kind === 'message'
-    ? item.message.runId
-    : item.kind === 'tool' ? item.tool.runId
-      : item.kind === 'reasoning' ? item.reasoning.runId
-        : item.kind === 'failure' ? item.run.id : null
-  for (const compaction of [...compactions].sort((left, right) =>
-    compareTimestamps(right.createdAt, left.createdAt) ||
-    right.id.localeCompare(left.id))) {
-    let anchor = -1
-    for (let index = result.length - 1; index >= 0; index -= 1) {
-      const item = result[index]
-      if (!item) continue
-      if (compaction.cutoffKind === 'run'
-        ? runId(item) === compaction.cutoffSourceId
-        : compaction.cutoffKind === 'provider_turn'
-          ? item.kind === 'tool' && item.tool.providerTurnId === compaction.cutoffSourceId
-          : item.kind === 'message' && item.message.id === compaction.cutoffSourceId) {
-        anchor = index
-        break
-      }
+  items: readonly OrderedItem<Message, Tool, Reasoning, FailedRun>[],
+  compactions: readonly Compaction[],
+): Array<OrderedItem<Message, Tool, Reasoning, FailedRun> | { kind: 'compaction'; compaction: Compaction }> {
+  type Item = OrderedItem<Message, Tool, Reasoning, FailedRun> | { kind: 'compaction'; compaction: Compaction }
+  if (compactions.length === 0) return [...items]
+  const lastByRun = new Map<string, number>()
+  const lastByProviderTurn = new Map<string, number>()
+  const messageIndex = new Map<string, number>()
+  items.forEach((item, index) => {
+    const runId = item.kind === 'message' ? item.message.runId
+      : item.kind === 'tool' ? item.tool.runId
+        : item.kind === 'reasoning' ? item.reasoning.runId : item.run.id
+    if (runId !== null) lastByRun.set(runId, index)
+    if (item.kind === 'tool' && item.tool.providerTurnId) lastByProviderTurn.set(item.tool.providerTurnId, index)
+    if (item.kind === 'message') messageIndex.set(item.message.id, index)
+  })
+  const leading: Item[] = []
+  const following = new Map<number, Item[]>()
+  for (const compaction of sortByTimestampThenId(compactions, (item) => item.createdAt, (item) => item.id)) {
+    const anchors = compaction.cutoffKind === 'run' ? lastByRun
+      : compaction.cutoffKind === 'provider_turn' ? lastByProviderTurn : messageIndex
+    const anchor = anchors.get(compaction.cutoffSourceId)
+    if (anchor !== undefined) {
+      const group = following.get(anchor)
+      if (group) group.push({ kind: 'compaction', compaction })
+      else following.set(anchor, [{ kind: 'compaction', compaction }])
+    } else if (compaction.active && compaction.activeKnown !== false) {
+      leading.push({ kind: 'compaction', compaction })
     }
-    if (anchor >= 0)
-      result.splice(anchor + 1, 0, { kind: 'compaction', compaction })
-    else if (compaction.active && compaction.activeKnown !== false)
-      result.unshift({ kind: 'compaction', compaction })
   }
+  const result: Item[] = leading
+  items.forEach((item, index) => {
+    result.push(item)
+    const group = following.get(index)
+    if (group) result.push(...group)
+  })
   return result
 }
