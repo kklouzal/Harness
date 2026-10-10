@@ -845,8 +845,17 @@ internal sealed class RunWorker(
             {
                 if (string.IsNullOrWhiteSpace(turn.AssistantContent))
                 {
+                    var reasoningSaved = !string.IsNullOrWhiteSpace(turn.ReasoningContent);
+                    if (reasoningSaved)
+                    {
+                        await PersistPartialProviderTurnAsync(
+                            connectionString, claim, runSequence,
+                            new HarnessPartialTurn(null, turn.ReasoningContent), cancellationToken);
+                        deltaBroadcaster?.NotifyDurableStateChanged(
+                            claim.OwnerUserId, claim.ConversationId);
+                    }
                     throw new InvalidOperationException(
-                        $"{providerLabel} returned an empty terminal assistant response.");
+                        EmptyTerminalResponseMessage(providerLabel, reasoningSaved));
                 }
 
                 if (Encoding.UTF8.GetByteCount(turn.AssistantContent) > MaxAssistantContentBytes)
@@ -1771,7 +1780,26 @@ internal sealed class RunWorker(
             if (pendingTerminalContent is not null)
                 terminalAssistantContent = pendingTerminalContent;
             if (string.IsNullOrWhiteSpace(terminalAssistantContent))
-                throw new InvalidOperationException("Provider returned an empty terminal assistant response.");
+            {
+                // Mirror the success path's reasoning selection: ordered output
+                // owns its items, otherwise the aggregate reasoning is one row.
+                var unansweredOutput = result.OrderedOutput?
+                    .Where(item => !string.IsNullOrWhiteSpace(item.Content)).ToArray();
+                var reasoningSaved = unansweredOutput is null
+                    ? !string.IsNullOrWhiteSpace(result.ReasoningContent)
+                    : unansweredOutput.Length != 0;
+                if (unansweredOutput is { Length: > 0 })
+                    await CompletedOutputPersistence.PersistAsync(
+                        connectionString, claim, runSequence, unansweredOutput, cancellationToken);
+                else if (unansweredOutput is null && reasoningSaved)
+                    await PersistPartialProviderTurnAsync(
+                        connectionString, claim, runSequence,
+                        new HarnessPartialTurn(null, result.ReasoningContent), cancellationToken);
+                if (reasoningSaved)
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                throw new InvalidOperationException(
+                    EmptyTerminalResponseMessage("Provider", reasoningSaved));
+            }
             if (Encoding.UTF8.GetByteCount(terminalAssistantContent) > MaxAssistantContentBytes)
                 throw new InvalidOperationException(
                     $"Provider assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
@@ -4782,6 +4810,13 @@ internal sealed class RunWorker(
             _ => "Run failed unexpectedly."
         };
     }
+
+    // A provider can end its turn (finish_reason stop) after reasoning without an
+    // answer or tool call. The run still fails, but its billed reasoning is durable.
+    internal static string EmptyTerminalResponseMessage(string providerLabel, bool reasoningSaved) =>
+        reasoningSaved
+            ? $"{providerLabel} returned an empty terminal assistant response after reasoning; partial output was saved."
+            : $"{providerLabel} returned an empty terminal assistant response.";
 
     private static bool HasPartialOutput(HarnessPartialTurn partialTurn) =>
         !string.IsNullOrWhiteSpace(partialTurn.Content)

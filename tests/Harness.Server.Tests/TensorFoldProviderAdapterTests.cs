@@ -186,6 +186,34 @@ public sealed class TensorFoldProviderAdapterTests
         }
     }
 
+    // TensorFold reports a reply that ended (EOS) without closing its think block, or
+    // with nothing after it, as a valid stop with reasoning only. The adapter keeps the
+    // reasoning and usage; RunWorker owns the empty-terminal failure and its persistence.
+    [Fact]
+    public async Task ReasoningOnlyStopIsAValidCompletedTurnWithReasoningAndUsage()
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Sse(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"long reasoning\"},\"finish_reason\":null}]}\n\n"
+                + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":7,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":8}},\"tensorfold\":{\"prefill_s\":0.1,\"decode_s\":0.2}}\n\n"
+                + "data: [DONE]\n\n")));
+        var adapter = CreateAdapter(factory);
+        var provider = TensorFoldContextServiceTests.Provider()
+            with
+        { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+
+        var turn = await adapter.TurnExecutor.ExecuteTurnAsync(provider,
+            new([HarnessMessage.User("hello")], provider.Model, MaxCompletionTokens: 16),
+            TestContext.Current.CancellationToken);
+
+        Assert.True(string.IsNullOrEmpty(turn.AssistantContent));
+        Assert.Equal("long reasoning", turn.ReasoningContent);
+        Assert.Empty(turn.ToolCalls);
+        Assert.Equal(HarnessFinishReason.Completed, turn.FinishReason);
+        Assert.Equal(new HarnessTurnUsage(10, 7, 8), turn.Usage);
+    }
+
     [Fact]
     public async Task NativeTerminalLengthPreservesKnownUsageAndPartialAssistantOutput()
     {

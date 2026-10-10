@@ -5460,11 +5460,128 @@ public sealed partial class RunWorkerPostgreSqlTests
                     providerDisplayName: providerLabel));
 
             Assert.Equal($"{providerLabel} returned an empty terminal assistant response.", exception.Message);
+            Assert.Empty(await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
         }
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
+    }
+
+    // A thinking model can stop (finish_reason stop) inside or right after its
+    // reasoning without an answer or tool call. The run fails, but the billed
+    // reasoning and usage remain durable instead of vanishing with the exception.
+    [PostgreSqlFact]
+    public async Task EmptyTerminalResponseAfterReasoningPersistsReasoningAndUsage()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            // TensorFold's shape for a reply that stopped without an answer: reasoning
+            // deltas, then a terminal stop frame carrying usage and native timings.
+            var stream = TensorFoldWorkerTelemetryStream(
+                """{"reasoning_content":"Long reasoning that never reached an answer."}""", "stop",
+                """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":96}}""",
+                """{"prefill_s":0.05,"decode_s":0.02}""");
+            var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+                TensorFoldTestHttpClientFactory.Sse(stream)));
+            var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = ProviderTypes.TensorFold,
+                ProviderConfigurationJson = ThinkingTestConfiguration.Boolean
+            };
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: adapter.TurnExecutor,
+                    providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                    providerCapabilities: adapter.Descriptor.Capabilities,
+                    providerDisplayName: "TensorFold",
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64)));
+            await RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, claim.Id, RunWorker.FailureText(exception));
+
+            const string expected =
+                "TensorFold returned an empty terminal assistant response after reasoning; partial output was saved.";
+            Assert.Equal(expected, exception.Message);
+            Assert.Equal(expected, await ReadRunError(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(
+                [("reasoning", 1, "Long reasoning that never reached an answer.")],
+                await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("failed", state.Status);
+            Assert.Equal(100, state.PromptTokens);
+            Assert.Equal(30, state.CompletionTokens);
+            Assert.Equal(96, state.CachedPromptTokens);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task InlineEmptyTerminalResponseAfterReasoningPersistsReasoning(bool ordered)
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var executor = new DelegateTurnExecutor((_, _, _) => Task.FromResult(new HarnessTurnResult(
+                "thread-native-1", "turn-native-1", " ", "First thought\nSecond thought", [],
+                new HarnessTurnUsage(5, 2, null), HarnessFinishReason.Completed,
+                ordered
+                    ? [new(true, "First thought"), new(false, " "), new(true, "Second thought")]
+                    : null)));
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                    Workspace(fixture), client, claim,
+                    providerTurnExecutor: executor,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
+
+            Assert.Equal(
+                "Provider returned an empty terminal assistant response after reasoning; partial output was saved.",
+                exception.Message);
+            (string Kind, int Sequence, string Content)[] expected = ordered
+                ? [("reasoning", 1, "First thought"), ("reasoning", 2, "Second thought")]
+                : [("reasoning", 1, "First thought\nSecond thought")];
+            Assert.Equal(expected, await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    private static async Task<(string Kind, int Sequence, string Content)[]> ReadRunOutput(
+        string connectionString, Guid runId)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT kind, run_sequence, content
+            FROM (
+                SELECT 'reasoning' AS kind, run_sequence, content FROM reasoning_messages WHERE run_id = @run_id
+                UNION ALL
+                SELECT 'message', run_sequence, content FROM messages WHERE run_id = @run_id AND role = 'assistant'
+            ) output
+            ORDER BY run_sequence;
+            """, connection);
+        command.Parameters.AddWithValue("run_id", runId);
+        await using var reader = await command.ExecuteReaderAsync();
+        var output = new List<(string Kind, int Sequence, string Content)>();
+        while (await reader.ReadAsync())
+            output.Add((reader.GetString(0), reader.GetInt32(1), reader.GetString(2)));
+        return output.ToArray();
     }
 
     private static async Task AssertDuplicateToolCallProviderLabel(

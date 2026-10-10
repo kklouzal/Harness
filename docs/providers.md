@@ -29,6 +29,8 @@ llama.cpp, vLLM and TensorFold adapters translate the shared transcript/tool cat
 
 The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
 
+A well-formed terminal turn with neither an answer nor a tool call—for example a thinking model that stops inside, or directly after, its reasoning—fails the run as an empty terminal response. Its usage and reasoning are saved first (`…after reasoning; partial output was saved.`). Harness does not retry, continue or reprompt that turn automatically.
+
 Historical function arguments must be template-ready JSON objects (depth at most 32,
 duplicate-free properties and persistable decoded text). Unsafe documents replay
 as `{}` with explicit `harnessReplay` original-argument provenance and the unchanged
@@ -112,6 +114,13 @@ completion token counts. TensorFold terminal events supply statistics only after
 call finishes; an active call has no native live progress/rate feed. Run token/cache totals
 accumulate all model calls, while the displayed timing statistics describe only the latest
 completed call. Never divide those run totals by the latest call's duration.
+
+The provider request timeout is an inactivity deadline: every streamed byte resets it. The
+audited TensorFold stream sends its role frame at once, then nothing while the request waits
+for a lane or prefills its uncached prompt suffix, and nothing while it withholds reasoning
+written after a `<tool_call>` opener inside a still-open think block. A silent phase longer
+than the configured timeout (at most 600 seconds) fails the turn with its streamed partial
+output saved; TensorFold does not log individual requests.
 
 Optional statistics with explicit provenance are kept separate from native fields:
 
