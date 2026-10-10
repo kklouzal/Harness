@@ -28,8 +28,9 @@ internal static class MediaViewTool
     internal const string Name = "media_view";
     internal const int MaxBytes = (int)AttachmentLimits.MaxFileBytes;
     internal static readonly HarnessToolDefinition ToolDefinition = new(Name,
-        "Inspect images/video or check a generated image via its workspace_path; sends live visual input, not just " +
-        "metadata. Files max 25 MiB; group max 28 MiB base64. Images: PNG/JPEG/WebP, 8192/side, 16 MP; " +
+        "Inspect images/video, e.g. a screenshot or a generated image (pass its workspace_path as path); " +
+        "sends live visual input, not just metadata. Files max 25 MiB; group max 28 MiB base64. " +
+        "Images: PNG/JPEG/WebP, 8192/side, 16 MP; " +
         "vision-capable Codex, vLLM or TensorFold. Video: MP4/Matroska/WebM, 120s, one stream, 4096/side, " +
         "8 MP; video-capable vLLM or TensorFold. Provider checks " +
         "modality/context and samples video; not every frame is guaranteed. No audio interpretation, conversion or " +
@@ -38,18 +39,54 @@ internal static class MediaViewTool
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
-            properties = new { path = new { type = "string", minLength = 1, maxLength = FileTools.MaxPathLength } },
+            properties = new
+            {
+                path = new
+                {
+                    type = "string",
+                    minLength = 1,
+                    maxLength = FileTools.MaxPathLength,
+                    description = "Workspace-relative file, e.g. shots/page.png; one file per call."
+                }
+            },
             required = new[] { "path" },
             additionalProperties = false
         }));
 
+    // Requested central alias (alias -> canonical). image_generate and media_view receipts
+    // name this same value workspace_path, so a model passing that key means path.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["workspace_path"] = "path" };
+
     internal static bool TryParseArguments(string json, out string? path, out string? error)
     {
         path = null;
-        if (!AttachmentToolJson.TryParseObject(json, Name, ["path"], out var document, out error)) return false;
+        if (!AttachmentToolJson.TryParseObject(json, Name, ["path"], out var document, out error))
+        {
+            if (error?.Contains("unsupported property", StringComparison.Ordinal) == true)
+                error += " media_view accepts only 'path', a workspace-relative file such as shots/page.png.";
+            return false;
+        }
         using (document)
-            return AttachmentToolJson.TryRequiredString(document.RootElement, Name, "path",
-                FileTools.MaxPathLength, false, out path, out error);
+        {
+            if (document.RootElement.TryGetProperty("path", out var candidate)
+                && candidate.ValueKind == JsonValueKind.Array)
+            {
+                error = "media_view views one file per call: pass 'path' as one workspace-relative string and make one " +
+                        "media_view call per file (calls in the same turn are viewed together).";
+                return false;
+            }
+            if (!AttachmentToolJson.TryRequiredString(document.RootElement, Name, "path",
+                    FileTools.MaxPathLength, false, out path, out error))
+                return false;
+            if (Path.IsPathFullyQualified(path!))
+            {
+                path = null;
+                error = "media_view 'path' must be relative to the agent workspace root, e.g. shots/page.png, not absolute.";
+                return false;
+            }
+            return true;
+        }
     }
 
     internal static void ReleaseMedia(List<HarnessMessage> messages)
@@ -80,7 +117,16 @@ internal static class MediaViewTool
         byte[] bytes;
         string mediaType;
         bool video;
-        await using (var input = WorkspaceFileSystem.OpenFileForRead(path, workspace))
+        FileStream opened;
+        try { opened = WorkspaceFileSystem.OpenFileForRead(path, workspace); }
+        catch (IOException exception) when (WorkspaceFileSystem.IsMissingPath(exception))
+        {
+            throw new IOException(
+                $"media_view found no file at workspace path '{TextBounds.BoundDiagnostic(path, 200)}'. Paths are relative to the " +
+                "workspace root, not a directory you cd'd into; use the exact path a tool returned or check with file_list.",
+                exception);
+        }
+        await using (var input = opened)
         {
             if (!input.CanSeek) throw new IOException("A regular workspace file is required.");
             var header = new byte[12];

@@ -3,13 +3,17 @@ using System.ComponentModel;
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using System.Text.RegularExpressions;
 
+// Note: a short model-facing line describing a correction the runtime applied, such as
+// opening a missing session for a navigation. It is not a diagnostic or an error.
 internal sealed record PlaywrightPageResult(
     string Status,
     string Action,
     string Session,
     JsonElement? Result,
-    string? Error);
+    string? Error,
+    string? Note = null);
 
 internal sealed record PlaywrightRuntimeRequest(
     Guid AgentId,
@@ -29,7 +33,7 @@ internal sealed record PlaywrightSessionClosed(
     string Reason,
     DateTimeOffset OccurredAt);
 
-internal static class PlaywrightPageRunner
+internal static partial class PlaywrightPageRunner
 {
     private const string NodeExecutable = "/usr/local/bin/node";
     private const string DaemonScript =
@@ -102,43 +106,7 @@ internal static class PlaywrightPageRunner
                         "output_limit_exceeded",
                         $"Playwright diagnostics exceeded {PlaywrightPageTool.MaxDiagnosticBytes} bytes.");
 
-                JsonElement? parsed = null;
-                string? cliError = null;
-                if (!string.IsNullOrWhiteSpace(stdout.Text))
-                {
-                    try
-                    {
-                        using var document = JsonDocument.Parse(stdout.Text, new JsonDocumentOptions
-                        {
-                            MaxDepth = 64
-                        });
-                        var root = document.RootElement;
-                        if (root.ValueKind == JsonValueKind.Object
-                            && root.TryGetProperty("error", out var errorValue)
-                            && errorValue.ValueKind == JsonValueKind.String)
-                            cliError = errorValue.GetString();
-                        if (process.ExitCode == 0)
-                            parsed = CompactResult(root, action);
-                    }
-                    catch (JsonException)
-                    {
-                        return Failure("execution_failed", "Playwright returned malformed JSON.");
-                    }
-                }
-
-                if (process.ExitCode != 0)
-                {
-                    var diagnostic = !string.IsNullOrWhiteSpace(cliError)
-                        ? cliError
-                        : !string.IsNullOrWhiteSpace(stderr.Text)
-                            ? stderr.Text.Trim()
-                            : $"Playwright exited with code {process.ExitCode}.";
-                    return Failure("failed", diagnostic);
-                }
-                if (parsed is null && action != "close")
-                    return Failure("execution_failed", "Playwright returned no JSON result.");
-                return new PlaywrightPageResult(
-                    "succeeded", action, session, parsed, null);
+                return Interpret(action, session, runtimeSession, process.ExitCode, stdout.Text, stderr.Text);
             }
             catch (OperationCanceledException) when (
                 timeout.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
@@ -186,6 +154,74 @@ internal static class PlaywrightPageRunner
             session,
             null,
             Bound(error.Replace(runtimeSession, session, StringComparison.Ordinal)));
+    }
+
+    // Interprets one completed CLI process. Kept separate from process control so the
+    // pinned CLI's JSON shapes (including `open`'s nested navigation error) are testable.
+    internal static PlaywrightPageResult Interpret(
+        string action,
+        string session,
+        string runtimeSession,
+        int exitCode,
+        string stdout,
+        string stderr)
+    {
+        JsonElement? parsed = null;
+        string? cliError = null;
+        if (!string.IsNullOrWhiteSpace(stdout))
+        {
+            try
+            {
+                using var document = JsonDocument.Parse(stdout, new JsonDocumentOptions
+                {
+                    MaxDepth = 64
+                });
+                var root = document.RootElement;
+                cliError = CliError(root);
+                if (exitCode == 0)
+                    parsed = CompactResult(root, action);
+            }
+            catch (JsonException)
+            {
+                return Failure("execution_failed", "Playwright returned malformed JSON.");
+            }
+        }
+
+        if (exitCode != 0)
+        {
+            var diagnostic = !string.IsNullOrWhiteSpace(cliError)
+                ? cliError
+                : !string.IsNullOrWhiteSpace(stderr)
+                    ? stderr.Trim()
+                    : $"Playwright exited with code {exitCode}.";
+            return Failure("failed", diagnostic);
+        }
+        if (parsed is null && action != "close")
+            return Failure("execution_failed", "Playwright returned no JSON result.");
+        return new PlaywrightPageResult("succeeded", action, session, parsed, null);
+
+        PlaywrightPageResult Failure(string status, string error) => new(
+            status,
+            action,
+            session,
+            null,
+            Bound(error.Replace(runtimeSession, session, StringComparison.Ordinal)));
+    }
+
+    // The CLI reports a failed command as {"isError":true,"error":...}. `open` instead
+    // wraps its initial navigation result as {"session","pid","result":{...}}; reading
+    // only the root discarded actionable causes such as net::ERR_CONNECTION_REFUSED.
+    internal static string? CliError(JsonElement root)
+    {
+        if (root.ValueKind != JsonValueKind.Object) return null;
+        if (root.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String)
+            return error.GetString();
+        return root.TryGetProperty("result", out var result)
+               && result.ValueKind == JsonValueKind.Object
+               && result.TryGetProperty("error", out var nested)
+               && nested.ValueKind == JsonValueKind.String
+            ? nested.GetString()
+            : null;
     }
 
     internal static JsonElement? CompactResult(JsonElement root, string action)
@@ -250,8 +286,18 @@ internal static class PlaywrightPageRunner
         }
     }
 
+    // Model-facing diagnostics: drop terminal color escapes from Playwright call logs
+    // and its injected UtilityScript wrapper frames, which never locate the caller's code.
     private static string Bound(string value) =>
-        TextBounds.Truncate(value, ExecTool.MaxErrorLength);
+        TextBounds.Truncate(
+            UtilityScriptFrame().Replace(TerminalEscape().Replace(value, ""), ""),
+            ExecTool.MaxErrorLength);
+
+    [GeneratedRegex("\\x1B\\[[0-?]*[ -/]*[@-~]", RegexOptions.CultureInvariant)]
+    private static partial Regex TerminalEscape();
+
+    [GeneratedRegex("\\r?\\n[ \\t]*at UtilityScript\\.[^\\r\\n]*", RegexOptions.CultureInvariant)]
+    private static partial Regex UtilityScriptFrame();
 
     internal static async Task<bool> TerminateSessionBestEffortAsync(
         string workspace,
@@ -418,8 +464,8 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
     internal static readonly TimeSpan IdleTimeout = TimeSpan.FromMinutes(PlaywrightPageTool.DefaultIdleMinutes);
     internal static readonly TimeSpan UnmanagedSessionLifetime = TimeSpan.FromHours(24);
     private static readonly TimeSpan SweepInterval = TimeSpan.FromMinutes(1);
-    private const string MissingSessionError =
-        "Browser session is not open. It may have expired while idle or across an execution-runtime restart; call 'open', or 'state_load' with saved state to reopen it.";
+    private const string ClosedSessionNote =
+        "No browser session was open (never opened, closed, idle-expired or runtime restart), so it was opened at this URL. Earlier cookies, storage and tabs were not restored; use state_load if you saved them.";
 
     private readonly WorkspaceSettings _workspaces;
     private readonly TimeProvider _timeProvider;
@@ -488,8 +534,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     entry = new SessionEntry(_timeProvider.GetUtcNow());
                     ephemeralClose = true;
                 }
-                else if (arguments.Action is not ("open" or "state_load"))
-                    return ResourceResult(arguments, "failed", MissingSessionError);
+                else if (arguments.Action == "status")
+                    return ClosedStatusResult(arguments);
+                else if (!StartsSession(arguments.Action))
+                    return ResourceResult(arguments, "failed", MissingSessionError(arguments));
                 else if (_sessions.Count >= MaximumSessions)
                     return ResourceResult(arguments, "resource_limit", $"The execution runtime already has {MaximumSessions} native browser sessions open. Close an idle session before retrying.");
                 else if (_sessions.Keys.Count(candidate =>
@@ -512,16 +560,23 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         var gateHeld = false;
         var runnerStarted = false;
         var restoringClosedSession = false;
+        var navigatingClosedSession = false;
         string? workspace = null;
         try
         {
             await entry.Gate.WaitAsync(cancellationToken);
             gateHeld = true;
+            // SemaphoreSlim can grant a queued waiter whose token was cancelled while the
+            // previous holder released; cancelled queued work must not start.
+            cancellationToken.ThrowIfCancellationRequested();
             lock (_sync)
             {
-                if (arguments.Action is not ("open" or "close" or "state_load") && !entry.Open)
-                    return ResourceResult(arguments, "failed", MissingSessionError);
+                if (arguments.Action == "status" && !entry.Open)
+                    return ClosedStatusResult(arguments);
+                if (arguments.Action != "close" && !StartsSession(arguments.Action) && !entry.Open)
+                    return ResourceResult(arguments, "failed", MissingSessionError(arguments));
                 restoringClosedSession = arguments.Action == "state_load" && !entry.Open;
+                navigatingClosedSession = arguments.Action is "goto" or "tab_new" && !entry.Open;
             }
             workspace = _workspaces.EnsureAgentWorkspace(agentId);
             runnerStarted = true;
@@ -535,11 +590,25 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     ? await _runner(workspace, conversationId, arguments, cancellationToken)
                     : result with { Action = "state_load" };
             }
+            else if (navigatingClosedSession)
+            {
+                // goto/tab_new on a missing session has one meaning: show this URL. Opening
+                // the session at that URL is exactly that page; the note discloses lost state.
+                result = await _runner(workspace, conversationId,
+                    new PlaywrightPageTool.Arguments("open", Url: arguments.Url, Session: arguments.Session),
+                    cancellationToken);
+                result = result with
+                {
+                    Action = arguments.Action,
+                    Note = result.Status is "succeeded" or "output_limit_exceeded" ? ClosedSessionNote : null
+                };
+            }
             else
                 result = await _runner(workspace, conversationId, arguments, cancellationToken);
-            var oversizedOpen = arguments.Action == "open"
+            var opening = arguments.Action == "open" || navigatingClosedSession;
+            var oversizedOpen = opening
                                 && result.Status == "output_limit_exceeded";
-            var cleanupRequired = (arguments.Action == "open" || restoringClosedSession)
+            var cleanupRequired = (opening || restoringClosedSession)
                                       && result.Status != "succeeded"
                                       && !oversizedOpen
                                   || arguments.Action == "close"
@@ -549,7 +618,7 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             lock (_sync)
             {
                 entry.LastUsed = _timeProvider.GetUtcNow();
-                if (arguments.Action == "open" || restoringClosedSession)
+                if (opening || restoringClosedSession)
                     entry.Open = result.Status == "succeeded" || oversizedOpen || !cleanupClosed;
                 else if (arguments.Action == "close")
                     entry.Open = result.Status != "succeeded" && !cleanupClosed;
@@ -559,12 +628,14 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             return result.Status == "timed_out"
                    && entry.Open
                    && arguments.Action is not ("open" or "close")
+                   && !navigatingClosedSession
                 ? WithRetainedSessionGuidance(result)
                 : result;
         }
         catch
         {
-            if (runnerStarted && (arguments.Action is "open" or "close" || restoringClosedSession))
+            if (runnerStarted && (arguments.Action is "open" or "close" || restoringClosedSession
+                                  || navigatingClosedSession))
             {
                 var interruptedClosed = await CloseSessionBestEffortAsync(
                     workspace!, conversationId, arguments.Session);
@@ -903,6 +974,27 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
             key.AgentId, key.ConversationId,
             string.IsNullOrEmpty(key.Session) ? "default" : key.Session,
             reason, _timeProvider.GetUtcNow()));
+
+    // Actions that may create a session: open, state_load (restores into a new one) and
+    // URL navigation, whose intended page is fully determined by its own arguments.
+    private static bool StartsSession(string action) =>
+        action is "open" or "state_load" or "goto" or "tab_new";
+
+    private static string MissingSessionError(PlaywrightPageTool.Arguments arguments) =>
+        $"Browser session '{PlaywrightPageTool.SessionLabel(arguments)}' is not open (never opened, closed, " +
+        "idle-expired or runtime restart), so there is no page for " +
+        $"'{arguments.Action}'. Call {{\"action\":\"open\",\"url\":\"<page URL>\"" +
+        (arguments.Session is null ? "" : $",\"session\":\"{arguments.Session}\"") +
+        "} (then state_load if you saved state) and retry.";
+
+    // status is a query; a closed session is an answer, not a failed action.
+    private static PlaywrightPageResult ClosedStatusResult(PlaywrightPageTool.Arguments arguments) => new(
+        "succeeded",
+        arguments.Action,
+        PlaywrightPageTool.SessionLabel(arguments),
+        JsonSerializer.SerializeToElement(new { open = false }),
+        null,
+        "No browser session is open; open (or goto) a URL to start one.");
 
     private static PlaywrightPageResult ResourceResult(
         PlaywrightPageTool.Arguments arguments,

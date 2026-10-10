@@ -22,6 +22,7 @@ internal static class WorkspaceFileSystem
     private const ushort FileTypeMask = 0xf000;
     private const ushort RegularFileType = 0x8000;
     private const int ErrorNotFound = 2;
+    private const int ErrorNotDirectory = 20;
     private const int ErrorAlreadyExists = 17;
     private const int ErrorDirectoryNotEmpty = 39;
     private const int ErrorSymlinkLoop = 40;
@@ -94,6 +95,11 @@ internal static class WorkspaceFileSystem
         using var parent = OpenParent(workspace, relativePath, createParents: false);
         return parent.OpenFileForRead();
     }
+
+    // A missing final file or intermediate directory (ENOENT, or ENOTDIR for a file used
+    // as a directory) as opposed to a confinement, symlink or permission refusal.
+    internal static bool IsMissingPath(IOException exception) =>
+        exception is WorkspaceIOException { NativeErrorCode: ErrorNotFound or ErrorNotDirectory };
 
     internal static DirectoryHandle? OpenParentIfExists(string workspace, string relativePath)
     {

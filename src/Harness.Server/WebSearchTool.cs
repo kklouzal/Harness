@@ -3,7 +3,8 @@ using System.Text;
 using System.Text.Json;
 
 // One concrete search service, not a model/provider plugin. Descriptions stay
-// compact; validation owns the real limits and never echoes arbitrary JSON keys.
+// compact; validation owns the real limits. Errors name a rejected key only when it is
+// a short snake_case parameter name, never arbitrary JSON text or values.
 internal static class WebSearchTool
 {
     internal const string Name = "web_search";
@@ -48,11 +49,15 @@ internal static class WebSearchTool
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 3 });
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object) throw Invalid("arguments must be a JSON object");
-            var allowed = new HashSet<string>(StringComparer.Ordinal) { "query", "count", "freshness", "country", "language", "page", "spellcheck", "refresh" };
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var property in root.EnumerateObject())
-                if (!allowed.Contains(property.Name) || !seen.Add(property.Name))
-                    throw Invalid("arguments contain an unknown or repeated field");
+            {
+                if (!Fields.Contains(property.Name, StringComparer.Ordinal))
+                    throw Invalid($"does not accept {DescribeField(property.Name)}; accepted fields: {string.Join(", ", Fields)}. " +
+                                  "Put site:, quotes and exclusions inside query");
+                if (!seen.Add(property.Name))
+                    throw Invalid($"arguments repeat '{property.Name}'; send each field once");
+            }
             var query = String(root, "query", required: true)!.Trim();
             if (!TextBounds.IsPersistable(query) || query.Length == 0 || query.EnumerateRunes().Count() > 600
                 || query.Split((char[]?)null, StringSplitOptions.RemoveEmptyEntries).Length > 75)
@@ -74,6 +79,17 @@ internal static class WebSearchTool
         catch (Exception failure) when (failure is JsonException or InvalidOperationException or ArgumentException)
         { error = "web_search arguments must be valid JSON with valid Unicode. No search request was sent."; return false; }
     }
+
+    private static readonly string[] Fields =
+        ["query", "count", "freshness", "country", "language", "page", "spellcheck", "refresh"];
+
+    // Only lowercase snake_case parameter-like names (num_results, limit) are repeated
+    // back; anything else, including token-shaped keys, is described generically.
+    private static string DescribeField(string name) =>
+        name.Length is > 0 and <= 32 && char.IsAsciiLetterLower(name[0])
+        && name.All(character => char.IsAsciiLetterLower(character) || char.IsAsciiDigit(character) || character == '_')
+            ? $"'{name}'"
+            : "an unrecognized field";
 
     internal static WebSearchException Invalid(string detail) => new("invalid_arguments", $"web_search {detail}. No search request was sent.");
     internal static bool ValidFreshness(string value)

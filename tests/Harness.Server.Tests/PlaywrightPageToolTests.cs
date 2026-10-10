@@ -236,7 +236,8 @@ public sealed class PlaywrightPageToolTests : IDisposable
             Assert.Null(arguments);
             Assert.Equal(
                 "playwright_page action 'requests' does not accept 'limit'. " +
-                "Accepted fields: action, clear, filter, include_static, session.",
+                "Accepted fields: action, clear, filter, include_static, session. " +
+                "Example: {\"action\":\"requests\",\"filter\":\"/api/\"}.",
                 error);
         }
     }
@@ -695,8 +696,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal("state_load", restored.Action);
         Assert.Equal("restore fixture failed", restored.Error);
         Assert.Equal("close", actions[^1]);
-        Assert.Equal("failed", (await manager.ExecuteAsync(agent, conversation,
-            Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
     }
 
     [Fact]
@@ -785,8 +785,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(1),
             default);
         Assert.Equal("close", actions[^1]);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
     }
 
     [Fact]
@@ -923,8 +922,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal("failed", (await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
         Assert.Equal(1, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
         Assert.Equal("succeeded", (await manager.ExecuteAsync(
             agent, conversation, Parse("{\"action\":\"open\"}"), default)).Status);
     }
@@ -964,8 +962,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => opening);
         Assert.Equal(1, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
     }
 
     [Fact]
@@ -1043,8 +1040,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(1),
             default);
         Assert.Equal(2, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
     }
 
     [Fact]
@@ -1121,10 +1117,10 @@ public sealed class PlaywrightPageToolTests : IDisposable
             default);
 
         Assert.Equal(1, closeCalls);
+        await AssertClosedAsync(manager, agent, conversation);
         var expired = await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default);
-        Assert.Equal("failed", expired.Status);
-        Assert.Contains("expired while idle", expired.Error, StringComparison.OrdinalIgnoreCase);
+            agent, conversation, Parse("{\"action\":\"reload\"}"), default);
+        Assert.Contains("idle-expired", expired.Error, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -1167,9 +1163,10 @@ public sealed class PlaywrightPageToolTests : IDisposable
         Assert.Equal(2, closeCalls);
         Assert.Equal(
             "conversation-11111111222243338444555555555555-work", terminated);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\",\"session\":\"work\"}"),
-            default)).Status);
+        var closed = await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\",\"session\":\"work\"}"), default);
+        Assert.Equal("succeeded", closed.Status);
+        Assert.False(closed.Result!.Value.GetProperty("open").GetBoolean());
     }
 
     [Fact]
@@ -1231,8 +1228,7 @@ public sealed class PlaywrightPageToolTests : IDisposable
             DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(2),
             default);
         Assert.Equal(2, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
     }
 
     [Fact]
@@ -1268,8 +1264,22 @@ public sealed class PlaywrightPageToolTests : IDisposable
             DateTimeOffset.UtcNow + PlaywrightSessionManager.IdleTimeout + TimeSpan.FromMinutes(2),
             default);
         Assert.Equal(2, closeCalls);
-        Assert.Equal("failed", (await manager.ExecuteAsync(
-            agent, conversation, Parse("{\"action\":\"status\"}"), default)).Status);
+        await AssertClosedAsync(manager, agent, conversation);
+    }
+
+    // status is a query: a closed session answers open=false instead of failing, while a
+    // page action still fails with the reopen instruction.
+    private static async Task AssertClosedAsync(
+        PlaywrightSessionManager manager, Guid agent, Guid conversation)
+    {
+        var status = await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"status\"}"), default);
+        Assert.Equal("succeeded", status.Status);
+        Assert.False(status.Result!.Value.GetProperty("open").GetBoolean());
+        var reload = await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"reload\"}"), default);
+        Assert.Equal("failed", reload.Status);
+        Assert.Contains("{\"action\":\"open\",\"url\":", reload.Error, StringComparison.Ordinal);
     }
 
     private static PlaywrightPageTool.Arguments Parse(string json)

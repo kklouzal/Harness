@@ -29,7 +29,7 @@ The card separates an acknowledged settings change from later reads. If the resp
 | `spellcheck` | Default true. Disable for unusual identifiers when correction is unwanted. Any returned altered query is disclosed. |
 | `refresh` | Default false. True bypasses Harness's cached payload and requests best-effort upstream no-cache; it cannot guarantee a fresh crawl. |
 
-Use `site:`, quotes, exclusions and other supported operators in the query, not additional tool fields. Country/language choices come from the server's maintained allowlists. SafeSearch is owner policy and is not model-overridable.
+Use `site:`, quotes, exclusions and other supported operators in the query, not additional tool fields. An unknown field is rejected locally with the accepted field list; its name is repeated only when it is a short lowercase `snake_case` parameter name, otherwise it is described generically. Values are never echoed. Country/language choices come from the server's maintained allowlists. SafeSearch is owner policy and is not model-overridable.
 
 ```json
 {"query":"site:learn.microsoft.com \"ObjectDisposedException.ThrowIf\"","count":3,"spellcheck":false}

@@ -1,0 +1,332 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Model-facing recovery contracts for playwright_page: production failure classes
+// (2026-09/10 audit) must return the cause and the next valid call, and only
+// unambiguous corrections are applied, always with a reported note.
+public sealed class PlaywrightPageUsabilityTests : IDisposable
+{
+    private readonly string _workspaceRoot = Path.Combine(
+        Path.GetTempPath(), "harness-playwright-usability", Guid.NewGuid().ToString("N"));
+
+    // Exact stdout of pinned @playwright/cli 0.1.19 `--json open -- http://127.0.0.1:8765/`
+    // with nothing listening (exit code 1): the cause is nested under "result".
+    private const string FailedOpenStdout =
+        "{\n  \"session\": \"conversation-0123\",\n  \"pid\": 2290947,\n  \"result\": {\n    \"isError\": true,\n" +
+        "    \"error\": \"Error: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8765/\\nCall log:\\n\\u001b[2m  - navigating to " +
+        "\\\"http://127.0.0.1:8765/\\\", waiting until \\\"domcontentloaded\\\"\\u001b[22m\\n\"\n  }\n}\n";
+
+    [Fact]
+    public void FailedOpenReturnsTheNestedNavigationCauseWithoutTerminalEscapes()
+    {
+        var result = PlaywrightPageRunner.Interpret(
+            "open", "default", "conversation-0123", 1, FailedOpenStdout, "");
+
+        Assert.Equal("failed", result.Status);
+        Assert.StartsWith("Error: net::ERR_CONNECTION_REFUSED at http://127.0.0.1:8765/", result.Error);
+        Assert.DoesNotContain("exited with code", result.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain('\u001b', result.Error!);
+        Assert.Contains("navigating to", result.Error, StringComparison.Ordinal);
+
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(result));
+        Assert.Contains("exec_status", payload.GetProperty("guidance").GetString());
+    }
+
+    [Fact]
+    public void RootCliErrorsKeepTheCauseAndDropInjectedWrapperFrames()
+    {
+        const string stdout =
+            "{\"isError\":true,\"error\":\"TypeError: Cannot read properties of null (reading 'click')\\n" +
+            "    at eval (eval at evaluate (:311:30), <anonymous>:1:39)\\n" +
+            "    at UtilityScript.evaluate (<anonymous>:313:16)\\n" +
+            "    at UtilityScript.<anonymous> (<anonymous>:1:44)\"}";
+        var result = PlaywrightPageRunner.Interpret("evaluate", "default", "conversation-0123", 1, stdout, "");
+
+        Assert.Equal(
+            "TypeError: Cannot read properties of null (reading 'click')\n" +
+            "    at eval (eval at evaluate (:311:30), <anonymous>:1:39)",
+            result.Error);
+        var generic = PlaywrightPageRunner.Interpret("open", "default", "conversation-0123", 1, "", "");
+        Assert.Equal("Playwright exited with code 1.", generic.Error);
+        var succeeded = PlaywrightPageRunner.Interpret(
+            "goto", "default", "conversation-0123", 0, "{\"snapshot\":{\"file\":\"page.yml\"}}", "");
+        Assert.Equal("succeeded", succeeded.Status);
+        Assert.Null(succeeded.Error);
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"goto\",\"url\":\"http://127.0.0.1:8944/game.html\"}", "goto")]
+    [InlineData("{\"action\":\"tab_new\",\"url\":\"https://example.com/\"}", "tab_new")]
+    public async Task NavigationOnAMissingSessionOpensItAtThatUrlAndSaysSo(string json, string action)
+    {
+        var calls = new List<PlaywrightPageTool.Arguments>();
+        await using var manager = Manager(calls, _ => "succeeded");
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+
+        var result = await manager.ExecuteAsync(agent, conversation, Parse(json), default);
+
+        Assert.Equal("succeeded", result.Status);
+        Assert.Equal(action, result.Action);
+        var open = Assert.Single(calls);
+        Assert.Equal("open", open.Action);
+        Assert.Equal(Parse(json).Url, open.Url);
+        Assert.Contains("not restored", result.Note, StringComparison.Ordinal);
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(result));
+        Assert.Equal(result.Note, payload.GetProperty("note").GetString());
+
+        Assert.Equal("succeeded", (await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"click\",\"target\":\"e1\"}"), default)).Status);
+        Assert.Null((await manager.ExecuteAsync(
+            agent, conversation, Parse("{\"action\":\"goto\",\"url\":\"https://example.com/b\"}"), default)).Note);
+        Assert.Equal(["open", "click", "goto"], calls.Select(call => call.Action));
+    }
+
+    [Fact]
+    public async Task FailedNavigationOpenIsCleanedUpAndReportedAsTheNavigation()
+    {
+        var calls = new List<PlaywrightPageTool.Arguments>();
+        await using var manager = Manager(calls, action => action == "open" ? "failed" : "succeeded");
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+
+        var result = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"goto\",\"url\":\"http://127.0.0.1:8944/\"}"), default);
+
+        Assert.Equal("failed", result.Status);
+        Assert.Equal("goto", result.Action);
+        Assert.Null(result.Note);
+        Assert.Equal(["open", "close"], calls.Select(call => call.Action));
+        var click = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"click\",\"target\":\"e1\"}"), default);
+        Assert.Equal("failed", click.Status);
+        Assert.Equal(["open", "close"], calls.Select(call => call.Action));
+    }
+
+    [Fact]
+    public async Task StatusOfAMissingSessionAnswersAndPageActionsExplainHowToReopen()
+    {
+        var calls = new List<PlaywrightPageTool.Arguments>();
+        await using var manager = Manager(calls, _ => "succeeded");
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+
+        var status = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"status\",\"session\":\"research\"}"), default);
+        Assert.Equal("succeeded", status.Status);
+        Assert.Equal("research", status.Session);
+        Assert.False(status.Result!.Value.GetProperty("open").GetBoolean());
+        Assert.NotNull(status.Note);
+
+        var evaluate = await manager.ExecuteAsync(agent, conversation,
+            Parse("{\"action\":\"evaluate\",\"code\":\"document.title\",\"session\":\"research\"}"), default);
+        Assert.Equal("failed", evaluate.Status);
+        Assert.Contains("'research' is not open", evaluate.Error, StringComparison.Ordinal);
+        Assert.Contains("{\"action\":\"open\",\"url\":\"<page URL>\",\"session\":\"research\"}",
+            evaluate.Error, StringComparison.Ordinal);
+        Assert.Empty(calls);
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"run_code\"}", "run_code", "code")]
+    [InlineData("{\"action\":\"goto\",\"session\":\"s1\"}", "goto", "url")]
+    [InlineData("{\"action\":\"network\"}", "network", "state")]
+    [InlineData("{\"action\":\"tab_select\"}", "tab_select", "index")]
+    [InlineData("{\"action\":\"state_load\"}", "state_load", "path")]
+    public void MissingRequiredFieldsShowAValidExampleAndWhatArrived(string json, string action, string field)
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(json, out _, out var error));
+
+        Assert.StartsWith($"playwright_page action '{action}' requires '{field}'. Example: {{", error);
+        var received = string.Join(", ", JsonDocument.Parse(json).RootElement.EnumerateObject()
+            .Select(property => property.Name).Order(StringComparer.Ordinal));
+        Assert.EndsWith($" Received fields: {received}.", error);
+        Assert.Contains(PlaywrightPageTool.Example(action), error, StringComparison.Ordinal);
+    }
+
+    // The description's "Required:" matrix is the advertised contract; it must name exactly
+    // the actions the parser rejects when sent alone, and each named field must be needed.
+    [Fact]
+    public void AdvertisedRequiredFieldsMatchTheParser()
+    {
+        var description = PlaywrightPageTool.ToolDefinition.Description;
+        var start = description.IndexOf("Required: ", StringComparison.Ordinal) + "Required: ".Length;
+        var clause = description[start..description.IndexOf(". 75s", start, StringComparison.Ordinal)];
+        var advertised = new Dictionary<string, string[]>(StringComparer.Ordinal);
+        foreach (var item in clause.Split("; "))
+        {
+            var words = item.Split(' ', 2);
+            var fields = words[1].Split(" (", 2)[0].Replace(" or ", "+", StringComparison.Ordinal).Split('+');
+            foreach (var action in words[0].Split('/')) advertised.Add(action, fields);
+        }
+
+        foreach (var action in PlaywrightPageTool.Actions)
+        {
+            var alone = PlaywrightPageTool.TryParseArguments($"{{\"action\":\"{action}\"}}", out _, out _);
+            Assert.True(alone != advertised.ContainsKey(action), action);
+        }
+        foreach (var (action, fields) in advertised)
+        {
+            var example = PlaywrightPageTool.Example(action);
+            using var valid = JsonDocument.Parse(example[..(example.LastIndexOf('}') + 1)]);
+            foreach (var field in fields.Where(field => valid.RootElement.TryGetProperty(field, out _)))
+            {
+                var without = valid.RootElement.EnumerateObject().Where(property => property.Name != field)
+                    .ToDictionary(property => property.Name, property => property.Value);
+                var alternatives = fields.Length > 1 && clause.Contains($"{action} {fields[0]} or", StringComparison.Ordinal);
+                Assert.True(alternatives || !PlaywrightPageTool.TryParseArguments(
+                    JsonSerializer.Serialize(without), out _, out _), $"{action} without {field}");
+            }
+        }
+    }
+
+    [Fact]
+    public void EveryCorrectiveExampleIsAValidCall()
+    {
+        foreach (var action in PlaywrightPageTool.Actions)
+        {
+            var example = PlaywrightPageTool.Example(action);
+            var json = example[..(example.LastIndexOf('}') + 1)];
+            Assert.True(PlaywrightPageTool.TryParseArguments(json, out var parsed, out var error),
+                $"{action}: {error}");
+            Assert.Equal(action, parsed!.Action);
+        }
+    }
+
+    [Theory]
+    [InlineData("{\"action\":\"type\",\"target\":\"e4\",\"text\":\"x\"}", "use fill with target and text")]
+    [InlineData("{\"action\":\"fill\",\"target\":\"e4\",\"value\":\"x\"}", "Put the text in 'text'")]
+    [InlineData("{\"action\":\"find\",\"target\":\"e4\",\"text\":\"x\"}", "use snapshot with target")]
+    [InlineData("{\"action\":\"state_save\",\"paths\":[\"a.json\"]}", "Use one 'path' string")]
+    [InlineData("{\"action\":\"goto\",\"target\":\"https://example.com\"}", "Put the address in 'url'")]
+    public void RejectedFieldsPointToTheFieldTheActionUses(string json, string hint)
+    {
+        Assert.False(PlaywrightPageTool.TryParseArguments(json, out _, out var error));
+        Assert.Contains("Accepted fields:", error, StringComparison.Ordinal);
+        Assert.Contains(hint, error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnsupportedActionListsTheActions()
+    {
+        foreach (var json in new[] { "{\"action\":\"navigate\"}", "{\"action\":\"\"}", "{\"action\":null}", "{}" })
+        {
+            Assert.False(PlaywrightPageTool.TryParseArguments(json, out _, out var error));
+            Assert.Contains("goto", error, StringComparison.Ordinal);
+            Assert.Contains("run_code", error, StringComparison.Ordinal);
+        }
+    }
+
+    [Theory]
+    [InlineData("localhost:8944/SCRAPLOCK.html?final=1", "http://localhost:8944/SCRAPLOCK.html?final=1")]
+    [InlineData("127.0.0.1:8000", "http://127.0.0.1:8000")]
+    [InlineData("[::1]:3000/app", "http://[::1]:3000/app")]
+    [InlineData(" https://example.com/a \n", "https://example.com/a")]
+    public void UnambiguousUrlFormsAreCorrectedAndReported(string url, string expected)
+    {
+        var json = JsonSerializer.Serialize(new { action = "goto", url });
+        Assert.True(PlaywrightPageTool.TryParseArguments(json, out var arguments, out var error), error);
+
+        Assert.Equal(expected, arguments!.Url);
+        Assert.StartsWith("url corrected:", arguments.Correction);
+        ExecRuntimeHost.ValidatePlaywright(new PlaywrightRuntimeRequest(Guid.NewGuid(), Guid.NewGuid(), arguments));
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult("succeeded", "goto", "default", null, null), arguments.Correction));
+        Assert.Equal(arguments.Correction, payload.GetProperty("note").GetString());
+        Assert.Null(Parse("{\"action\":\"goto\",\"url\":\"http://127.0.0.1:8000/\"}").Correction);
+    }
+
+    [Fact]
+    public void RuntimeWireCarriesTheSessionNoteButNotTheParserCorrection()
+    {
+        var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+        var corrected = Parse("{\"action\":\"goto\",\"url\":\"localhost:8000/\"}");
+        var request = JsonSerializer.Serialize(
+            new PlaywrightRuntimeRequest(Guid.NewGuid(), Guid.NewGuid(), corrected), web);
+        Assert.DoesNotContain("orrection", request, StringComparison.Ordinal);
+        var received = JsonSerializer.Deserialize<PlaywrightRuntimeRequest>(request, web)!;
+        ExecRuntimeHost.ValidatePlaywright(received);
+        Assert.Equal("http://localhost:8000/", received.Arguments.Url);
+
+        var result = new PlaywrightPageResult("succeeded", "goto", "default", null, null, "opened");
+        Assert.Equal(result, JsonSerializer.Deserialize<PlaywrightPageResult>(
+            JsonSerializer.Serialize(result, web), web));
+    }
+
+    [Theory]
+    [InlineData("file:///workspaces/2d877268-0fd3/index.html", "file: URLs are blocked", "/workspaces/2d877268")]
+    [InlineData("https://user:s3cret@example.com/", "embedded credentials", "s3cret")]
+    [InlineData("example.com/search?token=abc123", "Add the scheme", "abc123")]
+    [InlineData("SCRAPLOCK.html", "python3 -m http.server", "SCRAPLOCK")]
+    [InlineData("/SCRAPLOCK.html", "Add the scheme", "SCRAPLOCK")]
+    [InlineData("javascript:alert(document.cookie)", "Other schemes", "cookie")]
+    [InlineData("data:text/html,<b>secret</b>", "Other schemes", "secret")]
+    public void RejectedUrlsExplainTheFixWithoutEchoingTheUrl(string url, string expected, string notEchoed)
+    {
+        var json = JsonSerializer.Serialize(new { action = "open", url });
+        Assert.False(PlaywrightPageTool.TryParseArguments(json, out var arguments, out var error));
+
+        Assert.Null(arguments);
+        Assert.Contains(expected, error, StringComparison.Ordinal);
+        Assert.Contains("absolute http(s) URL", error, StringComparison.Ordinal);
+        Assert.DoesNotContain(notEchoed, error, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("click", "Error: Tool \"browser_click\" does not handle the modal state.", "dialog_accept")]
+    [InlineData("click", "Error: \"button[name=\"Sign in\"]\" does not match any elements.", "pass its ref")]
+    [InlineData("dialog_accept", "Error: The tool \"browser_handle_dialog\" can only be used when there is related modal state present.", "No dialog or file chooser is open")]
+    [InlineData("evaluate", "SyntaxError: Unexpected token 'const'\n    at eval (eval at evaluate (:311:30), <anonymous>:2:38)", "one JavaScript expression")]
+    [InlineData("run_code", "SyntaxError: Unexpected identifier 'page'", "one JavaScript function expression")]
+    [InlineData("run_code", "TypeError: __fn__ is not a function", "one JavaScript function expression")]
+    [InlineData("run_code", "ReferenceError: setTimeout is not defined", "page.waitForTimeout")]
+    [InlineData("run_code", "ReferenceError: window is not defined", "page.evaluate")]
+    public void RecurringCliFailuresNameTheNextValidCall(string action, string error, string expected)
+    {
+        var payload = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult("failed", action, "default", null, error)));
+
+        Assert.Equal(error, payload.GetProperty("error").GetString());
+        Assert.Contains(expected, payload.GetProperty("guidance").GetString(), StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("run_code", "Error: page.evaluate: ReferenceError: process is not defined\n    at Game.update (http://127.0.0.1:8944/a.html:9:2)")]
+    [InlineData("evaluate", "SyntaxError: Unexpected token 'o', \"ok\" is not valid JSON\n    at JSON.parse (<anonymous>)")]
+    public void PageOriginatedErrorsAreNotBlamedOnTheCallShape(string action, string error)
+    {
+        var guidance = JsonSerializer.SerializeToElement(PlaywrightPageTool.ToProviderPayload(
+            new PlaywrightPageResult("failed", action, "default", null, error))).GetProperty("guidance").GetString();
+
+        Assert.StartsWith("Earlier page changes", guidance, StringComparison.Ordinal);
+    }
+
+    private PlaywrightSessionManager Manager(
+        List<PlaywrightPageTool.Arguments> calls, Func<string, string> status)
+    {
+        Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken ___)
+        {
+            lock (calls) calls.Add(arguments);
+            var outcome = arguments.Action == "close" ? "succeeded" : status(arguments.Action);
+            return Task.FromResult(new PlaywrightPageResult(
+                outcome, arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null,
+                outcome == "succeeded" ? null : "Error: net::ERR_CONNECTION_REFUSED"));
+        }
+        return new PlaywrightSessionManager(
+            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run);
+    }
+
+    private static PlaywrightPageTool.Arguments Parse(string json)
+    {
+        Assert.True(PlaywrightPageTool.TryParseArguments(json, out var arguments, out var error), error);
+        return arguments!;
+    }
+
+    public void Dispose()
+    {
+        if (Directory.Exists(_workspaceRoot)) Directory.Delete(_workspaceRoot, recursive: true);
+    }
+}
