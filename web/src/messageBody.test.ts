@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { createElement, type ReactElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
 import { MessageBody } from './messageBody.ts'
 
 test('assistant content renders representative CommonMark semantics', () => {
-  const html = renderToStaticMarkup(MessageBody({
+  const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'assistant',
     content: '# Heading\n\n- **bold** item with `code`\n\n```js\nalert(1)\n```',
   }))
@@ -16,7 +17,7 @@ test('assistant content renders representative CommonMark semantics', () => {
 })
 
 test('streaming assistant presentation normalizes outer blank lines like durable output', () => {
-  const html = renderToStaticMarkup(MessageBody({
+  const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'assistant',
     content: '\n\nWorking through the tools.\n\n',
   }))
@@ -27,7 +28,7 @@ test('streaming assistant presentation normalizes outer blank lines like durable
 })
 
 test('assistant content renders a GFM pipe table as responsive semantic markup', () => {
-  const html = renderToStaticMarkup(MessageBody({
+  const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'assistant',
     content: '| Brain | Us today | ... |\n| --- | --- | --- |\n| Memory | Context | Continuity |',
   }))
@@ -38,7 +39,7 @@ test('assistant content renders a GFM pipe table as responsive semantic markup',
 })
 
 test('assistant content renders broader GFM semantics', () => {
-  const html = renderToStaticMarkup(MessageBody({
+  const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'assistant',
     content: '~~removed~~\n\n- [x] done\n- [ ] pending\n\nhttps://example.com/path',
   }))
@@ -50,7 +51,7 @@ test('assistant content renders broader GFM semantics', () => {
 })
 
 test('assistant HTML is not executed and unsafe links have no href', () => {
-  const html = renderToStaticMarkup(MessageBody({
+  const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'assistant',
     content: '<script>alert(1)</script>\n\n[unsafe](javascript:alert(1))\n\n[safe](https://example.com)',
   }))
@@ -72,7 +73,7 @@ test('assistant images render as inert fallback text without image resources', (
       forbidden: ['data:image/svg+xml', 'PHN2Zy8+'],
     },
   ]) {
-    const html = renderToStaticMarkup(MessageBody({ kind: 'assistant', content: markdown }))
+    const html = renderToStaticMarkup(createElement(MessageBody, { kind: 'assistant', content: markdown }))
     assert.doesNotMatch(html, /<img\b/i)
     assert.doesNotMatch(html, /<link\b[^>]*\bas="image"/i)
     for (const value of forbidden) assert.doesNotMatch(html, new RegExp(value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'i'))
@@ -81,7 +82,7 @@ test('assistant images render as inert fallback text without image resources', (
 })
 
 test('wiki content uses the same sanitized Markdown contract as assistant messages', () => {
-  const html = renderToStaticMarkup(MessageBody({
+  const html = renderToStaticMarkup(createElement(MessageBody, {
     kind: 'wiki',
     content: '# Runbook\n\n<script>alert(1)</script>\n\n[unsafe](javascript:alert(1))\n\n![pixel](https://attacker.example/pixel)',
   }))
@@ -93,9 +94,33 @@ test('wiki content uses the same sanitized Markdown contract as assistant messag
 
 test('plain user and reasoning content remains literal and whitespace-preserving', () => {
   for (const content of ['# User\n- literal', '**streaming** `partial`']) {
-    const html = renderToStaticMarkup(MessageBody({ kind: 'plain', content }))
+    const html = renderToStaticMarkup(createElement(MessageBody, { kind: 'plain', content }))
     assert.match(html, /^<p class="plain-message-body">/)
     assert.doesNotMatch(html, /<h1>|<strong>|<code>/)
     if (content.includes('\n')) assert.match(html, /\n/)
   }
+})
+
+test('wiki links navigate in place only inside wiki bodies', () => {
+  const content = '[Topic](wiki:topics/alpha) and [site](https://example.com)'
+  const wiki = renderToStaticMarkup(createElement(MessageBody, { kind: 'wiki', content, onWikiNavigate: () => undefined }))
+  assert.match(wiki, /<button type="button" class="wiki-internal-link" title="topics\/alpha">Topic<\/button>/)
+  assert.match(wiki, /<a href="https:\/\/example.com" target="_blank" rel="noopener noreferrer">site<\/a>/)
+  const unnavigable = renderToStaticMarkup(createElement(MessageBody, { kind: 'wiki', content }))
+  assert.match(unnavigable, /<button type="button" class="wiki-internal-link" disabled="" title="topics\/alpha">/)
+  const assistant = renderToStaticMarkup(createElement(MessageBody, { kind: 'assistant', content }))
+  assert.match(assistant, /<a target="_blank" rel="noopener noreferrer">Topic<\/a>/)
+  assert.doesNotMatch(assistant, /<button|wiki:/)
+})
+
+test('a parent re-render does not re-parse unchanged Markdown bodies', () => {
+  // memo() skips unchanged props; the Markdown element's own inputs are referentially
+  // stable, so a re-rendered body does not rebuild its plugin/component configuration.
+  const memoized = MessageBody as unknown as { $$typeof: symbol; type: (props: object) => ReactElement; compare: unknown }
+  assert.equal(memoized.$$typeof, Symbol.for('react.memo'))
+  assert.equal(memoized.compare, null)
+  const markdownProps = (props: object) => (memoized.type(props).props as { children: ReactElement }).children.props as Record<string, unknown>
+  const first = markdownProps({ kind: 'assistant', content: 'one' })
+  const second = markdownProps({ kind: 'assistant', content: 'two' })
+  for (const key of ['remarkPlugins', 'components', 'urlTransform']) assert.equal(first[key], second[key], key)
 })

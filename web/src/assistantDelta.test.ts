@@ -193,3 +193,14 @@ test('a failed run with durable assistant and reasoning records suppresses ephem
     ['saved thought', 'saved answer'],
   )
 })
+
+test('an overflow completion reset carries the full snapshot and replaces the partial', () => {
+  // AssistantDeltaBroadcaster sends a slow subscriber reset:true, complete:true, text:<snapshot>.
+  const completion = { ...event(9, 'whole answer', true, true) }
+  assert.equal(isAssistantDelta(completion, 'conversation'), true)
+  const stale: PartialAssistant = { runId: 'run', sequence: 3, content: 'whole', suppressed: false }
+  assert.deepEqual(applyAssistantDelta(stale, completion, true), {
+    runId: 'run', sequence: 9, content: 'whole answer', suppressed: false,
+  })
+  assert.equal(isAssistantDelta({ ...event(9, null, false, true) }, 'conversation'), false)
+})

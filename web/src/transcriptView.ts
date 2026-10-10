@@ -25,31 +25,29 @@ export function prepareTranscript<
     orderedTranscriptItemsWithReasoning(messages, tools, reasoning, failedRuns),
     compactions,
   )
-  const groupKey = (tool: Tool) => tool.providerTurnId
-    ? `${tool.runId}:${tool.providerTurnId}`
-    : `${tool.runId}:execution:${tool.id}`
+  // One pass: a provider turn's tools share the row created at the group's first item.
+  const rows: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[] = []
   const toolGroups = new Map<string, Tool[]>()
   for (const item of items) {
-    if (item.kind !== 'tool') continue
-    const key = groupKey(item.tool)
-    const group = toolGroups.get(key)
-    if (group) group.push(item.tool)
-    else toolGroups.set(key, [item.tool])
-  }
-  const renderedGroups = new Set<string>()
-
-  const rows: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[] = []
-  for (const item of items) {
-    if (item.kind === 'tool') {
-      const key = groupKey(item.tool)
-      if (renderedGroups.has(key)) continue
-      renderedGroups.add(key)
-      rows.push({ kind: 'tool-group', key: `tool-group:${key}`, tools: toolGroups.get(key)! })
-    } else {
-      const id = item.kind === 'message' ? item.message.id
-        : item.kind === 'reasoning' ? item.reasoning.id
-          : item.kind === 'failure' ? item.run.id : item.compaction.id
-      rows.push({ ...item, key: `${item.kind}:${id}` })
+    switch (item.kind) {
+      case 'tool': {
+        const tool = item.tool
+        const key = tool.providerTurnId
+          ? `${tool.runId}:${tool.providerTurnId}`
+          : `${tool.runId}:execution:${tool.id}`
+        const group = toolGroups.get(key)
+        if (group) group.push(tool)
+        else {
+          const tools = [tool]
+          toolGroups.set(key, tools)
+          rows.push({ kind: 'tool-group', key: `tool-group:${key}`, tools })
+        }
+        break
+      }
+      case 'message': rows.push({ kind: 'message', key: `message:${item.message.id}`, message: item.message }); break
+      case 'reasoning': rows.push({ kind: 'reasoning', key: `reasoning:${item.reasoning.id}`, reasoning: item.reasoning }); break
+      case 'failure': rows.push({ kind: 'failure', key: `failure:${item.run.id}`, run: item.run }); break
+      case 'compaction': rows.push({ kind: 'compaction', key: `compaction:${item.compaction.id}`, compaction: item.compaction }); break
     }
   }
   return rows

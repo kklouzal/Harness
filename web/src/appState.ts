@@ -1,6 +1,6 @@
 import { validGoalDelivery } from './goalGuidance.ts'
 import { isRecord } from './jsonValues.ts'
-import { compareTimestamps } from './timestampOrder.ts'
+import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
 import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
 import type {
   ConversationCompaction as SnapshotConversationCompaction,
@@ -118,8 +118,7 @@ export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'i
     // moves backwards; equal phases still accept refreshed output/metadata.
     if (!existing || phase(update) >= phase(existing)) merged.set(update.id, update)
   }
-  return [...merged.values()].sort((left, right) =>
-    compareTimestamps(left.requestedAt, right.requestedAt) || left.id.localeCompare(right.id))
+  return sortByTimestampThenId(merged.values(), (tool) => tool.requestedAt, (tool) => tool.id)
 }
 
 export const toolGroupPresentation = (tools: readonly { status: string }[]) => {
@@ -521,8 +520,7 @@ export function applyToolCallStart(
     item.runId === started.runId && item.providerCallId === started.providerCallId)
   if (existing) return current
   return [...current, started].sort((left, right) =>
-    left.sequence - right.sequence ||
-    left.providerCallId.localeCompare(right.providerCallId))
+    left.sequence - right.sequence || compareText(left.providerCallId, right.providerCallId))
 }
 
 export function retainToolCallStartsForRun(

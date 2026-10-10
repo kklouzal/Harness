@@ -1,4 +1,4 @@
-import { compareTimestamps } from './timestampOrder.ts'
+import { sortByTimestampThenId } from './timestampOrder.ts'
 type RunState = {
   id: string
   createdAt: string
@@ -14,8 +14,7 @@ export function reconcileRuns<T extends RunState>(current: T[], updates: T[]): T
     // transitions are irreversible; never resurrect a completed or started run.
     if (!existing || phase(update) >= phase(existing)) merged.set(update.id, update)
   }
-  return [...merged.values()].sort((left, right) =>
-    compareTimestamps(left.createdAt, right.createdAt) || left.id.localeCompare(right.id))
+  return sortByTimestampThenId(merged.values(), (run) => run.createdAt, (run) => run.id)
 }
 
 export function conciseTerminalRunStatus(
