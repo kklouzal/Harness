@@ -473,6 +473,7 @@ internal sealed class DatabaseInitializer(
             status text NOT NULL DEFAULT 'pending'
                 CHECK (status IN ('pending', 'processing', 'curated', 'failed')),
             attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+            unavailable_attempts integer NOT NULL DEFAULT 0 CHECK (unavailable_attempts >= 0),
             available_at timestamp with time zone NOT NULL DEFAULT clock_timestamp(),
             locked_at timestamp with time zone,
             lease_id uuid,
@@ -498,6 +499,8 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS dream_maintenance_run_id uuid;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS status text;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS attempts integer;
+        -- Constant default: metadata-only on upgrade, no table rewrite.
+        ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS unavailable_attempts integer NOT NULL DEFAULT 0;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS available_at timestamp with time zone;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS locked_at timestamp with time zone;
         ALTER TABLE memory_write_candidates ADD COLUMN IF NOT EXISTS lease_id uuid;
@@ -623,6 +626,9 @@ internal sealed class DatabaseInitializer(
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_attempts_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_attempts_check CHECK (attempts >= 0);
+            END IF;
+            IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_unavailable_attempts_check') THEN
+                ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_unavailable_attempts_check CHECK (unavailable_attempts >= 0);
             END IF;
             IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid = 'memory_write_candidates'::regclass AND conname = 'memory_write_candidates_last_error_check') THEN
                 ALTER TABLE memory_write_candidates ADD CONSTRAINT memory_write_candidates_last_error_check CHECK (last_error IS NULL OR char_length(last_error) <= 1000);

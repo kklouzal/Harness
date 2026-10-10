@@ -25,6 +25,8 @@ import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MemoryIndexPanel } from './MemoryIndexPanel.tsx'
+import { CurationRecoveryControl } from './CurationRecoveryControl.tsx'
+import { describeCurationFailures } from './curationRecovery.ts'
 import { decodeExecJobScheduling, decodeExecJobsScheduling, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
 import { isRecord } from './jsonValues.ts'
 import { readStorageGovernanceStatus } from './storageGovernance.ts'
@@ -4084,13 +4086,21 @@ export function App() {
                   <summary><span><strong>Maintenance</strong><small>{wikiMaintenance ? `${wikiMaintenance.pageCount} pages · ${wikiMaintenance.dreamBacklog} awaiting review` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'}</small></span></summary>
                   <div className="wiki-maintenance-body">
                     <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh status</button>
-                    {wikiMaintenance && <>
-                    {wikiMaintenance.curation && <div className="wiki-curation-status">
+                    {wikiMaintenance?.curation && <div className="wiki-curation-status">
                       <strong>Curation · {wikiMaintenance.curation.state.replaceAll('_', ' ')}</strong>
                       <small>{wikiMaintenance.curation.readyExplicit} due explicit edits · {wikiMaintenance.curation.readyDream} due Dream candidates · {wikiMaintenance.curation.processing} processing · {wikiMaintenance.curation.delayed} delayed · {wikiMaintenance.curation.failed} failed</small>
                       <small>Due work may still be behind an earlier ordered edit. {wikiMaintenance.curation.oldestReadyAt ? `Oldest due: ${new Date(wikiMaintenance.curation.oldestReadyAt).toLocaleString()}. ` : ''}{wikiMaintenance.curation.nextRetryAt ? `Next retry eligibility: ${new Date(wikiMaintenance.curation.nextRetryAt).toLocaleString()}.` : ''}</small>
+                      {wikiMaintenance.curation.state === 'ordered_head_backoff' && wikiMaintenance.curation.headLastError && <small>
+                        Ordered head last failed with {wikiMaintenance.curation.headLastError}.{wikiMaintenance.curation.headLastError === 'provider_unavailable' ? ' The curator provider is unavailable: requests stay pending without using their attempt budget and retry at most every 15 minutes until it recovers.' : ''}
+                      </small>}
                       <small>{wikiMaintenance.curation.applied} applied · {wikiMaintenance.curation.alreadyRepresented} already represented · {wikiMaintenance.curation.notRetained} explicitly not retained. Legacy completed work may lack these dispositions.</small>
+                      {wikiMaintenance.curation.failed > 0 && <small className="error">
+                        Failed: {describeCurationFailures(wikiMaintenance.curation.failedErrors) || wikiMaintenance.curation.failed}. Failed requests are not retried automatically; correct the cause, then requeue them explicitly.
+                      </small>}
                     </div>}
+                    <CurationRecoveryControl agentId={selectedAgent.id} failed={wikiMaintenance?.curation?.failed ?? 0} key={selectedAgent.id}
+                      onSettled={() => setWikiMaintenanceRefresh((value) => value + 1)} request={api} />
+                    {wikiMaintenance && <>
                     <small>Dreaming · {wikiMaintenance.dream?.status ?? 'not started'}{wikiMaintenance.dream ? ` · ${wikiMaintenance.dream.providerCalls} calls (one source chunk per quantum) · last ${wikiMaintenance.dream.lastSucceededAt ? new Date(wikiMaintenance.dream.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.dream.nextDueAt).toLocaleString()}` : ''}</small>
                     <small>Consolidation · {wikiMaintenance.consolidation?.status ?? 'not started'}{wikiMaintenance.consolidation ? ` · ${wikiMaintenance.consolidation.providerCalls}/${wikiMaintenance.consolidation.callLimit} calls · ${wikiMaintenance.consolidation.consolidationComplete ? 'snapshot complete' : 'snapshot in progress'} · last ${wikiMaintenance.consolidation.lastSucceededAt ? new Date(wikiMaintenance.consolidation.lastSucceededAt).toLocaleString() : 'never'} · next ${new Date(wikiMaintenance.consolidation.nextDueAt).toLocaleString()}` : ''}</small>
                     {wikiMaintenance.consolidationProgress && <small className={wikiMaintenance.consolidationProgress.throughputWarning ? 'error' : undefined}>

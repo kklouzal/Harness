@@ -278,6 +278,81 @@ public sealed class MemoryCuratorWorkerTests
         Assert.Contains(selected, memory => memory.Content.StartsWith("conversation-", StringComparison.Ordinal));
     }
 
+    // Stage decides whether a provider failure is environmental (keeps the
+    // terminal attempt budget) or request-attributable/compute-consuming.
+    [Theory]
+    [InlineData("metadata", "refused", "provider_unavailable", false)]
+    [InlineData("metadata", "timeout", "provider_unavailable", false)]
+    [InlineData("metadata", "503", "provider_unavailable", false)]
+    [InlineData("metadata", "400", "provider_unavailable", false)]
+    [InlineData("measurement", "refused", "provider_unavailable", false)]
+    [InlineData("measurement", "timeout", "provider_unavailable", false)]
+    [InlineData("measurement", "400", "context_unavailable", false)]
+    [InlineData("measurement", "503", "context_unavailable", false)]
+    [InlineData("generation", "refused", "provider_unavailable", true)]
+    [InlineData("generation", "429", "provider_unavailable", true)]
+    [InlineData("generation", "503", "provider_unavailable", true)]
+    [InlineData("generation", "500", "provider_failure", true)]
+    [InlineData("generation", "502", "provider_failure", true)]
+    [InlineData("generation", "timeout", "provider_timeout", true)]
+    public async Task CompletionFailureStageSelectsTheRetryClass(
+        string stage, string failure, string expectedCategory, bool generationSent)
+    {
+        var generations = 0;
+        HttpResponseMessage Respond(string current, Func<HttpResponseMessage> success)
+        {
+            if (current != stage) return success();
+            return failure switch
+            {
+                "refused" => throw new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused (fixture)."),
+                "timeout" => throw new TaskCanceledException("Fixture provider request timed out."),
+                _ => new HttpResponseMessage((HttpStatusCode)int.Parse(failure, System.Globalization.CultureInfo.InvariantCulture))
+            };
+        }
+        var factory = new RecordingHttpClientFactory(request =>
+        {
+            var path = request.RequestUri!.AbsolutePath;
+            if (path.EndsWith("/v1/models", StringComparison.Ordinal))
+                return Task.FromResult(Respond("metadata", () => Json("{\"data\":[{\"id\":\"curator-model\",\"max_model_len\":32768}]}")));
+            if (path.EndsWith("/tokenize", StringComparison.Ordinal))
+                return Task.FromResult(Respond("measurement", () => Json("{\"count\":100}")));
+            generations++;
+            return Task.FromResult(Respond("generation", () => throw new InvalidOperationException("Fixture expects a failure.")));
+        });
+        var contextService = new OpenAiCompatibleContextService(factory);
+        var transport = new OpenAiChatTransport(factory);
+        var catalog = new ProviderAdapterCatalog([new VllmProviderAdapter(
+            contextService, new ProviderStatusProbe(factory), transport, new OpenAiEmbeddingTransport(factory))]);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Curator", ProviderTypes.Vllm,
+            new Uri("http://curator.invalid/"), "curator-model", TimeSpan.FromSeconds(30), true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+
+        var exception = await Assert.ThrowsAnyAsync<Exception>(() => MemoryCuratorWorker.CompleteAsync(
+            catalog, provider, "{\"editRequests\":[]}", CancellationToken.None));
+
+        Assert.Equal(expectedCategory, MemoryCuratorWorker.FailureCategory(exception));
+        Assert.Equal(generationSent ? 1 : 0, generations);
+        Assert.False(exception is CuratorProviderUnavailableException && generationSent);
+    }
+
+    [Fact]
+    public void FailureCategoryKeepsCuratorOwnedAndCancellationClassesBudgeted()
+    {
+        Assert.Equal(MemoryCuratorWorker.ProviderUnavailableCategory, MemoryCuratorWorker.FailureCategory(
+            new CuratorProviderUnavailableException("Configured memory curator provider was unavailable.")));
+        Assert.Equal("provider_unavailable", MemoryCuratorWorker.FailureCategory(new ProviderUnavailableException(
+            "vLLM completion is unavailable.", new HttpRequestException(HttpRequestError.NameResolutionError, "dns"))));
+        Assert.Equal("provider_failure", MemoryCuratorWorker.FailureCategory(new ProviderUnavailableException(
+            "vLLM completion is unavailable.", new HttpRequestException(HttpRequestError.ResponseEnded, "ended"))));
+        Assert.Equal("provider_timeout", MemoryCuratorWorker.FailureCategory(new OperationCanceledException()));
+        Assert.Equal("context_unavailable", MemoryCuratorWorker.FailureCategory(new ProviderContextUnavailableException(
+            "Corrective curation history cannot fit safely; retry requires fresh bounded input.")));
+        Assert.Equal("context_unavailable", MemoryCuratorWorker.FailureCategory(
+            new ProviderPromptMeasurementTooLargeException("vLLM prompt-measurement request exceeded the provider request limit.")));
+        Assert.Equal("context_capacity", MemoryCuratorWorker.FailureCategory(new CuratorAdmissionException("too large")));
+        Assert.Equal("invalid_provider_response", MemoryCuratorWorker.FailureCategory(new ProviderProtocolException("bad")));
+    }
+
     [Fact]
     public async Task DatabaseReadiness_PropagatesInitializationFailure()
     {

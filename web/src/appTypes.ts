@@ -1,3 +1,4 @@
+import type { CurationFailureCount } from './curationRecovery.ts'
 import type { ProviderMetrics } from './providerTelemetry.ts'
 
 export type Health = 'checking' | 'ready' | 'unavailable'
@@ -123,6 +124,8 @@ export type MemoryMaintenanceStatus = {
     readyExplicit: number; readyDream: number; delayed: number; processing: number; failed: number;
     oldestReadyAt: string | null; nextRetryAt: string | null; state: string;
     completed: number; applied: number; alreadyRepresented: number; notRetained: number;
+    // Coarse persisted categories (null: unrecognized); optional for older servers.
+    headLastError?: string | null; failedErrors?: CurationFailureCount[];
   }
   pageCount: number
   dreamBacklog: number
