@@ -104,7 +104,10 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             turn.Content,
             turn.ReasoningContent,
             turn.ToolCalls.Select(call =>
-                new HarnessToolCall(call.Id, call.Name, call.ArgumentsJson)).ToArray(),
+                new HarnessToolCall(call.Id, call.Name, call.ArgumentsJson)
+                {
+                    OversizedArgumentBytes = call.OversizedArgumentBytes
+                }).ToArray(),
             usage,
             turn.FinishReason,
             ProviderMetrics: turn.ProviderMetrics);

@@ -139,7 +139,8 @@ internal sealed class ConversationContextService(
             SELECT te.id, te.run_id, te.run_sequence, te.provider_call_id,
                    te.provider_tool_name, te.provider_arguments_json,
                    te.provider_result_content, te.provider_pair_summary,
-                   te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at
+                   te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at,
+                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note
             FROM tool_executions te
             INNER JOIN conversations c ON c.id = te.conversation_id
             WHERE te.conversation_id = @conversation_id

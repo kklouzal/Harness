@@ -577,7 +577,8 @@ internal sealed class ConversationCompactionMaintenance(
 
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
                    provider_arguments_json, provider_result_content, provider_pair_summary,
-                   provider_turn_id, assistant_message_id, requested_at, completed_at
+                   provider_turn_id, assistant_message_id, requested_at, completed_at,
+                   provider_received_tool_name, provider_received_arguments_json, provider_correction_note
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={scopeSelection})

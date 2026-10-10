@@ -175,7 +175,7 @@ internal sealed partial class SkillContextSession
         foreach (var message in messages)
         {
             if (message.Kind == HarnessMessageKind.Assistant)
-                foreach (var call in message.ToolCalls) calls[call.CallId] = call.Name;
+                foreach (var call in message.ToolCalls) calls[call.CallId] = call.ToolName;
             if (message.Kind == HarnessMessageKind.ToolResult && message.ToolCallId is { } callId
                 && calls.Remove(callId, out var name) && name == SkillLookupTool.Name && message.Content is { } content)
             {

@@ -43,7 +43,21 @@ internal enum HarnessFinishReason
 internal sealed record HarnessToolCall(
     string CallId,
     string Name,
-    string ArgumentsJson);
+    string ArgumentsJson)
+{
+    // Set only when Harness ran a near-miss name as a different advertised tool
+    // (ToolCallNormalizer). Name keeps the provider's spelling for replay and
+    // provider translation; code that reasons about which tool produced a result
+    // uses ToolName. Never serialized to a provider.
+    internal string? ExecutedName { get; init; }
+    internal string ToolName => ExecutedName ?? Name;
+
+    // Set by a streaming transport that received more argument bytes than
+    // HarnessProviderLimits.MaxToolArgumentsBytes and kept none of them;
+    // ArgumentsJson is then a placeholder string recording the omission.
+    // Core answers such a call with a malformed-arguments receipt.
+    internal int? OversizedArgumentBytes { get; init; }
+}
 
 internal sealed record HarnessToolCallStart(
     string CallId,
@@ -376,29 +390,51 @@ internal sealed record HarnessDurableToolExecution(
     bool IsSummary,
     Guid TurnGroupId,
     Guid? AssistantMessageId,
-    DateTime CreatedAt)
+    DateTime CreatedAt,
+    string? ReceivedToolName = null)
 {
-    // These three completed-history queries share one fixed column contract.
+    // ToolName is the tool that ran (provider_tool_name). ArgumentsJson and
+    // ResultContent are the model-facing replay forms: a corrected call replays
+    // the provider's original arguments and its result carries the correction
+    // note; ReceivedToolName is the provider's spelling of a near-miss name.
+    internal string ReplayToolName => ReceivedToolName ?? ToolName;
+
+    internal HarnessToolCall ReplayCall(string argumentsJson) =>
+        new(CallId, ReplayToolName, argumentsJson)
+        {
+            ExecutedName = ReceivedToolName is null ? null : ToolName
+        };
+
+    // These three completed-history queries share one fixed column contract: the
+    // twelve columns read below, then provider_received_tool_name,
+    // provider_received_arguments_json and provider_correction_note.
     // Live tool-pair maintenance has different status/raw-payload semantics and
     // deliberately keeps its own reader.
     internal static HarnessDurableToolExecution Read(DbDataReader reader, DateTime? compactedAt)
     {
         var pairSummary = reader.IsDBNull(7) ? null : reader.GetString(7);
+        var receivedName = reader.IsDBNull(12) ? null : reader.GetString(12);
+        var receivedArguments = reader.IsDBNull(13) ? null : reader.GetString(13);
+        var note = reader.IsDBNull(14) ? null : reader.GetString(14);
+        var skillReceipt = reader.GetString(4) == SkillLookupTool.Name && compactedAt is { } boundary
+            && !reader.IsDBNull(11) && reader.GetDateTime(11) <= boundary;
         return new(
             reader.GetGuid(0),
             reader.GetGuid(1),
             reader.GetInt32(2),
             reader.GetString(3),
             reader.GetString(4),
-            pairSummary is not null ? HarnessTranscript.SummaryDerivedArguments() : reader.GetString(5),
-            reader.GetString(4) == SkillLookupTool.Name && compactedAt is { } boundary
-                && !reader.IsDBNull(11) && reader.GetDateTime(11) <= boundary
+            pairSummary is not null
+                ? HarnessTranscript.SummaryDerivedArguments()
+                : receivedArguments ?? reader.GetString(5),
+            skillReceipt
                 ? SkillLookupTool.SummaryReceipt(pairSummary ?? reader.GetString(6))
-                : pairSummary ?? reader.GetString(6),
+                : pairSummary ?? (note is null ? reader.GetString(6) : ToolCallNormalizer.WithNote(reader.GetString(6), note)),
             pairSummary is not null,
             reader.GetGuid(8),
             reader.IsDBNull(9) ? null : reader.GetGuid(9),
-            reader.GetDateTime(10));
+            reader.GetDateTime(10),
+            receivedName);
     }
 }
 
@@ -565,8 +601,7 @@ internal static class HarnessTranscript
             if (assistantContent is not null)
                 AddContextContentBytes(ref aggregateContentBytes, assistantContent);
             var replays = tools.Select(tool => ToolCallReplay.Create(
-                new HarnessToolCall(tool.CallId, tool.ToolName,
-                    tool.IsSummary ? SummaryDerivedArguments() : tool.ArgumentsJson))).ToArray();
+                tool.ReplayCall(tool.IsSummary ? SummaryDerivedArguments() : tool.ArgumentsJson))).ToArray();
             var assistantMessage = HarnessMessage.Assistant(assistantContent,
                 replays.Select(replay => replay.Call).ToArray());
             result.Add(assistantId is { } sourceId ? assistantMessage.WithSource(sourceId) : assistantMessage);

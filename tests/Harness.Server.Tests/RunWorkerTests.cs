@@ -3647,10 +3647,11 @@ public sealed partial class RunWorkerPostgreSqlTests
         ReplayGroup(request, callId).GetProperty("tool_calls").EnumerateArray(),
         call => call.GetProperty("id").GetString() == callId);
 
-    private static string AssertInvalidToolReplay(JsonElement request, string callId, string receivedArguments)
+    private static string AssertInvalidToolReplay(JsonElement request, string callId, string receivedArguments,
+        string toolName = ExecTool.Name)
     {
         var call = ReplayCall(request, callId);
-        Assert.Equal(ExecTool.Name, call.GetProperty("function").GetProperty("name").GetString());
+        Assert.Equal(toolName, call.GetProperty("function").GetProperty("name").GetString());
         var arguments = call.GetProperty("function").GetProperty("arguments").GetString();
         Assert.Equal("{}", arguments);
         using var parsedArguments = JsonDocument.Parse(arguments!);

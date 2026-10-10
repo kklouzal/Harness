@@ -2377,6 +2377,9 @@ internal sealed class DatabaseInitializer(
             provider_pair_summarized_at timestamp with time zone,
             provider_pair_compacted_at timestamp with time zone,
             raw_payload_retired_at timestamp with time zone,
+            provider_received_tool_name text,
+            provider_received_arguments_json text,
+            provider_correction_note text,
             command text CONSTRAINT tool_executions_command_check CHECK (
                     command IS NULL OR
                     (btrim(command) <> '' AND char_length(command) <= 16384)),
@@ -2426,6 +2429,22 @@ internal sealed class DatabaseInitializer(
                     AND provider_tool_name IS NOT NULL
                     AND (provider_arguments_json IS NOT NULL
                          OR raw_payload_retired_at IS NOT NULL))),
+            CONSTRAINT tool_executions_provider_correction_check CHECK (
+                (provider_received_tool_name IS NULL
+                 OR (provider_received_tool_name = btrim(provider_received_tool_name)
+                     AND char_length(provider_received_tool_name) BETWEEN 1 AND 100
+                     AND provider_tool_name IS NOT NULL
+                     AND provider_received_tool_name <> provider_tool_name))
+                AND (provider_received_arguments_json IS NULL
+                     OR (octet_length(provider_received_arguments_json) BETWEEN 1 AND 1048576
+                         AND provider_arguments_json IS NOT NULL))
+                AND (provider_correction_note IS NULL
+                     OR char_length(provider_correction_note) BETWEEN 1 AND 1000)
+                AND ((provider_received_tool_name IS NULL AND provider_received_arguments_json IS NULL)
+                     OR status <> 'malformed_arguments')
+                AND (raw_payload_retired_at IS NOT NULL
+                     OR (provider_correction_note IS NULL)
+                        = (provider_received_tool_name IS NULL AND provider_received_arguments_json IS NULL))),
             CONSTRAINT tool_executions_provider_result_lifecycle_check CHECK (
                 provider_result_content IS NULL
                 OR status NOT IN ('pending', 'running')),
@@ -2454,6 +2473,9 @@ internal sealed class DatabaseInitializer(
         ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_summarized_at timestamp with time zone;
         ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_pair_compacted_at timestamp with time zone;
         ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS raw_payload_retired_at timestamp with time zone;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_received_tool_name text;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_received_arguments_json text;
+        ALTER TABLE tool_executions ADD COLUMN IF NOT EXISTS provider_correction_note text;
         UPDATE tool_executions
         SET provider_tool_name = CASE provider_tool_name
             WHEN 'read_file' THEN 'file_read'
@@ -2595,6 +2617,9 @@ internal sealed class DatabaseInitializer(
             provider_pair_summarized_at timestamp with time zone,
             provider_pair_compacted_at timestamp with time zone,
             raw_payload_retired_at timestamp with time zone,
+            provider_received_tool_name text,
+            provider_received_arguments_json text,
+            provider_correction_note text,
             command text,
             status text,
             stdout text,
@@ -2661,6 +2686,22 @@ internal sealed class DatabaseInitializer(
                     AND provider_tool_name IS NOT NULL
                     AND (provider_arguments_json IS NOT NULL
                          OR raw_payload_retired_at IS NOT NULL))),
+            CONSTRAINT tool_executions_provider_correction_check CHECK (
+                (provider_received_tool_name IS NULL
+                 OR (provider_received_tool_name = btrim(provider_received_tool_name)
+                     AND char_length(provider_received_tool_name) BETWEEN 1 AND 100
+                     AND provider_tool_name IS NOT NULL
+                     AND provider_received_tool_name <> provider_tool_name))
+                AND (provider_received_arguments_json IS NULL
+                     OR (octet_length(provider_received_arguments_json) BETWEEN 1 AND 1048576
+                         AND provider_arguments_json IS NOT NULL))
+                AND (provider_correction_note IS NULL
+                     OR char_length(provider_correction_note) BETWEEN 1 AND 1000)
+                AND ((provider_received_tool_name IS NULL AND provider_received_arguments_json IS NULL)
+                     OR status <> 'malformed_arguments')
+                AND (raw_payload_retired_at IS NOT NULL
+                     OR (provider_correction_note IS NULL)
+                        = (provider_received_tool_name IS NULL AND provider_received_arguments_json IS NULL))),
             CONSTRAINT tool_executions_provider_result_lifecycle_check CHECK (
                 provider_result_content IS NULL
                 OR status NOT IN ('pending', 'running')),

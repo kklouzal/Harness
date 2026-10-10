@@ -159,17 +159,20 @@ public sealed class TensorFoldTelemetryTests
     }
 
     [Fact]
-    public async Task OversizedToolArgumentsAreRejectedBeforeObserver()
+    public async Task OversizedToolArgumentsAreObservedOnceWithoutRetainingThem()
     {
         var delta = JsonSerializer.Serialize(new
         {
-            tool_calls = new[] { new { index = 0,
-            function = new { arguments = new string('x', HarnessProviderLimits.MaxToolArgumentsBytes + 1) } } }
+            tool_calls = new[] { new { index = 0, id = "big", type = "function",
+            function = new { name = "exec", arguments = new string('x', HarnessProviderLimits.MaxToolArgumentsBytes + 1) } } }
         });
-        var observed = false;
-        await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
-            Parse(Frame(delta), onFirstOutput: () => { observed = true; return 1; }));
-        Assert.False(observed);
+        var observations = 0;
+        var turn = await Parse(Frame(delta) + Terminal(100, 1, 0, null, "tool_calls") + Done,
+            onFirstOutput: () => { observations++; return 1; });
+        Assert.Equal(1, observations);
+        var call = Assert.Single(turn.ToolCalls);
+        Assert.Equal(HarnessProviderLimits.MaxToolArgumentsBytes + 1, call.OversizedArgumentBytes);
+        Assert.DoesNotContain("xxxx", call.ArgumentsJson, StringComparison.Ordinal);
     }
 
     internal const string Done = "data: [DONE]\n\n";

@@ -641,6 +641,7 @@ public sealed class DatabaseInitializerTests
                     "tool_executions_lifecycle_times_check",
                     "tool_executions_provider_arguments_json_check",
                     "tool_executions_provider_call_id_check",
+                    "tool_executions_provider_correction_check",
                     "tool_executions_provider_pair_summary_check",
                     "tool_executions_provider_payload_check",
                     "tool_executions_provider_result_content_check",

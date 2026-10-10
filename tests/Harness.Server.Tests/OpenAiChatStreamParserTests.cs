@@ -615,9 +615,33 @@ public sealed class OpenAiChatStreamParserTests
             + Chunk("{\"content\":\"x\"}", "stop") + Done,
             "assistant content exceeded",
             2_621_440);
-        var arguments = new string('x', OpenAiChatStreamParser.MaxToolArgumentsBytes + 1);
-        await Reject(Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":" + System.Text.Json.JsonSerializer.Serialize(arguments) + "}}]}", "tool_calls") + Done, "tool arguments exceeded");
         await Reject(new string('\n', OpenAiChatStreamParser.DefaultMaxStreamBytes + 1), "stream limit");
+    }
+
+    // Oversized arguments no longer fail the provider turn: the call keeps its
+    // identity, none of its argument text is retained, and Core answers it with an
+    // actionable malformed-arguments receipt.
+    [Theory]
+    [InlineData(1)]
+    [InlineData(3)]
+    public async Task OversizedToolArgumentsAreCountedButNotRetained(int fragments)
+    {
+        var total = OpenAiChatStreamParser.MaxToolArgumentsBytes + 1 + fragments * 1000;
+        var size = total / fragments;
+        var parts = Enumerable.Range(0, fragments).Select(index => new string('x', index == fragments - 1 ? total - size * index : size)).ToArray();
+        var stream = Chunk("{\"tool_calls\":[{\"index\":0,\"id\":\"a\",\"type\":\"function\",\"function\":{\"name\":\"file_create\",\"arguments\":"
+                + System.Text.Json.JsonSerializer.Serialize(parts[0]) + "}}]}")
+            + string.Concat(parts.Skip(1).Select(part => Chunk("{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":"
+                + System.Text.Json.JsonSerializer.Serialize(part) + "}}]}")))
+            + Chunk("{\"tool_calls\":[{\"index\":1,\"id\":\"b\",\"type\":\"function\",\"function\":{\"name\":\"exec\",\"arguments\":\"{}\"}}]}", "tool_calls")
+            + Done;
+        var turn = await OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(stream)));
+        Assert.Equal(2, turn.ToolCalls.Count);
+        var oversized = turn.ToolCalls[0];
+        Assert.Equal(("a", "file_create", total), (oversized.Id, oversized.Name, oversized.OversizedArgumentBytes));
+        Assert.Equal(OpenAiChatStreamParser.OversizedArgumentsPlaceholder(total), oversized.ArgumentsJson);
+        Assert.True(oversized.ArgumentsJson.Length < 200);
+        Assert.Equal(new OpenAiChatStreamParser.ProviderToolCall("b", "exec", "{}"), turn.ToolCalls[1]);
     }
 
     [Fact]
