@@ -173,16 +173,19 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
                   const value = decodeSkillDetail(await send<unknown>(librarySkillPath(skill.id), { signal }), skill.id)
                   if (!signal.aborted) setDetail(value)
                 })}>Read skill</button>}
-              {skill.status !== 'retired' && <button type="button" disabled={busy} onClick={() => void perform(async signal => {
-                await send<void>(librarySkillPath(skill.id, 'retire'), { method: 'POST', signal })
-                onContextChange?.()
-                if (!signal.aborted) {
-                  setSkills(items => items.map(item => item.id === skill.id ? { ...item, status: 'retired' } : item))
-                  setDetail(null); setNotice('Skill retired from future selection across all your agents.')
-                }
-                await load(signal, after)
-              })}>Retire</button>}
-              <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={busy}
+              {/* Retirement cannot be undone from this view, so it confirms like deletion. */}
+              {skill.status !== 'retired' && <ConfirmButton confirmLabel="Confirm retire" disabled={busy} label={`Retire ${skill.title}`}
+                message={`Retire “${skill.title}”? It stops being selected for all your agents and cannot be reactivated here; it stays listed as retired.`}
+                onConfirm={() => void perform(async signal => {
+                  await send<void>(librarySkillPath(skill.id, 'retire'), { method: 'POST', signal })
+                  onContextChange?.()
+                  if (!signal.aborted) {
+                    setSkills(items => items.map(item => item.id === skill.id ? { ...item, status: 'retired' } : item))
+                    setDetail(null); setNotice('Skill retired from future selection across all your agents.')
+                  }
+                  await load(signal, after)
+                })}>Retire</ConfirmButton>}
+              <ConfirmButton className="danger" confirmLabel="Confirm delete" disabled={busy} label={`Delete ${skill.title}`}
                 message={`Permanently delete “${skill.title}” from the shared library? Active runs using it will stop across all your agents.`}
                 onConfirm={() => void perform(async signal => {
                   await send<void>(librarySkillPath(skill.id), { method: 'DELETE', signal })

@@ -403,7 +403,7 @@ try {
       await page.getByText(/Usage unavailable for 1 call\./).waitFor()
     })
     await check('deletion confirms inline: focus stays, the warning is announced, and double-click, Escape and Cancel never delete', async () => {
-      const remove = page.getByRole('button', { name: 'Delete', exact: true })
+      const remove = page.getByRole('button', { name: 'Delete Fixture procedure', exact: true })
       await remove.dblclick()
       const confirm = page.getByRole('button', { name: 'Confirm delete', exact: true })
       await confirm.waitFor()
@@ -418,6 +418,13 @@ try {
       assert.equal(await remove.evaluate((element) => element === document.activeElement), true, 'Cancel returns focus')
       assert.equal(requests.filter((request) => request.method === 'DELETE').length, 0)
       assert.deepEqual(dialogs, [])
+    })
+    await check('skill actions are named for their skill and keep the visible text first', async () => {
+      for (const name of ['Delete Fixture procedure', 'Retire Fixture procedure']) {
+        const button = page.getByRole('button', { name, exact: true })
+        assert.equal(await button.count(), 1)
+        assert.ok(name.startsWith((await button.textContent()).trim()))
+      }
     })
     await check('an open skill can be hidden without another read', async () => {
       await page.getByRole('button', { name: 'Read skill', exact: true }).click()
@@ -434,7 +441,9 @@ try {
     await check('a mutation on a later page re-reads that page instead of returning to the first', async () => {
       await page.getByRole('button', { name: 'Next page', exact: true }).click()
       await page.getByText('Later procedure', { exact: true }).waitFor()
-      await page.getByRole('button', { name: 'Retire', exact: true }).click()
+      await page.getByRole('button', { name: 'Retire Later procedure', exact: true }).click()
+      assert.equal(requests.some((request) => request.path.endsWith('/retire')), false)
+      await page.getByRole('button', { name: 'Confirm retire', exact: true }).click()
       await page.getByText('Skill retired from future selection across all your agents.', { exact: true }).waitFor()
       await page.getByText('Revision 1 · retired · Learned by a removed agent', { exact: true }).waitFor()
       await page.getByText('Retired by you.', { exact: true }).waitFor()
