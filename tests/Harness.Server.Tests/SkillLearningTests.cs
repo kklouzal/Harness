@@ -59,7 +59,7 @@ public sealed class SkillLearningTests
     public void CandidateParametersExposeCanonicalBoundsAndEvidenceLimit()
     {
         var properties = SkillLearningWorker.DistillationFunction.Parameters.GetProperty("properties");
-        var document = properties.GetProperty("candidate").GetProperty("anyOf")[1].GetProperty("properties");
+        var document = properties.GetProperty("candidates").GetProperty("items").GetProperty("properties");
         foreach (var (name, maximum) in new[] { ("title", SkillContract.MaximumTitleCharacters), ("summary", SkillContract.MaximumSummaryCharacters), ("useWhen", SkillContract.MaximumUseWhenCharacters) })
         {
             Assert.False(document.GetProperty(name).TryGetProperty("minLength", out _));
@@ -75,7 +75,7 @@ public sealed class SkillLearningTests
             Assert.False(section.GetProperty("items").TryGetProperty("maxLength", out _));
             Assert.Contains($"Length: 1 to {SkillContract.MaximumItemCharacters} Unicode characters.", section.GetProperty("items").GetProperty("description").GetString());
         }
-        Assert.Equal(1, properties.GetProperty("expectedRevision").GetProperty("minimum").GetInt32());
+        Assert.Equal(1, properties.GetProperty("refinement").GetProperty("items").GetProperty("properties").GetProperty("expectedRevision").GetProperty("minimum").GetInt32());
         var refs = new[]
         {
             properties.GetProperty("evidenceRefs"),
@@ -154,10 +154,9 @@ public sealed class SkillLearningTests
         var candidate = SkillContractTests.Example with { Procedure = [procedure] };
         var json = JsonSerializer.Serialize(new
         {
-            candidate,
+            candidates = new[] { candidate },
             evidenceRefs = new[] { Source.ToString("D") },
-            existingSkillId = (Guid?)null,
-            expectedRevision = (int?)null,
+            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
         var parsed = SkillLearningWorker.ParseCandidate(json, Evidence);
@@ -183,10 +182,9 @@ public sealed class SkillLearningTests
             candidate[field] = array ? JsonSerializer.SerializeToNode(new[] { text }) : JsonSerializer.SerializeToNode(text);
             var json = JsonSerializer.Serialize(new
             {
-                candidate,
+                candidates = new[] { candidate },
                 evidenceRefs = new[] { Source.ToString("D") },
-                existingSkillId = (Guid?)null,
-                expectedRevision = (int?)null,
+                refinement = Array.Empty<object>(),
                 readRequests = Array.Empty<SkillLearningRead>()
             }, SkillContract.Json);
             if (length == maximum) Assert.NotNull(SkillLearningWorker.ParseCandidate(json, Evidence).Candidate);
@@ -199,10 +197,9 @@ public sealed class SkillLearningTests
     {
         var json = JsonSerializer.Serialize(new
         {
-            candidate = SkillContractTests.Example,
+            candidates = new[] { SkillContractTests.Example },
             evidenceRefs = new[] { Source.ToString("D") },
-            existingSkillId = (Guid?)null,
-            expectedRevision = (int?)null,
+            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
         var parsed = SkillLearningWorker.ParseCandidate(json, Evidence);
@@ -212,31 +209,29 @@ public sealed class SkillLearningTests
         Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningWorker.ParseCandidate(json, []));
         var incomplete = JsonSerializer.Serialize(new
         {
-            candidate = SkillContractTests.Example with { Verify = [] },
+            candidates = new[] { SkillContractTests.Example with { Verify = [] } },
             evidenceRefs = new[] { Source.ToString("D") },
-            existingSkillId = (Guid?)null,
-            expectedRevision = (int?)null,
+            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json);
         var invalid = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(incomplete, Evidence));
-        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidate.verify; reason=invalid_procedure", invalid.Diagnostic("distill"));
+        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates[0].verify; reason=invalid_procedure", invalid.Diagnostic("distill"));
     }
 
     [Theory]
-    [InlineData("title", "false", "$.candidate.title")]
-    [InlineData("procedure", "[{\"secret-field\":\"secret-value\"}]", "$.candidate.procedure[0]")]
-    [InlineData("verify", "[null]", "$.candidate.verify[0]")]
+    [InlineData("title", "false", "$.candidates[0].title")]
+    [InlineData("procedure", "[{\"secret-field\":\"secret-value\"}]", "$.candidates[0].procedure[0]")]
+    [InlineData("verify", "[null]", "$.candidates[0].verify[0]")]
     public void CandidateDiagnosticsPreserveOnlyValidatedSchemaPaths(string field, string value, string path)
     {
         var payload = System.Text.Json.Nodes.JsonNode.Parse(JsonSerializer.Serialize(new
         {
-            candidate = SkillContractTests.Example,
+            candidates = new[] { SkillContractTests.Example },
             evidenceRefs = new[] { Source.ToString("D") },
-            existingSkillId = (Guid?)null,
-            expectedRevision = (int?)null,
+            refinement = Array.Empty<object>(),
             readRequests = Array.Empty<SkillLearningRead>()
         }, SkillContract.Json))!;
-        payload["candidate"]![field] = System.Text.Json.Nodes.JsonNode.Parse(value);
+        payload["candidates"]![0]![field] = System.Text.Json.Nodes.JsonNode.Parse(value);
         var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(payload.ToJsonString(), Evidence));
         Assert.Equal($"invalid_response:invalid_schema; stage=distill; path={path}; reason=invalid_procedure", failure.Diagnostic("distill"));
         Assert.DoesNotContain("secret", failure.Diagnostic("distill"));
@@ -330,8 +325,223 @@ public sealed class SkillLearningTests
         var restored = JsonSerializer.Deserialize<SkillLearningState>(JsonSerializer.Serialize(first))!;
         var second = SkillLearningContract.Expand(Read(16384), restored)!;
         Assert.Equal(2, second.ReadExpansions);
-        Assert.Throws<ProviderContextUnavailableException>(() => SkillLearningContract.Expand(Read(24576), second));
+        Assert.Equal(0, SkillLearningContract.ReadsRemaining(second));
+        // An exhausted allowance is a correctable submission error, not a held capacity failure.
+        var exhausted = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Expand(Read(24576), second));
+        Assert.Equal("invalid_response:invalid_schema; stage=discovery; path=$.readRequests; reason=read_budget_exhausted", exhausted.Diagnostic("discovery"));
+        Assert.Contains("0 of 2 remain", exhausted.Message);
         Assert.ThrowsAny<ProviderProtocolException>(() => SkillLearningContract.Expand(Read(40000), state));
+    }
+
+    [Fact]
+    public void ReadsBeyondTheRemainingAllowanceAreCorrectableAndStatedToTheModel()
+    {
+        var other = Guid.NewGuid();
+        var state = new SkillLearningState([new("tool", Source, DateTime.UtcNow, "hash", 40000), new("tool", other, DateTime.UtcNow, "hash", 40000)],
+            [], 0, null, [], [], Reads: [new(Source.ToString("D"), 8192)], ReadExpansions: 1);
+        var two = JsonSerializer.Serialize(new { readRequests = new[] { new { sourceRef = Source.ToString("D"), offset = 16384 }, new { sourceRef = other.ToString("D"), offset = 8192 } } });
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Expand(two, state));
+        Assert.Equal(SkillLearningContract.ReadBudgetReason, failure.Reason);
+        Assert.Contains("Request at most 1", failure.Message);
+        Assert.Equal(1, SkillLearningContract.ReadsRemaining(state));
+        using var input = JsonDocument.Parse(SkillLearningWorker.DiscoveryInput(state, Evidence));
+        Assert.Equal(1, input.RootElement.GetProperty("sourceReadsRemaining").GetInt32());
+        foreach (var function in new[] { SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction, SkillLearningContract.ReviewFunction })
+            Assert.Contains("sourceReadsRemaining", function.Parameters.GetProperty("properties").GetProperty("readRequests").GetProperty("description").GetString());
+        Assert.Contains("sourceReadsRemaining states how many are left", SkillLearningContract.SystemPrompt);
+    }
+
+    [Fact]
+    public void DiscoverySchemaAdvertisesEveryValidatorBound()
+    {
+        var properties = SkillLearningContract.DiscoveryFunction.Parameters.GetProperty("properties");
+        var routine = properties.GetProperty("routines").GetProperty("items").GetProperty("properties");
+        var unresolved = properties.GetProperty("unresolved");
+        var open = unresolved.GetProperty("items").GetProperty("properties");
+        foreach (var (field, bound) in new[]
+        {
+            (routine.GetProperty("operation"), $"Length: 1 to {SkillLearningContract.MaxOperationCharacters} Unicode characters."),
+            (routine.GetProperty("avoidedDiscovery"), $"Length: 1 to {SkillLearningContract.MaxDetailCharacters} Unicode characters."),
+            (routine.GetProperty("unknowns"), $"At most {SkillLearningContract.MaxDetailCharacters} Unicode characters."),
+            (open.GetProperty("operation"), $"Length: 1 to {SkillLearningContract.MaxOperationCharacters} Unicode characters."),
+            (open.GetProperty("missingEvidence"), $"Length: 1 to {SkillLearningContract.MaxDetailCharacters} Unicode characters.")
+        })
+        {
+            Assert.EndsWith(bound, field.GetProperty("description").GetString());
+            Assert.False(field.TryGetProperty("maxLength", out _));
+        }
+        Assert.StartsWith("Concise name of the reusable operation", routine.GetProperty("operation").GetProperty("description").GetString());
+        Assert.Equal(SkillLearningContract.MaxOpenEvidenceRefs, open.GetProperty("evidenceRefs").GetProperty("maxItems").GetInt32());
+        Assert.Contains($"at most {SkillLearningContract.MaxOpenEvidenceRefs} distinct evidence refs", unresolved.GetProperty("description").GetString());
+        Assert.Equal(SkillLearningContract.MaxSourceReads, properties.GetProperty("readRequests").GetProperty("maxItems").GetInt32());
+    }
+
+    private static string DiscoveryJson(object[] routines, object[] unresolved) => JsonSerializer.Serialize(new
+    {
+        routines,
+        unresolved,
+        capacityExceeded = false,
+        readRequests = Array.Empty<SkillLearningRead>()
+    });
+
+    [Fact]
+    public void OverlongAndBlankDiscoveryFieldsAreReportedTogetherWithExactCounts()
+    {
+        // Lengths observed from Qwen3.8 Flash on TensorFold, whose named-function calls are not grammar-constrained.
+        object Routine(int operation, string avoided) => new { operation = new string('x', operation), avoidedDiscovery = avoided, evidenceRefs = new[] { Source.ToString("D") }, unknowns = "" };
+        var json = DiscoveryJson([Routine(1225, "Probe"), Routine(500, " "), Routine(919, "Probe")],
+            [new { operation = "Inspect archive", evidenceRefs = new[] { Source.ToString("D") }, missingEvidence = "secret-value-" + new string('y', 1000) }]);
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(json, Evidence));
+        Assert.Equal("invalid_response:invalid_schema; stage=discovery; path=$.routines[0].operation; reason=string_too_long", failure.Diagnostic("discovery"));
+        Assert.Equal(new SkillLearningViolation[]
+        {
+            new("$.routines[0].operation", "string_too_long", 1225, 500, 333),
+            new("$.routines[1].avoidedDiscovery", "blank_string"),
+            new("$.routines[2].operation", "string_too_long", 919, 500, 333),
+            new("$.unresolved[0].missingEvidence", "string_too_long", 1013, 1000, 666)
+        }, failure.Violations);
+        var feedback = SkillLearningWorker.CorrectionFeedback("submit_skill_discovery", failure, 2);
+        using var parsed = JsonDocument.Parse(feedback);
+        Assert.Equal(4, parsed.RootElement.GetProperty("violations").GetArrayLength());
+        Assert.Equal(1225, parsed.RootElement.GetProperty("violations")[0].GetProperty("actualCharacters").GetInt32());
+        Assert.Equal(2, parsed.RootElement.GetProperty("sourceReadsRemaining").GetInt32());
+        Assert.Contains("rewriteTargetCharacters", parsed.RootElement.GetProperty("correctiveAction").GetString());
+        Assert.DoesNotContain("secret-value", feedback);
+        Assert.DoesNotContain("xxxx", feedback);
+        // Exactly at the bounds remains valid.
+        Assert.Single(SkillLearningContract.Discovery(DiscoveryJson([Routine(500, new string('z', 1000))], []), Evidence).Routines);
+    }
+
+    [Fact]
+    public void StructuralFailureCarriesAlreadyFoundTextViolationsAndExactReferenceIndex()
+    {
+        var json = DiscoveryJson(
+            [new { operation = new string('x', 501), avoidedDiscovery = "Probe", evidenceRefs = new[] { Source.ToString("D") }, unknowns = "" },
+             new { operation = "Inspect", avoidedDiscovery = "Probe", evidenceRefs = new[] { Source.ToString("D"), Guid.NewGuid().ToString("D") }, unknowns = "" }], []);
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(json, Evidence));
+        Assert.Equal("invalid_response:invalid_evidence; stage=discovery; path=$.routines[1].evidenceRefs[1]; reason=unknown_or_duplicate_reference", failure.Diagnostic("discovery"));
+        Assert.Equal(new SkillLearningViolation[] { new("$.routines[0].operation", "string_too_long", 501, 500, 333) }, failure.Violations);
+        Assert.Equal(new SkillLearningViolation[]
+        {
+            new("$.routines[1].evidenceRefs[1]", "unknown_or_duplicate_reference"),
+            new("$.routines[0].operation", "string_too_long", 501, 500, 333)
+        }, SkillLearningWorker.Defects(failure));
+    }
+
+    [Fact]
+    public void UnresolvedReferencesBeyondTheRetainedOpenSourceBoundAreCorrectable()
+    {
+        var sources = Enumerable.Range(0, 10).Select(_ => new SkillLearningEvidence(Guid.NewGuid().ToString("D"), "tool", "Verified", false)).ToArray();
+        object Need(IEnumerable<SkillLearningEvidence> refs) => new { operation = "Inspect", evidenceRefs = refs.Select(item => item.Ref).ToArray(), missingEvidence = "Await readback" };
+        // Each item is individually valid; together they exceed what SkillLearningStore can carry.
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(
+            DiscoveryJson([], [Need(sources.Take(5)), Need(sources.Skip(5))]), sources));
+        Assert.Equal("invalid_response:invalid_schema; stage=discovery; path=$.unresolved; reason=open_reference_count", failure.Diagnostic("discovery"));
+        Assert.Contains("cite 10 distinct evidence refs; at most 8", failure.Message);
+        Assert.Equal(2, SkillLearningContract.Discovery(DiscoveryJson([], [Need(sources.Take(5)), Need(sources.Skip(3).Take(5))]), sources).Unresolved.Length);
+    }
+
+    [Fact]
+    public void ReviewIssueBoundsAreReportedTogether()
+    {
+        var token = Guid.NewGuid();
+        var json = JsonSerializer.Serialize(new
+        {
+            workToken = token.ToString("D"),
+            approved = false,
+            sourceFidelity = false,
+            outcomeSupported = true,
+            privacySafe = true,
+            boundedApplicability = true,
+            evidenceRefs = Array.Empty<string>(),
+            issues = new[] { new string('x', 501), "Fine", " " },
+            readRequests = Array.Empty<SkillLearningRead>()
+        });
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Review(json, token, Evidence));
+        Assert.Equal(new SkillLearningViolation[] { new("$.issues[0]", "string_too_long", 501, 500, 333), new("$.issues[2]", "blank_string") }, failure.Violations);
+    }
+
+    [Fact]
+    public void CorrectionFeedbackStaysWithinItsBoundForEveryReachableViolation()
+    {
+        var refs = Enumerable.Range(0, SkillLearningContract.MaxOpenEvidenceRefs).Select(_ => new SkillLearningEvidence(Guid.NewGuid().ToString("D"), "tool", "Verified", false)).ToArray();
+        // Every string field one scalar over its bound, inside the 64 KiB response limit.
+        var operation = new string('x', SkillLearningContract.MaxOperationCharacters + 1);
+        var detail = new string('x', SkillLearningContract.MaxDetailCharacters + 1);
+        var json = DiscoveryJson(
+            Enumerable.Range(0, 4).Select(_ => (object)new { operation, avoidedDiscovery = detail, evidenceRefs = new[] { refs[0].Ref }, unknowns = detail }).ToArray(),
+            Enumerable.Range(0, 4).Select(index => (object)new { operation, evidenceRefs = new[] { refs[index].Ref }, missingEvidence = detail }).ToArray());
+        var failure = Assert.Throws<SkillLearningResponseException>(() => SkillLearningContract.Discovery(json, refs));
+        Assert.Equal(20, failure.Violations.Count);
+        failure.Violations = SkillLearningWorker.Defects(new SkillLearningResponseException(SkillLearningFailure.InvalidEvidence, "x", reason: "unknown_or_duplicate_reference") { SchemaPath = "$.unresolved[3].evidenceRefs[31]", Violations = failure.Violations });
+        var feedback = SkillLearningWorker.CorrectionFeedback("submit_skill_discovery", failure, SkillLearningContract.MaxSourceReads);
+        Assert.InRange(System.Text.Encoding.UTF8.GetByteCount(feedback), 1, SkillLearningContract.MaxCorrectionFeedbackBytes);
+        Assert.DoesNotContain("xxxx", feedback);
+    }
+
+    [Fact]
+    public void EveryPrivateFunctionParameterHasOneTopLevelJsonType()
+    {
+        // TensorFold 0.6.1 decodes Qwen XML <parameter> text to JSON only for a single non-string
+        // type; anyOf unions and nullable type lists arrive as raw strings Harness cannot accept.
+        foreach (var function in new[] { SkillLearningContract.DiscoveryFunction, SkillLearningWorker.DistillationFunction,
+            SkillLearningContract.ReviewFunction, PersistentGoalLedgerContract.SubmissionFunction, GoalProgressSummary.Function })
+            foreach (var parameter in function.Parameters.GetProperty("properties").EnumerateObject())
+                Assert.True(parameter.Value.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String,
+                    $"{function.Name}.{parameter.Name} needs one top-level JSON type.");
+    }
+
+    [Fact]
+    public void CandidateAndRefinementAreZeroOrOneItemArrays()
+    {
+        string Payload(object candidates, object refinement) => JsonSerializer.Serialize(new
+        {
+            candidates,
+            evidenceRefs = new[] { Source.ToString("D") },
+            refinement,
+            readRequests = Array.Empty<SkillLearningRead>()
+        }, SkillContract.Json);
+        var id = Guid.NewGuid();
+        var refined = SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example }, new[] { new { existingSkillId = id, expectedRevision = 2 } }), Evidence);
+        Assert.Equal((id, 2), (refined.ExistingSkillId!.Value, refined.ExpectedRevision!.Value));
+        var none = SkillLearningWorker.ParseCandidate(Payload(Array.Empty<object>(), Array.Empty<object>()), Evidence);
+        Assert.Null(none.Candidate);
+        Assert.Empty(none.Refs);
+        // The raw-string shape an untyped parameter took through the XML decoder is rejected precisely.
+        var stringified = Assert.Throws<SkillLearningResponseException>(() => SkillLearningWorker.ParseCandidate(
+            Payload(JsonSerializer.Serialize(SkillContractTests.Example, SkillContract.Json), Array.Empty<object>()), Evidence));
+        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=array_count_or_type", stringified.Diagnostic("distill"));
+        Assert.Equal("invalid_response:invalid_schema; stage=distill; path=$.candidates; reason=array_count_or_type", Assert.Throws<SkillLearningResponseException>(() =>
+            SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example, SkillContractTests.Example }, Array.Empty<object>()), Evidence)).Diagnostic("distill"));
+        Assert.Equal("invalid_response:candidate_mismatch; stage=distill; path=$.refinement[0]; reason=contract_violation", Assert.Throws<SkillLearningResponseException>(() =>
+            SkillLearningWorker.ParseCandidate(Payload(new[] { SkillContractTests.Example }, new[] { new { existingSkillId = id, expectedRevision = 0 } }), Evidence)).Diagnostic("distill"));
+    }
+
+    [Theory]
+    [InlineData("diagnostic", "provider_context_unavailable; stage=discovery; reason=provider_response", true)]
+    [InlineData("diagnostic_transport", "provider_context_unavailable; stage=discovery; reason=transport", true)]
+    [InlineData("measurement", "capacity_unavailable; stage=discovery; reason=prompt_measurement_limit", false)]
+    [InlineData("window", "capacity_unavailable; stage=discovery; reason=evidence_window_bytes", false)]
+    [InlineData("completion_transport", "provider_unavailable; stage=discovery; reason=transport", true)]
+    [InlineData("completion_status", "provider_unavailable; stage=discovery; reason=transient_status", true)]
+    [InlineData("completion_http", "provider_unavailable", false)]
+    [InlineData("deadline", "provider_timeout", true)]
+    [InlineData("store_invariant", "invalid_response:provider_protocol", false)]
+    public void FailureClassificationSeparatesProviderAvailabilityFromCapacityBounds(string kind, string category, bool retry)
+    {
+        Exception exception = kind switch
+        {
+            "diagnostic" => new ProviderContextDiagnosticException("TensorFold v1/tokenize failed (HTTP 503)."),
+            "diagnostic_transport" => new ProviderContextDiagnosticException("TensorFold context metadata or exact prompt counting was unavailable.", new HttpRequestException("refused")),
+            "measurement" => new ProviderPromptMeasurementTooLargeException("too large"),
+            "window" => new SkillLearningCapacityException(SkillLearningStore.EvidenceWindowReason, "Skill evidence window exceeds its byte bound; work remains held."),
+            "completion_transport" => new ProviderUnavailableException("TensorFold completion is unavailable.", new IOException("reset")),
+            "completion_status" => new ProviderTransientCompletionException(503),
+            "completion_http" => new ProviderUnavailableException("TensorFold returned HTTP 400 (BadRequest)."),
+            "deadline" => new OperationCanceledException(),
+            _ => new ProviderProtocolException("Open skill routines exceed the retained source-reference bound.")
+        };
+        Assert.Equal((category, retry), SkillLearningWorker.Classify(exception, "discovery"));
     }
 
     [Fact]
