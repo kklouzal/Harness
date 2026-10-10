@@ -989,9 +989,14 @@ div.provider-wide-field small { color: var(--color-muted); font-size: 0.7rem; li
 .curation-recovery:empty { display: none; }
 
 /* Skill Library procedures (its markup carries no list classes). */
-[data-view="skill-library"] .workspace-content ul { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
-[data-view="skill-library"] .workspace-surface > p { margin: var(--space-2) 0; color: var(--color-text-soft); font-size: 0.78rem; }
-[data-view="skill-library"] .workspace-rail .workspace-toolbar { justify-content: flex-start; margin-block: var(--space-3); }
+.skill-library-list { display: grid; gap: var(--space-3); margin: 0; padding: 0; list-style: none; }
+.skill-library-note { margin: var(--space-2) 0; color: var(--color-text-soft); font-size: 0.78rem; }
+.skill-library-actions { justify-content: flex-start; margin-block: var(--space-3); }
+/* Two-step confirmation (AppPrimitives ConfirmButton): idle it is just the button; armed,
+   Cancel + confirm sit on one row with the warning below, never widening the toolbar. */
+.confirm-action { display: contents; }
+.confirm-action[data-armed] { display: inline-grid; grid-template-columns: auto auto; align-items: center; gap: 0.35rem 0.5rem; }
+.confirm-action-message { grid-column: 1 / -1; width: 0; min-width: 100%; font-size: 0.72rem; line-height: 1.4; }
 
 /* Windows contrast themes and other forced palettes drop backgrounds and box-shadows, which is how selection
    is drawn above; restate it with system colours. forced-color-adjust: none is required because the browser

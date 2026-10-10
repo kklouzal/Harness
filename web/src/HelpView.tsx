@@ -7,7 +7,7 @@ import {
   WorkspaceSurfaceHeader,
 } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
-import { KeyboardScrollable } from './keyboardScrollable.ts'
+import { KeyboardScrollable } from './messageBody.ts'
 
 const vllmCore = `--enable-prefix-caching
 --enable-prompt-tokens-details

@@ -11,7 +11,7 @@ import { userQuestionAnswer } from './askUser.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
-import { KeyboardScrollable } from './keyboardScrollable.ts'
+import { KeyboardScrollable } from './messageBody.ts'
 
 function compactTokenCount(value: number): string {
   return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
@@ -309,10 +309,8 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, disa
   const messageId = useId()
   const button = useRef<HTMLButtonElement>(null)
   if (armed && disabled) setArmed(false)
-  // INTEGRATION: layout styles belong in styles.css as `.confirm-action`; inline
-  // until that workstream lands so the block cannot overflow a no-wrap toolbar.
   return <>
-    <div className="confirm-action" style={armed ? armedLayout : idleLayout}>
+    <div className="confirm-action" data-armed={armed ? 'true' : undefined}>
       {/* Cancel is inserted before the armed button so that, in end-aligned
           toolbars, the armed button keeps its position under the pointer. */}
       {armed && <button onClick={() => { setArmed(false); button.current?.focus() }} type="button">Cancel</button>}
@@ -337,20 +335,12 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, disa
         }}
         type="button"
       >{armed ? confirmLabel : children}</button>
-      {armed && <span aria-hidden="true" className="muted" style={armedMessageLayout}>{message}</span>}
+      {armed && <span aria-hidden="true" className="muted confirm-action-message">{message}</span>}
     </div>
     <span className="visually-hidden" id={messageId} role="status">{armed ? message : ''}</span>
   </>
 }
 
-const idleLayout = { display: 'contents' } as const
-const armedLayout = { display: 'inline-grid', gridTemplateColumns: 'auto auto', alignItems: 'center', gap: '0.35rem 0.5rem' } as const
-// Zero width with a full minimum keeps the text from widening the grid.
-const armedMessageLayout = { gridColumn: '1 / -1', width: 0, minWidth: '100%', fontSize: '0.72rem', lineHeight: 1.4 } as const
-
-// INTEGRATION: `.workspace-toolbar` should wrap in styles.css; until then this
-// keeps narrow action rows from overflowing their start edge. Delete with that fix.
-export const wrappingToolbarStyle = { flexWrap: 'wrap', justifyContent: 'flex-start' } as const
 
 /**
  * Visible numeric badge whose spoken form is the complete label. A name on a

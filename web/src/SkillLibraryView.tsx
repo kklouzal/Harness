@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, jsonRequest } from './appApi.ts'
-import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail, wrappingToolbarStyle } from './AppPrimitives.tsx'
+import { ConfirmButton, WorkspaceBody, WorkspaceContent, WorkspaceFrame, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 import { workspaceClasses } from './viewArchitecture.ts'
 import { SkillModeControl, type SkillMode } from './SkillModeSettings.tsx'
 import {
@@ -127,7 +127,7 @@ export function SkillLibraryView({ request: send = api, onContextChange }: { req
             }
           })
         }} />
-        <div className={`${workspaceClasses.toolbar} skill-library-actions`} style={wrappingToolbarStyle}>
+        <div className={`${workspaceClasses.toolbar} skill-library-actions`}>
           <ConfirmButton confirmLabel="Confirm mining" disabled={busy || mode === null || mode === 'disabled'}
             message="Enroll eligible past conversations across all your agents for skill mining? This uses the configured learning provider."
             onConfirm={() => void perform(async signal => {
