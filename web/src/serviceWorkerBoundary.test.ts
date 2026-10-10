@@ -64,6 +64,7 @@ test('push URL boundary allows only credential-free same-origin HTTP destination
   const valid = worker()
   await valid.dispatch('push', { data: { json: () => payload } })
   assert.equal((valid.calls.notification?.options.data as { url: string }).url, 'https://harness.example/?conversation=conversation-a')
+  assert.equal(valid.calls.notification?.options.icon, '/icon-192.png')
   for (const url of ['https://external.example/', '//external.example/', 'javascript:alert(1)',
     'blob:https://harness.example/id', 'https://user:password@harness.example/', 'x'.repeat(4097)]) {
     const invalid = worker()
@@ -74,6 +75,7 @@ test('push URL boundary allows only credential-free same-origin HTTP destination
   const malformed = worker()
   await malformed.dispatch('push', { data: { json() { throw new SyntaxError('malformed') } } })
   assertGeneric(malformed.calls.notification)
+  assert.equal(malformed.calls.notification?.options.icon, '/icon-192.png')
   const empty = worker()
   await empty.dispatch('push', {})
   assertGeneric(empty.calls.notification)

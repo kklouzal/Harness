@@ -25,8 +25,12 @@ self.addEventListener('install', (event) => {
 
 // A userVisibleOnly push must show a notification. An undecodable or invalid payload gets a
 // fixed generic one: none of its content is displayed or used as a destination.
+// The app icon identifies Harness in the OS notification list (icons ship from web/public).
+const notificationIcon = '/icon-192.png'
+
 const showGenericNotification = () => self.registration.showNotification('Harness', {
   body: 'Open Harness to review recent activity.',
+  icon: notificationIcon,
   tag: 'harness-generic',
   data: { url: new URL('/', self.location.origin).href, generic: true },
 })
@@ -48,6 +52,7 @@ self.addEventListener('push', (event) => {
 
     await self.registration.showNotification(payload.title, {
       body: payload.body,
+      icon: notificationIcon,
       tag: typeof payload.tag === 'string' ? payload.tag : undefined,
       data: { url: destination.href, conversationId: payload.conversationId,
         agentId: typeof payload.agentId === 'string' ? payload.agentId : null },
