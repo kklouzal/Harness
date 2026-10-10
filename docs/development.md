@@ -64,7 +64,7 @@ docker compose config --quiet
 git diff --check
 ```
 
-Linux/GCC headers are required for native launcher checks. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
+Linux/GCC headers are required for native launcher checks. Run `scripts/test-exec-launcher` from a checkout outside `/tmp` and `/dev/shm`: confined commands may write those trees, so a proof fixture beneath them is forgeable and the script refuses to start. Complete frontend tests require the pinned React packages; missing-module load errors are not passing or skipped assertions. A supplemental TypeScript syntax check does not replace the project’s actual compiler/build.
 
 The upload-proxy check requires an existing `nginx` executable (or
 `HARNESS_TEST_NGINX_EXECUTABLE`) and uses ephemeral loopback listeners and an owned

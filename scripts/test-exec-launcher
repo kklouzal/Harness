@@ -1,7 +1,15 @@
 #!/usr/bin/env bash
 # Requires the same Linux C headers/compiler as the execution-image build.
 set -euo pipefail
-launcher_repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
+launcher_repository=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+# The confined command may write /tmp and /dev/shm, so a proof directory beneath
+# them would be forgeable and the protected-authority fixture would fail falsely.
+case "$launcher_repository/" in
+  /tmp/*|/dev/shm/*)
+    printf 'error: run from a checkout outside /tmp and /dev/shm (found %s)\n' "$launcher_repository" >&2
+    exit 2
+    ;;
+esac
 launcher_test_dir=$(mktemp -d)
 launcher_proof_dir=''
 trap 'launcher_exit=$?; rm -f -- "$launcher_test_dir/relay-lifecycle" "$launcher_test_dir/command-lifecycle" "$launcher_test_dir/proof-lifecycle" "$launcher_test_dir/supervisor-boundary" "$launcher_test_dir/workspace-file-type-layout" || launcher_exit=1; rmdir -- "$launcher_test_dir" || launcher_exit=1; if [[ -n "$launcher_proof_dir" ]]; then rm -f -- "$launcher_proof_dir/proof" || launcher_exit=1; rmdir -- "$launcher_proof_dir" || launcher_exit=1; fi; exit "$launcher_exit"' EXIT
