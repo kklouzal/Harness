@@ -1,0 +1,590 @@
+import type { Dispatch, FormEvent, SetStateAction } from 'react'
+import { api as defaultApi, jsonRequest } from './appApi.ts'
+import { latestRequestGuard } from './appState.ts'
+import type { Conversation, GoalLedgerDeploymentStatus, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
+import { providerDeletionBlocker, providerDeletionConfirmation, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
+import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
+import {
+  decodeProviders,
+  providerDraft,
+  providerRequest,
+  providerSupports,
+  reorderedProviderIds,
+  validateProviderDraft,
+  type ProviderDraft,
+  type ProviderDraftErrors,
+  type ProviderPluginDescriptor,
+  type ProviderRecord,
+} from './providerRegistry.ts'
+import { decodeProviderModelCatalog, type ProviderModelCatalog } from './providerSelection.ts'
+import { reservePercentage } from './runtimeSettings.ts'
+import type { SettingsRegistryId } from './workspaceNavigation.ts'
+
+type Setter<T> = Dispatch<SetStateAction<T>>
+type Ref<T> = { current: T }
+
+/**
+ * Browser seams of the settings actions (focus restoration, confirmation and
+ * animation frames). Production passes the real globals; tests pass fakes.
+ */
+export type SettingsDom = {
+  window: Pick<Window, 'requestAnimationFrame' | 'confirm'>
+  document: Pick<Document, 'activeElement' | 'body' | 'getElementById'>
+  HTMLElement: typeof HTMLElement
+}
+
+/** Shell-owned provider list state. A newer read or any admitted write advances
+ * the generation, so an older list response can never replace newer state. */
+export type ProviderListEnvironment = {
+  providerPlugins: ProviderPluginDescriptor[]
+  providerLoadGenerationRef: Ref<number>
+  setProviders: Setter<ProviderRecord[]>
+  setProvidersLoading: Setter<boolean>
+  setProviderError: Setter<string | null>
+  setSelectedSettingsProviderId: Setter<string | null>
+  api: typeof defaultApi
+}
+
+export function createProviderListLoader(environment: ProviderListEnvironment) {
+  const {
+    providerPlugins, providerLoadGenerationRef, setProviders, setProvidersLoading, setProviderError,
+    setSelectedSettingsProviderId, api,
+  } = environment
+  async function loadProviders(
+    signal?: AbortSignal,
+    plugins: ProviderPluginDescriptor[] = providerPlugins,
+  ) {
+    if (signal?.aborted) return
+    const isCurrent = latestRequestGuard(providerLoadGenerationRef, signal)
+    setProvidersLoading(true)
+    setProviderError(null)
+    try {
+      const loaded = decodeProviders(await api<unknown>(
+        '/api/providers', signal ? { signal } : undefined), plugins)
+      if (!isCurrent()) return
+      setProviders(loaded)
+      setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
+        ? current
+        : null)
+    } catch (error) {
+      if (isCurrent()) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
+    } finally {
+      if (isCurrent()) setProvidersLoading(false)
+    }
+  }
+  return loadProviders
+}
+
+/** Settings-owner state used by provider registry edits. One write is admitted
+ * at a time (providerMutationPendingRef, checked synchronously), and each editor
+ * opening is a new generation that late completions must not close or refocus. */
+export type ProviderRegistryEnvironment = SettingsDom & {
+  providers: ProviderRecord[]
+  providerPlugins: ProviderPluginDescriptor[]
+  providerMutation: string | null
+  providerFormMode: 'closed' | 'add' | 'edit'
+  editingProviderId: string | null
+  providerForm: ProviderDraft
+  providerModelCatalogLoading: boolean
+  providerFormRef: Ref<ProviderDraft>
+  providerDiscoveryRequestRef: Ref<{ generation: number; source: ProviderDiscoverySource } | null>
+  providerDiscoveryAbortRef: Ref<AbortController | null>
+  providerMutationPendingRef: Ref<boolean>
+  providerLoadGenerationRef: Ref<number>
+  providerEditorGenerationRef: Ref<number>
+  providerFormReturnFocusRef: Ref<HTMLElement | null>
+  selectedSettingsProviderIdRef: Ref<string | null>
+  selectedAgentIdRef: { readonly current: string | null }
+  setProvidersLoading: Setter<boolean>
+  setProviderError: Setter<string | null>
+  setProviderNotice: Setter<string | null>
+  setProviderMutation: Setter<string | null>
+  setProviderForm: Setter<ProviderDraft>
+  setProviderFormErrors: Setter<ProviderDraftErrors>
+  setProviderFormMode: Setter<'closed' | 'add' | 'edit'>
+  setEditingProviderId: Setter<string | null>
+  setProviderModelCatalog: Setter<ProviderModelCatalog | null>
+  setProviderModelCatalogLoading: Setter<boolean>
+  setProviderDiscoveryConnectionStatus: Setter<string | null>
+  setSelectedSettingsProviderId: Setter<string | null>
+  setSettingsRegistry: Setter<SettingsRegistryId>
+  setAuthenticationPluginType: Setter<string | null>
+  setRegistryProviderStatus: Setter<RegistryProviderStatus | null>
+  setRegistryStatusLoading: Setter<boolean>
+  setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
+  setProviderStatus: Setter<ProviderStatus | null>
+  setConversations: Setter<Conversation[]>
+  setContextEstimate: (value: null) => void
+  acknowledgeContextControlChange: () => void
+  refreshRegistryProviderStatus: (providerId: string) => void
+  loadProviders: (signal?: AbortSignal) => Promise<void>
+  api: typeof defaultApi
+}
+
+export function createProviderRegistryActions(environment: ProviderRegistryEnvironment) {
+  const {
+    providers, providerPlugins, providerMutation, providerFormMode, editingProviderId, providerForm,
+    providerModelCatalogLoading, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
+    providerMutationPendingRef, providerLoadGenerationRef, providerEditorGenerationRef, providerFormReturnFocusRef,
+    selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
+    setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
+    setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
+    setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
+    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setConversations, setContextEstimate,
+    acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
+    window, document, HTMLElement,
+  } = environment
+  function openProviderForm(provider?: ProviderRecord) {
+    const editorGeneration = ++providerEditorGenerationRef.current
+    setSettingsRegistry('providers')
+    providerFormReturnFocusRef.current = document.activeElement instanceof HTMLElement
+      ? document.activeElement
+      : null
+    const focusOwner = document.activeElement
+    if (provider) {
+      refreshRegistryProviderStatus(provider.id)
+      if (providerSupports(
+        providerPlugins.find((plugin) => plugin.type === provider.type),
+        'interactiveAuthentication',
+      )) setAuthenticationPluginType(provider.type)
+    } else {
+      selectedSettingsProviderIdRef.current = null
+      setSelectedSettingsProviderId(null)
+      setRegistryProviderStatus(null)
+      setRegistryStatusLoading(false)
+    }
+    setEditingProviderId(provider?.id ?? null)
+    setProviderForm(providerDraft(provider, providerPlugins))
+    setProviderFormErrors({})
+    setProviderModelCatalog(null)
+    setProviderModelCatalogLoading(false)
+    setProviderDiscoveryConnectionStatus(null)
+    setProviderError(null)
+    setProviderNotice(null)
+    setProviderFormMode(provider ? 'edit' : 'add')
+    window.requestAnimationFrame(() => {
+      // Opening owns initial focus only until an actual user focus change or a
+      // different editor generation. A delayed frame must not redirect typing.
+      if (providerEditorGenerationRef.current === editorGeneration && document.activeElement === focusOwner)
+        document.getElementById('provider-name')?.focus()
+    })
+  }
+
+  function closeProviderForm() {
+    const editorGeneration = ++providerEditorGenerationRef.current
+    const focusOwner = document.activeElement
+    const returnFocus = providerFormReturnFocusRef.current
+    providerFormReturnFocusRef.current = null
+    selectedSettingsProviderIdRef.current = null
+    setSelectedSettingsProviderId(null)
+    setRegistryProviderStatus(null)
+    setRegistryStatusLoading(false)
+    setProviderFormMode('closed')
+    setEditingProviderId(null)
+    setProviderFormErrors({})
+    setProviderModelCatalog(null)
+    setProviderModelCatalogLoading(false)
+    setProviderDiscoveryConnectionStatus(null)
+    window.requestAnimationFrame(() => {
+      if (providerEditorGenerationRef.current === editorGeneration && returnFocus?.isConnected
+          && (document.activeElement === focusOwner || !focusOwner?.isConnected && document.activeElement === document.body))
+        returnFocus.focus()
+    })
+  }
+
+  async function saveProvider(event: FormEvent) {
+    event.preventDefault()
+    if (providerMutation !== null || providerMutationPendingRef.current || providerFormMode === 'closed') return
+    const validation = validateProviderDraft(providerForm, providerPlugins)
+    setProviderFormErrors(validation)
+    if (Object.keys(validation).length > 0) {
+      const configurationKey = Object.keys(validation.configuration ?? {})[0]
+      const targetId = validation.name
+        ? 'provider-name'
+        : configurationKey
+          ? `provider-configuration-${configurationKey}`
+          : validation.model
+            ? 'provider-model'
+            : validation.requestTimeoutSeconds
+              ? 'provider-timeout'
+              : null
+      window.requestAnimationFrame(() => {
+        if (targetId) document.getElementById(targetId)?.focus()
+      })
+      return
+    }
+    const editing = providers.find((provider) => provider.id === editingProviderId)
+    if (editingProviderId !== null && !editing) {
+      setProviderError('The provider being edited is no longer in the current registry. Refresh the list before saving; no new provider was created.')
+      return
+    }
+    const editorGeneration = providerEditorGenerationRef.current
+    const operation = editing ? `edit:${editing.id}` : 'add'
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
+    setProviderMutation(operation)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      if (editing) {
+        await api<void>(`/api/providers/${encodeURIComponent(editing.id)}`, jsonRequest(
+          providerRequest(providerForm, editing.displayOrder, providerPlugins), 'PUT',
+        ))
+      } else {
+        await api<unknown>('/api/providers', jsonRequest(
+          providerRequest(providerForm, providers.length, providerPlugins),
+        ))
+      }
+      // Acknowledgement belongs to this write; the list read is ancillary.
+      acknowledgeContextControlChange()
+      // Navigation may have opened another form while the request was pending.
+      if (providerEditorGenerationRef.current === editorGeneration) closeProviderForm()
+      setProviderNotice(editing ? 'Provider saved.' : 'Provider added.')
+      const refreshed = await Promise.allSettled([loadProviders(), refreshGoalLedgerDeployment()])
+      if (refreshed.some((result) => result.status === 'rejected'))
+        setProviderError('The provider was saved, but its status could not be refreshed. Refresh the registry; do not repeat the creation.')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Provider could not be saved.'
+      setProviderError(providerEditorGenerationRef.current === editorGeneration
+        ? message
+        : `Earlier save for “${providerForm.name.trim()}” failed: ${message}`)
+    } finally {
+      providerMutationPendingRef.current = false
+      setProviderMutation(null)
+    }
+  }
+
+  function discoverProviderModels() {
+    if (providerMutation !== null || providerModelCatalogLoading || providerForm.type === 'automatic1111') return
+    const draft = { ...providerForm, model: 'model-discovery' }
+    const validation = validateProviderDraft(draft, providerPlugins)
+    delete validation.model
+    setProviderFormErrors(validation)
+    if (Object.keys(validation).length > 0) return
+    providerDiscoveryAbortRef.current?.abort()
+    const controller = new AbortController()
+    const request = { generation: providerEditorGenerationRef.current, source: captureProviderDiscoverySource(providerForm) }
+    providerDiscoveryAbortRef.current = controller
+    providerDiscoveryRequestRef.current = request
+    const isCurrent = () => providerDiscoveryRequestIsCurrent(request, providerDiscoveryRequestRef.current,
+      providerEditorGenerationRef.current, providerFormRef.current, controller.signal)
+    setProviderModelCatalogLoading(true)
+    setProviderDiscoveryConnectionStatus(null)
+    setProviderError(null)
+    void api<unknown>('/api/providers/model-catalog', { ...jsonRequest(providerRequest(draft, 0, providerPlugins)), signal: controller.signal })
+      .then((value) => {
+        if (!isCurrent()) return
+        const catalog = decodeProviderModelCatalog(value)
+        if (catalog.providerType !== providerForm.type) throw new Error('Provider model catalog returned for an unexpected plugin.')
+        setProviderModelCatalog(catalog)
+        const status = value && typeof value === 'object'
+          ? (value as { connectionStatus?: unknown }).connectionStatus : null
+        setProviderDiscoveryConnectionStatus(status === 'reachable' || status === 'unavailable' ? status : null)
+        const model = catalog.models.find((item) => item.isDefault === true) ?? catalog.models[0]
+        if (model) setProviderForm((current) => providerDiscoverySourceMatches(request.source, current) ? { ...current, model: model.id } : current)
+        else setProviderError(catalog.error ?? 'Provider returned no selectable models.')
+      })
+      .catch((error: unknown) => {
+        if (!isCurrent()) return
+        setProviderModelCatalog(null)
+        setProviderDiscoveryConnectionStatus(null)
+        setProviderError(error instanceof Error ? error.message : 'Provider model catalog could not be loaded.')
+      })
+      .finally(() => {
+        if (!isCurrent()) return
+        providerDiscoveryRequestRef.current = null
+        providerDiscoveryAbortRef.current = null
+        setProviderModelCatalogLoading(false)
+      })
+  }
+
+  async function mutateProvider(path: string, method: 'PUT' | 'DELETE', operation: string, success: string) {
+    if (providerMutation !== null || providerMutationPendingRef.current) return false
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
+    setProviderMutation(operation)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      await api<void>(path, { method })
+      acknowledgeContextControlChange()
+      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
+      if (method === 'PUT' && operation.startsWith('default-chat:')) {
+        try {
+          setProviderStatus(await api<ProviderStatus>('/api/provider/status'))
+        } catch {
+          // The registry change succeeded; the global status summary is informational.
+        }
+      }
+      setProviderNotice(success)
+      return true
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider change failed.')
+      return false
+    } finally {
+      providerMutationPendingRef.current = false
+      setProviderMutation(null)
+    }
+  }
+
+  async function refreshGoalLedgerDeployment() {
+    try {
+      setGoalLedgerDeployment(await api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'))
+    } catch {
+      setGoalLedgerDeployment(null)
+    }
+  }
+
+  async function deleteProvider(provider: ProviderRecord) {
+    if (providerMutation !== null || providerMutationPendingRef.current) return
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
+    setProviderMutation(`delete:${provider.id}`)
+    setProviderError(null)
+    setProviderNotice(null)
+    let removed = false
+    try {
+      const path = `/api/providers/${encodeURIComponent(provider.id)}`
+      const preview = await api<ProviderDeletionPreview>(`${path}/deletion-preview`)
+      if (selectedSettingsProviderIdRef.current !== provider.id) return
+      if (preview.providerId !== provider.id) throw new Error('Provider removal preview did not match the selected provider.')
+      const blocker = providerDeletionBlocker(preview)
+      if (blocker) {
+        setProviderError(blocker)
+        return
+      }
+      if (!window.confirm(providerDeletionConfirmation(preview))) return
+      await api<void>(providerDeletionPath(preview), { method: 'DELETE' })
+      acknowledgeContextControlChange()
+      removed = true
+      if (selectedSettingsProviderIdRef.current === provider.id) closeProviderForm()
+      await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
+      const agentId = selectedAgentIdRef.current
+      if (agentId) {
+        const updated = await api<Conversation[]>(`/api/agents/${encodeURIComponent(agentId)}/conversations`)
+        if (selectedAgentIdRef.current === agentId) {
+          const byId = new Map(updated.map((conversation) => [conversation.id, conversation]))
+          setConversations((current) => current.map((conversation) => conversation.providerId === provider.id
+            ? byId.get(conversation.id) ?? conversation
+            : conversation))
+          setContextEstimate(null)
+        }
+      }
+      setProviderNotice('Provider removed. Conversations and historical attribution were preserved.')
+    } catch (error) {
+      const message = error instanceof Error ? error.message : 'Provider removal failed.'
+      setProviderError(removed ? `Provider was removed, but refreshing the updated conversations failed: ${message}` : message)
+    } finally {
+      providerMutationPendingRef.current = false
+      setProviderMutation(null)
+    }
+  }
+
+  async function reorderProvider(providerId: string, direction: -1 | 1) {
+    if (providerMutation !== null || providerMutationPendingRef.current) return
+    const providerIds = reorderedProviderIds(providers, providerId, direction)
+    if (!providerIds) return
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
+    setProviderMutation(`reorder:${providerId}`)
+    setProviderError(null)
+    setProviderNotice(null)
+    try {
+      await api<void>('/api/providers/reorder', jsonRequest({ providerIds }, 'PUT'))
+      await loadProviders()
+      setProviderNotice('Provider order saved.')
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider order could not be saved.')
+    } finally {
+      providerMutationPendingRef.current = false
+      setProviderMutation(null)
+    }
+  }
+  return {
+    openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider,
+    refreshGoalLedgerDeployment, deleteProvider, reorderProvider,
+  }
+}
+
+/** Runtime settings form fields as entered (strings) and their setters. */
+export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'> & {
+  runtimeSettings: RuntimeSettings | null
+  providerStatus: ProviderStatus | null
+  settingsSaving: boolean
+  settingsValidation: string | null
+  settingsValidationTarget: string | null
+  settingsTokens: string
+  settingsForegroundExecSeconds: string
+  settingsBackgroundExecSeconds: string
+  settingsInteractiveSessionLimit: string
+  settingsArchiveSummaryCharacters: string
+  settingsRecentSummaryCharacters: string
+  settingsGoalLedgerMaxTokens: string
+  settingsGoalLedgerMode: GoalLedgerDeploymentStatus['mode']
+  settingsGoalLedgerEnableThinking: boolean
+  settingsCompactionEnableThinking: boolean
+  settingsGoalLedgerPromptCaching: boolean
+  settingsCompactionPromptCaching: boolean
+  settingsMemoryPromptCaching: boolean
+  settingsSkillLearningPromptCaching: boolean
+  /** Reads advance it; a write invalidates every older read. */
+  settingsRequestGenerationRef: Ref<number>
+  /** Held for the whole write; reads started meanwhile are skipped. */
+  settingsWritePendingRef: Ref<boolean>
+  setRuntimeSettings: Setter<RuntimeSettings | null>
+  setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
+  setProviderStatus: Setter<ProviderStatus | null>
+  setSettingsLoading: Setter<boolean>
+  setSettingsSaving: Setter<boolean>
+  setSettingsError: Setter<string | null>
+  setSettingsStatus: Setter<string | null>
+  setSettingsPercentage: Setter<string>
+  setSettingsTokens: Setter<string>
+  setSettingsForegroundExecSeconds: Setter<string>
+  setSettingsBackgroundExecSeconds: Setter<string>
+  setSettingsInteractiveSessionLimit: Setter<string>
+  setSettingsArchiveSummaryCharacters: Setter<string>
+  setSettingsRecentSummaryCharacters: Setter<string>
+  setSettingsGoalLedgerMaxTokens: Setter<string>
+  setSettingsGoalLedgerMode: Setter<GoalLedgerDeploymentStatus['mode']>
+  setSettingsGoalLedgerEnableThinking: Setter<boolean>
+  setSettingsCompactionEnableThinking: Setter<boolean>
+  setSettingsGoalLedgerPromptCaching: Setter<boolean>
+  setSettingsCompactionPromptCaching: Setter<boolean>
+  setSettingsMemoryPromptCaching: Setter<boolean>
+  setSettingsSkillLearningPromptCaching: Setter<boolean>
+  acknowledgeContextControlChange: () => void
+  api: typeof defaultApi
+}
+
+export function createRuntimeSettingsActions(environment: RuntimeSettingsEnvironment) {
+  const {
+    runtimeSettings, providerStatus, settingsSaving, settingsValidation, settingsValidationTarget, settingsTokens,
+    settingsForegroundExecSeconds, settingsBackgroundExecSeconds, settingsInteractiveSessionLimit,
+    settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens,
+    settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
+    settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
+    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, setRuntimeSettings,
+    setGoalLedgerDeployment, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
+    setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
+    setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
+    setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsGoalLedgerMode,
+    setSettingsGoalLedgerEnableThinking, setSettingsCompactionEnableThinking, setSettingsGoalLedgerPromptCaching,
+    setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
+    acknowledgeContextControlChange, api, window, document,
+  } = environment
+  async function loadRuntimeSettings() {
+    if (settingsWritePendingRef.current) return
+    const generation = ++settingsRequestGenerationRef.current
+    setSettingsLoading(true)
+    setSettingsError(null)
+    try {
+      const [settingsResult, ledgerResult] = await Promise.allSettled([
+        api<RuntimeSettings>('/api/settings'),
+        api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
+      ])
+      if (generation !== settingsRequestGenerationRef.current) return
+      if (settingsResult.status === 'rejected') throw settingsResult.reason
+      const loaded = settingsResult.value
+      setRuntimeSettings(loaded)
+      setGoalLedgerDeployment(ledgerResult.status === 'fulfilled' ? ledgerResult.value : null)
+      setSettingsTokens(String(loaded.reservedCompletionTokens))
+      setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
+      setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
+      setSettingsInteractiveSessionLimit(String(loaded.interactiveSessionLimit))
+      setSettingsArchiveSummaryCharacters(String(loaded.archiveSummaryTargetCharacters))
+      setSettingsRecentSummaryCharacters(String(loaded.recentSummaryTargetCharacters))
+      setSettingsGoalLedgerMaxTokens(String(loaded.goalLedgerMaxTokens))
+      setSettingsGoalLedgerMode(loaded.goalLedgerMode)
+      setSettingsGoalLedgerEnableThinking(loaded.goalLedgerEnableThinking)
+      setSettingsCompactionEnableThinking(loaded.compactionEnableThinking)
+      setSettingsGoalLedgerPromptCaching(loaded.goalLedgerPromptCaching)
+      setSettingsCompactionPromptCaching(loaded.compactionPromptCaching)
+      setSettingsMemoryPromptCaching(loaded.memoryPromptCaching)
+      setSettingsSkillLearningPromptCaching(loaded.skillLearningPromptCaching)
+      const percentage = reservePercentage(loaded.reservedCompletionTokens, providerStatus?.contextMaximum ?? null)
+      setSettingsPercentage(percentage === null ? '' : percentage.toFixed(2).replace(/\.?0+$/, ''))
+    } catch (error) {
+      if (generation === settingsRequestGenerationRef.current)
+        setSettingsError(error instanceof Error ? error.message : 'Settings could not be loaded.')
+    } finally {
+      if (generation === settingsRequestGenerationRef.current) setSettingsLoading(false)
+    }
+  }
+
+  async function saveRuntimeSettings(event: FormEvent) {
+    event.preventDefault()
+    if (!runtimeSettings || settingsSaving || settingsWritePendingRef.current) return
+    const tokens = Number(settingsTokens)
+    if (settingsValidation) {
+      setSettingsError(settingsValidation)
+      window.requestAnimationFrame(() => {
+        if (settingsValidationTarget) document.getElementById(settingsValidationTarget)?.focus()
+      })
+      return
+    }
+    settingsWritePendingRef.current = true
+    settingsRequestGenerationRef.current += 1
+    setSettingsLoading(false)
+    setSettingsSaving(true)
+    setSettingsError(null)
+    setSettingsStatus(null)
+    try {
+      const saved = await api<RuntimeSettings>('/api/settings', jsonRequest({
+        reservedCompletionTokens: tokens,
+        foregroundExecTimeoutSeconds: Number(settingsForegroundExecSeconds),
+        backgroundExecTimeoutSeconds: Number(settingsBackgroundExecSeconds),
+        interactiveSessionLimit: Number(settingsInteractiveSessionLimit),
+        archiveSummaryTargetCharacters: Number(settingsArchiveSummaryCharacters),
+        recentSummaryTargetCharacters: Number(settingsRecentSummaryCharacters),
+        goalLedgerMaxTokens: Number(settingsGoalLedgerMaxTokens),
+        goalLedgerMode: settingsGoalLedgerMode,
+        goalLedgerEnableThinking: settingsGoalLedgerEnableThinking,
+        compactionEnableThinking: settingsCompactionEnableThinking,
+        goalLedgerPromptCaching: settingsGoalLedgerPromptCaching,
+        compactionPromptCaching: settingsCompactionPromptCaching,
+        memoryPromptCaching: settingsMemoryPromptCaching,
+        skillLearningPromptCaching: settingsSkillLearningPromptCaching,
+        expectedRevision: runtimeSettings.revision,
+      }, 'PUT'))
+      acknowledgeContextControlChange()
+      setRuntimeSettings(saved)
+      setSettingsTokens(String(saved.reservedCompletionTokens))
+      setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
+      setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))
+      setSettingsInteractiveSessionLimit(String(saved.interactiveSessionLimit))
+      setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
+      setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
+      setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
+      setSettingsGoalLedgerMode(saved.goalLedgerMode)
+      setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
+      setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
+      setSettingsGoalLedgerPromptCaching(saved.goalLedgerPromptCaching)
+      setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
+      setSettingsMemoryPromptCaching(saved.memoryPromptCaching)
+      setSettingsSkillLearningPromptCaching(saved.skillLearningPromptCaching)
+      setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
+      // The saved override may be null (deployment fallback). Only the status
+      // endpoint resolves the effective mode, canary policy and provider state.
+      setGoalLedgerDeployment(null)
+      const refreshed = await Promise.allSettled([
+        api<ProviderStatus>('/api/provider/status'),
+        api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
+      ])
+      if (refreshed[0].status === 'fulfilled') setProviderStatus(refreshed[0].value)
+      if (refreshed[1].status === 'fulfilled') setGoalLedgerDeployment(refreshed[1].value)
+      if (refreshed.some((result) => result.status === 'rejected'))
+        setSettingsStatus('Settings saved. Live provider or goal-ledger status could not be refreshed; reopen Settings to retry.')
+    } catch (error) {
+      setSettingsError(error instanceof Error ? error.message : 'Settings could not be saved.')
+    } finally {
+      settingsWritePendingRef.current = false
+      setSettingsSaving(false)
+    }
+  }
+  return { loadRuntimeSettings, saveRuntimeSettings }
+}

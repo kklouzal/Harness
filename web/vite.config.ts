@@ -11,6 +11,11 @@ export default defineConfig({
             {
               name: 'vendor',
               test: /node_modules/,
+              // Only dependencies of the initial (static) graph. Without this tag the
+              // group merged the dynamically imported @xterm/xterm (~340 KB) with
+              // markdown's statically imported structured-clone helper, so the
+              // terminal library was modulepreloaded on every first load.
+              tags: ['$initial'],
               minSize: 100_000,
               maxSize: 350_000,
               priority: 10,

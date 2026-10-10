@@ -1,0 +1,149 @@
+import { memo, type FormEvent } from 'react'
+import type { Agent, Conversation } from './appTypes.ts'
+import type { PendingUserQuestion } from './notifications.ts'
+import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
+import { WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+
+type ConversationRailProps = {
+  agents: Agent[]
+  conversations: Conversation[]
+  pendingQuestions: PendingUserQuestion[]
+  selectedAgent: Agent | null
+  selectedConversation: Conversation | null
+  selectedConversationId: string | null
+  loadingConversations: boolean
+  editConversationTitle: string
+  conversationEditStatus: string | null
+  savingConversationId: string | null
+  deletingConversationId: string | null
+  selectedConversationMutating: boolean
+  selectedAgentMutating: boolean
+  conversationDeletionAllowed: boolean
+  conversationDeletionArmed: boolean
+  conversationDeletionAriaLabel: string | undefined
+  conversationTitle: string
+  newConversationAgentId: string
+  creatingConversation: boolean
+  newConversationAgentMutating: boolean
+  setEditConversationTitle: (value: string) => void
+  setConversationTitle: (value: string) => void
+  setNewConversationAgentId: (value: string) => void
+  updateConversation: (event: FormEvent) => void
+  createConversation: (event: FormEvent) => void
+  confirmConversationDeletion: () => void
+  selectConversation: (conversationId: string) => void
+  selectView: (view: WorkspaceViewId) => void
+  openChannelConversation: (agentId: string, conversationId: string) => void
+}
+
+/** Conversation directory and per-conversation controls. Memoized so transcript
+ * streaming and composer typing in the chat owner do not re-render the rail. */
+export const ConversationRail = memo(function ConversationRail({
+  agents, conversations, pendingQuestions, selectedAgent, selectedConversation, selectedConversationId,
+  loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
+  deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
+  conversationDeletionArmed, conversationDeletionAriaLabel, conversationTitle, newConversationAgentId,
+  creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
+  setNewConversationAgentId, updateConversation, createConversation, confirmConversationDeletion,
+  selectConversation, selectView, openChannelConversation,
+}: ConversationRailProps) {
+  return (
+    <WorkspaceRail labelledBy="conversations-title">
+      <WorkspaceHeader
+        actions={<span className="count-badge" aria-label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`}>{conversations.length}</span>}
+        title="Conversations"
+        titleId="conversations-title"
+      />
+      {pendingQuestions.length > 0 && <>
+        <p className="context-label">Needs input</p>
+        <div aria-label="Conversations needing input" className={workspaceClasses.list}>
+          {pendingQuestions.map((question) => (
+            <button
+              aria-current={question.conversationId === selectedConversationId
+                ? 'true' : undefined}
+              className={`${workspaceClasses.row} conversation-needs-input`}
+              key={question.executionId}
+              onClick={() => openChannelConversation(
+                question.agentId, question.conversationId)}
+              type="button"
+            >
+              <span className="agent-list-copy">
+                <strong>{question.conversationTitle}</strong>
+                <small>{question.agentName}</small>
+              </span>
+              <span className="needs-input-label">Needs input</span>
+            </button>
+          ))}
+        </div>
+      </>}
+      {!selectedAgent && (
+        <WorkspaceEmptyState description="Create an agent before starting a conversation." headingLevel="h3" title="No agent available">
+          <button onClick={() => selectView('agents')} type="button">Go to Agents</button>
+        </WorkspaceEmptyState>
+      )}
+      {selectedAgent && (
+        <>
+          <p className="context-label">For {selectedAgent.name}</p>
+          <div className={workspaceClasses.list}>
+            {loadingConversations && <p className="muted" role="status">Loading conversations…</p>}
+            {!loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}
+            {conversations.map((conversation) => (
+              <button
+                aria-current={conversation.id === selectedConversationId ? 'true' : undefined}
+                className={`${workspaceClasses.row}${pendingQuestions.some((question) =>
+                  question.conversationId === conversation.id) ? ' conversation-needs-input' : ''}`}
+                key={conversation.id}
+                onClick={() => selectConversation(conversation.id)}
+                type="button"
+              >
+                <strong>{conversation.title}</strong>
+                {pendingQuestions.some((question) => question.conversationId === conversation.id) &&
+                  <span className="needs-input-label">Needs input</span>}
+              </button>
+            ))}
+          </div>
+          {selectedConversation && (
+            <details className="conversation-controls">
+              <summary>Manage selected</summary>
+              <form className="edit-form" onSubmit={updateConversation}>
+                <label>Title<input maxLength={200} required value={editConversationTitle} onChange={(e) => setEditConversationTitle(e.target.value)} /></label>
+                <div className="form-actions">
+                  <button disabled={selectedConversationMutating || selectedAgentMutating} type="submit">
+                    {savingConversationId === selectedConversation.id ? 'Saving…' : 'Save title'}
+                  </button>
+                  {conversationEditStatus && <span role="status">{conversationEditStatus}</span>}
+                </div>
+                <button
+                  aria-label={conversationDeletionAriaLabel}
+                  className="danger-button"
+                  disabled={!conversationDeletionAllowed}
+                  onClick={confirmConversationDeletion}
+                  type="button"
+                >
+                  {deletingConversationId === selectedConversation.id
+                    ? 'Deleting…'
+                    : conversationDeletionArmed ? 'Confirm' : 'Delete conversation'}
+                </button>
+              </form>
+            </details>
+          )}
+          <details className="conversation-controls">
+            <summary>New conversation</summary>
+            <form className="create-form" onSubmit={createConversation}>
+              <label>
+                Agent
+                <select disabled={creatingConversation} required value={newConversationAgentId} onChange={(event) => setNewConversationAgentId(event.target.value)}>
+                  {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+                </select>
+              </label>
+              <label>Title<input disabled={creatingConversation} maxLength={200} required value={conversationTitle} onChange={(e) => setConversationTitle(e.target.value)} /></label>
+              <button disabled={creatingConversation || newConversationAgentMutating} type="submit">
+                {creatingConversation ? 'Creating…' : 'Create conversation'}
+              </button>
+            </form>
+          </details>
+        </>
+      )}
+    </WorkspaceRail>
+  )
+})

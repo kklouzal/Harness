@@ -44,15 +44,10 @@ test('failure categories are summarized without inventing a cause', () => {
     '17 provider_unavailable · 1 unclassified')
 })
 
-test('the recovery control stays mounted outside the status read and posts only from its explicit action', () => {
-  const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
+// Its placement outside the gated status (an acknowledgement survives a failing
+// status refresh) is a rendered contract: scripts/test-app-shell.mjs.
+test('the recovery control posts only from its explicit action', () => {
   const control = readFileSync(new URL('./CurationRecoveryControl.tsx', import.meta.url), 'utf8')
-  const mount = app.indexOf('<CurationRecoveryControl')
-  const curation = app.indexOf('className="wiki-curation-status"')
-  // Shown beside the failed count but mounted outside the gated maintenance
-  // fragment, so an acknowledgement survives a failing status refresh.
-  assert.ok(curation > 0 && curation < mount && mount < app.indexOf('{wikiMaintenance && <>', curation))
-  assert.match(app.slice(mount, app.indexOf('/>', mount)), /onSettled=\{\(\) => setWikiMaintenanceRefresh\(\(value\) => value \+ 1\)\}/)
   assert.equal(control.match(/requeueFailedCuration\(/g)?.length, 1)
   assert.match(control, /onClick=\{\(\) => void recover\(\)\}/)
   assert.doesNotMatch(control, /useEffect\(/)

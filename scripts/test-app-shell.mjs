@@ -1,0 +1,548 @@
+// Production App shell in isolated Chromium: code-split loading with the real
+// vite.config.ts, render isolation, view-owner lifetimes and shell behavior.
+// localhost-only HTTP/EventSource fixtures; no provider, no persisted data.
+// Run from web/: node ../scripts/test-app-shell.mjs (nonzero on any failure).
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createHash } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { COMPOSER_SESSION_KEY, encodeComposerSession } from '../web/src/composerSession.ts'
+import { WORKSPACE_NAVIGATION_KEY } from '../web/src/workspaceNavigation.ts'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { build, preview } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-app-shell-'))
+const checks = [], failures = []
+let browser, server
+
+const uuid = (n) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
+const agentA = uuid(1), agentB = uuid(2)
+const alpha = uuid(11), empty = uuid(12), beta = uuid(13)
+const stamp = (s) => new Date(Date.UTC(2026, 9, 1, 0, 0, s)).toISOString()
+const conversation = (id, agentId, title) => ({ id, ownerUserId: 'fixture-user', agentId, title,
+  providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null })
+const run = (id, conversationId, status, s, error = null) => ({ id, ownerUserId: 'fixture-user', conversationId, status,
+  createdAt: stamp(s), startedAt: stamp(s), completedAt: status === 'running' ? null : stamp(s + 1), error,
+  promptTokens: null, completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null,
+  providerMetrics: null, providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model',
+  providerReasoningEffort: null })
+const markdown = 'The change set is **verified**:\n\n- build passed\n- smoke passed\n\n| Check | Result |\n|---|---|\n| Unit | Passed |'
+const messages = {
+  [alpha]: Array.from({ length: 6 }, (_, i) => ({ id: uuid(100 + i), conversationId: alpha, runId: null, runSequence: null,
+    role: i % 2 ? 'assistant' : 'user', content: i % 2 ? markdown : `Question ${i}`, createdAt: stamp(i) })),
+  [empty]: [],
+  [beta]: [{ id: uuid(200), conversationId: beta, runId: null, runSequence: null, role: 'user', content: 'Beta question', createdAt: stamp(1) }],
+}
+// A failed historical run before a later succeeded one: history, not a live alert.
+const runs = {
+  [alpha]: [run(uuid(300), alpha, 'failed', 2, 'Historical provider timeout'), run(uuid(301), alpha, 'succeeded', 7)],
+  [empty]: [], [beta]: [],
+}
+const maintenance = {
+  curation: { readyExplicit: 0, readyDream: 0, delayed: 0, processing: 0, failed: 2, oldestReadyAt: null, nextRetryAt: null,
+    state: 'idle', completed: 1, applied: 1, alreadyRepresented: 0, notRetained: 0, headLastError: null,
+    failedErrors: [{ error: 'context_unavailable', count: 2 }] },
+  pageCount: 0, dreamBacklog: 0, pendingDreamPages: 0, delayedDreamPages: 0, stageOnePages: 0, stageTwoPages: 0,
+  stageThreePages: 0, activeDreamTranscripts: 0, idleTailHours: 6, stageDelayHours: 12, consolidationAssuranceDays: 30,
+  consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 64, consolidationProgress: null, transcripts: [],
+  dream: { status: 'failed', cutoffAt: stamp(0), conversationId: null, providerCalls: 1, callLimit: null, processedCount: 0,
+    skippedCount: 0, targetRevision: null, targetPageCount: 0, databasePages: 0, databasePageLimit: null, candidateCount: 0,
+    ambiguousCount: 0, chunkCount: 0, consolidationComplete: false, embeddingUnavailable: false, attempts: 1,
+    lastError: 'context_unavailable', completedAt: stamp(1), lastSucceededAt: null, nextDueAt: stamp(3600) },
+  consolidation: null,
+}
+const goalLedger = { updateId: 'update', attemptRevision: 1, status: 'succeeded', isolated: false,
+  attemptSourceMessageId: 'message', attemptSourceCreatedAt: stamp(0), error: null, startedAt: stamp(1), completedAt: stamp(2),
+  providerName: null, providerModel: null, revision: 1, processedThroughMessageId: 'message', processedThroughCreatedAt: stamp(0),
+  catchUpPending: false, failureHeld: false, ledger: { version: 3, scopeId: uuid(400), focus: 'Ship the release', goals: [] } }
+const snapshot = (conversationId, extra = {}) => ({ conversationId, agentId: agentA, messages: messages[conversationId],
+  runs: runs[conversationId], reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: [], compactions: [],
+  goalLedger: null, maintenanceFailures: [], ...extra })
+
+// Fake EventSource (events are emitted by the test) and a React DevTools hook
+// counting which named components rendered in each commit (unminified build).
+function pageSetup() {
+  const sources = []
+  window.__sources = sources
+  window.EventSource = class extends EventTarget {
+    static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
+    constructor(url) { super(); this.url = url; this.readyState = 1; this.onopen = null; this.onerror = null; sources.push(this)
+      queueMicrotask(() => this.onopen?.(new Event('open'))) }
+    close() { this.readyState = 2 }
+  }
+  window.__emit = (match, type, data) => {
+    const source = [...sources].reverse().find((item) => item.readyState !== 2 && item.url.includes(match))
+    if (!source) throw new Error('No open event source for ' + match)
+    source.dispatchEvent(new MessageEvent(type, { data: typeof data === 'string' ? data : JSON.stringify(data) }))
+  }
+  const counts = {}
+  window.__renders = counts
+  const component = (tag) => tag === 0 || tag === 1 || tag === 11 || tag === 14 || tag === 15
+  const name = (fiber) => { const type = fiber.type
+    return typeof type === 'function' ? type.displayName || type.name : type?.displayName || type?.type?.name || type?.render?.name || '' }
+  const record = (fiber) => { const key = name(fiber); if (key) counts[key] = (counts[key] ?? 0) + 1 }
+  const mounted = (fiber) => { for (let item = fiber; item; item = item.sibling) { if (component(item.tag)) record(item); if (item.child) mounted(item.child) } }
+  const visit = (next) => {
+    const previous = next.alternate
+    if (!previous) { if (component(next.tag)) record(next); if (next.child) mounted(next.child); return }
+    if (component(next.tag) && (next.flags & 1)) record(next)
+    if (next.child !== previous.child) for (let child = next.child; child; child = child.sibling) visit(child)
+  }
+  window.__REACT_DEVTOOLS_GLOBAL_HOOK__ = { supportsFiber: true, isDisabled: false, renderers: new Map(), inject: () => 1,
+    onScheduleFiberRoot() {}, onCommitFiberUnmount() {}, onPostCommitFiberRoot() {}, checkDCE() {},
+    onCommitFiberRoot(_id, fiberRoot) { const current = fiberRoot.current
+      if (!current.alternate) { if (current.child) mounted(current.child) }
+      else if (current.child !== current.alternate.child) for (let child = current.child; child; child = child.sibling) visit(child) } }
+}
+
+async function check(name, action) {
+  try { await action(); checks.push(name) } catch (error) { failures.push({ name, error: error.stack ?? String(error) }) }
+}
+
+try {
+  // Unminified so component names are observable; chunking is the real config.
+  await build({ root: root + '/web', configFile: root + '/web/vite.config.ts', logLevel: 'error',
+    build: { outDir: output, emptyOutDir: true, minify: false } })
+  server = await preview({ root: root + '/web', configFile: root + '/web/vite.config.ts', build: { outDir: output },
+    preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+  const lazyChunk = /\/assets\/(xterm|SettingsPanel|CronJobsView|HelpView|SkillLibraryView|MemoryWikiPanel|SkillModeSettings)-/
+  const indexHtml = await fs.readFile(path.join(output, 'index.html'), 'utf8')
+
+  async function open({ agents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
+    { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' }], viewport = { width: 1400, height: 1000 },
+  storage = null, clock = false } = {}) {
+    const context = await browser.newContext({ viewport, locale: 'en-US' })
+    const page = await context.newPage(); page.setDefaultTimeout(15000)
+    const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0 }
+    page.on('pageerror', (error) => state.errors.push(error.message))
+    if (clock) await page.clock.install()
+    await page.addInitScript(pageSetup)
+    if (storage) await page.addInitScript((entries) => { for (const [key, value] of entries) sessionStorage.setItem(key, value) }, storage)
+    await page.route('**/*', async (route) => {
+      const request = route.request(), url = new URL(request.url()), p = url.pathname
+      if (url.origin !== origin) { state.errors.push('External request ' + url.origin); return route.abort() }
+      state.requests.push({ method: request.method(), path: p, search: url.search })
+      for (const [pattern, gate] of state.hold) if (pattern.test(p)) await gate
+      for (const pattern of state.abort) if (pattern.test(p)) return route.abort()
+      if (!p.startsWith('/api/')) return route.continue()
+      const json = (value, status = 200) => route.fulfill({ status, json: value })
+      const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
+      if (conversationMatch) {
+        const [, id, tail] = conversationMatch
+        if (tail === 'messages') return json(messages[id] ?? [])
+        if (tail === 'runs') return json(runs[id] ?? [])
+        if (tail === 'compactions') return json([])
+        if (['reasoning-messages', 'tool-executions', 'exec-jobs', 'attachments'].includes(tail) && request.method() === 'GET') return json([])
+        if (tail === 'attachments') return json({ id: uuid(500), fileName: 'pasted.txt', mediaType: 'text/plain', kind: 'file',
+          previewable: false, byteLength: 5, sha256: 'a'.repeat(64), workspacePath: '/workspace/pasted.txt', createdAt: stamp(9) })
+        if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
+        if (tail === 'context-estimate') return json({ contextMaximum: 262144, promptTokens: 100, currentPromptTokens: 100,
+          candidateMessageTokens: 0, availableTokens: 262044 })
+        if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
+        if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
+        return json({ error: 'Unexpected conversation route ' + tail }, 404)
+      }
+      if (p === '/api/agents') return json(agents)
+      if (p === `/api/agents/${agentA}/conversations`) return json([conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
+      if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
+      if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
+      if (/\/memory-wiki\/directory$/.test(p)) return json({ pages: [], hasMore: false, nextCursor: null })
+      if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
+      if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
+      if (p === '/api/providers' && request.method() === 'POST') return json(null)
+      if (p === '/api/providers') return json([])
+      if (p === '/api/provider-plugins') return json([{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
+        supportedPurposes: ['chat'], configurationFields: [] }])
+      if (p === '/api/providers/provider-a/models') return json({ providerId: 'provider-a', providerType: 'codex', availability: 'available',
+        error: null, models: [{ id: 'fixture-model', name: null, displayName: null, description: null, contextMaximum: 262144,
+          supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
+      if (p === '/api/health/live') return json({ status: 'live' })
+      if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
+      if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
+      if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
+        contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'supported' })
+      if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
+        interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384,
+        goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
+        compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
+      if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
+        canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerName: 'Observer', providerModel: 'fixture-model' })
+      if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(p)) return json([])
+      if (p === '/api/push/configuration') return json({ enabled: false, publicKey: null })
+      if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
+      if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
+      if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
+      if (p === '/api/skills/settings') return json({ mode: 'shadow' })
+      if (p === '/api/skills') return json({ skills: [], hasMore: false, nextCursor: null })
+      if (p === '/api/skills/mining') return json({ pending: 0, completed: 0, failed: 0, stale: 0, calls: 0, promptTokens: 0,
+        completionTokens: 0, unknownUsageCalls: 0, lastFailure: null })
+      return json({ error: 'Outside this fixture' }, 404)
+    })
+    const gate = (pattern) => { let release; const promise = new Promise((resolve) => { release = resolve }); state.hold.set(pattern, promise)
+      return () => { state.hold.delete(pattern); release() } }
+    const counts = () => page.evaluate(() => ({ ...window.__renders }))
+    const delta = (before, after) => Object.fromEntries(Object.keys(after).map((key) => [key, after[key] - (before[key] ?? 0)]).filter(([, n]) => n))
+    const requested = (pattern) => state.requests.filter((request) => pattern.test(request.path + request.search))
+    return { context, page, state, gate, counts, delta, requested }
+  }
+
+  {
+    const { context, page, state, gate, counts, delta, requested } = await open()
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+
+    await check('first load preloads and requests no code-split view or terminal code', async () => {
+      assert.doesNotMatch(indexHtml, lazyChunk)
+      assert.deepEqual(requested(lazyChunk).map((request) => request.path), [])
+      const initial = requested(/^\/assets\/.+\.(js|css)$/)
+      assert.ok(initial.length > 0)
+      for (const request of initial) {
+        const text = await fs.readFile(path.join(output, request.path), 'utf8')
+        // xterm's helper textarea class appears in both its code and stylesheet.
+        assert.doesNotMatch(text, /xterm-helper-textarea/, `${request.path} carries the terminal library`)
+      }
+    })
+
+    await check('historical run failures are rendered without live alert roles', async () => {
+      await page.locator('.run-failure').first().waitFor()
+      assert.equal(await page.locator('[data-transcript-history] [role="alert"]').count(), 0)
+      assert.equal(await page.locator('.run-failure[role]').count(), 0)
+    })
+
+    await check('conversation selection controls expose their full values on hover', async () => {
+      assert.equal(await page.locator('#conversation-provider').getAttribute('title'), 'Fixture provider')
+      assert.equal(await page.locator('#conversation-model').getAttribute('title'), 'fixture-model')
+      assert.equal(await page.locator('#conversation-thinking').getAttribute('title'), 'Provider default')
+    })
+
+    await check('composer typing re-renders no transcript row or markdown', async () => {
+      const before = await counts()
+      await page.locator('#message').pressSequentially('isolated draft', { delay: 5 })
+      const rendered = delta(before, await counts())
+      assert.equal(await page.locator('#message').inputValue(), 'isolated draft')
+      for (const name of ['Markdown', 'TranscriptMessage', 'ChatTranscript', 'ConversationRail', 'ChatLiveTail'])
+        assert.equal(rendered[name] ?? 0, 0, `${name} rendered while typing: ${JSON.stringify(rendered)}`)
+      assert.ok((rendered.ChatComposer ?? 0) >= 'isolated draft'.length, JSON.stringify(rendered))
+      await page.locator('#message').fill('')
+    })
+
+    await check('streaming deltas re-render only the live tail; one markdown parse per delta', async () => {
+      await page.waitForTimeout(800) // let the draft's debounced context estimate settle first
+      const before = await counts()
+      const deltas = 8
+      for (let i = 0; i < deltas; i++) {
+        await page.evaluate(({ alpha, i }) => window.__emit(alpha, 'assistant-delta', { conversationId: alpha, runId: 'live-run',
+          sequence: i, text: i ? ` token ${i}` : 'Streaming **reply**', reset: i === 0, complete: false }), { alpha, i })
+        await page.waitForFunction((n) => document.querySelector('.partial-assistant')?.textContent?.includes(n ? `token ${n}` : 'Streaming'), i)
+      }
+      const rendered = delta(before, await counts())
+      assert.equal(rendered.Markdown, deltas, JSON.stringify(rendered))
+      for (const name of ['App', 'TranscriptMessage', 'ChatTranscript', 'ConversationRail', 'ChatComposer'])
+        assert.equal(rendered[name] ?? 0, 0, `${name} rendered while streaming: ${JSON.stringify(rendered)}`)
+    })
+
+    await check('a conversation switch reads execution scopes once; empty history disables context actions', async () => {
+      const before = requested(/execution-scopes/).length
+      await page.getByRole('button', { name: 'Empty conversation' }).click()
+      await page.getByText('No messages yet.').waitFor()
+      await page.waitForTimeout(300)
+      assert.deepEqual(requested(/execution-scopes/).slice(before).map((request) => request.path), [`/api/conversations/${empty}/execution-scopes`])
+      assert.equal(await page.getByRole('button', { name: 'Clear Ctx' }).isDisabled(), true)
+      assert.equal(await page.getByRole('button', { name: 'Compact' }).isDisabled(), true)
+      await page.getByRole('button', { name: 'Alpha conversation' }).click()
+      await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+      await page.waitForTimeout(300)
+      assert.equal(requested(new RegExp(`${alpha}/execution-scopes`)).length, 2) // initial load + return
+      assert.equal(await page.getByRole('button', { name: 'Compact' }).isDisabled(), false)
+    })
+
+    await check('pasting files into the composer uploads them through the attachment uploader', async () => {
+      await page.locator('#message').evaluate((element) => {
+        const data = new DataTransfer(); data.items.add(new File(['hello'], 'pasted.txt', { type: 'text/plain' }))
+        element.dispatchEvent(new ClipboardEvent('paste', { clipboardData: data, bubbles: true, cancelable: true }))
+      })
+      await page.getByRole('list', { name: 'Files ready to send' }).getByText('pasted.txt').waitFor()
+      assert.equal(state.requests.filter((request) => request.method === 'POST' && request.path === `/api/conversations/${alpha}/attachments`).length, 1)
+      assert.equal(await page.locator('#message').inputValue(), '')
+    })
+
+    await check('a skip link moves keyboard focus past the transcript to the composer', async () => {
+      await page.locator('body').evaluate((body) => { body.tabIndex = -1; body.focus(); body.removeAttribute('tabindex') })
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Skip to workspace')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Skip to message composer')
+      await page.keyboard.press('Enter')
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+    })
+
+    await check('the status menu closes on Escape and returns focus to its summary', async () => {
+      await page.locator('.system-status > summary').click()
+      assert.equal(await page.locator('.system-status').evaluate((element) => element.open), true)
+      await page.keyboard.press('Escape')
+      assert.equal(await page.locator('.system-status').evaluate((element) => element.open), false)
+      assert.equal(await page.evaluate(() => document.activeElement?.tagName), 'SUMMARY')
+    })
+
+    await check('Memory Wiki loads its view chunk on first use and keeps worded maintenance status', async () => {
+      await page.getByRole('button', { name: 'Memory Wiki', exact: true }).click()
+      await page.getByRole('heading', { name: 'Memory Wiki' }).waitFor()
+      assert.ok(requested(/\/assets\/MemoryWikiPanel-/).length >= 1)
+      await page.getByText('No matching Wiki pages.').waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Next topics' }).isDisabled(), true)
+      const directoryReads = requested(/memory-wiki\/directory/).length
+      await page.getByRole('button', { name: 'Refresh pages', exact: true }).click()
+      await page.waitForFunction(() => !document.querySelector('.wiki-topic-navigator[aria-busy="true"]'))
+      assert.equal(requested(/memory-wiki\/directory/).length, directoryReads + 1)
+      await page.getByRole('group', { name: 'Memory maintenance status' }).locator('summary').click()
+      await page.getByText('Dreaming · provider could not measure or admit the context').waitFor()
+      assert.equal(await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('context_unavailable', { exact: false }).count(), 0)
+    })
+
+    await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
+      await page.getByRole('button', { name: 'Requeue failed curation requests (2)' }).click()
+      await page.getByText(/Requeue acknowledged for 2 requests/).waitFor()
+      await page.getByText('Unavailable').waitFor() // the refresh after settling failed
+      assert.equal(state.requeued, 1)
+      assert.equal(await page.getByText(/Requeue acknowledged for 2 requests/).count(), 1)
+    })
+
+    await check('Settings shows a loading fallback while its chunk loads, then one Connections region', async () => {
+      const release = gate(/\/assets\/SettingsPanel-/)
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Loading Settings…' }).waitFor()
+      release()
+      await page.getByRole('heading', { name: 'Settings', exact: true }).waitFor()
+      await page.getByRole('heading', { name: 'Managed HTTPS' }).waitFor()
+      assert.equal(await page.getByRole('region', { name: 'Connections' }).count(), 1)
+    })
+
+    await check('a disabled goal-ledger mode is not shown as a healthy chip', async () => {
+      await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click()
+      const chip = page.locator('.goal-ledger-deployment .status-chip')
+      await chip.waitFor()
+      assert.equal(await chip.textContent(), 'disabled')
+      assert.doesNotMatch(await chip.getAttribute('class'), /\b(reachable|unavailable)\b/)
+    })
+
+    await check('provider draft controls are disabled while an admitted save is pending', async () => {
+      await page.getByRole('button', { name: /Add provider/ }).click()
+      await page.locator('#provider-name').fill('Pending provider')
+      await page.locator('#provider-model').fill('pending-model')
+      const release = gate(/^\/api\/providers$/)
+      await page.getByRole('button', { name: 'Save provider' }).click()
+      await page.waitForFunction(() => document.querySelector('form[aria-labelledby="provider-form-title"] button[type="submit"]')?.textContent === 'Saving…')
+      const enabled = await page.locator('form[aria-labelledby="provider-form-title"]').evaluate((form) =>
+        [...form.querySelectorAll('input, select')].filter((control) => !control.disabled).map((control) => control.id || control.getAttribute('aria-label')))
+      release()
+      assert.deepEqual(enabled, [])
+      await page.locator('form[aria-labelledby="provider-form-title"]').waitFor({ state: 'detached' })
+    })
+
+    await check('a failed view chunk is contained to that view and the shell keeps working', async () => {
+      state.abort.add(/\/assets\/HelpView-/)
+      await page.getByRole('button', { name: 'Help', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'Help is unavailable' }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Reload Harness' }).count(), 1)
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+      state.abort.clear()
+    })
+
+    await check('Cron and Skill Library load their own chunks on first use', async () => {
+      await page.getByRole('button', { name: 'Cron', exact: true }).click()
+      await page.locator('[data-view="cron"]').waitFor()
+      assert.ok(requested(/\/assets\/CronJobsView-/).length >= 1)
+      await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
+      await page.locator('[data-view="skill-library"]').waitFor()
+      assert.ok(requested(/\/assets\/SkillLibraryView-/).length >= 1)
+    })
+
+    await check('switching views does not re-send the unchanged conversation context estimate', async () => {
+      await page.waitForTimeout(800)
+      const estimates = () => requested(/context-estimate$/).length
+      const before = estimates()
+      for (const view of ['Settings', 'Chat', 'Memory Wiki', 'Chat', 'Settings', 'Chat']) {
+        await page.getByRole('button', { name: view, exact: true }).click()
+        if (view === 'Chat') await page.locator('[data-transcript-key]').first().waitFor()
+        else await page.getByRole('heading', { name: view }).first().waitFor()
+        await page.waitForTimeout(700)
+      }
+      assert.equal(estimates() - before, 0)
+    })
+
+    await check('selecting an agent outside Chat loads no conversation until Chat is shown', async () => {
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.getByRole('button', { name: /^Beta agent/ }).click()
+      await page.locator('#edit-agent-name').waitFor()
+      await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Beta agent')
+      await page.waitForTimeout(500)
+      assert.ok(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length >= 1)
+      assert.equal(requested(new RegExp(`/api/conversations/${beta}/`)).length, 0)
+      assert.equal(await page.evaluate((beta) => window.__sources.some((source) => source.url.includes(beta)), beta), false)
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.locator('[data-transcript-key]').first().waitFor()
+      assert.ok(requested(new RegExp(`/api/conversations/${beta}/messages`)).length >= 1)
+    })
+
+    await check('browser history moves between views and a reload reopens the routed view', async () => {
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      await page.getByRole('button', { name: 'Cron', exact: true }).click()
+      await page.locator('[data-view="cron"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/cron')
+      await page.goBack()
+      await page.locator('[data-view="chat"]').waitFor()
+      assert.equal(new URL(page.url()).hash, '#/chat')
+      await page.goForward()
+      await page.locator('[data-view="cron"]').waitFor()
+      // (Help's chunk failed earlier in this session; Cron's is loaded.)
+      // An in-page fragment (skip link target) is not a route and keeps the view.
+      await page.locator('body').evaluate((body) => { body.tabIndex = -1; body.focus(); body.removeAttribute('tabindex') })
+      await page.keyboard.press('Tab'); await page.keyboard.press('Enter')
+      assert.equal(new URL(page.url()).hash, '#workspace')
+      await page.goBack()
+      assert.equal(await page.locator('[data-view="cron"]').count(), 1)
+      await page.reload()
+      await page.locator('[data-view="cron"]').waitFor()
+    })
+
+    await check('no page errors in the shell session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  {
+    const { context, page, state, requested } = await open()
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('goal history requests the snapshot scope without a run selector', async () => {
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
+      await page.locator('.goal-ledger-inspector > summary').click()
+      const read = page.waitForRequest((request) => /\/goals\?/.test(request.url()))
+      await page.locator('.goal-history > summary').click()
+      await read
+      await page.waitForFunction(() => !document.querySelector('.goal-history [role="status"]'))
+      assert.equal(await page.locator('.goal-history [role="alert"]').count(), 0)
+      const goals = requested(/\/goals\?/)
+      assert.equal(goals.length, 1)
+      assert.equal(new URLSearchParams(goals[0].search).has('runId'), false)
+    })
+
+    await check('the interactive terminal library and stylesheet load only when a terminal is opened', async () => {
+      const live = run(uuid(302), alpha, 'running', 8)
+      const session = { sessionId: uuid(600), agentId: agentA, runId: live.id, command: 'bash', status: 'running', exitCode: null,
+        outputBytes: 0, rows: 24, columns: 80, startedAt: stamp(8), completedAt: null, error: null }
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha,
+        data: snapshot(alpha, { runs: [...runs[alpha], live], interactiveSessions: [session] }) })
+      assert.equal(requested(/\/assets\/xterm-/).length, 0)
+      await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
+      await page.getByRole('button', { name: `Show live terminal ${session.sessionId}` }).click()
+      await page.waitForFunction(() => document.querySelector('.xterm'))
+      assert.ok(requested(/\/assets\/xterm-.*\.js$/).length >= 1)
+      assert.ok(requested(/\/assets\/xterm-.*\.css$/).length >= 1)
+      await page.getByRole('button', { name: `Hide live terminal ${session.sessionId}` }).click()
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
+    })
+
+    await check('no page errors in the goal and terminal session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  {
+    const { context, page, state, requested } = await open({ agents: [] })
+    await page.goto(origin)
+    await check('Skill Library opens without any agent', async () => {
+      await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
+      await page.locator('[data-view="skill-library"]').waitFor()
+      assert.ok(requested(/^\/api\/skills$/).length >= 1)
+      assert.equal(requested(/^\/api\/agents\/.+/).length, 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open({ viewport: { width: 360, height: 800 } })
+    await page.goto(origin)
+    await check('the status summary keeps an accessible name at narrow widths', async () => {
+      const name = await page.locator('.system-status > summary').evaluate((summary) => [...summary.children]
+        .filter((child) => getComputedStyle(child).display !== 'none').map((child) => child.textContent.trim()).filter(Boolean).join(' '))
+      assert.match(name, /System status/)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    // A restored selection with a queued turn: nothing is sent before that
+    // conversation's runs are observed, and a running run then holds the turn.
+    const queued = encodeComposerSession({ drafts: {}, queues: { [alpha]: [{ id: 'queued-turn-1', content: 'Queued work', phase: 'pending' }] },
+      conversations: { [alpha]: { agentId: agentA, title: 'Alpha conversation' } } })
+    const navigation = JSON.stringify({ view: 'settings', agentId: agentA, conversationId: alpha, settingsSection: 'connections',
+      settingsRegistry: 'providers', wikiPageId: null })
+    runs[alpha].push(run(uuid(303), alpha, 'running', 9))
+    const { context, page, state, gate, requested } = await open({ storage: [[COMPOSER_SESSION_KEY, queued], [WORKSPACE_NAVIGATION_KEY, navigation]] })
+    const release = gate(new RegExp(`/api/conversations/${alpha}/runs$`))
+    await page.goto(origin)
+    await check('queued turns wait for the conversation run state before dispatch', async () => {
+      await page.waitForFunction(() => document.querySelector('[data-view="settings"]') || document.querySelector('[role="status"]'))
+      await page.waitForFunction((alpha) => window.__sources.some((source) => source.url.includes(alpha)), alpha)
+      await page.waitForTimeout(400)
+      assert.equal(requested(/\/turns$/).length, 0, 'sent before run state was observed')
+      release()
+      await page.waitForFunction(() => true)
+      await page.waitForTimeout(400)
+      assert.equal(requested(/\/turns$/).length, 0, 'sent while a run is running')
+      assert.deepEqual(state.errors, [])
+    })
+    runs[alpha].pop()
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open({ clock: true })
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('an invalid snapshot reconnects with bounded backoff and a visible notice', async () => {
+      const sourcesFor = () => page.evaluate((alpha) => window.__sources.filter((source) => source.url.includes(alpha)).length, alpha)
+      const initial = await sourcesFor()
+      await page.evaluate((alpha) => window.__emit(alpha, 'conversation-state', '{"conversationId":"other"}'), alpha)
+      await page.getByRole('alert').filter({ hasText: 'reconnecting (attempt 1 of 3)' }).waitFor()
+      await page.clock.runFor(2_100)
+      await page.waitForFunction(({ alpha, initial }) => window.__sources.filter((source) => source.url.includes(alpha)).length > initial, { alpha, initial })
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha) })
+      await page.waitForFunction(() => ![...document.querySelectorAll('[role="alert"]')].some((element) => element.textContent.includes('Live updates')))
+      for (let attempt = 1; attempt <= 4; attempt++) {
+        await page.evaluate((alpha) => window.__emit(alpha, 'conversation-state', 'not json'), alpha)
+        if (attempt <= 3) {
+          await page.getByRole('alert').filter({ hasText: `reconnecting (attempt ${attempt} of 3)` }).waitFor()
+          await page.clock.runFor(2_000 * 2 ** (attempt - 1) + 100)
+          await page.waitForFunction(({ alpha, count }) => window.__sources.filter((source) => source.url.includes(alpha)).length >= count, { alpha, count: initial + 1 + attempt })
+        }
+      }
+      await page.getByRole('alert').filter({ hasText: 'Live updates returned invalid responses and were stopped' }).waitFor()
+      assert.equal(await sourcesFor(), initial + 4)
+      assert.equal(await page.getByRole('button', { name: 'Reload conversation' }).count(), 1)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+} catch (error) {
+  failures.push({ name: 'harness', error: error.stack ?? String(error) })
+} finally {
+  const cleanup = await Promise.allSettled([browser?.close(),
+    server ? new Promise((resolve, reject) => server.httpServer.close((error) => error ? reject(error) : resolve())) : undefined,
+    fs.rm(output, { recursive: true, force: true })])
+  for (const result of cleanup) if (result.status === 'rejected') failures.push({ name: 'cleanup', error: String(result.reason) })
+}
+const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/ChatWorkspace.tsx', 'web/vite.config.ts',
+  'scripts/test-app-shell.mjs'].map(async (source) => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
+console.log(JSON.stringify({ checks, failures, node: process.version, chromium: browser?.version(), sources,
+  scope: 'Production build (unminified for component names) with the repository vite.config.ts and isolated fixtures.' }, null, 2))
+if (failures.length) process.exitCode = 1

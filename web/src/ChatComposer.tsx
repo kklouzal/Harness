@@ -1,0 +1,266 @@
+import { memo, type ClipboardEvent, type Dispatch, type FormEvent, type KeyboardEvent, type RefObject, type SetStateAction } from 'react'
+import type { Attachment, Run } from './appTypes.ts'
+import { shouldSubmitComposerKey } from './appState.ts'
+import { setComposerDraft } from './composerDrafts.ts'
+import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
+import { providerMetricsLabel } from './providerTelemetry.ts'
+import { AttachmentInlineMedia, attachmentKindLabel, compactByteCount } from './AppPrimitives.tsx'
+
+export type ExecutionScopes = {
+  conversationId: string
+  selectionRequired: boolean
+  scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[]
+}
+
+type ChatComposerProps = {
+  selectedConversationId: string | null
+  messageLabel: string
+  messageContent: string
+  executionScopes: ExecutionScopes | null
+  resumeRuns: Record<string, string>
+  editedQueuedTurn: QueuedTurn | null
+  queuedTurns: QueuedTurn[]
+  failedQueuedTurn: QueuedTurn | null
+  steeringQueuedTurnId: string | null
+  stagedAttachments: Attachment[]
+  uploadingAttachments: boolean
+  attachmentError: string | null
+  attachmentInputRef: RefObject<HTMLInputElement | null>
+  /** History is loading or empty, so there is no context to clear or compact. */
+  contextEmpty: boolean
+  contextStatus: string
+  latestRun: Run | null
+  activeRun: Run | null
+  pendingCompaction: boolean
+  expandReasoningBlocks: boolean
+  clearingContext: boolean
+  manualCompacting: boolean
+  setComposerDrafts: Dispatch<SetStateAction<Record<string, string>>>
+  setResumeRuns: Dispatch<SetStateAction<Record<string, string>>>
+  setExpandReasoningBlocks: (value: boolean) => void
+  postMessage: (event: FormEvent) => void
+  cancelQueuedTurnEdit: () => void
+  uploadAttachments: (files: Iterable<File> | null) => void
+  removeStagedAttachment: (attachmentId: string) => void
+  retryFailedQueuedTurn: () => void
+  steerQueuedHead: () => void
+  beginQueuedTurnEdit: (turn: QueuedTurn) => void
+  discardQueuedTurn: (turnId: string) => void
+  clearConversationContext: () => void
+  compactConversation: () => void
+}
+
+/** The selected conversation's composer and local turn queue. Memoized so
+ * streaming output re-renders only the live transcript tail, not this form. */
+export const ChatComposer = memo(function ChatComposer({
+  selectedConversationId, messageLabel, messageContent, executionScopes, resumeRuns, editedQueuedTurn,
+  queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
+  attachmentError, attachmentInputRef, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
+  expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
+  setExpandReasoningBlocks, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
+  retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
+  compactConversation,
+}: ChatComposerProps) {
+  return (
+    <form className="message-form" onSubmit={postMessage}>
+      <label htmlFor="message">{messageLabel}</label>
+      {executionScopes?.conversationId === selectedConversationId && executionScopes.scopes.some((scope) => scope.kind === 'isolated') && (
+        <label>
+          Context to continue
+          <select value={resumeRuns[selectedConversationId!] ?? (executionScopes.selectionRequired ? '' : executionScopes.scopes.find((scope) => scope.kind === 'ordinary')?.resumeRunId ?? '')}
+            onChange={(event) => setResumeRuns((current) => ({ ...current, [selectedConversationId!]: event.target.value }))}>
+            {executionScopes.selectionRequired && <option value="">Choose a context</option>}
+            {executionScopes.scopes.map((scope) => <option key={scope.resumeRunId} value={scope.resumeRunId}>
+              {scope.kind === 'ordinary' ? 'Ordinary conversation' : `${new Date(scope.createdAt).toLocaleString()} · ${scope.resumeRunId.slice(0, 8)}`}
+            </option>)}
+          </select>
+        </label>
+      )}
+      {editedQueuedTurn && (
+        <div className="queue-edit-banner" role="status">
+          Editing queued message {queuedTurns.findIndex((turn) =>
+            turn.id === editedQueuedTurn.id) + 1}; saving keeps its queue position.
+          <button onClick={cancelQueuedTurnEdit} type="button">Cancel edit</button>
+        </div>
+      )}
+      <textarea
+        aria-describedby="message-queue-status"
+        aria-keyshortcuts="Enter"
+        id="message"
+        maxLength={20000}
+        rows={2}
+        value={messageContent}
+        onChange={(event) => {
+          const conversationId = selectedConversationId
+          if (!conversationId) return
+          setComposerDrafts((current) => setComposerDraft(current, conversationId, event.target.value))
+        }}
+        onPaste={(event: ClipboardEvent<HTMLTextAreaElement>) => {
+          const files = Array.from(event.clipboardData.files)
+          if (files.length === 0) return
+          event.preventDefault()
+          void uploadAttachments(files)
+        }}
+        onKeyDown={(event: KeyboardEvent<HTMLTextAreaElement>) => {
+          if (!shouldSubmitComposerKey(
+            event.key,
+            event.shiftKey,
+            event.nativeEvent.isComposing,
+            event.nativeEvent.keyCode,
+          )) return
+          event.preventDefault()
+          event.currentTarget.form?.requestSubmit()
+        }}
+      />
+      <div className="attachment-controls">
+        <input
+          disabled={Boolean(editedQueuedTurn)}
+          hidden
+          multiple
+          onChange={(event) => void uploadAttachments(event.target.files)}
+          ref={attachmentInputRef}
+          type="file"
+        />
+        <button
+          disabled={Boolean(editedQueuedTurn) || uploadingAttachments || stagedAttachments.length >= 6}
+          onClick={() => attachmentInputRef.current?.click()}
+          type="button"
+        >
+          {uploadingAttachments ? 'Uploading…' : 'Attach files'}
+        </button>
+        <span>Up to 6 files, 25 MiB each, 150 MiB total. Paste files into the message box to attach them.</span>
+      </div>
+      {stagedAttachments.length > 0 && (
+        <ul className="staged-attachments" aria-label="Files ready to send">
+          {stagedAttachments.map((attachment) => (
+            <li key={attachment.id}>
+              <div className="attachment-item-main">
+                <AttachmentInlineMedia attachment={attachment} />
+                <span>
+                  <strong>{attachment.fileName}</strong>
+                  <small>{attachmentKindLabel(attachment.kind)} · {attachment.mediaType ?? 'type unknown'} · {compactByteCount(attachment.byteLength)}</small>
+                </span>
+              </div>
+              <button
+                aria-label={`Remove ${attachment.fileName}`}
+                onClick={() => void removeStagedAttachment(attachment.id)}
+                type="button"
+              >Remove</button>
+            </li>
+          ))}
+        </ul>
+      )}
+      {attachmentError && <p className="attachment-error" role="alert">{attachmentError}</p>}
+      <div className="queue-status" id="message-queue-status">
+        <span aria-atomic="true" aria-live="polite" className="composer-status-text" role="status"
+          title="Exact measurement of a stored-context server snapshot; excludes the draft and transient runtime metadata. Observed changes invalidate it. Private skill delivery, other-tab changes and provider runtime changes may require a new snapshot. Output space is not reserved; not live usage or a compaction countdown.">
+          {contextStatus}
+        </span>
+        {latestRun?.cachedPromptTokens !== null && latestRun?.cachedPromptTokens !== undefined && (
+          <span className="cache-status" role="status">
+            Prompt cache · {latestRun.cachedPromptTokens.toLocaleString()} cached token{latestRun.cachedPromptTokens === 1 ? '' : 's'}
+          </span>
+        )}
+        {latestRun?.cacheWritePromptTokens !== null && latestRun?.cacheWritePromptTokens !== undefined && (
+          <span className="cache-status">
+            Prompt cache · {latestRun.cacheWritePromptTokens.toLocaleString()} written token{latestRun.cacheWritePromptTokens === 1 ? '' : 's'}
+          </span>
+        )}
+        {latestRun?.providerMetrics && (
+          <span className="provider-metrics-status" role="status"
+            title="Counts and native timings describe the latest provider call. Client-observed TTFT runs from request dispatch to the first meaningful text, reasoning, or tool-call output. Derived rates are backend-computed phase averages for that same call; derived input excludes cached tokens.">
+            {providerMetricsLabel(latestRun.providerMetrics)}
+          </span>
+        )}
+        {failedQueuedTurn && (
+          <span className="queue-actions">
+            <button className="queue-retry" onClick={retryFailedQueuedTurn} type="button">
+              Retry
+            </button>
+          </span>
+        )}
+      </div>
+      {queuedTurns.length > 0 && (
+        <ol aria-label="Queued turns" className="queued-turn-list">
+          {queuedTurns.map((turn, index) => (
+            <li className={turn.phase === 'editing' ? 'editing' : undefined} key={turn.id}>
+              <span className="queued-turn-preview">
+                {index + 1}. {queuedTurnPreview(turn.content)}{(turn.attachmentIds?.length ?? 0) > 0
+                  ? ` · ${turn.attachmentIds!.length} file${turn.attachmentIds!.length === 1 ? '' : 's'}`
+                  : ''}
+              </span>
+              <span className="queued-turn-phase">
+                {steeringQueuedTurnId === turn.id
+                  ? 'Steering'
+                  : turn.phase === 'dispatching'
+                    ? 'Sending'
+                    : turn.phase === 'editing'
+                      ? 'Editing'
+                      : turn.phase === 'failed' ? 'Failed' : 'Waiting'}
+              </span>
+              {turn.phase !== 'dispatching' && (
+                <span className="queued-turn-actions">
+                  {index === 0 && activeRun?.status === 'running'
+                    && turn.phase !== 'editing' && !turn.steerRunId && !turn.answerToQuestionId && !turn.resumeRunId && (
+                      <button
+                        aria-label="Steer active run with first queued turn"
+                        className="queue-steer"
+                        disabled={Boolean(steeringQueuedTurnId)
+                          || (turn.attachmentIds?.length ?? 0) > 0}
+                        onClick={() => void steerQueuedHead()}
+                        title={(turn.attachmentIds?.length ?? 0) > 0
+                          ? 'Queued messages with files run as normal turns so attachments are preserved.'
+                          : 'Send this queued message into the active run now.'}
+                        type="button"
+                      >Steer</button>
+                    )}
+                  {turn.phase !== 'editing' && !turn.steerRunId && (
+                    <button
+                      aria-label={`Edit queued turn ${index + 1}`}
+                      className="queue-edit"
+                      onClick={() => beginQueuedTurnEdit(turn)}
+                      type="button"
+                    >Edit</button>
+                  )}
+                  <button
+                    aria-label={`Delete queued turn ${index + 1}`}
+                    className="queue-discard"
+                    onClick={() => discardQueuedTurn(turn.id)}
+                    type="button"
+                  >Delete</button>
+                </span>
+              )}
+            </li>
+          ))}
+        </ol>
+      )}
+      <div className="composer-actions">
+        <label className="reasoning-expand-toggle">
+          <input
+            checked={expandReasoningBlocks}
+            onChange={(event) => setExpandReasoningBlocks(event.target.checked)}
+            type="checkbox"
+          />
+          Expand Reasoning Blocks
+        </label>
+        <button
+          className="manual-compaction"
+          disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+          onClick={clearConversationContext}
+          title="Keep the transcript but remove all earlier context from the next model turn."
+          type="button"
+        >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</button>
+        <button
+          className="manual-compaction"
+          disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+          onClick={compactConversation}
+          title="Summarize older conversation history using the current provider settings."
+          type="button"
+        >{manualCompacting ? 'Compacting…' : 'Compact'}</button>
+        <button className="message-submit" disabled={clearingContext || manualCompacting || Boolean(pendingCompaction) || uploadingAttachments || (!messageContent.trim() && stagedAttachments.length === 0 && (editedQueuedTurn?.attachmentIds?.length ?? 0) === 0)} type="submit">
+          {editedQueuedTurn ? 'Update' : composerActionLabel(Boolean(activeRun), queuedTurns.length)}
+        </button>
+      </div>
+    </form>
+  )
+})

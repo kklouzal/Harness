@@ -19,9 +19,7 @@ test('top navigation owns one agent-independent Skill Library view', () => {
   assert.equal(workspaceViewIds.filter(view => view === 'skill-library').length, 1)
   const selected = Object.fromEntries(workspaceViewIds.map(view => [view, () => view])) as WorkspaceViewRenderers<string>
   assert.equal(renderWorkspaceView('skill-library', selected), 'skill-library')
-  const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
-  assert.match(app, /'skill-library': \(\) => <SkillLibraryView onContextChange=\{acknowledgeContextControlChange\} \/>/)
-  assert.doesNotMatch(app, /SkillsPanel|<SkillLibraryView[^>]*agentId=/)
+  // The rendered view is agent-independent: scripts/test-app-shell.mjs opens it with no agents.
   const view = readFileSync(new URL('./SkillLibraryView.tsx', import.meta.url), 'utf8')
   // The library is a top-level workspace, not a toggle-loaded disclosure panel.
   assert.doesNotMatch(view, /api\/agents|selectedAgent|onToggle/)

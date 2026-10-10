@@ -350,7 +350,9 @@ try {
   compactionRequests.length = 0
   holdAttemptPage = true
   await page.evaluate(() => { sessionStorage.clear(); localStorage.clear() })
-  await page.reload()
+  // Open the base URL afresh: a reload would keep the routed view (#/settings),
+  // and the conversation loads only once Chat is shown.
+  await page.goto(origin)
   await assertEventually(() => Boolean(heldAttemptPage))
   liveCompactions = [boundaries[0], { ...boundaries[2], status: 'pending', archiveContent: null, recentContent: null,
     outputUsage: null, contextUsageAfter: null, completedAt: null, active: false }]
