@@ -12,6 +12,12 @@ function sameOriginDestination(value) {
   }
 }
 
+// This worker has no fetch handler and no caches, so pages never depend on its version.
+// Activate a new version at once; otherwise push/click fixes wait for every tab to close.
+self.addEventListener('install', (event) => {
+  event.waitUntil(self.skipWaiting())
+})
+
 self.addEventListener('push', (event) => {
   event.waitUntil((async () => {
     let payload

@@ -495,3 +495,12 @@ test('a stale provider status completion cannot clear current loading state', ()
   if (providerStatusRequestIsCurrent(currentRequest, currentRequest, 'provider-b')) loading = false
   assert.equal(loading, false)
 })
+
+test('default-role routes come from one builder for every registered role', async () => {
+  const { defaultProviderPath } = await import('./providerRegistry.ts')
+  for (const role of ['chat', 'compaction', 'embedding', 'goal-ledger', 'image-generation', 'memory-curator',
+    'skill-learning', 'speech-to-text', 'text-to-speech'] as const) {
+    assert.equal(defaultProviderPath(role), `/api/providers/default-${role}`)
+    assert.equal(defaultProviderPath(role, 'a/b?c'), `/api/providers/default-${role}/a%2Fb%3Fc`)
+  }
+})

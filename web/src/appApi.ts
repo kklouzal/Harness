@@ -41,6 +41,23 @@ export async function api<T>(path: string, init?: RequestInit, onAcknowledged?: 
   return response.json() as Promise<T>
 }
 
+type RequestIdCrypto = { randomUUID?: () => string; getRandomValues?: (array: Uint8Array<ArrayBuffer>) => Uint8Array<ArrayBuffer> }
+
+/** A client-generated idempotency key (UUID v4). randomUUID exists only in secure
+ * contexts; the plain-HTTP LAN deployment uses getRandomValues, which every supported
+ * browser exposes in any context. Neither being present is an unsupported runtime.
+ */
+export function createRequestId(crypto: RequestIdCrypto | null | undefined = globalThis.crypto): string {
+  if (typeof crypto?.randomUUID === 'function') return crypto.randomUUID()
+  if (typeof crypto?.getRandomValues !== 'function')
+    throw new Error('This browser cannot generate request identities (Web Crypto is unavailable).')
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6]! & 0x0f) | 0x40
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80
+  const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
+}
+
 export const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
   method,
   headers: { 'Content-Type': 'application/json' },

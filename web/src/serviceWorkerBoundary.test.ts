@@ -7,10 +7,11 @@ const source = readFileSync(new URL('../public/service-worker.js', import.meta.u
 
 function worker(windows: unknown[] = []) {
   const handlers = new Map<string, (event: unknown) => void>()
-  const calls: { notification?: { title: string; options: Record<string, unknown> }; opened?: string; matched: number } = { matched: 0 }
+  const calls: { notification?: { title: string; options: Record<string, unknown> }; opened?: string; matched: number; skippedWaiting: number } = { matched: 0, skippedWaiting: 0 }
   vm.runInNewContext(source, { URL, self: {
     location: { origin: 'https://harness.example' },
     addEventListener(type: string, handler: (event: unknown) => void) { handlers.set(type, handler) },
+    async skipWaiting() { calls.skippedWaiting++ },
     registration: { async showNotification(title: string, options: Record<string, unknown>) { calls.notification = { title, options } } },
     clients: { async matchAll() { calls.matched++; return windows }, async openWindow(url: string) { calls.opened = url } },
   } })
@@ -59,4 +60,12 @@ test('persisted notification click data is revalidated before focusing or openin
   await focused.dispatch('notificationclick', { notification: { data, close() {} } })
   assert.deepEqual(calls, ['conversation-a', 'focused'])
   assert.equal(focused.calls.opened, undefined)
+})
+
+test('a new worker version activates without waiting for every open tab to close', async () => {
+  // No fetch handler or caches exist, so immediate activation cannot mix page and worker versions.
+  assert.doesNotMatch(source, /addEventListener\(\s*'fetch'|caches\./)
+  const installed = worker()
+  await installed.dispatch('install', {})
+  assert.equal(installed.calls.skippedWaiting, 1)
 })
