@@ -1,5 +1,5 @@
 import type { MemoryWikiPageSummary } from './appTypes.ts'
-import { isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord } from './jsonValues.ts'
 
 export type WikiDirectoryPage = { pages: MemoryWikiPageSummary[]; hasMore: boolean; nextCursor: string | null }
 export type WikiLinks = {
@@ -33,7 +33,7 @@ export function decodeWikiDirectory(value: unknown, after: string | null = null)
   const ids = new Set<string>(); let previous = ''
   for (const page of value.pages as unknown[]) {
     if (!isRecord(page) || typeof page.id !== 'string' || !uuid.test(page.id) || ids.has(page.id.toLowerCase()) ||
-      !wikiPath(page.path) || page.path <= previous || typeof page.title !== 'string' || !page.title.trim() ||
+      !wikiPath(page.path) || page.path <= previous || typeof page.title !== 'string' || !hasServerText(page.title) ||
       typeof page.updatedAt !== 'string' || !Number.isFinite(Date.parse(page.updatedAt)) ||
       typeof page.createdAt !== 'string' || !Number.isFinite(Date.parse(page.createdAt)))
       throw new Error('Invalid or repeated Wiki directory item; refresh the page.')
@@ -50,7 +50,7 @@ export function decodeWikiLinks(value: unknown): WikiLinks {
   const ids = new Set<string>()
   for (const item of value.backlinks) {
     if (!isRecord(item) || typeof item.id !== 'string' || !uuid.test(item.id) || ids.has(item.id.toLowerCase()) ||
-      !wikiPath(item.path) || typeof item.title !== 'string' || !item.title.trim()) throw new Error('Invalid Wiki backlink.')
+      !wikiPath(item.path) || typeof item.title !== 'string' || !hasServerText(item.title)) throw new Error('Invalid Wiki backlink.')
     ids.add(item.id.toLowerCase())
   }
   for (const item of value.lint)

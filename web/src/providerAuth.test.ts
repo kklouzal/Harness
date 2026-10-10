@@ -76,3 +76,18 @@ test('provider authentication helpers make expiry and stale completion checks de
   assert.equal(providerAuthenticationRequestIsCurrent(8, 8), true)
   assert.equal(providerAuthenticationRequestIsCurrent(8, 9), false)
 })
+
+test('provider authentication decoding accepts the server contract bounds and rejects beyond them', () => {
+  // ProviderResultContract: presentation fields/login IDs/user codes <= 1,024; URL <= 4,096.
+  const long = (length: number) => 'x'.repeat(length)
+  const account = decodeProviderAccount({ authenticated: true, accountType: long(1024), displayIdentifier: long(1024), planType: long(1024) })
+  assert.equal(account.displayIdentifier?.length, 1024)
+  assert.throws(() => decodeProviderAccount({ authenticated: true, accountType: null, displayIdentifier: long(1025), planType: null }))
+  const challenge = {
+    loginId: long(1024), userCode: long(1024), expiresAt, maxWaitSeconds: 25, pollIntervalSeconds: 2,
+    verificationUrl: `https://auth.example/device?code=${long(4096 - 'https://auth.example/device?code='.length)}`,
+  }
+  assert.equal(decodeProviderAuthenticationChallenge(challenge).userCode.length, 1024)
+  assert.throws(() => decodeProviderAuthenticationChallenge({ ...challenge, userCode: long(1025) }))
+  assert.throws(() => decodeProviderAuthenticationChallenge({ ...challenge, verificationUrl: `${challenge.verificationUrl}x` }))
+})

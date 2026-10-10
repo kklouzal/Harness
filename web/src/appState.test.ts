@@ -972,3 +972,49 @@ test('conversation-state validates persisted assistant interval token counts', (
     assert.equal(isConversationState(withMessage('completionTokens', value), 'conversation-a'), false)
   }
 })
+
+test('server-trimmed text keeps the server whitespace definition (U+FEFF kept, U+0085 trimmed)', () => {
+  // AskUserTool normalizes and GoalLedger validates with .NET Trim(), which keeps U+FEFF.
+  const question = {
+    id: 'question-a', prompt: '﻿Choose.',
+    choices: [
+      { id: '1', label: 'One﻿', description: '﻿First' },
+      { id: '2', label: 'Two', description: null },
+    ],
+    allowMultiple: false, allowCustomResponse: false,
+  }
+  const asked = representativeConversationState()
+  asked.toolExecutions[0].providerToolName = 'ask_user'
+  asked.toolExecutions[0].question = question
+  assert.equal(isConversationState(asked, 'conversation-a'), true)
+  asked.toolExecutions[0].question = { ...question, prompt: 'Choose.\u0085' }
+  assert.equal(isConversationState(asked, 'conversation-a'), false)
+
+  const ledgerState = (text: string) => ({ ...representativeConversationState(), goalLedger: {
+    updateId: 'ledger-update-a', attemptRevision: 1, status: 'succeeded', isolated: false,
+    attemptSourceMessageId: 'message-a', attemptSourceCreatedAt: '2026-01-01T00:00:00Z', error: null,
+    startedAt: '2026-01-01T00:00:01Z', completedAt: '2026-01-01T00:00:02Z', providerName: 'Observer',
+    providerModel: 'gemma', revision: 1, processedThroughMessageId: 'message-a',
+    processedThroughCreatedAt: '2026-01-01T00:00:00Z', catchUpPending: false, failureHeld: false,
+    ledger: { focus: text, goals: [{ outcome: text, state: 'active', details: [{ kind: 'progress', text }] }] },
+  } })
+  assert.equal(isConversationState(ledgerState('﻿Ship it'), 'conversation-a'), true)
+  assert.equal(isConversationState(ledgerState('Ship it '), 'conversation-a'), false)
+  assert.equal(isConversationState(ledgerState(' '), 'conversation-a'), false)
+})
+
+test('interactive sessions may outlive their run in a reused listing but must reference a snapshot run', () => {
+  // When listing the running run's sessions fails, the server reuses the previous listing,
+  // whose run can have completed in the new snapshot.
+  const state = representativeConversationState()
+  state.interactiveSessions = [{
+    sessionId: 'session-a', agentId: 'agent-a', runId: 'run-a', command: 'python3', status: 'running',
+    exitCode: null, outputBytes: 128, rows: 24, columns: 80,
+    startedAt: '2026-01-01T00:00:01Z', completedAt: null, error: null,
+  }]
+  assert.equal(state.runs[0].status, 'succeeded')
+  assert.equal(isConversationState(state, 'conversation-a'), true)
+  assert.equal(isConversationState({
+    ...state, interactiveSessions: [{ ...state.interactiveSessions[0], runId: 'run-missing' }],
+  }, 'conversation-a'), false)
+})

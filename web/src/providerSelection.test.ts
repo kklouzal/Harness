@@ -180,3 +180,11 @@ test('stale provider catalog and mutation responses are rejected after rapid sel
   assert.equal(providerSelectionRequestIsCurrent(currentRequest, currentRequest, 'conversation-a'), false)
   assert.equal(providerSelectionRequestIsCurrent(currentRequest, null, 'conversation-b'), false)
 })
+
+test('model catalog text uses the server trim definition', () => {
+  // ProviderContracts.ValidText compares against .NET Trim(), which keeps U+FEFF.
+  const catalog = decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ id: '﻿model-a', displayName: 'Model A﻿' })] }))
+  assert.equal(catalog.models[0].id, '﻿model-a')
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ id: 'model-a\u0085' })] })), /model ID is invalid/)
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ displayName: ' Model A' })] })), /display name is invalid/)
+})

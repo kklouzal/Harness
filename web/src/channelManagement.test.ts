@@ -220,3 +220,14 @@ test('channel mutation IDs remain available outside a secure browser context', (
   assert.ok(first.startsWith('channel-conversation-'))
   assert.notEqual(first, second)
 })
+
+test('runtime diagnostics accept an empty stored bridge error but keep its length bound', () => {
+  const runtime = {
+    accountId: 'account', status: 'error', botId: null, botDisplayName: null,
+    lastError: '', connectedAt: null, updatedAt: timestamp,
+    pendingInbound: 0, failedInbound: 0, queuedOutbound: 0,
+    failedOutbound: 0, indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0,
+  }
+  assert.equal(decodeChannelRuntime(runtime).lastError, '')
+  assert.throws(() => decodeChannelRuntime({ ...runtime, lastError: 'x'.repeat(1_001) }))
+})

@@ -1,5 +1,5 @@
 import { validGoalDelivery } from './goalGuidance.ts'
-import { isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
 import { compareText, sortByTimestampThenId } from './timestampOrder.ts'
 import { hasGoalParentCycle, validGoalReferences } from './goalReferences.ts'
 import type {
@@ -409,7 +409,7 @@ const isNullableInteger = (value: unknown): value is number | null =>
   value === null || (typeof value === 'number' && Number.isInteger(value))
 
 const isBoundedTrimmedText = (value: unknown, maximum: number): value is string => {
-  if (typeof value !== 'string' || value.length === 0 || value.trim() !== value) return false
+  if (typeof value !== 'string' || !hasServerText(value) || !isServerTrimmed(value)) return false
   // Ledger schema limits count Unicode scalars, not UTF-16 code units.
   let characters = 0
   for (const _character of value) {
@@ -481,21 +481,21 @@ const isGoalLedger = (value: unknown): value is SnapshotConversationGoalLedger |
 }
 
 const isUserQuestion = (value: unknown): boolean => {
-  if (!isRecord(value) || !isId(value.id) || value.id.trim() !== value.id ||
+  if (!isRecord(value) || !isId(value.id) || !isServerTrimmed(value.id) ||
       value.id.length > 50 ||
-      typeof value.prompt !== 'string' || value.prompt.trim() !== value.prompt ||
+      typeof value.prompt !== 'string' || !isServerTrimmed(value.prompt) ||
       value.prompt.length === 0 || value.prompt.length > 2_000 ||
       !Array.isArray(value.choices) || value.choices.length < 2 || value.choices.length > 12 ||
       typeof value.allowMultiple !== 'boolean' ||
       typeof value.allowCustomResponse !== 'boolean') return false
   const ids = new Set<string>()
   return value.choices.every((choice) => {
-    if (!isRecord(choice) || !isId(choice.id) || choice.id.trim() !== choice.id ||
+    if (!isRecord(choice) || !isId(choice.id) || !isServerTrimmed(choice.id) ||
         choice.id.length > 50 || ids.has(choice.id) ||
-        typeof choice.label !== 'string' || choice.label.trim() !== choice.label ||
+        typeof choice.label !== 'string' || !isServerTrimmed(choice.label) ||
         choice.label.length === 0 || choice.label.length > 200 ||
         !(choice.description === null ||
-          typeof choice.description === 'string' && choice.description.trim() === choice.description &&
+          typeof choice.description === 'string' && isServerTrimmed(choice.description) &&
           choice.description.length > 0 && choice.description.length <= 500)) return false
     ids.add(choice.id)
     return true
@@ -608,7 +608,7 @@ export function isConversationState(
     (!('scheduling' in job) || job.scheduling === null || isExecJobScheduling(job.scheduling, job.status, job.startedAt)))
   const interactiveSessionsValid = value.interactiveSessions.every((session) =>
     isRecord(session) && isId(session.sessionId) && session.agentId === value.agentId &&
-    isId(session.runId) && typeof session.command === 'string' && session.command.trim() !== '' &&
+    isId(session.runId) && typeof session.command === 'string' && hasServerText(session.command) &&
     typeof session.status === 'string' && interactiveSessionStatuses.has(session.status) &&
     isNullableInteger(session.exitCode) && typeof session.outputBytes === 'number' &&
     Number.isSafeInteger(session.outputBytes) && session.outputBytes >= 0 &&
@@ -649,6 +649,8 @@ export function isConversationState(
     return Boolean(run && run.ownerUserId === tool.ownerUserId && tool.agentId === value.agentId)
   })
   if (!toolsValid) return false
-  return value.interactiveSessions.every((session) =>
-    (runs as SnapshotRun[]).some((run) => run.id === session.runId && run.status === 'running'))
+  // Sessions are listed for the running run, but when that runtime read fails the server
+  // reuses the previous listing, whose run may have finished since. Require the run to be
+  // present, not still running: rejecting the snapshot would stop all live updates.
+  return value.interactiveSessions.every((session) => runById.has(session.runId))
 }

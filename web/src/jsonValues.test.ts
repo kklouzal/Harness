@@ -16,3 +16,20 @@ test('shape checking never reads application properties', () => {
   const value = Object.defineProperty({}, 'secret', { get() { throw new Error('should not read') } })
   assert.equal(isRecord(value), true)
 })
+
+test('server text checks follow .NET Char.IsWhiteSpace rather than String.prototype.trim', async () => {
+  const { hasServerText, isServerTrimmed } = await import('./jsonValues.ts')
+  for (const space of ['\t', '\n', '\v', '\f', '\r', ' ', '\u0085', ' ', ' ', ' ', ' ', ' ', ' ', ' ', ' ', '　']) {
+    assert.equal(isServerTrimmed(`${space}text`), false, JSON.stringify(space))
+    assert.equal(isServerTrimmed(`text${space}`), false, JSON.stringify(space))
+    assert.equal(isServerTrimmed(`te${space}xt`), true, JSON.stringify(space))
+    assert.equal(hasServerText(space.repeat(3)), false, JSON.stringify(space))
+  }
+  // Not whitespace to .NET (Unicode Cf), although String.prototype.trim removes U+FEFF.
+  for (const format of ['﻿', '᠎', '​']) {
+    assert.equal(isServerTrimmed(`${format}text${format}`), true, JSON.stringify(format))
+    assert.equal(hasServerText(format), true, JSON.stringify(format))
+  }
+  assert.equal(hasServerText(''), false)
+  assert.equal(isServerTrimmed(''), true)
+})

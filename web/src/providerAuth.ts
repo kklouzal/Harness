@@ -22,6 +22,11 @@ type ProviderAuthenticationPoll = {
 }
 
 
+// Plugin-neutral server bounds (ProviderResultContract): presentation fields, login IDs and
+// user codes up to 1,024 UTF-16 units; verification URLs up to 4,096.
+const maxPresentationFieldLength = 1_024
+const maxVerificationUrlLength = 4_096
+
 function boundedString(value: unknown, label: string, maximum: number): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > maximum) {
     throw new Error(`Provider ${label} response was invalid.`)
@@ -54,15 +59,15 @@ export function decodeProviderAccount(value: unknown): ProviderAccount {
   }
   return {
     authenticated: value.authenticated,
-    accountType: nullableBoundedString(value.accountType, 'account type', 100),
-    displayIdentifier: nullableBoundedString(value.displayIdentifier, 'display identifier', 500),
-    planType: nullableBoundedString(value.planType, 'plan type', 100),
+    accountType: nullableBoundedString(value.accountType, 'account type', maxPresentationFieldLength),
+    displayIdentifier: nullableBoundedString(value.displayIdentifier, 'display identifier', maxPresentationFieldLength),
+    planType: nullableBoundedString(value.planType, 'plan type', maxPresentationFieldLength),
   }
 }
 
 export function decodeProviderAuthenticationChallenge(value: unknown): ProviderAuthenticationChallenge {
   if (!isRecord(value)) throw new Error('Provider authentication challenge response was invalid.')
-  const verificationUrl = boundedString(value.verificationUrl, 'verification URL', 2048)
+  const verificationUrl = boundedString(value.verificationUrl, 'verification URL', maxVerificationUrlLength)
   let parsedUrl: URL
   try {
     parsedUrl = new URL(verificationUrl)
@@ -73,9 +78,9 @@ export function decodeProviderAuthenticationChallenge(value: unknown): ProviderA
     throw new Error('Provider verification URL response was invalid.')
   }
   return {
-    loginId: boundedString(value.loginId, 'login session', 256),
+    loginId: boundedString(value.loginId, 'login session', maxPresentationFieldLength),
     verificationUrl: parsedUrl.href,
-    userCode: boundedString(value.userCode, 'user code', 128),
+    userCode: boundedString(value.userCode, 'user code', maxPresentationFieldLength),
     expiresAt: isoTimestamp(value.expiresAt, 'login expiry'),
     maxWaitSeconds: boundedInteger(value.maxWaitSeconds, 'maximum poll wait', 0, 25),
     pollIntervalSeconds: boundedInteger(value.pollIntervalSeconds, 'poll interval', 1, 60),

@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
 export type ProviderRecord = {
   id: string
   name: string
@@ -88,7 +88,7 @@ function decodeConfigurationFields(value: unknown[]): ProviderConfigurationField
         || typeof field.required !== 'boolean'
         || (field.helpText !== null && typeof field.helpText !== 'string')
         || (typeof field.helpText === 'string'
-          && (!field.helpText.trim() || field.helpText !== field.helpText.trim()
+          && (!hasServerText(field.helpText) || !isServerTrimmed(field.helpText)
             || field.helpText.length > 500))
         || !['baseUrl', 'embeddingDimensions', null].includes(field.projectionName as never)) {
       throw new Error('Provider plugin configuration field is invalid.')
@@ -226,7 +226,7 @@ const requireString = (value: unknown, field: string) => {
 
 const requireBoundedString = (value: unknown, field: string, maximum: number) => {
   const text = requireString(value, field)
-  if (text !== text.trim() || text.length > maximum) throw new Error(`Provider ${field} is invalid.`)
+  if (!isServerTrimmed(text) || text.length > maximum) throw new Error(`Provider ${field} is invalid.`)
   return text
 }
 

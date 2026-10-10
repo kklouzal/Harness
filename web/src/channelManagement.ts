@@ -385,7 +385,8 @@ export function decodeChannelRuntime(value: unknown): ChannelRuntime {
   if (!item || !string(item.accountId, 100)
       || !['stopped', 'starting', 'ready', 'reconnecting', 'error'].includes(String(item.status))
       || !nullableString(item.botId) || !nullableString(item.botDisplayName)
-      || !nullableString(item.lastError, 1_000)
+      // The runtime row stores bridge-reported text bounded only by length; '' is possible.
+      || !(item.lastError === null || typeof item.lastError === 'string' && item.lastError.length <= 1_000)
       || !(item.connectedAt === null || timestamp(item.connectedAt))
       || !(item.updatedAt === null || timestamp(item.updatedAt))
       || !integer(item.pendingInbound) || !integer(item.failedInbound)

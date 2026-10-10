@@ -1,3 +1,4 @@
+import { isServerTrimmed } from './jsonValues.ts'
 type ProviderModel = {
   id: string
   name: string | null
@@ -33,7 +34,7 @@ export type ProviderSelectionRequestIdentity = {
 const nullableString = (value: unknown, field: string, maximum = 500): string | null => {
   if (value === null) return null
   if (typeof value !== 'string' || value.length === 0 || value.length > maximum
-      || value !== value.trim()) throw new Error(`Provider model ${field} is invalid.`)
+      || !isServerTrimmed(value)) throw new Error(`Provider model ${field} is invalid.`)
   return value
 }
 
@@ -41,7 +42,7 @@ const nullableStringArray = (value: unknown, field: string): string[] | null => 
   if (value === null) return null
   if (!Array.isArray(value) || value.length > 100
       || value.some((item) => typeof item !== 'string' || item.length === 0
-        || item.length > 100 || item !== item.trim())
+        || item.length > 100 || !isServerTrimmed(item))
       || new Set(value).size !== value.length) {
     throw new Error(`Provider model ${field} is invalid.`)
   }
@@ -57,7 +58,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
   if (typeof record.providerType !== 'string'
       || record.providerType.length === 0
       || record.providerType.length > 100
-      || record.providerType.trim() !== record.providerType) {
+      || !isServerTrimmed(record.providerType)) {
     throw new Error('Provider model catalog type is invalid.')
   }
   if (record.availability !== 'available' && record.availability !== 'unavailable') {
@@ -72,7 +73,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
     if (!item || typeof item !== 'object') throw new Error('Provider model catalog returned an invalid model.')
     const model = item as Record<string, unknown>
     if (typeof model.id !== 'string' || model.id.length === 0
-        || model.id.length > 500 || model.id !== model.id.trim() || ids.has(model.id)) {
+        || model.id.length > 500 || !isServerTrimmed(model.id) || ids.has(model.id)) {
       throw new Error('Provider model catalog model ID is invalid.')
     }
     ids.add(model.id)
