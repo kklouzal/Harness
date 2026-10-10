@@ -79,6 +79,137 @@ public sealed class MemoryMaintenanceCoordinatorTests
     }
 
     [Fact]
+    public void DreamEvidenceIsBoundedByTheGenerationSchemaAndTheParser()
+    {
+        // A live replay of a real 706-message page was still enumerating
+        // evidence ids (81+) in one edit when a 4,096-token cap ended it. The
+        // bound must be enforced while decoding, not only after the budget is spent.
+        var evidence = MemoryCompletionSchemas.Dream.Schema.GetProperty("properties")
+            .GetProperty("edits").GetProperty("items").GetProperty("properties")
+            .GetProperty("evidenceMessageIds");
+        Assert.Equal(1, evidence.GetProperty("minItems").GetInt32());
+        Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages,
+            evidence.GetProperty("maxItems").GetInt32());
+        Assert.Contains("at most sixteen exact message ids", MemoryMaintenanceCoordinator.DreamSystemPrompt);
+        Assert.Equal(16, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages);
+
+        var messages = Enumerable.Range(0, MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 1)
+            .Select(index => Message("user", $"Durable fact {index}.")).ToArray();
+        string Decision(int count) => JsonSerializer.Serialize(new
+        {
+            edits = new[]
+            {
+                new
+                {
+                    action = "remember",
+                    content = "Durable fact.",
+                    evidenceMessageIds = messages.Take(count).Select(message => message.Id.ToString("D")).ToArray()
+                }
+            }
+        });
+
+        var accepted = Assert.Single(MemoryMaintenanceCoordinator.ParseDreamDecision(
+            Decision(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages), messages));
+        Assert.Equal(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages, accepted.EvidenceMessageIds.Count);
+        var rejected = Assert.Throws<ProviderProtocolException>(() =>
+            MemoryMaintenanceCoordinator.ParseDreamDecision(
+                Decision(MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages + 1), messages));
+        Assert.Equal("edits[0].evidenceMessageIds must contain 1 to 16 ids; found 17.", rejected.Message);
+    }
+
+    [Fact]
+    public void DreamValidationNamesTheFailedRuleWithoutQuotingModelText()
+    {
+        const string modelText = "MODEL-AUTHORED-PRIVATE-TEXT";
+        var user = Message("user", "Durable preference.");
+        var assistant = Message("assistant", "A report.");
+        string Decision(string action, string content, params string[] evidence) => JsonSerializer.Serialize(new
+        {
+            edits = new[]
+            {
+                new { action = "remember", content = "Valid first.", evidenceMessageIds = new[] { user.Id.ToString("D") } },
+                new { action, content, evidenceMessageIds = evidence }
+            }
+        });
+        string Rejection(string json) => Assert.Throws<ProviderProtocolException>(() =>
+            MemoryMaintenanceCoordinator.ParseDreamDecision(json, [user, assistant])).Message;
+
+        var cases = new Dictionary<string, string>
+        {
+            [Decision("remember", modelText, Guid.NewGuid().ToString("D"))] =
+                "edits[1].evidenceMessageIds[0] is not an exact supplied message id.",
+            [Decision("remember", modelText, user.Id.ToString("D"), user.Id.ToString("D"))] =
+                "edits[1].evidenceMessageIds[1] repeats an earlier id.",
+            [Decision("remember", modelText + new string('x', 1_000), user.Id.ToString("D"))] =
+                "edits[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
+            [Decision("remember", " " + modelText, user.Id.ToString("D"))] =
+                "edits[1].content must be trimmed, nonempty and at most 1000 Unicode characters.",
+            [Decision("forget", modelText, assistant.Id.ToString("D"))] =
+                "edits[1] (forget) requires direct user_request evidence.",
+            [Decision("remember", "Valid first.", user.Id.ToString("D"))] =
+                "edits[1] duplicates an earlier edit with the same action and content.",
+            [Decision("archive", modelText, user.Id.ToString("D"))] =
+                "edits[1].action must be remember, revise or forget.",
+            [Decision("remember", modelText)] =
+                "edits[1].evidenceMessageIds must contain 1 to 16 ids; found 0."
+        };
+        foreach (var (json, expected) in cases)
+        {
+            var message = Rejection(json);
+            Assert.Equal(expected, message);
+            Assert.DoesNotContain(modelText, message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public void FailureCategorySeparatesAnUnreachableProviderFromContextCapacity()
+    {
+        // TensorFold metadata/tokenize transport failures arrive wrapped in the
+        // context-diagnostic family. A stopped endpoint is not a capacity issue.
+        Assert.Equal("provider_transport", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderContextDiagnosticException(
+                "TensorFold context metadata or exact prompt counting was unavailable.",
+                new HttpRequestException(HttpRequestError.ConnectionError, "Connection refused"))));
+        Assert.Equal("provider_timeout", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderContextDiagnosticException(
+                "TensorFold context metadata or exact prompt counting was unavailable.",
+                new TaskCanceledException())));
+        Assert.Equal("provider_transport", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderUnavailableException("vLLM completion is unavailable.", new IOException())));
+        Assert.Equal("context_unavailable", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderContextUnavailableException(
+                "Memory maintenance's actual schema/history request cannot fit; no generation was sent.")));
+        Assert.Equal("context_unavailable", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderPromptMeasurementTooLargeException("TensorFold prompt-measurement request exceeded the provider request limit.")));
+        Assert.Equal("context_unavailable", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderContextDiagnosticException("TensorFold v1/tokenize failed (HTTP 500).")));
+        Assert.Equal("provider_unavailable", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderUnavailableException("Configured memory maintenance provider was unavailable.")));
+        Assert.Equal("provider_protocol", MemoryMaintenanceCoordinator.FailureCategory(
+            new ProviderProtocolException("Dreaming returned invalid JSON.")));
+        Assert.Equal("provider_timeout", MemoryMaintenanceCoordinator.FailureCategory(
+            new OperationCanceledException()));
+    }
+
+    [Fact]
+    public void AdmissionByteBoundCountsInstructionsLikeThePreGenerationGuard()
+    {
+        var limit = HarnessProviderLimits.MaxAggregateContextContentBytes;
+        var instructionBytes = System.Text.Encoding.UTF8.GetByteCount(
+            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt);
+        Assert.Equal(MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes, limit);
+        Assert.False(MemoryMaintenanceCoordinator.FitsContentBound(
+            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
+            new string('x', MemoryMaintenanceCoordinator.MaxSourceUtf8Bytes)));
+        Assert.True(MemoryMaintenanceCoordinator.FitsContentBound(
+            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
+            new string('x', limit - instructionBytes)));
+        Assert.False(MemoryMaintenanceCoordinator.FitsContentBound(
+            MemoryMaintenanceCoordinator.DreamStageThreeSystemPrompt,
+            new string('x', limit - instructionBytes + 1)));
+    }
+
+    [Fact]
     public void ConsolidationDecisionIsDeletionOnlyScopedAndDisjoint()
     {
         var pages = new[] { Page("one"), Page("two"), Page("three") };

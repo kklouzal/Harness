@@ -100,16 +100,24 @@ public sealed class MemoryCuratorWorkerTests
     {
         Assert.Equal("{}", MemoryCuratorWorker.ReadCompletionContent(
             new HarnessTextCompletion("{}", HarnessFinishReason.Completed, null)));
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryCuratorWorker.ReadCompletionContent(
-                new HarnessTextCompletion("{}", HarnessFinishReason.OutputLimit, null)));
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryCuratorWorker.ReadCompletionContent(
-                new HarnessTextCompletion(" ", HarnessFinishReason.Completed, null)));
-        Assert.Throws<ProviderProtocolException>(() =>
-            MemoryCuratorWorker.ReadCompletionContent(new HarnessTextCompletion(
-                new string('a', MemoryCuratorWorker.MaxResponseBytes + 1),
-                HarnessFinishReason.Completed, null)));
+        // Each rejection names its rule (they are logged) without quoting output.
+        Assert.Equal("Memory provider exhausted its completion-token reserve before finishing the decision.",
+            Assert.Throws<ProviderProtocolException>(() =>
+                MemoryCuratorWorker.ReadCompletionContent(
+                    new HarnessTextCompletion("{\"edits\":[", HarnessFinishReason.OutputLimit, null))).Message);
+        Assert.Equal("Memory provider returned empty completion content.",
+            Assert.Throws<ProviderProtocolException>(() =>
+                MemoryCuratorWorker.ReadCompletionContent(
+                    new HarnessTextCompletion(" ", HarnessFinishReason.Completed, null))).Message);
+        Assert.Equal("Memory provider completion did not finish normally.",
+            Assert.Throws<ProviderProtocolException>(() =>
+                MemoryCuratorWorker.ReadCompletionContent(
+                    new HarnessTextCompletion("{}", HarnessFinishReason.ToolCalls, null))).Message);
+        Assert.Equal($"Memory provider completion exceeded its {MemoryCuratorWorker.MaxResponseBytes}-byte bound.",
+            Assert.Throws<ProviderProtocolException>(() =>
+                MemoryCuratorWorker.ReadCompletionContent(new HarnessTextCompletion(
+                    new string('a', MemoryCuratorWorker.MaxResponseBytes + 1),
+                    HarnessFinishReason.Completed, null))).Message);
         Assert.Throws<ProviderProtocolException>(() =>
             MemoryCuratorWorker.ParseDecision("not JSON"));
     }
