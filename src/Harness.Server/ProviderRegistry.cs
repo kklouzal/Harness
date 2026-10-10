@@ -23,7 +23,8 @@ internal sealed record ProviderConfig(
     bool Enabled,
     int DisplayOrder,
     int? EmbeddingDimensions = null,
-    string ConfigurationJson = "{}")
+    string ConfigurationJson = "{}",
+    int EmbeddingSpaceGeneration = 0)
 {
     internal const int MaxBaseUrlLength = 2_000;
     internal const int MaxModelLength = 500;
@@ -137,7 +138,12 @@ internal sealed record ProviderConfig(
         reader.GetString(offset + 3), reader.IsDBNull(offset + 4) ? null : new Uri(reader.GetString(offset + 4)), reader.GetString(offset + 5),
         TimeSpan.FromSeconds(reader.GetInt32(offset + 6)), reader.GetBoolean(offset + 7), reader.GetInt32(offset + 8),
         reader.IsDBNull(offset + 9) ? null : reader.GetInt32(offset + 9),
-        reader.GetString(offset + 10));
+        reader.GetString(offset + 10),
+        // Only registry reads that can feed embedding index fingerprints select the
+        // served-space generation; other provider projections (chat routes, context
+        // estimates) continue positionally after configuration and never fingerprint.
+        reader.FieldCount > offset + 11 && reader.GetName(offset + 11) == "embedding_space_generation"
+            ? reader.GetInt32(offset + 11) : 0);
 }
 
 internal sealed record ProviderConfigInput(
@@ -191,7 +197,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
     {
         const string sql = """
             SELECT id, owner_user_id, name, type, base_url, model, request_timeout_seconds,
-                   enabled, display_order, embedding_dimensions, configuration::text
+                   enabled, display_order, embedding_dimensions, configuration::text, embedding_space_generation
             FROM providers WHERE id = @id AND owner_user_id = @owner_user_id;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -252,7 +258,7 @@ internal sealed class ProviderRegistryStore(IConfiguration configuration) : IPro
         var sql = $$"""
             SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
-                   p.configuration::text
+                   p.configuration::text, p.embedding_space_generation
             FROM provider_defaults d
             INNER JOIN providers p
                 ON p.id = {{providerIdSelector}}

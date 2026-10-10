@@ -1,0 +1,283 @@
+using System.Globalization;
+using Npgsql;
+using NpgsqlTypes;
+
+internal enum EmbeddingSpaceVerdict { Same, Changed, Inconclusive }
+
+// A provider record cannot prove which model its endpoint serves: llama.cpp echoes
+// any requested model name, and an operator can replace the model behind an
+// unchanged URL. Vectors from different models are incomparable even at equal
+// width, so mixing them silently corrupts recall. The guard re-embeds a few
+// retained index inputs and compares the result with their stored vectors. A
+// confirmed different space adopts the served width and advances the provider's
+// embedding_space_generation. That changes the index fingerprint, so the existing
+// backfill and Wiki consolidation paths rebuild every derived vector, and search
+// only ever compares vectors from one space.
+internal sealed class EmbeddingSpaceGuard
+{
+    internal const double SameSpaceMinimumSimilarity = 0.95;
+    internal const int SampleCount = 3;
+    // Small retained inputs stay inside one native window, so the fresh first vector
+    // is directly comparable with the stored first vector.
+    internal const int MaxSampleBytes = 4096;
+    internal const string ProbeInput = "Harness embedding space probe.";
+    internal static readonly TimeSpan VerificationInterval = TimeSpan.FromMinutes(10);
+    internal static readonly TimeSpan MinimumRequestedInterval = TimeSpan.FromMinutes(1);
+    private const int MaxOwnersPerPass = 100;
+
+    private readonly string _connectionString;
+    private readonly ProviderAdapterCatalog _providerAdapters;
+    private readonly ILogger<EmbeddingSpaceGuard> _logger;
+    private readonly TimeProvider _clock;
+    private DateTimeOffset _lastRun = DateTimeOffset.MinValue;
+    private DateTimeOffset _nextDue = DateTimeOffset.MinValue;
+
+    [ActivatorUtilitiesConstructor]
+    public EmbeddingSpaceGuard(
+        IConfiguration configuration,
+        ProviderAdapterCatalog providerAdapters,
+        ILogger<EmbeddingSpaceGuard> logger)
+        : this(configuration.GetConnectionString("Postgres")
+            ?? throw new InvalidOperationException("Required configuration 'ConnectionStrings:Postgres' is missing or empty."),
+            providerAdapters, logger, TimeProvider.System)
+    {
+    }
+
+    internal EmbeddingSpaceGuard(
+        string connectionString,
+        ProviderAdapterCatalog providerAdapters,
+        ILogger<EmbeddingSpaceGuard> logger,
+        TimeProvider clock)
+    {
+        _connectionString = connectionString;
+        _providerAdapters = providerAdapters;
+        _logger = logger;
+        _clock = clock;
+    }
+
+    // Single-consumer state: only MemoryIndexWorker's loop calls these members.
+    internal bool IsDue => _clock.GetUtcNow() >= _nextDue;
+
+    // An observed width mismatch is direct evidence; check soon, but never in a busy loop.
+    internal void Request()
+    {
+        var soonest = _lastRun + MinimumRequestedInterval;
+        if (soonest < _nextDue) _nextDue = soonest;
+    }
+
+    internal static EmbeddingSpaceVerdict Classify(
+        int configuredDimensions, int observedDimensions, IReadOnlyList<double> similarities)
+    {
+        if (observedDimensions != configuredDimensions) return EmbeddingSpaceVerdict.Changed;
+        if (similarities.Count == 0
+            || similarities.All(similarity => similarity >= SameSpaceMinimumSimilarity))
+            return EmbeddingSpaceVerdict.Same;
+        return similarities.All(similarity => similarity < SameSpaceMinimumSimilarity)
+            ? EmbeddingSpaceVerdict.Changed : EmbeddingSpaceVerdict.Inconclusive;
+    }
+
+    /// <summary>
+    /// Verifies each owner's default embedding provider (or only the given owner's)
+    /// once and returns how many served-space changes were adopted. Provider
+    /// unavailability is logged and left for the next pass; storage failures
+    /// propagate to the worker's retry policy.
+    /// </summary>
+    internal async Task<int> VerifyAsync(CancellationToken cancellationToken, Guid? ownerUserId = null)
+    {
+        _lastRun = _clock.GetUtcNow();
+        _nextDue = _lastRun + VerificationInterval;
+        var adopted = 0;
+        foreach (var (provider, fingerprint) in await ReadDefaultProvidersAsync(ownerUserId, cancellationToken))
+        {
+            try
+            {
+                if (await VerifyProviderAsync(provider, fingerprint, cancellationToken)) adopted++;
+            }
+            catch (Exception exception) when (exception is ProviderUnavailableException or ProviderProtocolException
+                or HttpRequestException or IOException or TimeoutException or UnsupportedProviderCapabilityException
+                || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
+            {
+                if (_logger.IsEnabled(LogLevel.Information))
+                    _logger.LogInformation(
+                        "Embedding space verification for provider {ProviderId} was unavailable ({ExceptionType}); it will be retried.",
+                        provider.Id, exception.GetType().Name);
+            }
+        }
+        return adopted;
+    }
+
+    private async Task<bool> VerifyProviderAsync(
+        ProviderConfig provider, byte[] fingerprint, CancellationToken cancellationToken)
+    {
+        if (!_providerAdapters.TryResolveCapability<IProviderEmbeddingCapability>(provider.Type, out var capability))
+            return false;
+        var configured = provider.EmbeddingDimensions!.Value;
+        var samples = await ReadSamplesAsync(provider.OwnerUserId, fingerprint, configured, cancellationToken);
+        var observed = configured;
+        var fresh = new List<(Guid SourceId, float[] Vector)>(samples.Count);
+        try
+        {
+            foreach (var (sourceId, content) in samples.Count > 0 ? samples : [(Guid.Empty, ProbeInput)])
+            {
+                using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                operation.CancelAfter(provider.RequestTimeout);
+                var vectors = await capability!.EmbedChunksAsync(provider, content, configured, operation.Token);
+                if (vectors.Count < 1) throw new ProviderProtocolException("Embedding chunk count was invalid.");
+                if (sourceId != Guid.Empty) fresh.Add((sourceId, vectors[0]));
+            }
+        }
+        catch (EmbeddingDimensionMismatchException mismatch)
+            when (mismatch.ActualDimensions is >= 1 and <= HarnessProviderLimits.MaxEmbeddingDimensions)
+        {
+            observed = mismatch.ActualDimensions;
+        }
+        var similarities = observed == configured && fresh.Count > 0
+            ? await CompareAsync(fingerprint, configured, fresh, cancellationToken) : [];
+        var verdict = Classify(configured, observed, similarities);
+        if (verdict == EmbeddingSpaceVerdict.Same) return false;
+        var evidence = similarities.Count == 0 ? "no comparable vectors"
+            : string.Join(", ", similarities.Select(value => value.ToString("F4", CultureInfo.InvariantCulture)));
+        if (verdict == EmbeddingSpaceVerdict.Inconclusive)
+        {
+            if (_logger.IsEnabled(LogLevel.Warning))
+                _logger.LogWarning(
+                    "Embedding space verification for provider {ProviderId} was inconclusive (similarities {Similarities}); existing vectors are unchanged.",
+                    provider.Id, evidence);
+            return false;
+        }
+        var generation = await AdoptAsync(provider, fingerprint, observed, cancellationToken);
+        if (generation is null) return false;
+        if (_logger.IsEnabled(LogLevel.Warning))
+            _logger.LogWarning(
+                "Default embedding provider {ProviderId} now serves a different embedding space ({ConfiguredDimensions} -> {ObservedDimensions} dimensions; similarities {Similarities}). Space generation {Generation} rebuilds every memory and Wiki vector.",
+                provider.Id, configured, observed, evidence, generation);
+        return true;
+    }
+
+    private async Task<IReadOnlyList<(ProviderConfig Provider, byte[] Fingerprint)>> ReadDefaultProvidersAsync(
+        Guid? ownerUserId, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT p.id, p.owner_user_id, p.name, p.type, p.base_url, p.model, p.request_timeout_seconds,
+                   p.enabled, p.display_order, p.embedding_dimensions, p.configuration::text, p.embedding_space_generation,
+                   harness_embedding_profile_fingerprint(p)
+            FROM provider_defaults d
+            JOIN providers p ON p.id=d.default_embedding_provider_id AND p.owner_user_id=d.owner_user_id
+            WHERE p.enabled AND p.embedding_dimensions IS NOT NULL
+              AND (@owner::uuid IS NULL OR d.owner_user_id=@owner)
+            ORDER BY d.owner_user_id
+            LIMIT @limit;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("limit", MaxOwnersPerPass);
+        command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, (object?)ownerUserId ?? DBNull.Value);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var providers = new List<(ProviderConfig, byte[])>();
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            var provider = ProviderConfig.Read(reader);
+            var fingerprint = reader.GetFieldValue<byte[]>(12);
+            // Both formulas must agree or index writes could never commit.
+            if (!fingerprint.AsSpan().SequenceEqual(EmbeddingIndexProfile.Fingerprint(provider)))
+                throw new InvalidOperationException(
+                    $"Embedding index fingerprint formulas disagree for provider {provider.Id:D}.");
+            providers.Add((provider, fingerprint));
+        }
+        return providers;
+    }
+
+    private async Task<IReadOnlyList<(Guid SourceId, string Content)>> ReadSamplesAsync(
+        Guid ownerUserId, byte[] fingerprint, int dimensions, CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT am.source_message_id, am.content
+            FROM agent_memories am
+            WHERE am.owner_user_id=@owner AND am.embedding_provider_fingerprint=@fingerprint
+              AND am.embedding_dimensions=@dimensions AND octet_length(am.content)<=@max_bytes
+            ORDER BY am.embedded_at DESC, am.source_message_id
+            LIMIT @limit;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", ownerUserId);
+        command.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+        command.Parameters.AddWithValue("dimensions", dimensions);
+        command.Parameters.AddWithValue("max_bytes", MaxSampleBytes);
+        command.Parameters.AddWithValue("limit", SampleCount);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var samples = new List<(Guid, string)>();
+        while (await reader.ReadAsync(cancellationToken)) samples.Add((reader.GetGuid(0), reader.GetString(1)));
+        return samples;
+    }
+
+    private async Task<IReadOnlyList<double>> CompareAsync(
+        byte[] fingerprint, int dimensions, IReadOnlyList<(Guid SourceId, float[] Vector)> fresh,
+        CancellationToken cancellationToken)
+    {
+        // Sources re-embedded or retired since sampling simply drop out of the comparison.
+        const string sql = """
+            SELECT 1 - (am.embedding OPERATOR(public.<=>) sample.embedding::public.vector)
+            FROM unnest(@sources, @embeddings) AS sample(source_message_id, embedding)
+            JOIN agent_memories am ON am.source_message_id=sample.source_message_id
+             AND am.embedding_provider_fingerprint=@fingerprint AND am.embedding_dimensions=@dimensions
+            ORDER BY sample.source_message_id;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("sources", NpgsqlDbType.Array | NpgsqlDbType.Uuid,
+            fresh.Select(sample => sample.SourceId).ToArray());
+        command.Parameters.AddWithValue("embeddings", NpgsqlDbType.Array | NpgsqlDbType.Text,
+            fresh.Select(sample => MemoryStore.ToVectorLiteral(sample.Vector)).ToArray());
+        command.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+        command.Parameters.AddWithValue("dimensions", dimensions);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        var similarities = new List<double>(fresh.Count);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            // A zero vector has no direction; it cannot vouch for either verdict.
+            if (!reader.IsDBNull(0) && reader.GetDouble(0) is var similarity && double.IsFinite(similarity))
+                similarities.Add(similarity);
+        }
+        return similarities;
+    }
+
+    // Serialized with provider edits through the owner registry lock, and applied only
+    // while the record still has the verified fingerprint and remains the default.
+    private async Task<int?> AdoptAsync(
+        ProviderConfig provider, byte[] fingerprint, int dimensions, CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var registryLock = new NpgsqlCommand(
+            "SELECT 1 FROM users WHERE id=@owner FOR UPDATE", connection, transaction))
+        {
+            registryLock.Parameters.AddWithValue("owner", provider.OwnerUserId);
+            await registryLock.ExecuteScalarAsync(cancellationToken);
+        }
+        await using var update = new NpgsqlCommand("""
+            UPDATE providers p
+            SET embedding_space_generation=p.embedding_space_generation+1,
+                embedding_dimensions=@dimensions,
+                configuration=CASE WHEN p.configuration ? 'embeddingDimensions'
+                    THEN p.configuration || jsonb_build_object('embeddingDimensions', @dimensions)
+                    ELSE p.configuration END
+            FROM provider_defaults d
+            WHERE p.id=@provider AND p.owner_user_id=@owner AND p.enabled
+              AND d.owner_user_id=p.owner_user_id AND d.default_embedding_provider_id=p.id
+              AND harness_embedding_profile_fingerprint(p)=@fingerprint
+            RETURNING p.embedding_space_generation;
+            """, connection, transaction);
+        update.Parameters.AddWithValue("provider", provider.Id);
+        update.Parameters.AddWithValue("owner", provider.OwnerUserId);
+        update.Parameters.AddWithValue("dimensions", dimensions);
+        update.Parameters.AddWithValue("fingerprint", NpgsqlDbType.Bytea, fingerprint);
+        var generation = await update.ExecuteScalarAsync(cancellationToken) as int?;
+        await transaction.CommitAsync(cancellationToken);
+        return generation;
+    }
+}

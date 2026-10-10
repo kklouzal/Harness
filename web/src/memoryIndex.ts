@@ -24,7 +24,7 @@ const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const count = (value: unknown): value is number =>
   typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
 const errorCodes = new Set(['context_exceeded', 'transport', 'storage', 'timeout', 'invalid_response',
-  'missing_provider', 'unsupported_provider', 'invalid_input', 'index_failure', 'attempts_exhausted'])
+  'missing_provider', 'unsupported_provider', 'dimension_mismatch', 'invalid_input', 'index_failure', 'attempts_exhausted'])
 
 export function memoryIndexPath(agentId: string): string {
   return `/api/agents/${encodeURIComponent(agentId)}/memory-index`

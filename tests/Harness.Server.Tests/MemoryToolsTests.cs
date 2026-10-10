@@ -268,12 +268,16 @@ public sealed class MemoryToolsTests
             {"data":[{"index":0,"embedding":[0.1,0.2,0.3]}]}
             """);
 
-        var exception = Assert.Throws<ProviderProtocolException>(() =>
+        var exception = Assert.Throws<EmbeddingDimensionMismatchException>(() =>
             OpenAiEmbeddingTransport.ParseEmbeddingBatchResponse(document.RootElement, 4, 1));
 
         Assert.Equal(
             "Embedding provider returned an embedding with 3 dimensions; expected 4.",
             exception.Message);
+        Assert.IsAssignableFrom<ProviderProtocolException>(exception);
+        var failure = MemoryIndexFailurePolicy.Classify(exception);
+        Assert.Equal(("configuration", "dimension_mismatch", false), (failure.Kind, failure.Code, failure.Retryable));
+        Assert.Contains("returned 3-dimensional embeddings but is configured for 4", failure.Error, StringComparison.Ordinal);
     }
 
     [Theory]

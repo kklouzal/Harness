@@ -43,6 +43,7 @@ builder.Services.AddSingleton<IRuntimeSettingsStore>(sp => sp.GetRequiredService
 builder.Services.AddSingleton<IRuntimeSettingsAccessor>(sp => sp.GetRequiredService<RuntimeSettingsStore>());
 builder.Services.AddSingleton<ProviderStatusProbe>();
 builder.Services.AddSingleton<MemoryStore>();
+builder.Services.AddSingleton<EmbeddingSpaceGuard>();
 builder.Services.AddSingleton(sp => new StorageGovernanceStore(
     sp.GetRequiredService<IConfiguration>(),
     sp.GetRequiredService<WorkspaceSettings>(),

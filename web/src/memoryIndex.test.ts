@@ -9,6 +9,8 @@ const status = { pending: 2, running: 1, retrying: 1, quarantined: 1, maxAttempt
 
 test('memory index metadata accepts historical attempts and rejects unbounded or malformed failures', () => {
   assert.equal(decodeMemoryIndexStatus(status), status)
+  const mismatch = { ...status, failures: [{ ...status.failures[0], failureKind: 'configuration', errorCode: 'dimension_mismatch' }] }
+  assert.equal(decodeMemoryIndexStatus(mismatch), mismatch)
   for (const invalid of [{ ...status, pending: -1 }, { ...status, maxAttempts: 0 },
     { ...status, failures: [status.failures[0], status.failures[0]] },
     { ...status, failures: [{ ...status.failures[0], attempts: 9 }] },

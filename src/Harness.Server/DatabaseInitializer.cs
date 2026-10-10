@@ -163,6 +163,10 @@ internal sealed class DatabaseInitializer(
 
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_dimensions integer;
         ALTER TABLE providers ADD COLUMN IF NOT EXISTS configuration jsonb NOT NULL DEFAULT '{}'::jsonb;
+        -- Advanced only by EmbeddingSpaceGuard when the served embedding space changes
+        -- behind an unchanged record; part of the embedding index fingerprint once nonzero.
+        ALTER TABLE providers ADD COLUMN IF NOT EXISTS embedding_space_generation integer NOT NULL DEFAULT 0
+            CHECK (embedding_space_generation >= 0);
         ALTER TABLE providers ALTER COLUMN base_url DROP NOT NULL;
         UPDATE providers
         SET configuration = jsonb_strip_nulls(jsonb_build_object(

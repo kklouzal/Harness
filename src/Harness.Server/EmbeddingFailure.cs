@@ -48,3 +48,13 @@ internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
         return new(status, code, limit, tokens);
     }
 }
+
+// A vector width that differs from the configured profile almost always means the
+// endpoint now serves another model. Retrying cannot succeed until configuration changes.
+internal sealed class EmbeddingDimensionMismatchException(int actualDimensions, int expectedDimensions)
+    : ProviderProtocolException(
+        $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.")
+{
+    internal int ActualDimensions { get; } = actualDimensions;
+    internal int ExpectedDimensions { get; } = expectedDimensions;
+}
