@@ -150,13 +150,13 @@ public sealed class ProviderStatusEndpointTests
     [Fact]
     public async Task Status_ReturnsUnavailableForBoundedTimeout()
     {
-        var started = DateTime.UtcNow;
-        await AssertUnavailableAsync(new StubHandler(async (_, cancellationToken) =>
+        // Measure the status request only: test-host startup is not part of the probe bound.
+        var elapsed = await AssertUnavailableAsync(new StubHandler(async (_, cancellationToken) =>
         {
             await Task.Delay(Timeout.InfiniteTimeSpan, cancellationToken);
             return new HttpResponseMessage(HttpStatusCode.OK);
         }));
-        Assert.InRange(DateTime.UtcNow - started, TimeSpan.Zero, TimeSpan.FromSeconds(5));
+        Assert.InRange(elapsed, TimeSpan.Zero, TimeSpan.FromSeconds(5));
     }
 
     [Fact]
@@ -219,11 +219,13 @@ public sealed class ProviderStatusEndpointTests
         Assert.Null(handler.Method);
     }
 
-    private static async Task AssertUnavailableAsync(StubHandler handler)
+    private static async Task<TimeSpan> AssertUnavailableAsync(StubHandler handler)
     {
         await using var factory = new ProviderFactory(handler);
         using var client = factory.CreateClient();
+        var request = System.Diagnostics.Stopwatch.StartNew();
         using var response = await client.GetAsync("/api/provider/status");
+        var elapsed = request.Elapsed;
         var text = await response.Content.ReadAsStringAsync();
         using var body = JsonDocument.Parse(text);
 
@@ -231,6 +233,7 @@ public sealed class ProviderStatusEndpointTests
         Assert.Equal("unavailable", body.RootElement.GetProperty("status").GetString());
         Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
         Assert.DoesNotContain("sensitive", text, StringComparison.Ordinal);
+        return elapsed;
     }
 
     private sealed class ProviderFactory(
