@@ -38,7 +38,8 @@ internal static class MemoryTools
                 {
                     type = "integer",
                     minimum = 1,
-                    maximum = MaxLimit
+                    maximum = MaxLimit,
+                    description = "Default 4."
                 }
             },
             required = new[] { "query" },
@@ -57,7 +58,7 @@ internal static class MemoryTools
                 id = new
                 {
                     type = "string",
-                    description = "Canonical memory:<uuid> returned by a memory tool."
+                    description = "memory:<uuid> id from memory_search, memory_list or memory_edit."
                 }
             },
             required = new[] { "id" },
@@ -82,7 +83,8 @@ internal static class MemoryTools
                 {
                     type = "string",
                     minLength = 1,
-                    maxLength = MaxContentLength
+                    maxLength = MaxContentLength,
+                    description = "remember: the fact. revise/forget: the obsolete fact or its memory:<uuid>, plus the correction or reason."
                 }
             },
             required = new[] { "action", "content" },
@@ -97,7 +99,7 @@ internal static class MemoryTools
             type = "object",
             properties = new
             {
-                limit = new { type = "integer", minimum = 1, maximum = MaxLimit }
+                limit = new { type = "integer", minimum = 1, maximum = MaxLimit, description = "Default 4." }
             },
             additionalProperties = false
         }));

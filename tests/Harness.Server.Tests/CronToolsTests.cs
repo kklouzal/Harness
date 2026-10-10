@@ -119,6 +119,29 @@ public sealed class CronToolsTests
         Assert.Contains(expected, error, StringComparison.Ordinal);
     }
 
+    // Schema bounds and validator bounds are one contract: each advertised edge parses
+    // and the value just beyond it is rejected.
+    [Theory]
+    [InlineData("list", "limit")]
+    [InlineData("list", "offset")]
+    [InlineData("edit", "interval_seconds")]
+    public void SchemaBoundsMatchTheValidator(string tool, string field)
+    {
+        var definition = tool == "list" ? CronTools.ListToolDefinition : CronTools.EditToolDefinition;
+        var schema = definition.InputSchema.GetProperty("properties").GetProperty(field);
+        Assert.Equal("integer", schema.GetProperty("type").GetString());
+        var minimum = schema.GetProperty("minimum").GetInt32();
+        var maximum = schema.GetProperty("maximum").GetInt32();
+        bool Parse(int value) => tool == "list"
+            ? CronTools.TryParseListArguments($"{{\"{field}\":{value}}}", out _, out _)
+            : CronTools.TryParseEditArguments(
+                $"{{\"action\":\"create\",\"prompt\":\"Check.\",\"{field}\":{value}}}", out _, out _);
+        Assert.True(Parse(minimum));
+        Assert.True(Parse(maximum));
+        Assert.False(Parse(minimum - 1));
+        Assert.False(Parse(maximum + 1));
+    }
+
     [Fact]
     public void RevisionAliasTargetsTheOnlyDeclaredConcurrencyField()
     {

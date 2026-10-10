@@ -208,8 +208,8 @@ public sealed class ModelFacingContractTests
             .GetProperty("max_run_duration_seconds").GetProperty("description").GetString();
         Assert.Contains(CronSchedule.MinimumRunDurationSeconds.ToString(CultureInfo.InvariantCulture), description);
         Assert.Contains(CronSchedule.MaximumRunDurationSeconds.ToString(CultureInfo.InvariantCulture), description);
-        Assert.Contains("expected_revision from cron_list", CronTools.EditToolDefinition.Description);
-        Assert.Contains("copy job_id + expected_revision", CronTools.EditToolDefinition.Description);
+        Assert.Contains("revision (as expected_revision) from cron_list", CronTools.EditToolDefinition.Description);
+        Assert.Contains("copy job_id + revision", CronTools.EditToolDefinition.Description);
         Assert.False(CronTools.TryParseEditArguments("{\"action\":\"edit\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"prompt\":\"Updated task\"}", out var arguments, out var error));
         Assert.Null(arguments);
         Assert.Contains("expected_revision", error);

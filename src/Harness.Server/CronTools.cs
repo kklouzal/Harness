@@ -20,9 +20,9 @@ internal static class CronTools
             type = "object",
             properties = new
             {
-                job_id = new { type = "string" },
-                limit = new { type = "integer" },
-                offset = new { type = "integer" }
+                job_id = new { type = "string", description = "UUID from cron_list; omit to list jobs." },
+                limit = new { type = "integer", minimum = 1, maximum = MaxLimit },
+                offset = new { type = "integer", minimum = 0, maximum = MaxOffset }
             },
             additionalProperties = false
         }));
@@ -31,18 +31,19 @@ internal static class CronTools
         EditName,
         "Schedule requested recurring work, or a separate one-shot job. create: prompt + interval_seconds " +
         "(60..31536000), no job_id/revision; first run after one interval, repeats at that cadence. Inherits " +
-        "provider/model/thinking. edit/remove: copy job_id + expected_revision from cron_list, re-read conflicts. " +
-        "edit sends changes only. isolated separates occurrences; one_shot deletes job/history when done.",
+        "provider/model/thinking. edit/remove: copy job_id + revision (as expected_revision) from cron_list, " +
+        "re-read conflicts. edit sends changes only; remove sends nothing else. isolated separates occurrences; " +
+        "one_shot deletes job/history when done.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
                 action = new { type = "string", @enum = new[] { "create", "edit", "remove" } },
-                job_id = new { type = "string" },
-                expected_revision = new { type = "integer" },
-                prompt = new { type = "string" },
-                interval_seconds = new { type = "integer" },
+                job_id = new { type = "string", description = "edit/remove: UUID from cron_list." },
+                expected_revision = new { type = "integer", minimum = 0, description = "edit/remove: the job's revision from cron_list." },
+                prompt = new { type = "string", minLength = 1, maxLength = MaxPromptLength },
+                interval_seconds = new { type = "integer", minimum = CronSchedule.MinimumIntervalSeconds, maximum = CronSchedule.MaximumIntervalSeconds, description = "Seconds between runs, e.g. 3600 hourly, 86400 daily." },
                 max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds; not the schedule interval." },
                 isolated = new { type = "boolean" },
                 one_shot = new { type = "boolean" }

@@ -45,7 +45,7 @@ internal static class SubagentTools
             JsonSerializer.SerializeToElement(new
             {
                 type = "object",
-                properties = new { subagent_id = new { type = "string", format = "uuid" } },
+                properties = new { subagent_id = new { type = "string", format = "uuid", description = "From subagent_create; omit to list children." } },
                 additionalProperties = false
             })),
         new(CancelName,
