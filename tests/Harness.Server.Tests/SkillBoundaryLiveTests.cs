@@ -22,11 +22,12 @@ public sealed class SkillBoundaryLiveTests(ITestOutputHelper output)
             "Controlled CSV repair fixture: Python naive text.split(',') failed an exact row assertion because a quoted field contained a comma. Using csv.DictReader(io.StringIO(text.removeprefix('\\ufeff'))) preserved headers and fields. Checks passed for a BOM-prefixed header, two rows, a quoted comma, and an embedded newline. This establishes string parsing for this fixture, not byte identity or all CSV dialects.", false)];
         var routine = new SkillRoutine("Parse BOM-prefixed CSV with embedded commas and newlines using csv.DictReader",
             "Avoid naive splitting and BOM-corrupted headers.", [evidenceId], "Other dialects are not established.");
+        var references = new SkillLearningReferences(evidence);
         HarnessMessage[] messages = [HarnessMessage.Instruction(SkillLearningContract.SystemPrompt), HarnessMessage.User(ModelInputJson.Serialize(new
         {
             instruction = "Distill this routine into a complete reusable procedure. No existing skill covers it. For this controlled fixture include the concrete text.removeprefix(...) expression with a Python string literal so its BOM handling can be checked independently.",
-            routine,
-            evidence,
+            routine = references.Project(routine),
+            evidence = references.Evidence,
             related = Array.Empty<object>()
         }))];
         var temperature = Environment.GetEnvironmentVariable("HARNESS_TEST_SKILL_TEMPERATURE") is string configuredTemperature

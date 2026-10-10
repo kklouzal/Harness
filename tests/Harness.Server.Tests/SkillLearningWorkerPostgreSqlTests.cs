@@ -168,6 +168,110 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await context.AssertCompletedAsync(2, ct);
         });
 
+    // Every stage shows and accepts short evidence handles; durable state, carried needs and the
+    // published revision's source proofs keep the exact original source identity and hash.
+    [PostgreSqlFact]
+    public Task HandleCitationsPublishWithExactSourceProvenance() => RunScriptedAsync(
+        ["The archive member validation and extraction passed an independent readback."],
+        (call, messages) =>
+        {
+            using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
+            Assert.Equal("e1", Assert.Single(input.RootElement.GetProperty("evidence").EnumerateArray()).GetProperty("Ref").GetString());
+            switch (call)
+            {
+                case 1:
+                    return Discovery(
+                        routines: [new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = new[] { "e1" }, unknowns = "" }],
+                        unresolved: [new { operation = "Inspect archive", evidenceRefs = new[] { "e1" }, missingEvidence = "Await independent readback" }]);
+                case 2:
+                    Assert.Equal(["e1"], input.RootElement.GetProperty("routine").GetProperty("EvidenceRefs").EnumerateArray().Select(item => item.GetString()));
+                    return JsonSerializer.Serialize(new { candidates = new[] { SkillContractTests.Example }, evidenceRefs = new[] { "e1" }, refinement = Array.Empty<object>(), readRequests = Array.Empty<object>() }, SkillContract.Json);
+                default:
+                    return JsonSerializer.Serialize(new { workToken = input.RootElement.GetProperty("workToken").GetString(), approved = true, sourceFidelity = true, outcomeSupported = true, privacySafe = true, boundedApplicability = true, evidenceRefs = new[] { "e1" }, issues = Array.Empty<string>(), readRequests = Array.Empty<object>() });
+            }
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal("distill", (await context.JobAsync(ct)).Stage);
+            Assert.True(await context.ScalarAsync<bool>("""
+                SELECT j.state->'Routines'->0->'EvidenceRefs'=jsonb_build_array(m.id::text)
+                  AND j.state->'Unresolved'->0->'EvidenceRefs'=jsonb_build_array(m.id::text)
+                  AND c.unresolved->0->'EvidenceRefs'=jsonb_build_array(m.id::text)
+                  AND c.open_sources @> jsonb_build_array(jsonb_build_object('Kind','message','Id',m.id))
+                FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                JOIN skill_learning_scopes c ON c.scope_id=s.id JOIN messages m ON m.conversation_id=s.conversation_id
+                WHERE s.conversation_id=@conversation
+                """, ct));
+            for (var stage = 0; stage < 3; stage++) Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(3, context.Plugin.Calls);
+            Assert.Equal("done", (await context.JobAsync(ct)).Stage);
+            // Exactly one proof: the cited message, with the hash of its original stored content.
+            Assert.Equal(1L, await context.ScalarAsync<long>("""
+                SELECT count(*) FROM skill_revision_sources p JOIN skills k ON k.id=p.skill_id
+                JOIN messages m ON m.id=p.source_id AND m.conversation_id=@conversation
+                WHERE k.owner_user_id=@owner AND p.kind='message' AND p.available
+                  AND p.content_hash=encode(sha256(convert_to(m.content,'UTF8')),'hex')
+                """, ct));
+            Assert.Equal(1L, await context.ScalarAsync<long>("SELECT count(*) FROM skill_revision_sources p JOIN skills k ON k.id=p.skill_id WHERE k.owner_user_id=@owner", ct));
+        });
+
+    // Production failure: a source UUID mis-copied by one character (d05d7025-… cited as 005d7025-…).
+    // Near-miss identifiers are never guessed; the correction names the index and the valid handles.
+    [PostgreSqlFact]
+    public Task MisCopiedSourceIdentifierIsRejectedWithValidHandlesAndRecovers() => RunScriptedAsync(
+        ["Archive readback observation one.", "Archive readback observation two."],
+        (call, messages) =>
+        {
+            object Routine(params string[] refs) => new { operation = "Validate zebra archive", avoidedDiscovery = "Unsafe path discovery", evidenceRefs = refs, unknowns = "" };
+            if (call == 1) return Discovery(routines: [Routine("e1", "{miscopy1}")]);
+            var feedback = messages[^1].Content!;
+            using var parsed = JsonDocument.Parse(feedback);
+            Assert.Equal("unknown_reference", parsed.RootElement.GetProperty("reasonCode").GetString());
+            Assert.Equal("$.routines[0].evidenceRefs[1]", parsed.RootElement.GetProperty("path").GetString());
+            Assert.Equal("e1 to e2", parsed.RootElement.GetProperty("validEvidenceRefs").GetString());
+            Assert.Contains("e1 to e2", parsed.RootElement.GetProperty("reason").GetString());
+            Assert.DoesNotMatch("[0-9a-f]{8}-[0-9a-f]{4}-", feedback);
+            return Discovery(routines: [Routine("e1", "e2")]);
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal(2, context.Plugin.Calls);
+            Assert.Equal("distill", (await context.JobAsync(ct)).Stage);
+            Assert.True(await context.ScalarAsync<bool>("""
+                SELECT (SELECT array_agg(value ORDER BY value) FROM jsonb_array_elements_text(j.state->'Routines'->0->'EvidenceRefs'))
+                  =(SELECT array_agg(m.id::text ORDER BY m.id::text) FROM messages m WHERE m.conversation_id=@conversation)
+                FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation
+                """, ct));
+        });
+
+    [PostgreSqlFact]
+    public Task SourceReadByHandlePersistsTheExactSourceIdentity() => RunScriptedAsync(
+        [new string('a', 20000)],
+        (call, messages) =>
+        {
+            using var input = JsonDocument.Parse(messages.Single(message => message.Kind == HarnessMessageKind.User).Content!);
+            var evidence = Assert.Single(input.RootElement.GetProperty("evidence").EnumerateArray());
+            Assert.Equal("e1", evidence.GetProperty("Ref").GetString());
+            if (call == 1) return Discovery(reads: [new { sourceRef = "e1", offset = 8192 }]);
+            Assert.Contains("[Original source fragment at Unicode offset 8192]", evidence.GetProperty("Content").GetString());
+            Assert.Equal(1, input.RootElement.GetProperty("sourceReadsRemaining").GetInt32());
+            return Discovery();
+        },
+        async (context, ct) =>
+        {
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            Assert.Equal("discovery", (await context.JobAsync(ct)).Stage);
+            Assert.True(await context.ScalarAsync<bool>("""
+                SELECT j.state->'Reads'=jsonb_build_array(jsonb_build_object('SourceRef',m.id::text,'Offset',8192))
+                FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id
+                JOIN messages m ON m.conversation_id=s.conversation_id WHERE s.conversation_id=@conversation
+                """, ct));
+            Assert.True(await context.Worker.ProcessOneAsync(ct));
+            await context.AssertCompletedAsync(2, ct);
+        });
+
     private static string Discovery(object[]? routines = null, object[]? unresolved = null, object[]? reads = null) => JsonSerializer.Serialize(new
     {
         routines = routines ?? [],
@@ -189,6 +293,14 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using var command = new NpgsqlCommand(sql, connection);
             command.Parameters.AddWithValue("conversation", conversation);
             await command.ExecuteNonQueryAsync(ct);
+        }
+
+        internal async Task<T> ScalarAsync<T>(string sql, CancellationToken ct)
+        {
+            await using var command = new NpgsqlCommand(sql, connection);
+            command.Parameters.AddWithValue("conversation", conversation);
+            command.Parameters.AddWithValue("owner", owner);
+            return Assert.IsType<T>(await command.ExecuteScalarAsync(ct));
         }
 
         internal Task MakeAvailableAsync(CancellationToken ct) => ExecuteAsync(
@@ -219,7 +331,8 @@ public sealed class SkillLearningWorkerPostgreSqlTests
     }
 
     // Seeds one conversation, freezes its first learning packet, then runs the scenario. "{sourceN}"
-    // in scripted output is replaced with the Nth seeded message ID before validation.
+    // in scripted output is replaced with the Nth seeded message ID before validation, and
+    // "{miscopyN}" with that ID after a one-character copy error in its first digit.
     private static async Task RunScriptedAsync(string[] messages, Func<int, IReadOnlyList<HarnessMessage>, string> respond,
         Func<ScriptedContext, CancellationToken, Task> scenario)
     {
@@ -257,7 +370,11 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             string Bind(string text)
             {
                 for (var index = ids.Length - 1; index >= 0; index--)
-                    text = text.Replace($"{{source{index}}}", ids[index].ToString("D"), StringComparison.Ordinal);
+                {
+                    var id = ids[index].ToString("D");
+                    text = text.Replace($"{{source{index}}}", id, StringComparison.Ordinal)
+                        .Replace($"{{miscopy{index}}}", (id[0] == '0' ? 'd' : '0') + id[1..], StringComparison.Ordinal);
+                }
                 return text;
             }
             var plugin = new ScriptedPlugin(provider.Type, (call, sent) => Bind(respond(call, sent)));

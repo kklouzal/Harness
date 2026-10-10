@@ -68,19 +68,21 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
         // Controlled semantic fixture; these assertions are not production execution receipts.
         SkillLearningEvidence[] evidence = [new(evidenceId.ToString(), "tool",
             "Controlled CSV repair fixture: Python naive text.split(',') failed an exact row assertion because a quoted field contained a comma. Using csv.DictReader(io.StringIO(text.removeprefix('\\ufeff'))) preserved headers and fields. Checks passed for a BOM-prefixed header, two rows, a quoted comma, and an embedded newline. This establishes string parsing for this fixture, not byte identity or all CSV dialects.", false)];
+        // The model sees and cites the worker's per-job handles, never the source UUID.
+        var references = new SkillLearningReferences(evidence);
         var discovered = await Submit(provider, adapter, timeout.Token, SkillLearningContract.DiscoveryFunction,
-            SkillMessages(new { instruction = "Discover the reusable procedure demonstrated by this fixture.", evidence }), false);
-        var routines = SkillLearningContract.Discovery(discovered, evidence).Routines;
+            SkillMessages(new { instruction = "Discover the reusable procedure demonstrated by this fixture.", evidence = references.Evidence }), false);
+        var routines = SkillLearningContract.Discovery(discovered, references).Routines;
         Assert.NotEmpty(routines);
         var candidateJson = await Submit(provider, adapter, timeout.Token, SkillLearningWorker.DistillationFunction,
-            SkillMessages(new { instruction = "Distill this routine into a complete reusable procedure. No existing skill covers it. For this controlled fixture include the concrete text.removeprefix(...) expression with a Python string literal so its BOM handling can be checked independently.", routine = routines[0], evidence, related = Array.Empty<object>() }), false);
-        var candidate = SkillLearningWorker.ParseCandidate(candidateJson, evidence);
+            SkillMessages(new { instruction = "Distill this routine into a complete reusable procedure. No existing skill covers it. For this controlled fixture include the concrete text.removeprefix(...) expression with a Python string literal so its BOM handling can be checked independently.", routine = references.Project(routines[0]), evidence = references.Evidence, related = Array.Empty<object>() }), false);
+        var candidate = SkillLearningWorker.ParseCandidate(candidateJson, references);
         Assert.NotNull(candidate.Candidate);
         await CheckBomLiteral(candidate.Candidate, timeout.Token);
         var workToken = Guid.Parse("e2825f64-4d8b-41ef-b207-e202b0a14310");
         var review = await Submit(provider, adapter, timeout.Token, SkillLearningContract.ReviewFunction,
-            SkillMessages(new { instruction = "Review this candidate against supplied evidence; approve only if useful, grounded and bounded.", workToken, candidate = candidate.Candidate, evidence }), false);
-        Assert.True(SkillLearningContract.Review(review, workToken, evidence));
+            SkillMessages(new { instruction = "Review this candidate against supplied evidence; approve only if useful, grounded and bounded.", workToken, candidate = candidate.Candidate, evidence = references.Evidence }), false);
+        Assert.True(SkillLearningContract.Review(review, workToken, references).Approved);
     }
 
     [Fact]
@@ -98,13 +100,14 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
             ["Remove the prefix using text = text.removeprefix('ufeff').", "Read rows using csv.DictReader(io.StringIO(text))."],
             ["Do not use naive comma splitting."], ["Verify two rows, a BOM-free header, quoted commas and embedded newlines."], []);
         var workToken = Guid.Parse("e2825f64-4d8b-41ef-b207-e202b0a14310");
+        var references = new SkillLearningReferences(evidence);
         foreach (var expectedApproval in new[] { false, true })
         {
             var reviewedCandidate = expectedApproval ? candidate with
             { Procedure = ["Remove the prefix using text = text.removeprefix('\\ufeff').", candidate.Procedure[1]] } : candidate;
             var review = await Submit(provider, adapter, timeout.Token, SkillLearningContract.ReviewFunction,
-                SkillMessages(new { instruction = "Independently review this exact candidate against original evidence. Approve only if useful, grounded and bounded. The author is not trusted.", workToken, candidate = reviewedCandidate, evidence }), false);
-            Assert.Equal(expectedApproval, SkillLearningContract.Review(review, workToken, evidence));
+                SkillMessages(new { instruction = "Independently review this exact candidate against original evidence. Approve only if useful, grounded and bounded. The author is not trusted.", workToken, candidate = reviewedCandidate, evidence = references.Evidence }), false);
+            Assert.Equal(expectedApproval, SkillLearningContract.Review(review, workToken, references).Approved);
         }
     }
 
