@@ -916,6 +916,129 @@ public sealed class PersistentGoalStorePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
     }
 
+    // Regression for a long conversation whose completed goals each retained a dozen
+    // progress details: the working ledger (main guidance, budget and observer view)
+    // must stay bounded while canonical goal rows keep every detail for history,
+    // need_context recall and reopening.
+    [PostgreSqlFact]
+    public async Task CompletedGoalsLeaveTheWorkingLedgerButKeepCanonicalDetailsAndRecall()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-closed-retention-{Guid.NewGuid():N}", "Goal closed retention owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            var store = new GoalLedgerStore(config);
+            var web = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            var sequence = 1;
+            var openSizes = new List<int>();
+            var closedSizes = new List<int>();
+            for (var cycle = 0; cycle < 12; cycle++)
+            {
+                if (cycle > 0) await AppendEvidenceAsync(cs, owner.Id, conversation, run, token, sequence++);
+                var start = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+                var evidence = start.Events[^1].Id.ToString();
+                await store.ApplyAsync(start, owner.Id, conversation, JsonSerializer.Serialize(new
+                {
+                    decision = "apply",
+                    operations = new object[]
+                    {
+                        new { op = "add_goal", newRef = "new:work", parentRef = (string?)null, outcome = $"Fix playtest batch {cycle}",
+                            state = "active", origin = "user_explicit", reason = "User asked.", evidenceRefs = new[] { evidence } },
+                        new { op = "set_focus", goalRef = "new:work", explanation = "Fix the batch", reason = "Current work.", evidenceRefs = new[] { evidence } }
+                    }.Concat(Enumerable.Range(0, 10).Select(i => (object)new
+                    {
+                        op = "add_detail",
+                        newRef = $"new:p{i}",
+                        goalRef = "new:work",
+                        kind = "progress",
+                        text = $"CLOSED_CANDIDATE batch {cycle} finding {i} " + new string('x', 860),
+                        reason = "Observed.",
+                        evidenceRefs = new[] { evidence }
+                    })).ToArray()
+                }), null, token);
+                await AppendEvidenceAsync(cs, owner.Id, conversation, run, token, sequence++);
+                var finish = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+                openSizes.Add(System.Text.Encoding.UTF8.GetByteCount(GoalGuidance.Snapshot(finish.PreviousLedger!)));
+                var work = finish.PersistentState!.Goals.Single(goal => goal.State == "active");
+                await store.ApplyAsync(finish, owner.Id, conversation, JsonSerializer.Serialize(new
+                {
+                    decision = "apply",
+                    operations = new[] { new { op = "set_state", goalRef = $"g{work.Alias}", state = "satisfied",
+                        reason = "Verified.", evidenceRefs = new[] { finish.Events[^1].Id.ToString() } } }
+                }), null, token);
+                await AppendEvidenceAsync(cs, owner.Id, conversation, run, token, sequence++);
+                var idle = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+                var snapshot = GoalGuidance.Snapshot(idle.PreviousLedger!);
+                closedSizes.Add(System.Text.Encoding.UTF8.GetByteCount(snapshot));
+                Assert.DoesNotContain("CLOSED_CANDIDATE", snapshot);
+                Assert.DoesNotContain("CLOSED_CANDIDATE", JsonSerializer.Serialize(PersistentGoalStore.PromptView(idle.PersistentState!), web));
+                if (cycle < 11) await store.ApplyAsync(idle, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
+                else
+                {
+                    // Explicit recall restores one closed goal's details for this observation only.
+                    var expanded = await store.ExpandAsync(idle, owner.Id, conversation,
+                        new PersistentGoalContextRequestException(["g1"], null), token);
+                    var view = JsonSerializer.SerializeToElement(PersistentGoalStore.PromptView(expanded.PersistentState!), web);
+                    Assert.Equal(10, view.GetProperty("goals").EnumerateArray()
+                        .Single(goal => goal.GetProperty("goalRef").GetString() == "g1").GetProperty("details").GetArrayLength());
+                    Assert.Contains("CLOSED_CANDIDATE batch 0", view.GetRawText());
+                    await store.ApplyAsync(expanded, owner.Id, conversation, GoalLedgerTestDelta.Empty, null, token);
+                }
+            }
+            // Open work keeps its evidence within the default 16,384 target even in UTF-8 bytes;
+            // completed goals cost a bounded outcome line each (eight newest are in view).
+            Assert.All(openSizes, size => Assert.InRange(size, 9_000, 16_384));
+            Assert.All(closedSizes, size => Assert.InRange(size, 1, 2_048));
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using var verify = new NpgsqlCommand("""
+                SELECT count(*),min(jsonb_array_length(payload->'details')),max(jsonb_array_length(payload->'details'))
+                FROM goal_nodes WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run) AND state='satisfied';
+                """, connection);
+            verify.Parameters.AddWithValue("run", run);
+            await using var reader = await verify.ExecuteReaderAsync(token);
+            Assert.True(await reader.ReadAsync(token));
+            Assert.Equal((12L, 10, 10), (reader.GetInt64(0), reader.GetInt32(1), reader.GetInt32(2)));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
+    // An owner without a provider_defaults row has no goal provider. Its failure must
+    // still hold the unchanged generation; otherwise idle catch-up re-dispatches the
+    // same evidence on every rotation, writing a failed attempt and warning each time.
+    [PostgreSqlFact]
+    public async Task UnconfiguredOwnerWithoutProviderDefaultsHoldsUnchangedFailedEvidence()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"goal-no-defaults-{Guid.NewGuid():N}", "Goal no defaults owner");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var token = TestContext.Current.CancellationToken;
+        try
+        {
+            var (conversation, run, _) = await SeedRunningAsync(cs, owner.Id, token);
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(token);
+            await using (var delete = new NpgsqlCommand("DELETE FROM provider_defaults WHERE owner_user_id=@owner", connection))
+            {
+                delete.Parameters.AddWithValue("owner", owner.Id);
+                await delete.ExecuteNonQueryAsync(token);
+            }
+            var store = new GoalLedgerStore(config);
+            var source = await store.BeginAsync(owner.Id, conversation, run, false, null, token);
+            Assert.True(source.HasNewEvents);
+            await store.FailAsync(source, owner.Id, conversation, "No explicit goal-ledger provider is configured.", token);
+            await using var verify = new NpgsqlCommand("SELECT failed_generation FROM goal_ledgers WHERE scope_id=@scope", connection);
+            verify.Parameters.AddWithValue("scope", source.ScopeId);
+            Assert.Equal(source.DirtyGeneration, await verify.ExecuteScalarAsync(token));
+            await Assert.ThrowsAsync<GoalLedgerAdmissionHeldException>(() =>
+                store.BeginAsync(owner.Id, conversation, run, false, null, token));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private static async Task<(Guid Conversation, Guid Run, Guid User)> SeedRunningAsync(
         string cs, Guid owner, CancellationToken token)
     {

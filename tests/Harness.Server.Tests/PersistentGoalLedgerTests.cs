@@ -30,7 +30,131 @@ public sealed class PersistentGoalLedgerTests
         var error = Assert.Throws<GoalLedgerUnavailableException>(() =>
             PersistentGoalLedgerContract.Apply("{}", Empty, Evidence));
         Assert.True(error.ProposalRejected);
-        Assert.Equal("Missing required 'decision'. Add this property using the tool schema.", error.Message);
+        Assert.Equal("Missing required 'decision'. Use \"decision\":\"apply\" with operations, \"need_context\" with requests, or \"capacity_exceeded\" with reason.", error.Message);
+    }
+
+    // Qwen-style XML tool calls carry each argument as text; TensorFold decodes it to
+    // JSON only from a single top-level type. Named private calls are not grammar
+    // constrained, so a union-typed parameter would reach Core as a raw string.
+    [Fact]
+    public void GoalObserverFunctionParametersEachDeclareOneTopLevelJsonType()
+    {
+        foreach (var function in new[] { PersistentGoalLedgerContract.SubmissionFunction, GoalProgressSummary.Function })
+            foreach (var parameter in function.Parameters.GetProperty("properties").EnumerateObject())
+                Assert.True(parameter.Value.TryGetProperty("type", out var type) && type.ValueKind == JsonValueKind.String,
+                    $"{function.Name}.{parameter.Name} needs one top-level type");
+    }
+
+    [Fact]
+    public void UnambiguousMissingDecisionIsInferredAndReportedWhenTheBatchIsStillRejected()
+    {
+        var applied = PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new { operations = new[] { Add("a", "Ship it") } }),
+            Empty, Evidence);
+        Assert.Equal("Ship it", Assert.Single(applied.Goals).Outcome);
+
+        var context = Assert.Throws<PersistentGoalContextRequestException>(() => PersistentGoalLedgerContract.Apply(
+            "{\"requests\":{\"goalRefs\":[\"g1\"]}}", applied, Evidence));
+        Assert.Equal(new[] { "g1" }, context.Refs);
+
+        var rejected = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { operations = new[] { Op("set_state", ("goalRef", "g9"), ("state", "paused")) } }),
+            applied, Evidence));
+        Assert.True(rejected.ProposalRejected);
+        Assert.EndsWith("(Core read the missing decision as apply because only operations were supplied; include \"decision\":\"apply\".)", rejected.Message);
+
+        foreach (var ambiguous in new[] { "{\"reason\":\"PRIVATE\"}", "{\"operations\":[],\"requests\":{\"query\":\"x\"}}", "{\"operations\":[],\"reason\":\"PRIVATE\"}" })
+        {
+            var error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(ambiguous, applied, Evidence));
+            Assert.StartsWith("Missing required 'decision'.", error.Message);
+            Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
+        }
+    }
+
+    // Live TensorFold probe (2026-10-10): the unconstrained named call filled every root
+    // parameter and combined independent mistakes. decision stays the discriminator, and
+    // one correction receives every structural/reference problem in the batch.
+    [Fact]
+    public void InertSiblingPayloadsAreIgnoredAndIndependentProblemsAreReportedTogether()
+    {
+        var state = Apply(Empty, Add("a", "Finish export"), Op("add_detail", ("newRef", "new:d"), ("goalRef", "new:a"),
+            ("kind", "progress"), ("text", "Serializer implemented")));
+        var requests = new { detailRefs = new[] { "d2" }, goalRefs = new[] { "g1" }, query = "PRIVATE_QUERY" };
+        var applied = PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new
+        {
+            decision = "apply",
+            operations = new[] { Op("set_state", ("goalRef", "g1"), ("state", "satisfied")) },
+            requests,
+            reason = "PRIVATE_REASON"
+        }), state, Evidence);
+        Assert.Equal("satisfied", Assert.Single(applied.Goals).State);
+
+        var missingReason = Op("revise_detail", ("detailRef", "d2"), ("text", "Verified by tests"));
+        missingReason.Remove("reason");
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(JsonSerializer.Serialize(new
+        {
+            decision = "apply",
+            operations = new[]
+            {
+                Op("set_state", ("goalRef", "g1"), ("state", "satisfied")),
+                missingReason,
+                Add("next", "Add CSV import", parent: "new:export"),
+                Op("set_focus", ("goalRef", "d2"), ("explanation", "PRIVATE_EXPLANATION"))
+            },
+            requests
+        }), state, Evidence));
+        Assert.True(error.ProposalRejected);
+        Assert.StartsWith("Goal delta has 3 invalid operation fields; none was applied. Correct all of them: ", error.Message);
+        Assert.Contains("$.operations[1]: Goal delta $.operations.revise_detail: missing required property 'reason'.", error.Message);
+        Assert.Contains("$.operations[2]: Unknown or incorrectly typed parentRef. 'new:export' is not defined by an add_goal newRef in this batch.", error.Message);
+        Assert.Contains("$.operations[3]: Unknown or incorrectly typed goalRef. 'd2' identifies a detail", error.Message);
+        Assert.EndsWith("(Core ignored 'requests' because decision=apply uses only operations; omit unused decision payloads.)", error.Message);
+        Assert.InRange(error.Message.Length, 1, 1000);
+        Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
+
+        var many = Enumerable.Range(0, 64).Select(i => Op("set_state", ("goalRef", "g" + (100 + i)), ("state", "paused"))).ToArray();
+        var bounded = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, many));
+        Assert.StartsWith("Goal delta has 64 invalid operation fields", bounded.Message);
+        Assert.Contains("more; recheck every operation against the schema.", bounded.Message);
+        Assert.InRange(bounded.Message.Length, 1, 1000);
+    }
+
+    [Theory]
+    [InlineData("revise_detail", "detailRef", "g1", "'g1' identifies a goal, but this field needs a detail")]
+    [InlineData("set_state", "goalRef", "d2", "'d2' identifies a detail, but this field needs a goal")]
+    [InlineData("set_state", "goalRef", "g57", "'g57' is not in the supplied ledger view")]
+    [InlineData("revise_detail", "detailRef", "d57", "submit decision=need_context with requests.detailRefs first")]
+    [InlineData("set_state", "goalRef", "new:missing", "'new:missing' is not defined by an add_goal newRef in this batch")]
+    [InlineData("set_state", "goalRef", "PRIVATE_TEXT", "never a UUID, outcome text or other value")]
+    [InlineData("set_state", "goalRef", "7d4c1a8e-6a7e-4d4c-9d34-0b5bcb1f3f11", "never a UUID, outcome text or other value")]
+    public void ReferenceFeedbackNamesOnlyAliasShapedValuesAndTheExactRepair(string op, string field, string value, string expected)
+    {
+        var state = Apply(Empty, Add("a", "A"), Op("add_detail", ("newRef", "new:d"), ("goalRef", "new:a"),
+            ("kind", "progress"), ("text", "Observed")));
+        var fields = op == "set_state" ? new[] { (field, (object?)value), ("state", "paused") } : [(field, value), ("text", "Updated")];
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, Op(op, fields)));
+        Assert.StartsWith($"$.operations[0]: Unknown or incorrectly typed {field}.", error.Message);
+        Assert.Contains(expected, error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
+        Assert.DoesNotContain("7d4c1a8e", error.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void NearMissPropertyNamesTheCanonicalFieldWithoutEchoingTheKey()
+    {
+        var op = Add("a", "A");
+        op["evidence_refs"] = op["evidenceRefs"];
+        op.Remove("evidenceRefs");
+        var error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "apply", operations = new[] { op } }), Empty, Evidence));
+        Assert.Contains("list under a misspelled property name (use exactly 'evidenceRefs'): [0]", error.Message);
+        Assert.DoesNotContain("evidence_refs", error.Message, StringComparison.Ordinal);
+        op.Remove("evidence_refs");
+        op["evidenceRefs"] = new[] { "e1" };
+        op["Outcomes"] = "PRIVATE";
+        error = Assert.Throws<GoalLedgerUnavailableException>(() => PersistentGoalLedgerContract.Apply(
+            JsonSerializer.Serialize(new { decision = "apply", operations = new[] { op } }), Empty, Evidence));
+        Assert.Contains("unknown property. A property name differs from 'outcome' only by case, separators or plural; use exactly 'outcome'. Allowed here: newRef, parentRef, outcome, state, origin, op, reason, evidenceRefs.", error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
     }
 
     [Fact]
@@ -199,13 +323,14 @@ public sealed class PersistentGoalLedgerTests
     [Theory]
     [InlineData("{\"decision\":\"apply\",\"operations\":\"PRIVATE_VALUE\"}", "Goal delta operations must be an array.")]
     [InlineData("{\"decision\":\"apply\"}", "Goal delta $: missing required property 'operations'.")]
-    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"reason\":\"PRIVATE_VALUE\"}", "Goal delta $: unexpected schema property 'reason'.")]
-    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}", "Goal delta $: unknown property.")]
-    [InlineData("{\"decision\":\"need_context\",\"requests\":{\"operations\":[]}}", "Goal delta $.requests: unexpected schema property 'operations'.")]
-    [InlineData("{\"decision\":\"need_context\",\"requests\":{\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}}", "Goal delta $.requests: unknown property.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"query\":\"PRIVATE_VALUE\"}", "Goal delta $: unexpected schema property 'query'. Allowed here: decision, operations, requests, reason.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[],\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}", "Goal delta $: unknown property. Allowed here: decision, operations, requests, reason.")]
+    [InlineData("{\"decision\":\"capacity_exceeded\",\"reason\":\"PRIVATE_VALUE\",\"operations\":[]}", "Goal delta $: unexpected schema property 'operations'. Allowed here: decision, reason.")]
+    [InlineData("{\"decision\":\"need_context\",\"requests\":{\"operations\":[]}}", "Goal delta $.requests: unexpected schema property 'operations'. Allowed here: goalRefs, detailRefs, evidenceRefs, query.")]
+    [InlineData("{\"decision\":\"need_context\",\"requests\":{\"PRIVATE_KEY\":\"PRIVATE_VALUE\"}}", "Goal delta $.requests: unknown property. Allowed here: goalRefs, detailRefs, evidenceRefs, query.")]
     [InlineData("{\"decision\":\"need_context\",\"requests\":null}", "Goal delta $.requests: expected an object.")]
     [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"evidenceRefs\":[\"e1\"]}]}", "$.operations[0]: Goal delta $.operations.set_focus: missing required property 'reason'.")]
-    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"reason\":\"PRIVATE_REASON\",\"evidenceRefs\":[\"e1\"],\"state\":\"active\"}]}", "$.operations[0]: Goal delta $.operations.set_focus: unexpected schema property 'state'.")]
+    [InlineData("{\"decision\":\"apply\",\"operations\":[{\"op\":\"set_focus\",\"goalRef\":null,\"explanation\":\"PRIVATE_VALUE\",\"reason\":\"PRIVATE_REASON\",\"evidenceRefs\":[\"e1\"],\"state\":\"active\"}]}", "$.operations[0]: Goal delta $.operations.set_focus: unexpected schema property 'state'. Allowed here: goalRef, explanation, op, reason, evidenceRefs.")]
     public void ShapeDiagnosticsUseOnlySchemaOwnedContextAndNeverResponseContent(string json, string expected)
     {
         var error = Assert.Throws<GoalLedgerUnavailableException>(() =>
@@ -408,7 +533,8 @@ public sealed class PersistentGoalLedgerTests
         var pending = state with { Goals = [state.Goals[0] with { SupportPending = true }] };
         var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(pending,
             Op("set_focus", ("goalRef", "g1"), ("explanation", "PRIVATE_REASON"))));
-        Assert.Equal("Primary focus g1 has pending evidence support.", error.Message);
+        Assert.Equal("Primary focus g1 has pending evidence support. In the same batch, review it (revise_goal plus set_state for a pending goal; revise_detail or retract_detail for each pending detail or inherited constraint), or focus another eligible goal or goalRef=null.", error.Message);
+        Assert.DoesNotContain("PRIVATE", error.Message, StringComparison.Ordinal);
         Assert.True(pending.Goals[0].SupportPending);
         Assert.Null(pending.FocusGoalId);
     }
@@ -760,7 +886,7 @@ public sealed class PersistentGoalLedgerTests
         var change = Op("set_state", ("goalRef", "g1"), ("state", lifecycle));
         var error = Assert.Throws<GoalLedgerUnavailableException>(() => Apply(state, change,
             Op("set_focus", ("goalRef", "g1"), ("explanation", "Invalid explicit selection"))));
-        Assert.Equal("Primary focus g1 is not active.", error.Message);
+        Assert.Equal("Primary focus g1 is not active. Focus an active goal, or use set_focus with goalRef=null.", error.Message);
         Assert.Equal("active", Assert.Single(state.Goals).State);
         var updated = Apply(state, change);
         Assert.Null(updated.FocusGoalId);

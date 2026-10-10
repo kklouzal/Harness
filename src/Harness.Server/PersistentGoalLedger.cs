@@ -23,11 +23,36 @@ internal sealed record PersistentGoalState(long Revision, long NextAlias, Guid? 
     string Focus, IReadOnlyList<PersistentGoal> Goals)
 {
     public bool Complete { get; init; } = true;
-    // Observation-local history visibility; never part of canonical state or history.
+    // Observation-local visibility of explicitly requested details that the working
+    // view otherwise omits (retired progress, closed-goal details). Never part of
+    // canonical state or history.
     [System.Text.Json.Serialization.JsonIgnore]
     public IReadOnlyList<long> RequestedHistoricalDetailAliases { get; init; } = [];
-    internal bool ShowsDetail(PersistentGoalDetail detail) => !detail.Retracted || detail.Kind != "progress"
-        || RequestedHistoricalDetailAliases.Contains(detail.Alias);
+    // Observation-local: closed goals whose recorded details need_context requested.
+    [System.Text.Json.Serialization.JsonIgnore]
+    public IReadOnlyList<long> RequestedGoalAliases { get; init; } = [];
+
+    internal static bool IsClosed(string state) => state is "satisfied" or "cancelled";
+
+    // Working-view retention. Open (active/paused) goals keep their current details.
+    // A satisfied or cancelled goal is an outcome record: its details stay canonical
+    // (history, UI, reopening) but leave the observer view and its budget, except a
+    // constraint still bound by open work, support awaiting review, or an explicit
+    // lookup. A closed ancestor of open work (not reachable through validated deltas)
+    // keeps its inherited restrictions rather than silently dropping them.
+    internal Func<PersistentGoal, PersistentGoalDetail, bool> DetailVisibility()
+    {
+        var open = Goals.Where(goal => !IsClosed(goal.State)).ToArray();
+        var live = open.SelectMany(goal => goal.ConstraintRefs).ToHashSet();
+        var governing = PersistentGoalProjection.GoverningAncestors(open, Goals, goal => goal.Id, goal => goal.ParentId);
+        var requestedDetails = RequestedHistoricalDetailAliases.ToHashSet();
+        var requestedGoals = RequestedGoalAliases.ToHashSet();
+        return (goal, detail) => requestedDetails.Contains(detail.Alias)
+            || !(detail.Retracted && detail.Kind == "progress")
+                && (!IsClosed(goal.State) || governing.Contains(goal.Id) || detail.SupportPending
+                    || requestedGoals.Contains(goal.Alias)
+                    || detail.Kind == "constraint" && !detail.Retracted && live.Contains(detail.Id));
+    }
 }
 
 internal sealed class PersistentGoalContextRequestException(
@@ -81,6 +106,45 @@ internal static class PersistentGoalLedgerContract
     internal static PersistentGoalState Apply(string json, PersistentGoalState state,
         IReadOnlySet<string> suppliedEvidenceRefs)
     {
+        var corrections = new List<string>();
+        try { return ApplyCore(json, state, suppliedEvidenceRefs, corrections); }
+        catch (GoalLedgerUnavailableException rejected) when (corrections.Count > 0 && rejected.ProposalRejected)
+        {
+            // Applied corrections are reported even when the rest of the batch is
+            // rejected for an unrelated reason, so the next submission uses the canonical form.
+            throw new GoalLedgerUnavailableException(rejected.Message + " (" + string.Join(" ", corrections) + ")", rejected)
+            {
+                ProposalRejected = true,
+                TextLengthViolation = rejected.TextLengthViolation,
+                TextLengthViolations = rejected.TextLengthViolations
+            };
+        }
+    }
+
+    // A missing decision is unambiguous only when exactly one decision payload is
+    // present: operations means apply, requests means need_context. A lone reason
+    // is never read as a capacity decline, which would hold unchanged evidence.
+    private static string Decision(JsonElement root, List<string> corrections)
+    {
+        if (root.ValueKind == JsonValueKind.Object && !root.TryGetProperty("decision", out _))
+        {
+            var operations = root.TryGetProperty("operations", out _);
+            var requests = root.TryGetProperty("requests", out _);
+            var reason = root.TryGetProperty("reason", out _);
+            if (operations && !requests && !reason)
+            {
+                corrections.Add("Core read the missing decision as apply because only operations were supplied; include \"decision\":\"apply\".");
+                return "apply";
+            }
+            if (requests && !operations && !reason) return "need_context";
+            throw Invalid("Missing required 'decision'. Use \"decision\":\"apply\" with operations, \"need_context\" with requests, or \"capacity_exceeded\" with reason.");
+        }
+        return Text(root, "decision");
+    }
+
+    private static PersistentGoalState ApplyCore(string json, PersistentGoalState state,
+        IReadOnlySet<string> suppliedEvidenceRefs, List<string> corrections)
+    {
         string? operationPath = null;
         try
         {
@@ -89,7 +153,8 @@ internal static class PersistentGoalLedgerContract
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 16 });
             CheckDuplicateKeys(document.RootElement);
             var root = document.RootElement;
-            var decision = Text(root, "decision");
+            var decision = Decision(root, corrections);
+            var explicitDecision = root.TryGetProperty("decision", out _);
             if (decision == "capacity_exceeded")
             {
                 // A valid decline is terminal; malformed arguments still deserve correction.
@@ -100,7 +165,9 @@ internal static class PersistentGoalLedgerContract
             }
             if (decision == "need_context")
             {
-                Shape(root, ["decision", "requests"]);
+                // decision is the explicit discriminator: unconstrained XML tool calls can
+                // fill every advertised parameter, and other decisions' payloads are inert.
+                Shape(root, explicitDecision ? ["decision", "requests"] : ["requests"], explicitDecision ? ["operations", "reason"] : null);
                 var requests = root.GetProperty("requests");
                 Shape(requests, [], ["goalRefs", "detailRefs", "evidenceRefs", "query"], "$.requests");
                 var requestedRefs = new List<string>();
@@ -120,7 +187,10 @@ internal static class PersistentGoalLedgerContract
                 throw new PersistentGoalContextRequestException(requestedRefs.AsReadOnly(), query);
             }
             if (decision != "apply") throw Invalid("Unknown goal delta decision. Use apply, need_context, or capacity_exceeded.");
-            Shape(root, ["decision", "operations"]);
+            Shape(root, explicitDecision ? ["decision", "operations"] : ["operations"], explicitDecision ? ["requests", "reason"] : null);
+            var ignored = new[] { "requests", "reason" }.Where(field => root.TryGetProperty(field, out _)).ToArray();
+            if (ignored.Length > 0)
+                corrections.Add($"Core ignored {string.Join(" and ", ignored.Select(field => "'" + field + "'"))} because decision=apply uses only operations; omit unused decision payloads.");
             var array = root.GetProperty("operations");
             if (array.ValueKind != JsonValueKind.Array)
                 throw Invalid("Goal delta operations must be an array.");
@@ -147,31 +217,76 @@ internal static class PersistentGoalLedgerContract
             var nextAlias = state.NextAlias;
             var newAliases = new Dictionary<Guid, long>();
             var lengthViolations = new List<GoalLedgerTextLengthViolation>();
+            // Structural and reference problems are collected across the whole batch so
+            // one correction can repair them together; a first-error report spent the
+            // bounded corrections one operation at a time.
+            var problems = new List<string>();
+            var shaped = new List<(int Index, string Name)>();
             // Allocate local aliases before interpreting relationships, permitting forward references.
             for (var operationIndex = 0; operationIndex < operations.Length; operationIndex++)
             {
-                operationPath = $"$.operations[{operationIndex}]";
+                var path = $"$.operations[{operationIndex}]";
                 var op = operations[operationIndex];
-                var name = Text(op, "op");
-                if (!Fields.TryGetValue(name, out var fields)) throw Invalid("Unknown goal operation. Use an op from the advertised submit_goal_delta schema.");
-                Shape(op, fields.Where(f => !f.EndsWith('?')).Concat(["op", "reason", "evidenceRefs"]).ToArray(),
-                    fields.Where(f => f.EndsWith('?')).Select(f => f[..^1]).ToArray(), "$.operations." + name);
-                operationPath += "." + name;
-                foreach (var field in fields.Select(f => f.TrimEnd('?')).Where(f => f is "text" or "outcome" or "explanation"))
-                    _ = Text(op, field, field == "text" ? MaximumDetailTextCharacters : 500,
-                        lengthViolations, operationPath + "." + field);
-                _ = Text(op, "reason", 500, lengthViolations, operationPath + ".reason");
-                if (name is not ("add_goal" or "add_detail")) continue;
-                var local = Text(op, "newRef", 64);
-                if (!Regex.IsMatch(local, @"^new:[a-z][a-z0-9_-]{0,39}\z", RegexOptions.CultureInvariant)
-                    || refs.ContainsKey(local)) throw Invalid("newRef must match new:[a-z][a-z0-9_-]{0,39} and be unique across all new goals and details in this batch.");
-                var id = Guid.NewGuid();
-                refs.Add(local, id);
-                newKinds.Add(id, name == "add_goal" ? "goal" : "detail");
-                newAliases.Add(id, nextAlias);
-                nextAlias = checked(nextAlias + 1);
+                try
+                {
+                    var name = Text(op, "op");
+                    if (!Fields.TryGetValue(name, out var fields)) throw Invalid("Unknown goal operation. Use an op from the advertised submit_goal_delta schema.");
+                    if (name is "add_goal" or "add_detail")
+                    {
+                        try
+                        {
+                            var local = Text(op, "newRef", 64);
+                            if (!Regex.IsMatch(local, @"^new:[a-z][a-z0-9_-]{0,39}\z", RegexOptions.CultureInvariant)
+                                || refs.ContainsKey(local)) throw Invalid("newRef must match new:[a-z][a-z0-9_-]{0,39} and be unique across all new goals and details in this batch.");
+                            var id = Guid.NewGuid();
+                            refs.Add(local, id);
+                            newKinds.Add(id, name == "add_goal" ? "goal" : "detail");
+                            newAliases.Add(id, nextAlias);
+                            nextAlias = checked(nextAlias + 1);
+                        }
+                        catch (GoalLedgerUnavailableException problem) when (problem.ProposalRejected)
+                        {
+                            problems.Add($"{path}.{name}: {problem.Message}");
+                            // Shape below still reports this operation's other fields.
+                        }
+                    }
+                    Shape(op, fields.Where(f => !f.EndsWith('?')).Concat(["op", "reason", "evidenceRefs"]).ToArray(),
+                        fields.Where(f => f.EndsWith('?')).Select(f => f[..^1]).ToArray(), "$.operations." + name);
+                    path += "." + name;
+                    foreach (var field in fields.Select(f => f.TrimEnd('?')).Where(f => f is "text" or "outcome" or "explanation"))
+                        _ = Text(op, field, field == "text" ? MaximumDetailTextCharacters : 500,
+                            lengthViolations, path + "." + field);
+                    _ = Text(op, "reason", 500, lengthViolations, path + ".reason");
+                    shaped.Add((operationIndex, name));
+                }
+                catch (GoalLedgerUnavailableException problem) when (problem.ProposalRejected)
+                {
+                    problems.Add($"{path}: {problem.Message}");
+                }
             }
+            string? ReferenceKind(string value) => !refs.TryGetValue(value, out var id) ? null
+                : goals.ContainsKey(id) || newKinds.GetValueOrDefault(id) == "goal" ? "goal" : "detail";
+            foreach (var (index, name) in shaped)
+                foreach (var field in Fields[name].Select(f => f.TrimEnd('?')).Where(f => f.EndsWith("Ref", StringComparison.Ordinal) && f != "newRef"))
+                {
+                    var op = operations[index];
+                    if (!op.TryGetProperty(field, out var value)
+                        || value.ValueKind == JsonValueKind.Null && (field is "parentRef" or "relatedGoalRef" || name == "set_focus"))
+                        continue;
+                    var kind = field == "detailRef" ? "detail" : "goal";
+                    try
+                    {
+                        var reference = Text(op, field, 64);
+                        if (ReferenceKind(reference) != kind)
+                            throw Invalid("Unknown or incorrectly typed " + field + ". " + ReferenceProblem(reference, kind, ReferenceKind(reference)));
+                    }
+                    catch (GoalLedgerUnavailableException problem) when (problem.ProposalRejected)
+                    {
+                        problems.Add($"$.operations[{index}]: {problem.Message}");
+                    }
+                }
             operationPath = null;
+            if (problems.Count > 0) throw Problems(problems, lengthViolations);
             if (lengthViolations.Count > 0) throw Lengths(lengthViolations);
             Guid Resolve(JsonElement op, string field, string kind)
             {
@@ -179,7 +294,8 @@ internal static class PersistentGoalLedgerContract
                 if (!refs.TryGetValue(value, out var id)
                     || (kind == "goal" ? !goals.ContainsKey(id) : !details.ContainsKey(id))
                     && (!newKinds.TryGetValue(id, out var newKind) || newKind != kind))
-                    throw Invalid("Unknown or incorrectly typed " + field + ". Use a supplied " + kind + " alias or a matching newRef defined in this batch; request missing context rather than inventing a reference.");
+                    throw Invalid("Unknown or incorrectly typed " + field + ". " + ReferenceProblem(value, kind,
+                        refs.TryGetValue(value, out var known) ? goals.ContainsKey(known) || newKinds.GetValueOrDefault(known) == "goal" ? "goal" : "detail" : null));
                 return id;
             }
             Guid? NullableRef(JsonElement op, string field, string kind) =>
@@ -430,9 +546,9 @@ internal static class PersistentGoalLedgerContract
                 var selectedGoal = goals[selected];
                 // Only bounded, core-assigned aliases and fixed reasons enter diagnostics.
                 if (selectedGoal.State != "active")
-                    throw Invalid($"Primary focus g{selectedGoal.Alias} is not active.");
+                    throw Invalid($"Primary focus g{selectedGoal.Alias} is not active. Focus an active goal, or use set_focus with goalRef=null.");
                 if (pendingSupport[selected])
-                    throw Invalid($"Primary focus g{selectedGoal.Alias} has pending evidence support.");
+                    throw Invalid($"Primary focus g{selectedGoal.Alias} has pending evidence support. In the same batch, review it (revise_goal plus set_state for a pending goal; revise_detail or retract_detail for each pending detail or inherited constraint), or focus another eligible goal or goalRef=null.");
                 var unresolved = selectedGoal.Details.FirstOrDefault(d => !d.Retracted && d.Kind == "dependency"
                     && d.RelatedGoalId is Guid predecessor && (goals[predecessor].State != "satisfied" || pendingSupport[predecessor]));
                 if (unresolved?.RelatedGoalId is Guid prerequisite)
@@ -523,6 +639,7 @@ internal static class PersistentGoalLedgerContract
     private static void ValidateBatchEvidence(JsonElement[] operations, IReadOnlySet<string> supplied)
     {
         var malformed = new List<int>();
+        var misspelled = new List<int>();
         var aliases = new List<int>();
         var unavailable = new List<int>();
         for (var index = 0; index < operations.Length; index++)
@@ -530,7 +647,8 @@ internal static class PersistentGoalLedgerContract
             var op = operations[index];
             if (op.ValueKind != JsonValueKind.Object || !op.TryGetProperty("evidenceRefs", out var value))
             {
-                malformed.Add(index);
+                (op.ValueKind == JsonValueKind.Object && op.EnumerateObject().Any(property => NearMiss(property.Name, "evidenceRefs"))
+                    ? misspelled : malformed).Add(index);
                 continue;
             }
             IReadOnlyList<string> evidence;
@@ -546,9 +664,10 @@ internal static class PersistentGoalLedgerContract
                 aliases.Add(index);
             else if (evidence.Any(reference => !supplied.Contains(reference))) unavailable.Add(index);
         }
-        if (malformed.Count + aliases.Count + unavailable.Count == 0) return;
+        if (malformed.Count + misspelled.Count + aliases.Count + unavailable.Count == 0) return;
         var issues = new List<string>();
         if (malformed.Count > 0) issues.Add($"missing/empty/malformed list: [{string.Join(",", malformed)}]");
+        if (misspelled.Count > 0) issues.Add($"list under a misspelled property name (use exactly 'evidenceRefs'): [{string.Join(",", misspelled)}]");
         if (aliases.Count > 0) issues.Add($"ledger aliases used as evidence: [{string.Join(",", aliases)}]");
         if (unavailable.Count > 0) issues.Add($"unavailable event references: [{string.Join(",", unavailable)}]");
         throw Invalid("Invalid evidenceRefs across operations (zero-based indices): " + string.Join("; ", issues) +
@@ -592,6 +711,37 @@ internal static class PersistentGoalLedgerContract
             throw Lengths([violation], field);
         }
         return text;
+    }
+
+    // One problem keeps its established path-prefixed message. Several are listed in
+    // operation order within the correction prompt's 1,000-character diagnostic bound;
+    // every entry is Core-authored and echoes only alias-shaped references.
+    private static GoalLedgerUnavailableException Problems(IReadOnlyList<string> problems,
+        IReadOnlyList<GoalLedgerTextLengthViolation> lengthViolations)
+    {
+        var lengths = lengthViolations.Count == 0 ? ""
+            : $" Also rewrite {lengthViolations.Count} text field(s) above their Unicode limits listed in the structured feedback.";
+        string message;
+        if (problems.Count == 1) message = problems[0] + lengths;
+        else
+        {
+            var builder = new StringBuilder($"Goal delta has {problems.Count} invalid operation fields; none was applied. Correct all of them: ");
+            var listed = 0;
+            foreach (var problem in problems)
+            {
+                if (builder.Length + problem.Length + lengths.Length > 920) break;
+                builder.Append(listed == 0 ? "" : " | ").Append(problem);
+                listed++;
+            }
+            if (listed < problems.Count) builder.Append($" | ...and {problems.Count - listed} more; recheck every operation against the schema.");
+            message = builder.Append(lengths).ToString();
+        }
+        return new GoalLedgerUnavailableException(message)
+        {
+            ProposalRejected = true,
+            TextLengthViolation = lengthViolations.Count == 1 ? lengthViolations[0] : null,
+            TextLengthViolations = lengthViolations.ToArray()
+        };
     }
 
     private static GoalLedgerUnavailableException Lengths(
@@ -639,10 +789,39 @@ internal static class PersistentGoalLedgerContract
         var allowed = required.Concat(optional ?? []).ToHashSet(StringComparer.Ordinal);
         foreach (var property in element.EnumerateObject())
             if (!allowed.Contains(property.Name))
+            {
                 // Paths and named properties come only from the core schema. An arbitrary
-                // provider key can itself contain sensitive content and must never be echoed.
+                // provider key can itself contain sensitive content and must never be echoed;
+                // a near-miss is identified only by naming the canonical allowed property.
+                var allowedList = string.Join(", ", required.Concat(optional ?? []));
+                var nearMiss = allowed.FirstOrDefault(candidate => NearMiss(property.Name, candidate));
                 throw Invalid($"Goal delta {path}: " + (SchemaFields.Contains(property.Name)
-                    ? $"unexpected schema property '{property.Name}'." : "unknown property."));
+                    ? $"unexpected schema property '{property.Name}'." : "unknown property.")
+                    + (nearMiss is null ? "" : $" A property name differs from '{nearMiss}' only by case, separators or plural; use exactly '{nearMiss}'.")
+                    + $" Allowed here: {allowedList}.");
+            }
+    }
+
+    private static bool NearMiss(string name, string canonical)
+    {
+        static string Normalize(string value) => new(value.Where(c => c is not ('_' or '-' or ' ')).Select(char.ToLowerInvariant).ToArray());
+        var normalized = Normalize(name);
+        var expected = Normalize(canonical);
+        return normalized == expected || normalized + "s" == expected || normalized == expected + "s";
+    }
+
+    // Only Core-recognizable alias shapes are echoed; anything else may be model text.
+    private static string ReferenceProblem(string value, string kind, string? actualKind)
+    {
+        var alias = Regex.IsMatch(value, @"^(?:[gd][1-9][0-9]{0,18}|new:[a-z][a-z0-9_-]{0,39})\z", RegexOptions.CultureInvariant);
+        var prefix = kind == "goal" ? "gN" : "dN";
+        if (!alias)
+            return $"Use a {prefix} alias shown in the supplied ledger view or a newRef defined in this batch; never a UUID, outcome text or other value.";
+        if (actualKind is not null && actualKind != kind)
+            return $"'{value}' identifies a {actualKind}, but this field needs a {kind} ({prefix} alias or a newRef added by add_{kind}).";
+        if (value.StartsWith("new:", StringComparison.Ordinal))
+            return $"'{value}' is not defined by an add_{kind} newRef in this batch. Define it with add_{kind} in the same batch or use an existing {prefix} alias.";
+        return $"'{value}' is not in the supplied ledger view. Use an alias shown in ledgerView; if it belongs to an omitted goal or detail, submit decision=need_context with requests.{(kind == "goal" ? "goalRefs" : "detailRefs")} first instead of guessing.";
     }
     private static void CheckDuplicateKeys(JsonElement element)
     {

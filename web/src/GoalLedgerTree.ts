@@ -50,6 +50,9 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
       : createElement('p', null, 'No goals recorded.'),
     ledger.version === 3 && goals.some((goal) => goal.parentRef) ? createElement('p', null,
       'Child goals inherit their ancestors’ constraints.') : null,
+    // The working view lists closed goals as outcome records; canonical history keeps their details.
+    showFocus && ledger.version === 3 && goals.some((goal) => goal.state === 'satisfied' || goal.state === 'cancelled')
+      ? createElement('p', null, 'Satisfied and cancelled goals show their outcome only; Browse all goals lists their recorded details.') : null,
     ledger.historyAvailable ? createElement('p', null, 'Additional goals are available in goal history.') : null,
     ledger.omittedGoalCount ? createElement('p', null,
       `${ledger.omittedGoalCount} additional goals are outside this working view.`) : null,

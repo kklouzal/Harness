@@ -43,6 +43,19 @@ public sealed class GoalProgressSummaryTests
         { Goals = [state.Goals[0] with { Details = [state.Goals[0].Details[2]] }] }));
     }
 
+    [Theory]
+    [InlineData("satisfied")]
+    [InlineData("cancelled")]
+    public void ClosedGoalProgressIsNeverOfferedOrAcceptedForConsolidation(string closed)
+    {
+        var state = State();
+        var done = state with { FocusGoalId = null, Goals = [state.Goals[0] with { State = closed }] };
+        Assert.False(GoalProgressSummary.HasEligibleProgress(done));
+        var rejected = Assert.Throws<GoalSummaryRequestException>(() => GoalProgressSummary.Select(done, ["d2", "d3"]));
+        Assert.Contains("need no consolidation", rejected.Message);
+        Assert.True(GoalProgressSummary.HasEligibleProgress(done with { Goals = [done.Goals[0] with { State = "paused" }] }));
+    }
+
     [Fact]
     public void LargestAllowedSourceMatrixAndUnicodeResultFitTheBoundedToolResponse()
     {

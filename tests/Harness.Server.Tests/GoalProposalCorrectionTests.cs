@@ -369,7 +369,7 @@ public sealed class GoalProposalCorrectionTests
                 Assert.Equal(DBNull.Value, await command.ExecuteScalarAsync(token));
                 command.CommandText = "SELECT count(*) FROM goal_nodes WHERE scope_id=(SELECT execution_scope_id FROM runs WHERE id=@run) AND (payload->>'supportPending')::boolean AND payload->>'origin'='imported'";
                 Assert.Equal(2L, await command.ExecuteScalarAsync(token));
-                Assert.Equal("Primary focus g3 has pending evidence support.", rejected.RootElement[0].GetProperty("reason").GetString());
+                Assert.StartsWith("Primary focus g3 has pending evidence support. In the same batch, review it", rejected.RootElement[0].GetProperty("reason").GetString());
                 Assert.Contains("g3", plugin.FirstProposal);
             }
             if (scenario == "success")

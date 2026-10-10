@@ -448,32 +448,37 @@ internal static class PersistentGoalStore
         command.Parameters.Add("primary", NpgsqlDbType.Uuid).Value = (object?)state.FocusGoalId ?? DBNull.Value;
     }
 
-    internal static object PromptView(PersistentGoalState state) => new
+    internal static object PromptView(PersistentGoalState state)
     {
-        primaryGoalRef = state.Goals.FirstOrDefault(goal => goal.Id == state.FocusGoalId) is { } primary ? $"g{primary.Alias}" : null,
-        focus = state.Focus,
-        complete = state.Complete,
-        goals = state.Goals.Select(goal => new
+        var visible = state.DetailVisibility();
+        return new
         {
-            goalRef = $"g{goal.Alias}",
-            parentRef = state.Goals.FirstOrDefault(parent => parent.Id == goal.ParentId) is { } parent ? $"g{parent.Alias}" : null,
-            goal.Outcome,
-            goal.State,
-            goal.Origin,
-            goal.SupportPending,
-            // Consolidation retires progress into history; do not keep paying to
-            // show its superseded text to the observer on every subsequent call.
-            details = goal.Details.Where(state.ShowsDetail).Select(detail => new
+            primaryGoalRef = state.Goals.FirstOrDefault(goal => goal.Id == state.FocusGoalId) is { } primary ? $"g{primary.Alias}" : null,
+            focus = state.Focus,
+            complete = state.Complete,
+            goals = state.Goals.Select(goal => new
             {
-                detailRef = $"d{detail.Alias}",
-                detail.Kind,
-                detail.Text,
-                detail.Retracted,
-                detail.SupportPending,
-                relatedGoalRef = state.Goals.FirstOrDefault(node => node.Id == detail.RelatedGoalId) is { } related ? $"g{related.Alias}" : null
-            }),
-            constraintRefs = goal.ConstraintRefs.Select(id => state.Goals.SelectMany(node => node.Details)
-                .FirstOrDefault(detail => detail.Id == id)).Where(detail => detail is not null).Select(detail => $"d{detail!.Alias}")
-        })
-    };
+                goalRef = $"g{goal.Alias}",
+                parentRef = state.Goals.FirstOrDefault(parent => parent.Id == goal.ParentId) is { } parent ? $"g{parent.Alias}" : null,
+                goal.Outcome,
+                goal.State,
+                goal.Origin,
+                goal.SupportPending,
+                // Consolidation retires progress into history, and a closed goal is an
+                // outcome record; do not keep paying to show that text on every call.
+                // need_context restores either for this observation only.
+                details = goal.Details.Where(detail => visible(goal, detail)).Select(detail => new
+                {
+                    detailRef = $"d{detail.Alias}",
+                    detail.Kind,
+                    detail.Text,
+                    detail.Retracted,
+                    detail.SupportPending,
+                    relatedGoalRef = state.Goals.FirstOrDefault(node => node.Id == detail.RelatedGoalId) is { } related ? $"g{related.Alias}" : null
+                }),
+                constraintRefs = PersistentGoalState.IsClosed(goal.State) ? [] : goal.ConstraintRefs.Select(id => state.Goals.SelectMany(node => node.Details)
+                    .FirstOrDefault(detail => detail.Id == id)).Where(detail => detail is not null).Select(detail => $"d{detail!.Alias}")
+            })
+        };
+    }
 }

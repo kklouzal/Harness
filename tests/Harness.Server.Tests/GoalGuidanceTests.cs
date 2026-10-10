@@ -69,6 +69,44 @@ public sealed class GoalGuidanceTests
         Assert.Contains("Withdrawn detail: d2", retiredDetail.Content);
     }
 
+    [Fact]
+    public void CompletionRetiresAGoalsDetailsWithOneClosureLineAndForgetsThemAfterDelivery()
+    {
+        var progress = Enumerable.Range(0, 12).Select(i => new GoalLedgerDetail("progress", $"PROGRESS_{i} observed")
+        { Id = Guid.NewGuid(), DetailRef = "d" + (10 + i) }).ToArray();
+        var before = Ledger() with { Goals = [Ledger().Goals[0] with { Details = progress }] };
+        var completed = PersistentGoalProjection.Compact(before with
+        {
+            PrimaryGoalId = null,
+            Focus = "No primary goal selected.",
+            Goals = [before.Goals[0] with { State = "satisfied" }]
+        });
+        Assert.Empty(completed.Goals[0].Details);
+
+        var change = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before, completed));
+        Assert.True(change.Critical);
+        Assert.Contains("g1 [satisfied] Verify without deploying; parent: none", change.Content);
+        Assert.Contains("Details previously listed for g1 are closed history", change.Content);
+        Assert.DoesNotContain("Withdrawn detail", change.Content);
+        Assert.DoesNotContain("PROGRESS_", change.Content);
+        var snapshot = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before, completed, forceSnapshot: true));
+        Assert.Equal(1, snapshot.Content.Split("closed history with its").Length - 1);
+        Assert.DoesNotContain("Withdrawn detail", snapshot.Content);
+
+        // An open goal still reports each withdrawn detail explicitly.
+        var withdrawn = Assert.IsType<GoalGuidanceChange>(GoalGuidance.Compare(before,
+            before with { Goals = [before.Goals[0] with { Details = progress[1..] }] }));
+        Assert.Contains("Withdrawn detail: d10", withdrawn.Content);
+
+        // A closed goal leaving the bounded view is remembered only by identity/state.
+        var delivered = GoalGuidance.AfterDelivery(before, before with { Goals = [], HistoryAvailable = true },
+            [new(Node, "satisfied")]);
+        var remembered = Assert.Single(delivered.Goals);
+        Assert.Equal("satisfied", remembered.State);
+        Assert.Empty(remembered.Details);
+        Assert.Null(GoalGuidance.Compare(delivered, delivered));
+    }
+
     [Theory]
     [InlineData(59, 0, 1, false, "progress_cooldown")]
     [InlineData(60, 0, 1, true, "pending")]
