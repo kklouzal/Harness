@@ -153,8 +153,9 @@ internal sealed class MemoryCuratorWorker(
             var category = FailureCategory(exception);
             if (logger.IsEnabled(LogLevel.Warning))
                 logger.LogWarning(
-                    "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}",
-                    leaseId, requests.Select(request => request.Id).ToArray(), category);
+                    "Memory curator batch {LeaseId} requests {RequestIds} failed with category {FailureCategory}: {FailureDiagnostic}",
+                    leaseId, requests.Select(request => request.Id).ToArray(), category,
+                    MaintenanceFailureDiagnostics.Describe(exception));
             var diagnostic = exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException
                 ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850) : category;
             await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken);
@@ -520,12 +521,20 @@ internal sealed class MemoryCuratorWorker(
         _ => "unexpected_failure"
     };
 
+    // Shared by curation and Dream/consolidation maintenance. Each rejection
+    // names its rule without quoting the completion, so it is safe to log.
     internal static string ReadCompletionContent(HarnessTextCompletion completion)
     {
-        if (completion.FinishReason != HarnessFinishReason.Completed
-            || string.IsNullOrWhiteSpace(completion.Content)
-            || Encoding.UTF8.GetByteCount(completion.Content) > MaxResponseBytes)
-            throw new ProviderProtocolException("Memory curator provider returned an invalid completion.");
+        if (completion.FinishReason == HarnessFinishReason.OutputLimit)
+            throw new ProviderProtocolException(
+                "Memory provider exhausted its completion-token reserve before finishing the decision.");
+        if (completion.FinishReason != HarnessFinishReason.Completed)
+            throw new ProviderProtocolException("Memory provider completion did not finish normally.");
+        if (string.IsNullOrWhiteSpace(completion.Content))
+            throw new ProviderProtocolException("Memory provider returned empty completion content.");
+        if (Encoding.UTF8.GetByteCount(completion.Content) > MaxResponseBytes)
+            throw new ProviderProtocolException(
+                $"Memory provider completion exceeded its {MaxResponseBytes}-byte bound.");
         return completion.Content;
     }
 

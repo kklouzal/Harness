@@ -3,6 +3,7 @@ using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text;
 using System.Text.Json;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Npgsql;
 using Xunit;
@@ -2722,10 +2723,11 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
     private static MemoryMaintenanceCoordinator Coordinator(
         Guid ownerId,
         Func<HttpRequestMessage, Task<HttpResponseMessage>> response,
-        bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null)
+        bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null,
+        ILogger<MemoryMaintenanceCoordinator>? logger = null, string providerType = ProviderTypes.Vllm)
     {
         var provider = new ProviderConfig(
-            Guid.NewGuid(), ownerId, "Maintenance", ProviderTypes.Vllm,
+            Guid.NewGuid(), ownerId, "Maintenance", providerType,
             new Uri("http://provider.invalid/"), "maintenance-model",
             TimeSpan.FromSeconds(30), true, 0,
             EmbeddingDimensions: useEmbeddingProvider ? 2 : null, ConfigurationJson: ThinkingTestConfiguration.Boolean);
@@ -2734,12 +2736,15 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         var adapters = new ProviderAdapterCatalog([
             new VllmProviderAdapter(
                 context, new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
+                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory)),
+            new TensorFoldProviderAdapter(
+                new TensorFoldContextService(context, new(factory)), new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory))
         ]);
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!),
             new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
-            NullLogger<MemoryMaintenanceCoordinator>.Instance);
+            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance);
     }
 
     private static HttpResponseMessage Admission(HttpRequestMessage request)

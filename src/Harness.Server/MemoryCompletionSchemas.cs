@@ -112,6 +112,8 @@ internal static class MemoryCompletionSchemas
                             evidenceMessageIds = new
                             {
                                 type = "array",
+                                minItems = 1,
+                                maxItems = MemoryMaintenanceCoordinator.MaxDreamEvidenceMessages,
                                 items = new { type = "string" }
                             }
                         },
