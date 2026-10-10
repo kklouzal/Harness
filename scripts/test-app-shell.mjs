@@ -273,6 +273,16 @@ try {
       assert.equal(await page.locator('#message').inputValue(), '')
     })
 
+    await check('a skip link moves keyboard focus past the transcript to the composer', async () => {
+      await page.locator('body').evaluate((body) => { body.tabIndex = -1; body.focus(); body.removeAttribute('tabindex') })
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Skip to workspace')
+      await page.keyboard.press('Tab')
+      assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Skip to message composer')
+      await page.keyboard.press('Enter')
+      assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+    })
+
     await check('the status menu closes on Escape and returns focus to its summary', async () => {
       await page.locator('.system-status > summary').click()
       assert.equal(await page.locator('.system-status').evaluate((element) => element.open), true)
@@ -353,6 +363,19 @@ try {
       await page.getByRole('button', { name: 'Skill Library', exact: true }).click()
       await page.locator('[data-view="skill-library"]').waitFor()
       assert.ok(requested(/\/assets\/SkillLibraryView-/).length >= 1)
+    })
+
+    await check('switching views does not re-send the unchanged conversation context estimate', async () => {
+      await page.waitForTimeout(800)
+      const estimates = () => requested(/context-estimate$/).length
+      const before = estimates()
+      for (const view of ['Settings', 'Chat', 'Memory Wiki', 'Chat', 'Settings', 'Chat']) {
+        await page.getByRole('button', { name: view, exact: true }).click()
+        if (view === 'Chat') await page.locator('[data-transcript-key]').first().waitFor()
+        else await page.getByRole('heading', { name: view }).first().waitFor()
+        await page.waitForTimeout(700)
+      }
+      assert.equal(estimates() - before, 0)
     })
 
     await check('selecting an agent outside Chat loads no conversation until Chat is shown', async () => {

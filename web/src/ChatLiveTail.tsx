@@ -9,6 +9,12 @@ import { MaintenanceFailureNotices } from './MaintenanceFailureNotices.tsx'
 import { MessageBody } from './messageBody.ts'
 import { ConversationCompactionBubble, ToolCallStartedGroupBubble } from './AppPrimitives.tsx'
 
+// Live-tail neighbours of the partial bubbles: their props change only with
+// durable snapshots, so streamed deltas skip them.
+const MaintenanceNotices = memo(MaintenanceFailureNotices)
+const ToolCallsStarted = memo(ToolCallStartedGroupBubble)
+const CompactionBubble = memo(ConversationCompactionBubble)
+
 type ChatLiveTailProps = {
   /** Visible in-progress reasoning text, or null when none is shown. */
   partialReasoning: string | null
@@ -34,18 +40,18 @@ export const ChatLiveTail = memo(function ChatLiveTail({
     {partialReasoning !== null && <PartialReasoning content={partialReasoning} expand={expandReasoningBlocks} />}
     {partialAssistant !== null && <PartialAssistant content={partialAssistant} />}
     {toolCallStarts.length > 0 && (
-      <ToolCallStartedGroupBubble toolCalls={toolCallStarts} />
+      <ToolCallsStarted toolCalls={toolCallStarts} />
     )}
     {pendingCompaction && (
-      <ConversationCompactionBubble compaction={pendingCompaction} />
+      <CompactionBubble compaction={pendingCompaction} />
     )}
     {!pendingCompaction && completedCompactionForActiveRun && (
-      <ConversationCompactionBubble compaction={completedCompactionForActiveRun} />
+      <CompactionBubble compaction={completedCompactionForActiveRun} />
     )}
     {!pendingCompaction && latestFailedCompaction && (
-      <ConversationCompactionBubble compaction={latestFailedCompaction} />
+      <CompactionBubble compaction={latestFailedCompaction} />
     )}
-    <MaintenanceFailureNotices failures={maintenanceFailures} />
+    <MaintenanceNotices failures={maintenanceFailures} />
     {providerActivity !== null && (
       <article className="provider-activity" aria-label="Assistant working" role="status">
         <div className="message-header"><strong>Assistant working…</strong></div>

@@ -1,4 +1,4 @@
-import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { lazy, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent } from 'react'
 import {
   COMPOSER_SESSION_KEY,
   decodeComposerSession,
@@ -72,6 +72,13 @@ const SkillLibraryView = lazy(() => import('./SkillLibraryView.tsx').then((modul
 
 type SettingsSection = SettingsSectionId
 type SettingsRegistry = SettingsRegistryId
+
+function skipToComposer(event: MouseEvent<HTMLAnchorElement>) {
+  const composer = document.getElementById('message')
+  if (!composer) return
+  event.preventDefault()
+  composer.focus()
+}
 
 /**
  * Workspace shell: bootstrap, navigation and the state shared across views
@@ -311,6 +318,14 @@ export function App() {
       .then(setCurrentUser)
       .catch(() => !controller.signal.aborted &&
         setChannelError('bootstrap', 'Current user is unavailable.'))
+
+    // Runtime settings are part of the context-estimate subject. Knowing them
+    // from the start means opening Settings (which reloads them) re-measures
+    // context only if they actually changed. A later Settings load or save wins;
+    // a failure here is reported when Settings is opened.
+    api<RuntimeSettings>('/api/settings', { signal: controller.signal })
+      .then((loaded) => setRuntimeSettings((current) => current ?? loaded))
+      .catch(() => undefined)
 
     api<Agent[]>('/api/agents', { signal: controller.signal })
       .then((items) => {
@@ -568,6 +583,7 @@ export function App() {
   const stableTryAcquireAgentMutation = useStableCallback(tryAcquireAgentMutation)
   const stableReleaseAgentMutation = useStableCallback(releaseAgentMutation)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
+  const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
   const openToast = useCallback((notification: HarnessNotification) => {
     stableOpenChannelConversation(notification.agentId, notification.conversationId)
     setToasts((current) => current.filter((item) => item.id !== notification.id))
@@ -589,6 +605,9 @@ export function App() {
   return (
     <div className="app-shell">
       <a className="skip-link" href="#workspace">Skip to workspace</a>
+      {activeView === 'chat' && conversations.some((conversation) => conversation.id === selectedConversationId) &&
+        // The transcript can hold hundreds of controls before the composer.
+        <a className="skip-link" href="#message" onClick={skipToComposer}>Skip to message composer</a>}
       <ShellHeader
         activeView={activeView}
         apiStatus={apiStatus}
@@ -626,7 +645,7 @@ export function App() {
           <LazyView label="Cron">
             <CronJobsView
               agent={selectedAgent}
-              onOpenAgents={() => stableSelectView('agents')}
+              onOpenAgents={openAgents}
               providerPlugins={providerPlugins}
               providers={providers}
               request={api}
