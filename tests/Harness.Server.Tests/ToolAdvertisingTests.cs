@@ -88,6 +88,39 @@ public sealed class ToolAdvertisingTests
         Assert.Contains("blocking choice", AskUserTool.ToolDefinition.Description);
     }
 
+    // Qwen-style XML tool calls carry each argument as parameter text. TensorFold's parser
+    // types that text from the parameter's top-level JSON `type` only; an untyped union
+    // such as anyOf arrives as a JSON string ("60") and fails validation.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void EveryForegroundParameterDeclaresOneTopLevelTypeConsistentWithItsUnion(bool child)
+    {
+        var violations = new List<string>();
+        foreach (var tool in child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All)
+        {
+            if (!tool.InputSchema.TryGetProperty("properties", out var properties)) continue;
+            foreach (var parameter in properties.EnumerateObject())
+            {
+                if (!parameter.Value.TryGetProperty("type", out var type) || type.ValueKind != JsonValueKind.String)
+                {
+                    violations.Add($"{tool.Name}.{parameter.Name}: no single top-level type");
+                    continue;
+                }
+                foreach (var keyword in new[] { "anyOf", "oneOf", "allOf" })
+                {
+                    if (!parameter.Value.TryGetProperty(keyword, out var branches)) continue;
+                    foreach (var branch in branches.EnumerateArray())
+                        if (branch.TryGetProperty("type", out var branchType)
+                            && (branchType.ValueKind != JsonValueKind.String
+                                || branchType.GetString() != type.GetString()))
+                            violations.Add($"{tool.Name}.{parameter.Name}: {keyword} branch contradicts its type");
+                }
+            }
+        }
+        Assert.Empty(violations);
+    }
+
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

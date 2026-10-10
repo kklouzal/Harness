@@ -62,8 +62,11 @@ internal static class ExecTool
                     @default = false,
                     description = "Background: request native steering, else next safe boundary/follow-up."
                 },
+                // Keep the top-level type with the union: XML-parameter tool parsers
+                // (Qwen format in TensorFold) type the parameter text from it alone.
                 timeout_seconds = new
                 {
+                    type = "integer",
                     anyOf = new object[]
                     {
                         new { type = "integer", @const = -1 },

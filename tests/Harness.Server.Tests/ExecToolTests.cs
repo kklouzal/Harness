@@ -418,6 +418,7 @@ public sealed class ExecToolTests : IDisposable
     {
         var timeout = ExecTool.ToolDefinition.InputSchema
             .GetProperty("properties").GetProperty("timeout_seconds");
+        Assert.Equal("integer", timeout.GetProperty("type").GetString());
         var alternatives = timeout.GetProperty("anyOf").EnumerateArray().ToArray();
         Assert.Equal(-1, alternatives[0].GetProperty("const").GetInt32());
         Assert.Equal(1, alternatives[1].GetProperty("minimum").GetInt32());
