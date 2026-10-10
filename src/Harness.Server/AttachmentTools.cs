@@ -247,7 +247,7 @@ internal sealed class AssistantAttachmentService(
             payload["inspection"] = "You have not seen the pixels. To inspect or critique, call media_view with workspace_path as path (requires supported vision input).";
         }
         if (note is not null) payload["note"] = note;
-        var providerContent = JsonSerializer.Serialize(payload);
+        var providerContent = ModelInputJson.Serialize(payload);
 
         using var createdFile = await WorkspaceFileSystem.CreateNewFileAsync(
             relativePath, workspace, bytes, cancellationToken);
