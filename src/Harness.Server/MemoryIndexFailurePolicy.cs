@@ -14,6 +14,10 @@ internal static class MemoryIndexFailurePolicy
             "No usable default embedding provider is configured for this owner."),
         UnsupportedProviderCapabilityException => new("configuration", "unsupported_provider", false,
             "The default embedding provider does not support the required operation."),
+        EmbeddingDimensionMismatchException error => new("configuration", "dimension_mismatch", false,
+            $"The default embedding provider returned {error.ActualDimensions}-dimensional embeddings but is configured for "
+            + $"{error.ExpectedDimensions}. Restore the configured embedding model or update the provider's model and dimensions, "
+            + "then retry quarantined sources."),
         ProviderProtocolException => new("protocol", "invalid_response", false,
             "Embedding response or metadata did not satisfy the provider contract."),
         OperationCanceledException or TimeoutException => new("transient", "timeout", true,

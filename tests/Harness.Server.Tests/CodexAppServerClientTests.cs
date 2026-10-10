@@ -3150,8 +3150,17 @@ public sealed partial class CodexAppServerClientTests
 
         internal async Task WriteRawServerLineAsync(string line)
         {
-            await _serverOutput.Writer.WriteAsync(System.Text.Encoding.UTF8.GetBytes(line + "\n"));
-            await _serverOutput.Writer.FlushAsync();
+            try
+            {
+                await _serverOutput.Writer.WriteAsync(System.Text.Encoding.UTF8.GetBytes(line + "\n"));
+                await _serverOutput.Writer.FlushAsync();
+            }
+            // The client may legitimately kill/dispose this process (cancelling the lifetime
+            // before completing the pipe) while a scripted server write is still pending.
+            catch (InvalidOperationException) when (_serverLifetime.IsCancellationRequested)
+            {
+                throw new OperationCanceledException(_serverLifetime.Token);
+            }
         }
 
         internal async Task WriteStderrAsync(string value)

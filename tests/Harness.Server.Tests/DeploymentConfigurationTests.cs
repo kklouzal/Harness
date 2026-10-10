@@ -1,6 +1,7 @@
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Diagnostics;
+using Microsoft.Extensions.DependencyInjection;
 using Xunit;
 
 namespace Harness.Server.Tests;
@@ -30,6 +31,34 @@ public sealed class DeploymentConfigurationTests
 
     private static string RepositoryRoot => Path.GetFullPath(
         Path.Combine(AppContext.BaseDirectory, "../../../../../"));
+
+    [Fact]
+    public void ShippedLoggingDefaultsSuppressRequestNoiseButKeepHarnessAndOutboundFailures()
+    {
+        var contentRoot = Path.Combine(RepositoryRoot, "src/Harness.Server");
+        Assert.True(File.Exists(Path.Combine(contentRoot, "appsettings.json")));
+        // Both the server (CreateBuilder) and execution sidecar (CreateSlimBuilder) load it from /app.
+        var builder = Microsoft.AspNetCore.Builder.WebApplication.CreateSlimBuilder(
+            new Microsoft.AspNetCore.Builder.WebApplicationOptions { ContentRootPath = contentRoot });
+        using var app = builder.Build();
+        var loggers = app.Services.GetRequiredService<Microsoft.Extensions.Logging.ILoggerFactory>();
+        bool Enabled(string category, Microsoft.Extensions.Logging.LogLevel level) =>
+            loggers.CreateLogger(category).IsEnabled(level);
+
+        foreach (var category in new[]
+        {
+            "Microsoft.AspNetCore.Hosting.Diagnostics", "Microsoft.AspNetCore.Routing.EndpointMiddleware",
+            "Microsoft.AspNetCore.Http.Result.OkObjectResult"
+        })
+        {
+            Assert.False(Enabled(category, Microsoft.Extensions.Logging.LogLevel.Information), category);
+            Assert.True(Enabled(category, Microsoft.Extensions.Logging.LogLevel.Warning), category);
+        }
+        Assert.True(Enabled("RunWorker", Microsoft.Extensions.Logging.LogLevel.Information));
+        Assert.True(Enabled("Microsoft.Hosting.Lifetime", Microsoft.Extensions.Logging.LogLevel.Information));
+        Assert.True(Enabled("System.Net.Http.HttpClient.openai.embeddings.LogicalHandler",
+            Microsoft.Extensions.Logging.LogLevel.Information));
+    }
 
     [Fact]
     public void EveryOwnedUploadProxyUsesTheCanonicalMultipartBodyBound()

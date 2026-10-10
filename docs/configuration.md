@@ -99,6 +99,10 @@ Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and require
 
 `HARNESS_PORT` controls the external web port; it is not a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 
+## Logging
+
+The server and execution sidecar share [`appsettings.json`](../src/Harness.Server/appsettings.json): Harness categories log at `Information`, while ASP.NET Core request/endpoint/result logging is limited to `Warning`. Kubelet and Docker rotate container logs by size, so per-request entries for health, readiness and sidecar lifecycle probes would otherwise displace actual warnings within hours. Outbound provider `HttpClient` start/end/failure entries stay at `Information` because they are the only log trace of some transport outages; durable run, maintenance and index records remain the authoritative failure state. Raise a category temporarily with the standard override, for example `Logging__LogLevel__Microsoft.AspNetCore=Information`, rather than editing the image.
+
 ## Secrets and safe inspection
 
 Provider/channel text and credential fields must decode to valid Unicode without NUL before normalization. Invalid JSON string escapes or field-name text receive ordinary bounded validation errors without echoing secret values. Valid credential whitespace and literal escape sequences are preserved; the system does not silently trim or repair an opaque token.

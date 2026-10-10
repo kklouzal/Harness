@@ -132,8 +132,7 @@ internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpCl
                     "Embedding provider returned an invalid embedding response.");
             var actualDimensions = embeddingValue.GetArrayLength();
             if (actualDimensions != expectedDimensions)
-                throw new ProviderProtocolException(
-                    $"Embedding provider returned an embedding with {actualDimensions} dimensions; expected {expectedDimensions}.");
+                throw new EmbeddingDimensionMismatchException(actualDimensions, expectedDimensions);
             var embedding = new float[expectedDimensions];
             var offset = 0;
             foreach (var value in embeddingValue.EnumerateArray())
