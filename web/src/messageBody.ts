@@ -1,5 +1,5 @@
 import { wikiLinkPath } from './wikiNavigation.ts'
-import { createElement, memo, type ReactNode } from 'react'
+import { createElement, memo, useEffect, useRef, useState, type ReactNode } from 'react'
 import ReactMarkdown, { defaultUrlTransform, type Components } from 'react-markdown'
 import remarkGfm from 'remark-gfm'
 
@@ -14,11 +14,45 @@ const remarkPlugins = [remarkGfm]
 const externalLink = (href: string | undefined, props: object, children: ReactNode) =>
   createElement('a', { ...props, ...(href ? { href } : {}), target: '_blank', rel: 'noopener noreferrer' }, children)
 
+const overflows = (element: HTMLElement) =>
+  element.scrollWidth > element.clientWidth || element.scrollHeight > element.clientHeight
+
+/** A block that becomes a named, keyboard-focusable region only while its content
+ * overflows (WCAG 2.1.1 scrollable regions). Overflow is read on resize via
+ * ResizeObserver and, when `contentKey` changes (a streamed block can widen without its
+ * box resizing), in the next animation frame, so commits never force a layout. */
+export function KeyboardScrollable({ as, label, className, contentKey, children, ...props }: {
+  as: 'pre' | 'div'; label: string; className?: string | undefined; contentKey?: unknown; children?: ReactNode
+} & Record<string, unknown>): ReactNode {
+  const ref = useRef<HTMLElement>(null)
+  const [scrollable, setScrollable] = useState(false)
+  useEffect(() => {
+    const element = ref.current
+    if (!element) return
+    const observer = new ResizeObserver(() => setScrollable(overflows(element)))
+    observer.observe(element)
+    return () => observer.disconnect()
+  }, [])
+  useEffect(() => {
+    const element = ref.current
+    if (!element) return
+    // One read in the next frame's own layout, coalesced across streamed commits.
+    const frame = requestAnimationFrame(() => setScrollable(overflows(element)))
+    return () => cancelAnimationFrame(frame)
+  }, [contentKey])
+  return createElement(as, {
+    ...props, ref, ...(className ? { className } : {}),
+    ...(scrollable ? { tabIndex: 0, role: 'region', 'aria-label': label } : {}),
+  }, children)
+}
+
 const sharedComponents: Components = {
   img: ({ alt }) => alt || 'Image',
-  table: ({ children, node: _node, ...props }) => createElement(
-    'div',
-    { className: 'assistant-message-table-scroll' },
+  pre: ({ children, node, ...props }) => createElement(KeyboardScrollable,
+    { ...props, as: 'pre', label: 'Code block', contentKey: node?.position?.end.offset }, children),
+  table: ({ children, node, ...props }) => createElement(
+    KeyboardScrollable,
+    { as: 'div', className: 'assistant-message-table-scroll', label: 'Table', contentKey: node?.position?.end.offset },
     createElement('table', props, children),
   ),
 }

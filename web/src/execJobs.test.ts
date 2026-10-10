@@ -159,3 +159,19 @@ test('runtime output warns on unreadable tails and distinguishes legacy unknown 
   assert.doesNotMatch(render({ ...base, stdoutTail: '' }), /No stdout output/)
   assert.match(render({ ...base, stdoutTail: '', stdoutTailAvailable: true }), /No stdout output/)
 })
+
+test('the collapsed Runtime toggle name begins with its visible text', async () => {
+  const { createElement } = await import('react')
+  const { renderToStaticMarkup } = await import('react-dom/server')
+  const { RuntimeInspector } = await import('./execJobs.ts')
+  const html = renderToStaticMarkup(createElement(RuntimeInspector, {
+    open: false, conversationId: null, jobs: [], interactiveSessions: [], selectedJobId: null, detail: null,
+    detailLoading: false, error: null, cancellingJobId: null, onToggle() {}, onSelect() {}, onCancel() {},
+  }))
+  const button = /<button[^>]*aria-label="([^"]*)"[^>]*>(.*?)<\/button>/.exec(html)
+  assert.ok(button)
+  const visible = button[2]!.replace(/<[^>]+>/g, '').replace(/\s+/g, ' ').trim()
+  assert.equal(visible, 'Runtime 0')
+  // axe label-content-name-mismatch / WCAG 2.5.3: the accessible name contains the visible label.
+  assert.ok(button[1]!.toLowerCase().startsWith(visible.toLowerCase()), `${button[1]} vs ${visible}`)
+})

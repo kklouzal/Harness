@@ -90,11 +90,16 @@ export function useChatHistory<T extends Row>(
     ), element)
     userScrollPending.current = false
   }
-  useLayoutEffect(sync)
+  // Synchronous layout work only when the mounted history or its identity changes
+  // (anchor restoration must precede paint). Every other size change - streamed partials,
+  // expanded details, a resized viewport - reaches sync through the observer after the
+  // browser's own layout, so unrelated parent renders never force a transcript layout.
+  useLayoutEffect(sync, [window.rows, conversationKey, active])
   useLayoutEffect(() => {
-    if (!active || !contentRef.current) return
+    if (!active || !contentRef.current || !messagesRef.current) return
     const observer = new ResizeObserver(sync)
     observer.observe(contentRef.current)
+    observer.observe(messagesRef.current)
     return () => observer.disconnect()
   }, [active])
   useLayoutEffect(() => {
