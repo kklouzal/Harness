@@ -148,8 +148,9 @@ export type ChatWorkspaceHandle = {
 }
 
 type ChatWorkspaceProps = {
-  /** Whether the chat view is shown. The owner stays mounted while hidden so the
-   * selected conversation's live state, queue dispatch and estimates continue. */
+  /** Whether the chat view is shown. The owner stays mounted while hidden: a
+   * conversation loads once shown (or when it has queued turns) and its live
+   * state, queue dispatch and estimates then continue in other views. */
   active: boolean
   controls: WorkspaceControls
   agents: Agent[]

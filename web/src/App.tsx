@@ -260,19 +260,21 @@ export function App() {
   const conversationError = relevantError(errors.conversation, selectedAgentId, selectedConversationId)
   const mutationError = relevantError(errors.mutation, selectedAgentId, selectedConversationId)
 
-  const tryAcquireAgentMutation = (agentId: string) => {
+  // Per-agent write admission shared by agent edits and conversation creation;
+  // the ref admits synchronously, the state renders the busy controls.
+  const tryAcquireAgentMutation = useCallback((agentId: string) => {
     const next = acquireRequest(agentMutationsRef.current, agentId)
     if (next === agentMutationsRef.current) return false
     agentMutationsRef.current = next
     setAgentMutations(next)
     return true
-  }
+  }, [])
 
-  const releaseAgentMutation = (agentId: string) => {
+  const releaseAgentMutation = useCallback((agentId: string) => {
     const next = releaseRequest(agentMutationsRef.current, agentId)
     agentMutationsRef.current = next
     setAgentMutations(next)
-  }
+  }, [])
 
   const loadProviders = createProviderListLoader({
     providerPlugins, providerLoadGenerationRef, setProviders, setProvidersLoading, setProviderError,
@@ -603,8 +605,6 @@ export function App() {
   const stableOpenChannelConversation = useStableCallback(openChannelConversation)
   const stableOpenUnsentWork = useStableCallback(openUnsentWork)
   const stableRemoveOrphanedUnsentWork = useStableCallback(removeOrphanedUnsentWork)
-  const stableTryAcquireAgentMutation = useStableCallback(tryAcquireAgentMutation)
-  const stableReleaseAgentMutation = useStableCallback(releaseAgentMutation)
   const reloadConversation = useCallback(() => chatRef.current?.reloadConversation(), [])
   const openAgents = useCallback(() => stableSelectView('agents'), [stableSelectView])
   const openToast = useCallback((notification: HarnessNotification) => {
@@ -617,13 +617,13 @@ export function App() {
     setAgents, setSelectedAgentId, setConversations, setSelectedConversationId, setConversationListRevision,
     setComposerDrafts, setQueuedTurnsByConversation, setComposerConversations, setPendingQuestions,
     setProviderStatus, setRuntimeSettings, setChannelError, acknowledgeContextControlChange,
-    tryAcquireAgentMutation: stableTryAcquireAgentMutation, releaseAgentMutation: stableReleaseAgentMutation,
+    tryAcquireAgentMutation, releaseAgentMutation,
     agentMutationsRef, selectView: stableSelectView, selectAgent: stableSelectAgent,
     selectConversation: stableSelectConversation, openChannelConversation: stableOpenChannelConversation,
     resetConversationState: () => chatRef.current?.resetConversationState(),
     setContextEstimate: (value: null) => chatRef.current?.setContextEstimate(value),
-  }), [acknowledgeContextControlChange, setChannelError, stableOpenChannelConversation, stableReleaseAgentMutation,
-    stableSelectAgent, stableSelectConversation, stableSelectView, stableTryAcquireAgentMutation])
+  }), [acknowledgeContextControlChange, releaseAgentMutation, setChannelError, stableOpenChannelConversation,
+    stableSelectAgent, stableSelectConversation, stableSelectView, tryAcquireAgentMutation])
 
   return (
     <div className="app-shell">

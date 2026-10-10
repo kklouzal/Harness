@@ -23,7 +23,7 @@ export function useStableCallback<Args extends unknown[], Result>(
 
 /**
  * Shell-owned workspace state seams handed to the always-mounted view owners.
- * Every member is identity-stable for the App lifetime: refs are updated by the
+ * Every member is identity-stable for the shell's lifetime: refs are updated by the
  * shell after each commit, setters come from useState, and callbacks are stable,
  * so passing this object never re-renders a memoized owner.
  */
