@@ -62,6 +62,7 @@ dotnet test --solution Harness.slnx --no-build
 dotnet format Harness.slnx --verify-no-changes --no-restore
 bash scripts/test-exec-launcher
 node scripts/test-upload-proxy.mjs
+node scripts/test-web-compression.mjs
 (cd web && npm ci && npm test && npm run build)
 (cd src/Harness.CloakAdapter && npm ci && npm test)
 docker compose config --quiet
@@ -75,6 +76,10 @@ The upload-proxy check requires an existing `nginx` executable (or
 temporary configuration. It verifies the checked-in proxy's exact multipart body
 bound, including chunked overflow; it does not upload to production or certify
 attachment persistence. Missing NGINX is a failed prerequisite, not a passing test.
+
+`scripts/test-web-compression.mjs` uses the same isolated NGINX fixture to verify the web proxy's
+compression contract: build-time precompressed hashed assets (`gzip_static`), gzip for proxied API
+JSON, and uncompressed, incrementally delivered `text/event-stream` responses.
 
 The native runtime integration check needs Linux, Node24, a local Docker engine,
 permission to use it and set fixture UID1654 ownership (normally `sudo`), and a
