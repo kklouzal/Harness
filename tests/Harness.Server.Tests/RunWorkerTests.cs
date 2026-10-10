@@ -4239,6 +4239,12 @@ public sealed partial class RunWorkerPostgreSqlTests
             });
             Assert.Contains(results, result => result.GetProperty("id").GetString()
                 == MemoryTools.StableId(page.Id));
+            // The unavailable embedding provider narrowed recall; say so rather than
+            // presenting saved memories alone as complete recall.
+            Assert.Equal(
+                "Conversation-history recall is temporarily unavailable: the embedding service is unreachable or busy. " +
+                "Only saved memories were searched; missing results are not proof of absence.",
+                search.RootElement.GetProperty("note").GetString());
 
             using var get = JsonDocument.Parse(executions[1].ProviderResultContent!);
             Assert.True(get.RootElement.GetProperty("found").GetBoolean());
@@ -4258,6 +4264,85 @@ public sealed partial class RunWorkerPostgreSqlTests
                 StringComparison.OrdinalIgnoreCase);
             Assert.DoesNotContain("source", executions[0].ProviderResultContent!,
                 StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    // Production memory_search failed outright when the embedding provider was unavailable
+    // and nothing saved matched, and read failures told the model a write may have
+    // happened. Recall degrades explicitly, bare memory UUIDs resolve with a canonical
+    // note, and a failed read says that nothing changed.
+    [PostgreSqlFact]
+    public async Task ReadOnlyMemoryToolsDegradeExplicitlyAndNeverImplyAWrite()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var page = await new MemoryWikiStore(fixture.ConnectionString).UpsertAsync(
+                fixture.UserId, fixture.AgentId, "preferences/shell", "Shell", "Strict error handling.");
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+            {
+                1 => Sse(HttpStatusCode.OK, ToolStream("search_unavailable", MemoryTools.SearchName,
+                    "{\"query\":\"unmatched zeta\"}")),
+                2 => Sse(HttpStatusCode.OK, ToolStream("get_bare", MemoryTools.GetName,
+                    JsonSerializer.Serialize(new { id = page.Id.ToString("D") }))),
+                _ => Sse(HttpStatusCode.OK, TextStream("done"))
+            })));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService(),
+                memoryStore: CreateMemoryStore(fixture, failEmbeddings: true),
+                memoryWikiStore: new MemoryWikiStore(fixture.ConnectionString));
+
+            var executions = await ReadToolExecutions(fixture.ConnectionString, fixture.RunId);
+            Assert.All(executions, execution => Assert.Equal("succeeded", execution.Status));
+            using var search = JsonDocument.Parse(executions[0].ProviderResultContent!);
+            Assert.Empty(search.RootElement.GetProperty("results").EnumerateArray());
+            Assert.Contains("Only saved memories were searched",
+                search.RootElement.GetProperty("note").GetString(), StringComparison.Ordinal);
+            using var get = JsonDocument.Parse(executions[1].ProviderResultContent!);
+            Assert.True(get.RootElement.GetProperty("found").GetBoolean());
+            Assert.Equal(MemoryTools.StableId(page.Id),
+                get.RootElement.GetProperty("memory").GetProperty("id").GetString());
+            Assert.Equal($"Interpreted id as {MemoryTools.StableId(page.Id)}; pass ids in that form.",
+                get.RootElement.GetProperty("note").GetString());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+
+        fixture = await CreateFixture();
+        try
+        {
+            var providerCalls = 0;
+            using var client = new HttpClient(new StubHandler(_ => Task.FromResult(++providerCalls switch
+            {
+                1 => Sse(HttpStatusCode.OK, ToolStream("search_storage", MemoryTools.SearchName, "{\"query\":\"alpha\"}")),
+                _ => Sse(HttpStatusCode.OK, TextStream("done"))
+            })));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(
+                fixture.ConnectionString,
+                new LlamaCppSettings(new Uri("http://stub/"), "test-model", TimeSpan.FromSeconds(10)),
+                Workspace(fixture), client, claim,
+                providerContextService: CreateProviderContextService(),
+                memoryStore: CreateMemoryStore(fixture),
+                memoryWikiStore: new MemoryWikiStore(
+                    "Host=127.0.0.1;Port=1;Database=unavailable;Username=unavailable;Password=unavailable;Timeout=1"));
+
+            var failed = Assert.Single(await ReadToolExecutions(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal("execution_failed", failed.Status);
+            Assert.Equal("memory_search could not read memory right now; nothing was changed. Retry once later, " +
+                "or continue without recalled memory and say that recall was unavailable.", failed.Error);
+            Assert.DoesNotContain("write", failed.ProviderResultContent!, StringComparison.OrdinalIgnoreCase);
         }
         finally
         {
@@ -4304,7 +4389,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.Equal("", execution.Stdout);
                 Assert.Equal("", execution.Stderr);
             });
-            Assert.Equal("{\"results\":[]}", executions[0].ProviderResultContent);
+            // The fixture's two earlier messages have queued index jobs; the run's own
+            // prompt is already in context and is not counted.
+            Assert.Equal(
+                "{\"results\":[],\"note\":\"2 conversation messages are still being indexed and are not searchable yet; " +
+                "retry later if older conversation details may matter.\"}",
+                executions[0].ProviderResultContent);
             Assert.Equal("{\"found\":false,\"memory\":null}", executions[1].ProviderResultContent);
         }
         finally
@@ -4319,7 +4409,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         var fixture = await CreateFixture();
         try
         {
-            const string expectedResult = "{\"results\":[]}";
+            // The fixture's two earlier messages are queued for indexing; that coverage
+            // note is part of the durable receipt and must survive reload byte-exactly.
+            const string expectedResult = "{\"results\":[],\"note\":\"2 conversation messages are still being " +
+                "indexed and are not searchable yet; retry later if older conversation details may matter.\"}";
             var requests = new List<JsonDocument>();
             using var client = new HttpClient(new StubHandler(async request =>
             {

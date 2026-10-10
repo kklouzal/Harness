@@ -64,6 +64,12 @@ internal static class SubagentTools
             JsonSerializer.SerializeToElement(new { type = "object", properties = new { }, additionalProperties = false }))
     ];
 
+    // Central argument-name aliases (alias -> canonical top-level property); only
+    // subagent_create declares the canonical title. Common delegation tools (for example
+    // a Task tool's description + prompt) use `description` for this short task label.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" };
+
     internal static bool IsKnown(string name) => name is CreateName or StatusName or CancelName or WaitName;
 
     internal static bool TryParseArguments(string name, string json, out Arguments? arguments, out string? error)

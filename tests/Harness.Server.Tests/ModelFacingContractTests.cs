@@ -171,24 +171,22 @@ public sealed class ModelFacingContractTests
         Assert.False(AskUserTool.TryParseArguments(json, out var arguments, out var error));
         Assert.Null(arguments);
         Assert.Contains("2000", error);
-        Assert.Contains("allow_multiple", error);
-        Assert.Contains("allow_custom_response", error);
+        Assert.Contains("prompt", error);
     }
 
     [Theory]
-    [InlineData("label", 201)]
-    [InlineData("description", 501)]
-    [InlineData("description", 0)]
-    public void RejectedChoicesIdentifyBothRelevantLengthLimits(string field, int length)
+    [InlineData("label", 201, "200")]
+    [InlineData("description", 501, "500")]
+    public void RejectedChoicesIdentifyTheirFieldLimit(string field, int length, string limit)
     {
         var choice = new Dictionary<string, object> { ["label"] = "Choice" };
         choice[field] = new string('x', length);
         var json = JsonSerializer.Serialize(new { prompt = "Which result?", choices = new object[] { choice, new { label = "Other" } } });
         Assert.False(AskUserTool.TryParseArguments(json, out var arguments, out var error));
         Assert.Null(arguments);
-        Assert.Contains("200", error);
-        Assert.Contains("500", error);
-        Assert.Contains("omit it when empty", error);
+        Assert.Contains("choice 1", error);
+        Assert.Contains(field, error);
+        Assert.Contains(limit, error);
     }
 
     [Fact]

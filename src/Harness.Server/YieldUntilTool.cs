@@ -13,6 +13,14 @@ internal static class YieldUntilTool
         "yyyy-MM-dd'T'HH:mm:ss.FFFFFFF'Z'"
     ];
 
+    // An explicit RFC 3339 numeric offset names exactly one instant, so converting it
+    // to UTC cannot change the requested wake time. Offset-less local times stay invalid.
+    private static readonly string[] OffsetTimestampFormats =
+    [
+        "yyyy-MM-dd'T'HH:mm:sszzz",
+        "yyyy-MM-dd'T'HH:mm:ss.FFFFFFFzzz"
+    ];
+
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
         "Wait until a future check without sleeping/polling in exec. Final tool: stop; Harness resumes eligible " +
@@ -86,39 +94,57 @@ internal static class YieldUntilTool
             }
 
             DateTime? wakeAtUtc = null;
+            string? note = null;
             if (root.TryGetProperty("wake_at_utc", out var wakeValue))
             {
-                if (wakeValue.ValueKind != JsonValueKind.String
-                    || !DateTime.TryParseExact(
-                        wakeValue.GetString(),
+                var text = wakeValue.ValueKind == JsonValueKind.String ? wakeValue.GetString()?.Trim() : null;
+                if (DateTime.TryParseExact(
+                        text,
                         TimestampFormats,
                         CultureInfo.InvariantCulture,
                         DateTimeStyles.AssumeUniversal | DateTimeStyles.AdjustToUniversal,
                         out var parsedWakeAt))
                 {
-                    error = "yield_until wake_at_utc must be a real RFC 3339 UTC timestamp ending in Z.";
+                    wakeAtUtc = DateTime.SpecifyKind(parsedWakeAt, DateTimeKind.Utc);
+                }
+                else if (DateTimeOffset.TryParseExact(
+                        text,
+                        OffsetTimestampFormats,
+                        CultureInfo.InvariantCulture,
+                        DateTimeStyles.None,
+                        out var offsetWakeAt))
+                {
+                    wakeAtUtc = offsetWakeAt.UtcDateTime;
+                    note = $"Converted wake_at_utc to {FormatUtc(wakeAtUtc.Value)}; send UTC times ending in Z.";
+                }
+                else
+                {
+                    error = "yield_until wake_at_utc must be a real RFC 3339 UTC timestamp ending in Z, " +
+                        "for example 2026-01-31T14:30:00Z; or use delay_seconds for a relative wait.";
                     return false;
                 }
-                wakeAtUtc = DateTime.SpecifyKind(parsedWakeAt, DateTimeKind.Utc);
             }
 
             if ((delaySeconds is null) == (wakeAtUtc is null))
             {
-                error = "yield_until requires exactly one of delay_seconds or wake_at_utc.";
+                error = delaySeconds is null
+                    ? "yield_until requires delay_seconds (for example 300) or wake_at_utc (for example 2026-01-31T14:30:00Z)."
+                    : "yield_until accepts only one of delay_seconds or wake_at_utc; remove the other.";
                 return false;
             }
-            if (!root.TryGetProperty("reason", out var reasonValue)
-                || reasonValue.ValueKind != JsonValueKind.String
-                || string.IsNullOrWhiteSpace(reasonValue.GetString())
-                || !TextBounds.IsPersistable(reasonValue.GetString())
-                || reasonValue.GetString()!.Length > MaximumReasonCharacters
-                || reasonValue.GetString() != reasonValue.GetString()!.Trim())
+            // Surrounding whitespace carries no meaning in the resumed reason.
+            var reason = root.TryGetProperty("reason", out var reasonValue) && reasonValue.ValueKind == JsonValueKind.String
+                ? reasonValue.GetString()?.Trim()
+                : null;
+            if (string.IsNullOrEmpty(reason)
+                || !TextBounds.IsPersistable(reason)
+                || reason.Length > MaximumReasonCharacters)
             {
-                error = $"yield_until reason must contain 1 to {MaximumReasonCharacters} trimmed characters.";
+                error = $"yield_until requires reason: 1 to {MaximumReasonCharacters} characters saying what to check when it resumes.";
                 return false;
             }
 
-            arguments = new(delaySeconds, wakeAtUtc, reasonValue.GetString()!);
+            arguments = new(delaySeconds, wakeAtUtc, reason, note);
             return true;
         }
         catch (JsonException)
@@ -157,14 +183,14 @@ internal static class YieldUntilTool
         return true;
     }
 
-    internal static string ProviderResult(Guid wakeId, DateTime wakeAtUtc) =>
-        JsonSerializer.Serialize(new
+    internal static string ProviderResult(Guid wakeId, DateTime wakeAtUtc, string? note = null) =>
+        ToolResultNote.Append(JsonSerializer.Serialize(new
         {
             status = "scheduled",
             wake_id = wakeId,
             wake_at_utc = FormatUtc(wakeAtUtc),
             instruction = "Stop now. Harness will wake this conversation at the scheduled time."
-        });
+        }), note);
 
     internal static string AssistantContent(DateTime wakeAtUtc, string reason) =>
         $"Paused until {FormatUtc(wakeAtUtc)}. Harness will wake this conversation then.\n\nReason: {reason}";
@@ -179,5 +205,5 @@ internal static class YieldUntilTool
     internal static string FormatUtc(DateTime value) =>
         value.ToUniversalTime().ToString("yyyy-MM-dd'T'HH:mm:ss.fff'Z'", CultureInfo.InvariantCulture);
 
-    internal sealed record Arguments(int? DelaySeconds, DateTime? WakeAtUtc, string Reason);
+    internal sealed record Arguments(int? DelaySeconds, DateTime? WakeAtUtc, string Reason, string? Note = null);
 }

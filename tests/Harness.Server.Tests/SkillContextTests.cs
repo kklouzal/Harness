@@ -55,6 +55,27 @@ public sealed class SkillContextTests
         Assert.False(SkillLookupTool.TryParseArguments("{\"query\":\"x\\u0000y\"}", out _, out _));
     }
 
+    // An empty query names no operation, which is exactly the {} current-task request;
+    // surrounding whitespace is insignificant. Other rejections name what to change.
+    [Theory]
+    [InlineData("{\"query\":\"\"}")]
+    [InlineData("{\"query\":\"  \"}")]
+    [InlineData("{\"query\":null}")]
+    public void LookupTreatsAnEmptyQueryAsTheCurrentTaskAndReportsIt(string json)
+    {
+        Assert.True(SkillLookupTool.TryParseArguments(json, out var arguments, out var error), error);
+        Assert.Null(arguments!.Query);
+        Assert.Contains("send {}", arguments.Note, StringComparison.Ordinal);
+        Assert.Contains(arguments.Note!, SkillLookupTool.Result("no_match", [], note: ToolResultNote.Join(arguments.Note, null)));
+        Assert.True(SkillLookupTool.TryParseArguments("{\"query\":\"  PostgreSQL restore \"}", out arguments, out error), error);
+        Assert.Equal("PostgreSQL restore", arguments!.Query);
+        Assert.Null(arguments.Note);
+        Assert.False(SkillLookupTool.TryParseArguments("{\"topic\":\"x\"}", out _, out error));
+        Assert.Contains("remove 'topic'", error, StringComparison.Ordinal);
+        Assert.False(SkillLookupTool.TryParseArguments("{\"query\":3}", out _, out error));
+        Assert.Contains("must be a string", error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void AutomaticAdmissionSkipsOversizeProcedureAndKeepsSmallerCompleteProcedure()
     {

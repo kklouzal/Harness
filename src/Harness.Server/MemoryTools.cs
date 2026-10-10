@@ -232,11 +232,17 @@ internal static class MemoryTools
                 || idValue.ValueKind != JsonValueKind.String
                 || !TryParseStableId(idValue.GetString(), out var source, out var id))
             {
-                error = "memory_get requires 'id' in canonical 'memory:<uuid>' form.";
+                error = "memory_get requires 'id' as the memory:<uuid> value returned by memory_search, " +
+                    "memory_list or memory_edit, for example {\"id\":\"memory:123e4567-e89b-42d3-a456-426614174000\"}.";
                 return false;
             }
 
-            arguments = new MemoryGetArguments(source!, id);
+            // A bare UUID or surrounding whitespace names exactly one memory; every
+            // namespace resolves through the neutral memory lookup, so this cannot
+            // widen scope. Report the canonical form so the model learns it.
+            var canonical = $"{source}:{id:D}";
+            arguments = new MemoryGetArguments(source!, id,
+                idValue.GetString() == canonical ? null : $"Interpreted id as {canonical}; pass ids in that form.");
             return true;
         }
     }
@@ -390,16 +396,24 @@ internal static class MemoryTools
     {
         source = null;
         id = default;
-        if (value is null || value != value.Trim()) return false;
+        value = value?.Trim();
+        if (string.IsNullOrEmpty(value)) return false;
         var separator = value.IndexOf(':');
-        if (separator <= 0 || value.IndexOf(':', separator + 1) >= 0) return false;
-        var candidateSource = value[..separator].ToLowerInvariant();
-        var candidateId = value[(separator + 1)..];
+        // Every memory tool result uses the neutral memory namespace, so a bare UUID
+        // has exactly one meaning.
+        if (separator < 0)
+        {
+            if (!Guid.TryParseExact(value, "D", out id)) return false;
+            source = "memory";
+            return true;
+        }
+        if (separator == 0 || value.IndexOf(':', separator + 1) >= 0) return false;
+        var candidateSource = value[..separator].Trim().ToLowerInvariant();
+        var candidateId = value[(separator + 1)..].Trim();
         // Legacy typed identifiers remain readable so durable transcripts created before
         // the unified memory contract do not break. New tool definitions and results expose
         // only the neutral memory namespace.
         if (candidateSource is not ("memory" or "wiki" or "message" or "candidate")
-            || candidateId != candidateId.Trim()
             || !Guid.TryParseExact(candidateId, "D", out id)) return false;
         source = candidateSource;
         return true;
@@ -407,7 +421,7 @@ internal static class MemoryTools
 
     internal sealed record MemorySearchArguments(string Query, int Limit);
     internal sealed record MemoryListArguments(int Limit);
-    internal sealed record MemoryGetArguments(string Source, Guid Id);
+    internal sealed record MemoryGetArguments(string Source, Guid Id, string? Note = null);
     internal sealed record MemoryEditArguments(MemoryEditAction Action, string Content);
 }
 
@@ -439,6 +453,37 @@ internal static class MemoryEditActionExtensions
         };
         return value is "remember" or "revise" or "forget";
     }
+}
+
+/// <summary>
+/// Semantic conversation-history recall could not embed the query because the owner's
+/// embedding provider is missing, unreachable or returned an unusable response. The
+/// message is model-facing: it names the degraded scope without provider internals.
+/// </summary>
+internal sealed class ConversationRecallUnavailableException : Exception
+{
+    private ConversationRecallUnavailableException(string message, Exception inner) : base(message, inner) { }
+
+    internal static ConversationRecallUnavailableException? TryCreate(Exception exception) => exception switch
+    {
+        EmbeddingConfigurationFailure or UnsupportedProviderCapabilityException => new(
+            "Conversation-history recall is unavailable: no usable embedding provider is configured " +
+            "(the owner can set one in Settings).", exception),
+        EmbeddingProviderFailure { Transient: false } => new(
+            "Conversation-history recall is unavailable: the embedding service rejected the request " +
+            "(the owner may need to check the embedding provider in Settings).", exception),
+        EmbeddingDimensionMismatchException => new(
+            "Conversation-history recall is temporarily unavailable: the embedding model changed and " +
+            "its index is being verified or rebuilt.", exception),
+        ProviderProtocolException => new(
+            "Conversation-history recall is unavailable: the embedding service returned an unusable response.",
+            exception),
+        ProviderUnavailableException or HttpRequestException or IOException or TimeoutException
+            or OperationCanceledException => new(
+            "Conversation-history recall is temporarily unavailable: the embedding service is unreachable or busy.",
+            exception),
+        _ => null
+    };
 }
 
 internal sealed partial class MemoryStore
@@ -566,8 +611,22 @@ internal sealed partial class MemoryStore
         int limit,
         CancellationToken cancellationToken)
     {
-        var provider = await ResolveProviderAsync(ownerUserId, cancellationToken);
-        var queryEmbedding = await EmbedAsync(provider, query, cancellationToken);
+        EmbeddingProviderSnapshot provider;
+        float[] queryEmbedding;
+        try
+        {
+            provider = await ResolveProviderAsync(ownerUserId, cancellationToken);
+            queryEmbedding = await EmbedAsync(provider, query, cancellationToken);
+        }
+        catch (Exception exception) when (!cancellationToken.IsCancellationRequested
+            && ConversationRecallUnavailableException.TryCreate(exception) is { } unavailable)
+        {
+            // A served width other than the configured one is the same direct evidence
+            // the index worker uses to verify the embedding space promptly.
+            if (exception is EmbeddingDimensionMismatchException)
+                Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
+            throw unavailable;
+        }
         var vector = ToVectorLiteral(queryEmbedding);
         var candidateLimit = Math.Max(40, limit * 8);
         const string sql = SearchSql;
@@ -620,6 +679,43 @@ internal sealed partial class MemoryStore
             if (results.Count == limit) break;
         }
         return results;
+    }
+
+    internal const int MaxReportedPendingIndexMessages = 1_000;
+
+    /// <summary>
+    /// Counts, up to <see cref="MaxReportedPendingIndexMessages"/>, this agent's eligible
+    /// messages that semantic recall cannot return yet because indexing is queued or
+    /// retrying. Messages of <paramref name="excludeRunId"/> are excluded: they belong to
+    /// the requesting run's own context. Quarantined sources are an operator concern.
+    /// </summary>
+    internal async Task<int> CountPendingIndexMessagesAsync(
+        Guid ownerUserId,
+        Guid agentId,
+        Guid excludeRunId,
+        CancellationToken cancellationToken)
+    {
+        const string sql = """
+            SELECT count(*)::integer FROM (
+                SELECT 1
+                FROM memory_index_jobs job
+                JOIN messages m ON m.id = job.source_message_id AND m.owner_user_id = @owner_user_id
+                JOIN conversations c
+                  ON c.id = m.conversation_id AND c.owner_user_id = @owner_user_id AND c.agent_id = @agent_id
+                WHERE job.quarantined_at IS NULL
+                  AND m.role IN ('user', 'assistant')
+                  AND m.run_id IS DISTINCT FROM @exclude_run_id
+                LIMIT @cap
+            ) pending;
+            """;
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("agent_id", agentId);
+        command.Parameters.AddWithValue("exclude_run_id", excludeRunId);
+        command.Parameters.AddWithValue("cap", MaxReportedPendingIndexMessages);
+        return (int)(await command.ExecuteScalarAsync(cancellationToken))!;
     }
 
     internal async Task<MemoryRecord?> GetAsync(

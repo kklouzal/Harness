@@ -413,6 +413,37 @@ public sealed class RunWorkerContextToolsTests
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
+    // Production context_compact calls with an empty hint were rejected four times. A
+    // blank hint is the omitted-hint request; the settled receipt says it was ignored.
+    [PostgreSqlFact]
+    public async Task EmptyCompactionHintRunsAsOmittedAndTheSettledReceiptSaysSo()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var maintenance = fixture.Maintenance(metrics, broadcaster);
+        var turns = 0;
+        string? receipt = null;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            if (turns == 1)
+                return Task.FromResult(Tools(new HarnessToolCall("blank-hint", ContextTools.CompactName, "{\"hint\":\"\"}")));
+            receipt = request.Messages.LastOrDefault(message => message.Kind == HarnessMessageKind.ToolResult)?.Content;
+            return Task.FromResult(Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, maintenance);
+
+        Assert.Equal(2, turns);
+        Assert.Equal(("succeeded", "no_eligible_history"), await fixture.ToolStateAsync("blank-hint"));
+        using var json = JsonDocument.Parse(receipt!);
+        Assert.Equal("no_eligible_history", json.RootElement.GetProperty("status").GetString());
+        Assert.Equal("Ignored the empty hint; omit hint when there are no preservation priorities.",
+            json.RootElement.GetProperty("note").GetString());
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
     [PostgreSqlFact]
     public async Task DeferredCompactionBeforeAnotherToolIsRejectedWithoutStartingMaintenance()
     {

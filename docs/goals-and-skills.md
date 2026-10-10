@@ -200,7 +200,7 @@ Only an actually adopted context replacement starts the normal fresh selection/p
 {"query":"The operation, tool or format, and the current obstacle"}
 ```
 
-`skill_lookup({})` uses current task context; an explicit query is at most 1,024 Unicode scalar values. Results contain whole procedures and immutable IDs/revisions within the response bound. Exact confirmed bodies may produce metadata-only `already_available` results. Summaries, uncertain delivery and opaque old native history are not that proof. Successful lookup and qualifying usage commit together under the existing owned-source transaction. Disabled, unavailable, no-match and budget failures remain different outcomes.
+`skill_lookup({})` uses current task context; an explicit query is trimmed and at most 1,024 Unicode scalar values. An empty or `null` query is the same current-task request and the result `note` says so. Results contain whole procedures and immutable IDs/revisions within the response bound. Exact confirmed bodies may produce metadata-only `already_available` results. Summaries, uncertain delivery and opaque old native history are not that proof. Successful lookup and qualifying usage commit together under the existing owned-source transaction. Disabled, unavailable, no-match and budget failures remain different outcomes.
 
 The model can use explicit lookup independently of automatic selection. A helper retrieval failure must be its actual tool reply, not a new user instruction. This feature does not modify the production private-tool-feedback corrections used by goal observation and learning.
 

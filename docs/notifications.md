@@ -2,7 +2,7 @@
 
 ## Durable questions
 
-`ask_user` records one bounded pending question and ends the current turn. Its single/multiple-choice/custom-answer rules are part of the tool contract. The pending record survives reconnect/restart until user input is durably accepted or the question is dismissed. Internal timer/job/Cron notices do not constitute a human answer.
+`ask_user` records one bounded pending question and ends the current turn. Its single/multiple-choice/custom-answer rules are part of the tool contract. Surrounding whitespace is trimmed; a bare string choice is read as its label and an empty or `null` choice description as omitted, with a result `note` naming the canonical object form. Rejections name the field (and choice number) to change. The pending record survives reconnect/restart until user input is durably accepted or the question is dismissed. Internal timer/job/Cron notices do not constitute a human answer.
 
 The browser’s owner-scoped attention stream refreshes its pending-question set on connection and drives the Chat badge, title and in-page toasts. This works without browser push permission. SSE is transient presentation; PostgreSQL retains pending attention.
 
