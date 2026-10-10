@@ -19,11 +19,11 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
   }
   const render = (goal: GoalLedgerGoal, index: number): ReactNode => {
     const branch = goal.id ? children.get(goal.id) ?? [] : []
+    const focus = Boolean(goal.id) && goal.id === ledger.primaryGoalId
     const heading = [
-      createElement('span', { key: 'state', className: `goal-state ${goal.state}` }, goal.state),
+      createElement('span', { key: 'state', className: `goal-state ${goal.state}` }, goal.state), ' ',
       createElement('strong', { key: 'outcome' }, goal.goalRef ? `${goal.goalRef}: ${goal.outcome}` : goal.outcome),
-      goal.id && goal.id === ledger.primaryGoalId
-        ? createElement('small', { key: 'focus' }, 'Current focus') : null,
+      focus ? ' ' : null, focus ? createElement('small', { key: 'focus' }, 'Current focus') : null,
     ]
     const content = createElement(Fragment, null,
       goal.supportPending ? createElement('p', { className: 'goal-support-review' },
@@ -34,7 +34,8 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
         goal.constraintRefs.some((reference) => !detailRefs.has(reference)) ? ' (constraints outside this view are not shown)' : null) : null,
       goal.details.length ? createElement('ul', null, goal.details.map((detail, detailIndex) =>
         createElement('li', { key: detail.id ?? `${detail.kind}-${detailIndex}` },
-          createElement('span', null, detail.detailRef ? `${detail.detailRef} ${detail.kind}` : detail.kind), detail.text,
+          // The label is styled inline; a real space keeps it a separate word in text and speech.
+          createElement('span', null, detail.detailRef ? `${detail.detailRef} ${detail.kind}` : detail.kind), ' ', detail.text,
           detail.relatedGoalRef ? ` (related goal: ${detail.relatedGoalRef}${goalRefs.has(detail.relatedGoalRef) ? '' : ', outside this view'})` : null,
           detail.supportPending ? createElement('small', { className: 'goal-support-review' }, 'Supporting evidence needs review.') : null))) : null,
       branch.length ? createElement('ol', null, branch.map(render)) : null,
@@ -54,7 +55,8 @@ export function GoalLedgerTree({ ledger, showFocus = true }: {
     showFocus && ledger.version === 3 && goals.some((goal) => goal.state === 'satisfied' || goal.state === 'cancelled')
       ? createElement('p', null, 'Satisfied and cancelled goals show their outcome only; Browse all goals lists their recorded details.') : null,
     ledger.historyAvailable ? createElement('p', null, 'Additional goals are available in goal history.') : null,
-    ledger.omittedGoalCount ? createElement('p', null,
-      `${ledger.omittedGoalCount} additional goals are outside this working view.`) : null,
+    ledger.omittedGoalCount ? createElement('p', null, ledger.omittedGoalCount === 1
+      ? '1 additional goal is outside this working view.'
+      : `${ledger.omittedGoalCount} additional goals are outside this working view.`) : null,
   )
 }

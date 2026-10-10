@@ -1,4 +1,4 @@
-import { Fragment, type FormEvent, type ReactNode, useEffect, useRef, useState } from 'react'
+import { Fragment, type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -11,6 +11,7 @@ import { userQuestionAnswer } from './askUser.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
+import { KeyboardScrollable } from './keyboardScrollable.ts'
 
 function compactTokenCount(value: number): string {
   return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
@@ -77,42 +78,51 @@ export function ConversationCompactionBubble({
     && compaction.recentContent === ''
   if (compaction.status === 'pending') {
     return (
-      <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress" role="status">
-        <div className="message-header"><strong>Summarizing context…</strong><span>{before}</span></div>
-        <p>Condensing {compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} with {compaction.providerName}.</p>
+      <article className="compaction-bubble compaction-pending" aria-label="Context summarization in progress">
+        {/* Live-region roles are not permitted on article; they wrap its content. */}
+        <div role="status">
+          <div className="message-header"><strong>Summarizing context…</strong><span>{before}</span></div>
+          <p>Condensing {compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment' : 'segments'} with {compaction.providerName}.</p>
+        </div>
       </article>
     )
   }
   if (compaction.status === 'failed') {
     return (
-      <article className="compaction-bubble compaction-failed" aria-label="Context summarization failed" role="alert">
-        <div className="message-header">
-          <strong>Context summarization failed</strong>
-          <span>{before}{duration ? ` · ${duration}` : ''}</span>
+      <article className="compaction-bubble compaction-failed" aria-label="Context summarization failed">
+        <div role="alert">
+          <div className="message-header">
+            <strong>Context summarization failed</strong>
+            <span>{before}{duration ? ` · ${duration}` : ''}</span>
+          </div>
+          <p>{compaction.error ?? 'Verbatim context was retained.'}</p>
         </div>
-        <p>{compaction.error ?? 'Verbatim context was retained.'}</p>
       </article>
     )
   }
   if (isContextReset) {
     return (
-      <article className={`compaction-bubble compaction-complete${compaction.active && compaction.activeKnown !== false ? ' active' : ''}`} aria-label="Conversation context cleared" role="status">
-        <div className="message-header">
-          <strong>Context cleared</strong>
-          <span>{duration ?? 'ready'}</span>
+      <article className={`compaction-bubble compaction-complete${compaction.active && compaction.activeKnown !== false ? ' active' : ''}`} aria-label="Conversation context cleared">
+        <div role="status">
+          <div className="message-header">
+            <strong>Context cleared</strong>
+            <span>{duration ?? 'ready'}</span>
+          </div>
+          <p>The transcript remains available here. The next model turn starts with no earlier conversation context.</p>
         </div>
-        <p>The transcript remains available here. The next model turn starts with no earlier conversation context.</p>
       </article>
     )
   }
   if (!boundary) {
     return (
-      <article className="compaction-bubble compaction-complete" aria-label="Context summarization completed" role="status">
-        <div className="message-header">
-          <strong>Context summarized</strong>
-          <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
+      <article className="compaction-bubble compaction-complete" aria-label="Context summarization completed">
+        <div role="status">
+          <div className="message-header">
+            <strong>Context summarized</strong>
+            <span>{usageSummary}{duration ? ` · ${duration}` : ''}</span>
+          </div>
+          <p>{compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment was' : 'segments were'} condensed. The inspectable context boundary is now shown in the history.</p>
         </div>
-        <p>{compaction.sourceUnitCount} older conversation {compaction.sourceUnitCount === 1 ? 'segment was' : 'segments were'} condensed. The inspectable context boundary is now shown in the history.</p>
       </article>
     )
   }
@@ -204,13 +214,11 @@ export function WorkspaceRail({
 export function WorkspaceContent({
   labelledBy,
   label,
-  live,
   className,
   children,
 }: {
   labelledBy?: string
   label?: string
-  live?: 'off' | 'polite' | 'assertive'
   className?: string
   children: ReactNode
 }) {
@@ -218,7 +226,6 @@ export function WorkspaceContent({
     <section
       aria-label={label}
       aria-labelledby={labelledBy}
-      aria-live={live}
       className={workspaceClassName(
         `${workspaceClasses.pane} ${workspaceClasses.content}`,
         className,
@@ -233,11 +240,14 @@ export function WorkspaceBody({
   as = 'div',
   labelledBy,
   className,
+  scrollFocusable = false,
   children,
 }: {
   as?: 'article' | 'div'
   labelledBy?: string
   className?: string
+  /** Make the scrolling body a tab stop; required when it has no focusable content. */
+  scrollFocusable?: boolean
   children: ReactNode
 }) {
   const Element = as
@@ -245,6 +255,7 @@ export function WorkspaceBody({
     <Element
       aria-labelledby={labelledBy}
       className={workspaceClassName(workspaceClasses.body, className)}
+      tabIndex={scrollFocusable ? 0 : undefined}
     >
       {children}
     </Element>
@@ -271,6 +282,86 @@ export function WorkspaceEmptyState({
       {description && <p className="muted">{description}</p>}
       {children}
     </div>
+  )
+}
+
+/**
+ * Two-step confirmation for a destructive or costly action, kept inline instead
+ * of a blocking browser dialog. The first activation arms the button in place
+ * (the same element keeps focus) and shows `message`, which is also announced
+ * through a polite live region that describes the button; activating it again
+ * runs `onConfirm`. Cancel or Escape disarms, as does the button becoming
+ * disabled. The second click of a double-click never confirms, so the warning
+ * is always presented first. While armed, Cancel, the button and the message
+ * form one compact block (message below) that fits toolbars that do not wrap.
+ */
+export function ConfirmButton({ children, confirmLabel, message, onConfirm, disabled = false, className, label }: {
+  children: ReactNode
+  confirmLabel: string
+  message: string
+  onConfirm: () => void
+  disabled?: boolean
+  className?: string
+  /** Accessible name while idle, when the visible text alone is ambiguous. */
+  label?: string
+}) {
+  const [armed, setArmed] = useState(false)
+  const messageId = useId()
+  const button = useRef<HTMLButtonElement>(null)
+  if (armed && disabled) setArmed(false)
+  // INTEGRATION: layout styles belong in styles.css as `.confirm-action`; inline
+  // until that workstream lands so the block cannot overflow a no-wrap toolbar.
+  return <>
+    <div className="confirm-action" style={armed ? armedLayout : idleLayout}>
+      {/* Cancel is inserted before the armed button so that, in end-aligned
+          toolbars, the armed button keeps its position under the pointer. */}
+      {armed && <button onClick={() => { setArmed(false); button.current?.focus() }} type="button">Cancel</button>}
+      <button
+        ref={button}
+        aria-describedby={messageId}
+        aria-label={armed ? undefined : label}
+        className={className}
+        disabled={disabled}
+        onClick={(event) => {
+          if (!armed) setArmed(true)
+          else if (event.detail <= 1) {
+            setArmed(false)
+            onConfirm()
+          }
+        }}
+        onKeyDown={(event) => {
+          if (armed && event.key === 'Escape') {
+            event.preventDefault()
+            setArmed(false)
+          }
+        }}
+        type="button"
+      >{armed ? confirmLabel : children}</button>
+      {armed && <span aria-hidden="true" className="muted" style={armedMessageLayout}>{message}</span>}
+    </div>
+    <span className="visually-hidden" id={messageId} role="status">{armed ? message : ''}</span>
+  </>
+}
+
+const idleLayout = { display: 'contents' } as const
+const armedLayout = { display: 'inline-grid', gridTemplateColumns: 'auto auto', alignItems: 'center', gap: '0.35rem 0.5rem' } as const
+// Zero width with a full minimum keeps the text from widening the grid.
+const armedMessageLayout = { gridColumn: '1 / -1', width: 0, minWidth: '100%', fontSize: '0.72rem', lineHeight: 1.4 } as const
+
+// INTEGRATION: `.workspace-toolbar` should wrap in styles.css; until then this
+// keeps narrow action rows from overflowing their start edge. Delete with that fix.
+export const wrappingToolbarStyle = { flexWrap: 'wrap', justifyContent: 'flex-start' } as const
+
+/**
+ * Visible numeric badge whose spoken form is the complete label. A name on a
+ * generic span is not read in document content, so the label is real text.
+ */
+export function CountBadge({ count, label }: { count: number; label: string }) {
+  return (
+    <span className="count-badge">
+      <span aria-hidden="true">{count}</span>
+      <span className="visually-hidden">{label}</span>
+    </span>
   )
 }
 
@@ -329,6 +420,7 @@ export function WorkspaceSurfaceHeader({
 
 function ToolBubble({ tool, groupOpen }: { tool: ToolExecution; groupOpen: boolean }) {
   const presentation = toolBubblePresentation(tool)
+  const stdoutLabel = tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'
   const [open, setOpen] = useState(
     presentation.open || isRecentToolCompletion(tool.completedAt, Date.now()),
   )
@@ -347,15 +439,15 @@ function ToolBubble({ tool, groupOpen }: { tool: ToolExecution; groupOpen: boole
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {groupOpen && open && <ToolMediaPreview key={tool.id} tool={tool} expanded={true} />}
-        {tool.stdout && <pre><strong>{tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'}</strong>{'\n'}{tool.stdout}</pre>}
-        {tool.stderr && <pre><strong>stderr</strong>{'\n'}{tool.stderr}</pre>}
+        {tool.stdout && <KeyboardScrollable as="pre" contentKey={tool.stdout.length} label={stdoutLabel}><strong>{stdoutLabel}</strong>{'\n'}{tool.stdout}</KeyboardScrollable>}
+        {tool.stderr && <KeyboardScrollable as="pre" contentKey={tool.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{tool.stderr}</KeyboardScrollable>}
         {tool.error && <p className="tool-error">{tool.error}</p>}
       </details>
     </article>
   )
 }
 
-export type QuestionInteractionState = 'active' | 'queued' | 'closed'
+type QuestionInteractionState = 'active' | 'queued' | 'closed'
 
 export function UserQuestionCard({
   tool,
@@ -376,6 +468,8 @@ export function UserQuestionCard({
   const [selectedIds, setSelectedIds] = useState<string[]>([])
   const [customResponse, setCustomResponse] = useState('')
   const [submitted, setSubmitted] = useState(false)
+  const card = useRef<HTMLElement>(null)
+  const promptId = useId()
   const state = submitted ? 'queued' : interaction
   const answer = userQuestionAnswer(question, selectedIds, customResponse)
 
@@ -384,7 +478,11 @@ export function UserQuestionCard({
   const submit = (event: FormEvent) => {
     event.preventDefault()
     if (state !== 'active' || !answer || !onAnswer) return
-    if (onAnswer(tool.id, answer)) setSubmitted(true)
+    if (onAnswer(tool.id, answer)) {
+      setSubmitted(true)
+      // The focused submit control is removed once the response is queued.
+      card.current?.focus()
+    }
   }
 
   const selectChoice = (choiceId: string, checked: boolean) => {
@@ -398,18 +496,20 @@ export function UserQuestionCard({
     <article
       aria-label="Assistant question"
       className={`ask-user-card ask-user-${state}`}
+      ref={card}
+      tabIndex={-1}
     >
       <form onSubmit={submit}>
         <div className="ask-user-header">
           <strong>Assistant question</strong>
           <span>
-            {state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}
+            <span role="status">{state === 'active' ? 'Awaiting your response' : state === 'queued' ? 'Response queued' : 'Closed'}</span>
             {contextLabel && <> · {contextLabel}</>}
             {timestamp && <> · <time dateTime={timestamp}>{new Date(timestamp).toLocaleString()}</time></>}
           </span>
         </div>
-        <p className="ask-user-prompt">{question.prompt}</p>
-        <fieldset disabled={state !== 'active'}>
+        <p className="ask-user-prompt" id={promptId}>{question.prompt}</p>
+        <fieldset aria-describedby={promptId} disabled={state !== 'active'}>
           <legend>{question.allowMultiple ? 'Select one or more options' : 'Select one option'}</legend>
           <div className="ask-user-choices">
             {question.choices.map((choice) => (

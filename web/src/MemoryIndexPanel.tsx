@@ -3,6 +3,8 @@ import { decodeMemoryIndexStatus, memoryIndexPath, retryMemoryIndexJobs, type Me
 
 type Request = <T,>(path: string, init?: RequestInit) => Promise<T>
 
+const attemptCount = (count: number, kind: string) => `${count} ${kind} attempt${count === 1 ? '' : 's'}`
+
 export function MemoryIndexPanel({ agentId, request }: { agentId: string; request: Request }) {
   const [status, setStatus] = useState<{ agentId: string; value: MemoryIndexStatus } | null>(null)
   const [error, setError] = useState<string | null>(null)
@@ -76,7 +78,7 @@ export function MemoryIndexPanel({ agentId, request }: { agentId: string; reques
     <summary><span><strong>Conversation memory index</strong><small>{visible ? `${visible.pending} pending · ${visible.quarantined} quarantined` : loading ? 'Loading…' : 'Unavailable'}</small></span></summary>
     <div className="wiki-maintenance-body">
       <p>Attachment text is indexed without silently clipping it to the embedding context. Indexing is separate from wiki curation and is not proof that a conversation was completed.</p>
-      <button aria-label="Refresh memory indexing status" disabled={loading || recovering} onClick={() => setRefresh((value) => value + 1)} type="button">Refresh index status</button>
+      <button disabled={loading || recovering} onClick={() => setRefresh((value) => value + 1)} type="button">Refresh memory indexing status</button>
       {error && <p role="alert">{error}</p>}
       {notice && <p role="status">{notice}</p>}
       {visible && <>
@@ -88,7 +90,7 @@ export function MemoryIndexPanel({ agentId, request }: { agentId: string; reques
               ? previous.includes(failure.sourceMessageId) ? previous : [...previous, failure.sourceMessageId]
               : previous.filter((id) => id !== failure.sourceMessageId))
           }} type="checkbox" /> Source <code>{failure.sourceMessageId}</code></label>
-          <p>{failure.error} ({failure.failureKind} / {failure.errorCode}; {failure.attempts} classified attempts{failure.historicalAttempts === undefined ? '' : `; ${failure.historicalAttempts} historical attempts`})</p>
+          <p>{failure.error} ({failure.failureKind} / {failure.errorCode}; {attemptCount(failure.attempts, 'classified')}{failure.historicalAttempts === undefined ? '' : `; ${attemptCount(failure.historicalAttempts, 'historical')}`})</p>
         </div>)}
         {visible.quarantined > visible.failures.length && <p>Showing up to 100 quarantined sources. Refresh after recovery to inspect remaining jobs.</p>}
         <button disabled={recovering || selected.length === 0} onClick={() => void recover()} type="button">{recovering ? 'Requesting recovery…' : `Retry selected quarantined jobs (${selected.length})`}</button>

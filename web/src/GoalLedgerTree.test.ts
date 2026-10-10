@@ -68,3 +68,15 @@ test('working view explains compact closed goals while history pages do not', ()
   const open = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger: { ...ledger, goals: [ledger.goals[1]!] } }))
   assert.doesNotMatch(open, /show their outcome only/)
 })
+
+test('a single omitted goal is singular and inline labels stay separate words', () => {
+  const html = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger: {
+    version: 3, scopeId: 'scope', focus: 'Review', primaryGoalId: 'goal', omittedGoalCount: 1,
+    goals: [{ id: 'goal', outcome: 'Ship', state: 'active',
+      details: [{ id: 'detail', detailRef: 'd1', kind: 'acceptance', text: 'Check evidence' }] }],
+  } }))
+  assert.match(html, /1 additional goal is outside this working view\./)
+  assert.doesNotMatch(html, /1 additional goals/)
+  assert.match(html, /<span>d1 acceptance<\/span> Check evidence/)
+  assert.match(html, /active<\/span> <strong>Ship<\/strong> <small>Current focus<\/small>/)
+})

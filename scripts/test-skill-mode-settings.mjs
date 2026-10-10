@@ -68,7 +68,7 @@ try {
   await page.waitForFunction(() => document.querySelector('select')?.value === 'shadow' && !document.querySelector('select').disabled)
   invalid = true
   await select.selectOption('active')
-  await page.getByRole('alert').filter({ hasText: 'invalid skill mode' }).waitFor()
+  await page.getByRole('alert').filter({ hasText: 'Invalid skill-mode response.' }).waitFor()
   assert.equal(await select.inputValue(), 'shadow')
   invalid = false
   await page.getByRole('button', { name: 'Reload skill mode' }).click()
