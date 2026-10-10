@@ -158,7 +158,8 @@ internal sealed class MemoryCuratorWorker(
                     MaintenanceFailureDiagnostics.Describe(exception));
             var diagnostic = exception is WikiEditorialException or ProviderProtocolException or CuratorAdmissionException or MemoryCurationDeferredException
                 ? category + ": " + TextBounds.BoundDiagnostic(exception.Message, 850) : category;
-            await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken);
+            await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken,
+                environmental: category == ProviderUnavailableCategory);
         }
         return requests.Count;
     }
@@ -166,15 +167,20 @@ internal sealed class MemoryCuratorWorker(
     private async Task TransitionFailedBatchAsync(
         IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
         string category,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool environmental = false)
     {
         // A lease is one atomic work item. If any surviving member reaches the
         // terminal threshold, the whole surviving lease fails; otherwise every
         // member receives one retry and its own attempt-based backoff. The store
         // chooses from the still-current lease rows so an invalidated member
         // cannot fail unrelated survivors with its stale attempt count.
-        var transitioned = await queue.RetryOrFailBatchAsync(
-            requests, category, MaxAttempts, cancellationToken);
+        // Environmental unavailability is not evidence about the requests: the
+        // whole surviving lease returns to pending with its own capped backoff
+        // and never consumes, or reaches, the terminal attempt budget.
+        var transitioned = environmental
+            ? await queue.DeferUnavailableBatchAsync(requests, category, cancellationToken)
+            : await queue.RetryOrFailBatchAsync(requests, category, MaxAttempts, cancellationToken);
         if (!transitioned && logger.IsEnabled(LogLevel.Information))
             logger.LogInformation(
                 "Memory curator failure transition was stale for lease {LeaseId} and requests {RequestIds}",
@@ -193,7 +199,7 @@ internal sealed class MemoryCuratorWorker(
                 provider.Type, out _)
             || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type, out _))
-            throw new ProviderUnavailableException("Configured memory curator provider was unavailable.");
+            throw new CuratorProviderUnavailableException("Configured memory curator provider was unavailable.");
 
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         // A complete attempt (including one context expansion and one repair)
@@ -413,15 +419,35 @@ internal sealed class MemoryCuratorWorker(
             .ResolveCapability<IProviderPromptMetricsCapability>(provider.Type);
         var completionAdapter = providerAdapters
             .ResolveCapability<IProviderTextCompletionCapability>(provider.Type);
-        var metadata = ProviderResultContract.Validate(
-            await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
-        if (metadata.Capability.ContextMaximum is not int contextMaximum
-            || metadata.Compatibility.State != ProviderCompatibilityState.Compatible)
-            throw new ProviderContextUnavailableException(
-                "Memory curator provider context capability was unavailable.");
-        var promptTokens = ProviderResultContract.ValidatePromptTokenCount(
-            await promptMetrics.CountPlainPromptTokensAsync(
-                provider, messages, options, cancellationToken));
+        int contextMaximum, promptTokens;
+        try
+        {
+            var metadata = ProviderResultContract.Validate(
+                await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
+            if (metadata.Capability.ContextMaximum is not int maximum
+                || metadata.Compatibility.State != ProviderCompatibilityState.Compatible)
+                throw new CuratorProviderUnavailableException(
+                    "Memory curator provider context capability was unavailable.");
+            contextMaximum = maximum;
+        }
+        catch (Exception exception) when (IsPreGenerationUnavailability(
+            exception, cancellationToken, requireTransportCause: false))
+        {
+            throw new CuratorProviderUnavailableException(
+                "Memory curator provider metadata was unavailable; no generation was sent.", exception);
+        }
+        try
+        {
+            promptTokens = ProviderResultContract.ValidatePromptTokenCount(
+                await promptMetrics.CountPlainPromptTokensAsync(
+                    provider, messages, options, cancellationToken));
+        }
+        catch (Exception exception) when (IsPreGenerationUnavailability(
+            exception, cancellationToken, requireTransportCause: true))
+        {
+            throw new CuratorProviderUnavailableException(
+                "Memory curator provider prompt measurement was unreachable; no generation was sent.", exception);
+        }
         if ((long)promptTokens + completionTokens > contextMaximum
             || HarnessTranscript.MeasureUtf8(messages) > HarnessProviderLimits.MaxAggregateContextContentBytes)
         {
@@ -508,11 +534,55 @@ internal sealed class MemoryCuratorWorker(
         return merged;
     }
 
-    private static string FailureCategory(Exception exception) => exception switch
+    // Before generation no generation compute was spent. Metadata requests carry
+    // no request content, so any unreachable, hung, rejecting or incompatible
+    // metadata failure says nothing about the requests. Exact measurement does
+    // carry the prompt: only an unreachable/hung endpoint is environmental there;
+    // an HTTP/data rejection or an over-budget measurement may be
+    // request-specific and keeps the finite attempt policy, so it cannot block
+    // the agent's ordered queue forever.
+    private static bool IsPreGenerationUnavailability(
+        Exception exception, CancellationToken callerToken, bool requireTransportCause)
+    {
+        if (exception is OperationCanceledException) return !callerToken.IsCancellationRequested;
+        if (exception is HttpRequestException or IOException or TimeoutException) return true;
+        if (exception is not ProviderUnavailableException
+            || exception is CuratorProviderUnavailableException or ProviderPromptMeasurementTooLargeException)
+            return false;
+        if (!requireTransportCause) return true;
+        var inner = exception.InnerException;
+        for (var depth = 0; inner is not null && depth < 4; depth++, inner = inner.InnerException)
+            if (inner is HttpRequestException or IOException or TimeoutException or OperationCanceledException)
+                return true;
+        return false;
+    }
+
+    // Only provider_unavailable is environmental and leaves the terminal attempt
+    // budget untouched: no usable curator provider, provider metadata that could
+    // not be served, an unreachable measurement endpoint, a refused generation
+    // connection, or an explicit temporary rejection (HTTP 429/503) of the
+    // generation request. Every other class is request-attributable or may have
+    // consumed generation compute (provider_timeout, provider_failure) and keeps
+    // the finite attempt policy.
+    internal const string ProviderUnavailableCategory = "provider_unavailable";
+
+    internal static string FailureCategory(Exception exception) => exception switch
     {
         OperationCanceledException => "provider_timeout",
-        ProviderUnavailableException or ProviderContextUnavailableException =>
-            "provider_unavailable",
+        CuratorProviderUnavailableException or ProviderTransientCompletionException => ProviderUnavailableCategory,
+        // The generation connection was never established, so nothing was sent.
+        ProviderUnavailableException { InnerException: HttpRequestException connect }
+            when connect.HttpRequestError is HttpRequestError.ConnectionError
+                or HttpRequestError.NameResolutionError or HttpRequestError.SecureConnectionError
+            => ProviderUnavailableCategory,
+        // A reachable provider could not measure, or the curator could not admit,
+        // this request's context (rejected/over-budget measurement, fit bounds).
+        ProviderContextUnavailableException => "context_unavailable",
+        ProviderUnavailableException { InnerException: OperationCanceledException or TimeoutException }
+            => "provider_timeout",
+        // Any other generation failure (other HTTP status, a response that ended
+        // or failed mid-transfer) may have consumed generation compute.
+        ProviderUnavailableException => "provider_failure",
         ProviderProtocolException => "invalid_provider_response",
         WikiEditorialException => "wiki_validation_failed",
         MemoryCurationDeferredException => "curation_deferred",
@@ -758,3 +828,10 @@ internal sealed class MemoryCuratorWorker(
 }
 
 internal sealed class CuratorAdmissionException(string message) : Exception(message);
+
+// The configured curator provider could not serve this attempt before any
+// generation was sent (missing/disabled/incapable, unreachable, hung, rejecting
+// or incompatible metadata/measurement). Its message is Harness-authored; the
+// inner exception carries the adapter's failure for log-safe diagnostics.
+internal sealed class CuratorProviderUnavailableException(string message, Exception? inner = null)
+    : ProviderUnavailableException(message, inner);

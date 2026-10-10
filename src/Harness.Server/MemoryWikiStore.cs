@@ -906,6 +906,26 @@ internal sealed partial class MemoryEditQueue
             """, cancellationToken, maximumAttempts);
     }
 
+    // Environmental provider unavailability is not evidence about the requests,
+    // so it never consumes or reaches the terminal attempt budget. Its separate
+    // counter drives the same capped 30-second-step backoff (at most 900 s), so
+    // an outage of any length becomes one cheap retry per head per 15 minutes.
+    internal Task<bool> DeferUnavailableBatchAsync(
+        IReadOnlyList<MemoryEditRequest> requests,
+        string error,
+        CancellationToken cancellationToken = default) =>
+        TransitionBatchAsync(requests, error, """
+            UPDATE memory_write_candidates
+            SET status = 'pending',
+                unavailable_attempts = LEAST(unavailable_attempts, 2147483646) + 1,
+                available_at = clock_timestamp()
+                    + make_interval(secs => LEAST(900, (unavailable_attempts::bigint + 1) * 30)),
+                locked_at = NULL, lease_id = NULL,
+                last_error = @error, updated_at = clock_timestamp()
+            WHERE id = ANY(@ids) AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id;
+            """, cancellationToken);
+
     internal Task<bool> ReleaseBatchAsync(
         IReadOnlyList<MemoryEditRequest> requests,
         CancellationToken cancellationToken = default) =>

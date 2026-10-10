@@ -916,6 +916,8 @@ button:where([type="submit"], .primary-button, .run-button):where(:hover:not(:di
 .wiki-link-inspection { display: grid; gap: 0.5rem; margin-top: 1.2rem; border-top: 1px solid currentColor; padding-top: 0.7rem; }
 .wiki-link-inspection button { text-align: left; }
 .wiki-curation-status { display: grid; gap: 0.3rem; margin: 0.5rem 0; }
+.curation-recovery { display: grid; gap: 0.3rem; justify-items: start; }
+.curation-recovery:empty { display: none; }
 
 /* Keep the preference after interactive rules so later cascade entries cannot
    restore animation/smooth scrolling for motion-sensitive users. */

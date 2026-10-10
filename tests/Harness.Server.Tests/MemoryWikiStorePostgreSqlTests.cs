@@ -1228,16 +1228,15 @@ public sealed class MemoryWikiStorePostgreSqlTests
         MemoryEditQueue queue,
         MemoryWikiStore store,
         Guid ownerId,
-        HttpMessageHandler handler, int maxAdmittedRequests = 5)
+        HttpMessageHandler handler, int maxAdmittedRequests = 5, bool fixtureAnswersMeasurement = true)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
-        var factory = new HttpClientFactory(new CuratorAdmissionHandler
-        {
-            InnerHandler = handler,
-            MaxAdmittedRequests = maxAdmittedRequests
-        });
+        // Without the fixture, the supplied handler also owns metadata/tokenize.
+        var factory = new HttpClientFactory(fixtureAnswersMeasurement
+            ? new CuratorAdmissionHandler { InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests }
+            : handler);
         var contextService = new OpenAiCompatibleContextService(factory);
         var statusProbe = new ProviderStatusProbe(factory);
         var transport = new OpenAiChatTransport(factory);

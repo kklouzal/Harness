@@ -16,6 +16,30 @@ internal static class MemoryWikiEndpoints
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/maintenance", GetMaintenanceAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/pages/{pageId:guid}", GetByIdAsync);
         app.MapGet("/api/agents/{agentId:guid}/memory-wiki/page", GetByPathAsync);
+        app.MapPost("/api/agents/{agentId:guid}/memory-wiki/curation/retry", RetryCurationAsync);
+    }
+
+    // Explicit, bounded recovery of terminal curation failures. A 200 means the
+    // selected requests were scheduled (pending with a fresh attempt budget),
+    // not that curation completed; no provider work runs inline.
+    private static async Task<IResult> RetryCurationAsync(
+        Guid agentId,
+        MemoryEditQueue editQueue,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        var result = await editQueue.RequeueFailedAsync(currentIdentity.User.Id, agentId, cancellationToken);
+        return result.Outcome switch
+        {
+            MemoryEditQueue.CurationRequeueOutcome.NotFound =>
+                Results.NotFound(new { error = "Memory wiki not found." }),
+            MemoryEditQueue.CurationRequeueOutcome.Conflict => Results.Conflict(new
+            {
+                error = "No failed curation request is eligible for requeue. Superseded, recall-suppressed "
+                    + "or concurrently changed requests remain unchanged; refresh status."
+            }),
+            _ => Results.Ok(new { requeued = result.Requeued, remainingFailed = result.RemainingFailed })
+        };
     }
 
     private static async Task<IResult> GetMaintenanceAsync(

@@ -24,7 +24,8 @@ internal static class MaintenanceFailureDiagnostics
         typeof(ProviderTextCompletionException),
         typeof(ProviderTransientCompletionException),
         typeof(ProviderFunctionSubmissionException),
-        typeof(CuratorAdmissionException)
+        typeof(CuratorAdmissionException),
+        typeof(CuratorProviderUnavailableException)
     ];
 
     internal static string Describe(Exception exception)

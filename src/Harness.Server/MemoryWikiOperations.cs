@@ -40,15 +40,21 @@ internal sealed partial class MemoryEditQueue
 
     internal async Task<MemoryQueueStatus> GetQueueStatusAsync(Guid owner, Guid agent, CancellationToken token)
     {
+        // Expose only the coarse category prefix of persisted errors: a bounded
+        // diagnostic suffix may quote model output and is kept for the database.
         const string sql = """
             WITH scoped AS (
                 SELECT id,status,origin,created_at,effective_at,available_at,locked_at,
-                       curation_outcome->>'status' AS outcome
+                       curation_outcome->>'status' AS outcome,
+                       substring(last_error from '^([a-z][a-z_]{0,63})(?::|$)') AS error
                 FROM memory_write_candidates WHERE owner_user_id=@owner AND agent_id=@agent
             ), head AS (
-                SELECT status,available_at,locked_at FROM scoped WHERE status IN ('pending','processing')
+                SELECT status,available_at,locked_at,error FROM scoped WHERE status IN ('pending','processing')
                 ORDER BY (origin='explicit') DESC,
                     CASE WHEN origin='explicit' THEN created_at ELSE effective_at END,created_at,id LIMIT 1
+            ), failures AS (
+                SELECT error,count(*) AS failed FROM scoped WHERE status='failed'
+                GROUP BY error ORDER BY count(*) DESC,error NULLS LAST LIMIT 10
             )
             SELECT count(*) FILTER(WHERE status='pending' AND available_at<=statement_timestamp() AND origin='explicit'),
                    count(*) FILTER(WHERE status='pending' AND available_at<=statement_timestamp() AND origin='dream'),
@@ -61,7 +67,10 @@ internal sealed partial class MemoryEditQueue
                    count(*) FILTER(WHERE status='curated'),
                    count(*) FILTER(WHERE status='curated' AND outcome='applied'),
                    count(*) FILTER(WHERE status='curated' AND outcome='already_represented'),
-                   count(*) FILTER(WHERE status='curated' AND outcome='not_retained')
+                   count(*) FILTER(WHERE status='curated' AND outcome='not_retained'),
+                   (SELECT error FROM head),
+                   ARRAY(SELECT error FROM failures ORDER BY failed DESC,error NULLS LAST),
+                   ARRAY(SELECT failed FROM failures ORDER BY failed DESC,error NULLS LAST)
             FROM scoped;
             """;
         await using var connection = new NpgsqlConnection(_connectionString);
@@ -70,14 +79,109 @@ internal sealed partial class MemoryEditQueue
         command.Parameters.AddWithValue("owner", owner); command.Parameters.AddWithValue("agent", agent);
         await using var reader = await command.ExecuteReaderAsync(token);
         await reader.ReadAsync(token);
+        var errors = reader.GetFieldValue<string?[]>(13);
+        var counts = reader.GetFieldValue<long[]>(14);
+        if (errors.Length != counts.Length)
+            throw new InvalidOperationException("Memory curation failure summary was inconsistent.");
         return new(reader.GetInt64(0), reader.GetInt64(1), reader.GetInt64(2), reader.GetInt64(3),
             reader.GetInt64(4), reader.IsDBNull(5) ? null : reader.GetDateTime(5), reader.IsDBNull(6) ? null : reader.GetDateTime(6),
-            reader.IsDBNull(7) ? "idle" : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11));
+            reader.IsDBNull(7) ? "idle" : reader.GetString(7), reader.GetInt64(8), reader.GetInt64(9), reader.GetInt64(10), reader.GetInt64(11),
+            reader.IsDBNull(12) ? null : reader.GetString(12),
+            errors.Select((error, index) => new FailedCategoryCount(error, counts[index])).ToArray());
     }
 
     internal sealed record MemoryQueueStatus(long ReadyExplicit, long ReadyDream, long Delayed,
         long Processing, long Failed, DateTime? OldestReadyAt, DateTime? NextRetryAt, string State,
-        long Completed, long Applied, long AlreadyRepresented, long NotRetained);
+        long Completed, long Applied, long AlreadyRepresented, long NotRetained,
+        string? HeadLastError, IReadOnlyList<FailedCategoryCount> FailedErrors);
+
+    // Null means a persisted error without a recognizable coarse category.
+    internal sealed record FailedCategoryCount(string? Error, long Count);
+
+    internal const int MaxCurationRequeueBatch = 100;
+    internal enum CurationRequeueOutcome { Requeued, NotFound, Conflict }
+    internal sealed record CurationRequeueResult(CurationRequeueOutcome Outcome, int Requeued, long RemainingFailed);
+
+    // Explicit recovery of terminal curation failures. This schedules work and
+    // never performs provider work inline. Each selected request regains a
+    // fresh attempt budget, keeps its original order position and retains its
+    // last_error until a later attempt replaces it. Superseded work stays
+    // failed: a remember whose recall was suppressed by a later revise/forget,
+    // and an explicit request whose identical action/content is already active
+    // (only the oldest failed duplicate of an identical group is selected).
+    internal async Task<CurationRequeueResult> RequeueFailedAsync(Guid owner, Guid agent, CancellationToken token)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(token);
+        await using var transaction = await connection.BeginTransactionAsync(token);
+        await using (var exists = new NpgsqlCommand(
+            "SELECT 1 FROM agents WHERE id=@agent AND owner_user_id=@owner FOR KEY SHARE;", connection, transaction))
+        {
+            exists.Parameters.AddWithValue("owner", owner); exists.Parameters.AddWithValue("agent", agent);
+            if (await exists.ExecuteScalarAsync(token) is null)
+                return new(CurationRequeueOutcome.NotFound, 0, 0);
+        }
+        int requeued;
+        try
+        {
+            await using var update = new NpgsqlCommand("""
+                WITH eligible AS (
+                    SELECT failed.id, failed.origin, failed.created_at, failed.effective_at,
+                           row_number() OVER (PARTITION BY failed.origin, failed.action, failed.content_hash
+                               ORDER BY failed.created_at, failed.id) AS duplicate_rank
+                    FROM memory_write_candidates failed
+                    WHERE failed.owner_user_id=@owner AND failed.agent_id=@agent AND failed.status='failed'
+                      AND NOT EXISTS (
+                          SELECT 1 FROM agent_memory_recall_suppressions suppression
+                          WHERE suppression.owner_user_id=failed.owner_user_id
+                            AND suppression.agent_id=failed.agent_id AND suppression.memory_id=failed.id)
+                      AND NOT (failed.origin='explicit' AND EXISTS (
+                          SELECT 1 FROM memory_write_candidates active
+                          WHERE active.owner_user_id=failed.owner_user_id AND active.agent_id=failed.agent_id
+                            AND active.origin='explicit' AND active.action=failed.action
+                            AND active.content_hash=failed.content_hash
+                            AND active.status IN ('pending','processing')))
+                ), selected AS (
+                    SELECT candidate.id
+                    FROM memory_write_candidates candidate JOIN eligible ON eligible.id=candidate.id
+                    WHERE candidate.status='failed' AND (eligible.origin='dream' OR eligible.duplicate_rank=1)
+                    ORDER BY (eligible.origin='explicit') DESC,
+                             CASE WHEN eligible.origin='explicit' THEN eligible.created_at ELSE eligible.effective_at END,
+                             eligible.created_at, eligible.id
+                    LIMIT @limit
+                    FOR UPDATE OF candidate
+                )
+                UPDATE memory_write_candidates candidate
+                SET status='pending', attempts=0, unavailable_attempts=0,
+                    available_at=clock_timestamp(), updated_at=clock_timestamp()
+                FROM selected
+                WHERE candidate.id=selected.id AND candidate.status='failed';
+                """, connection, transaction);
+            update.Parameters.AddWithValue("owner", owner); update.Parameters.AddWithValue("agent", agent);
+            update.Parameters.AddWithValue("limit", MaxCurationRequeueBatch);
+            requeued = await update.ExecuteNonQueryAsync(token);
+        }
+        catch (PostgresException exception) when (exception.SqlState == PostgresErrorCodes.UniqueViolation)
+        {
+            // An identical explicit request became active concurrently. Nothing
+            // was scheduled; the caller can re-read status and decide again.
+            return new(CurationRequeueOutcome.Conflict, 0, 0);
+        }
+        long remaining;
+        await using (var count = new NpgsqlCommand("""
+            SELECT count(*) FROM memory_write_candidates
+            WHERE owner_user_id=@owner AND agent_id=@agent AND status='failed';
+            """, connection, transaction))
+        {
+            count.Parameters.AddWithValue("owner", owner); count.Parameters.AddWithValue("agent", agent);
+            remaining = (long)(await count.ExecuteScalarAsync(token))!;
+        }
+        if (requeued == 0)
+            return new(CurationRequeueOutcome.Conflict, 0, remaining);
+        await transaction.CommitAsync(token);
+        _wake?.Signal();
+        return new(CurationRequeueOutcome.Requeued, requeued, remaining);
+    }
 }
 
 internal static class MemoryWikiEnhancements
