@@ -17,7 +17,8 @@ public sealed class SkillLearningAuditPostgreSqlTests
             Routines = [new("Inspect", new string('x', 70000), [fixture.Message.ToString("D")], "")],
             Unresolved = [new("Preserve setup", [fixture.Message.ToString("D")], "Await verification")]
         };
-        await Assert.ThrowsAsync<ProviderContextUnavailableException>(() => fixture.Store.SaveAsync(job, "distill", oversized, ct));
+        var held = await Assert.ThrowsAsync<SkillLearningCapacityException>(() => fixture.Store.SaveAsync(job, "distill", oversized, ct));
+        Assert.Equal("durable_state_bytes", held.Reason);
         var unchanged = await fixture.Store.NextAsync(ct);
         Assert.NotNull(unchanged);
         Assert.Equal(job.Id, unchanged.Id);
