@@ -44,7 +44,9 @@ internal static class MemoryIndexSchema
         RETURNS bytea LANGUAGE SQL IMMUTABLE AS $profile$
             SELECT sha256(convert_to(string_agg(octet_length(convert_to(field,'UTF8'))::text || ':' || field,'' ORDER BY ordinal),'UTF8'))
             FROM unnest(ARRAY[p.id::text,p.type,coalesce(p.base_url,''),p.model,
-                coalesce(p.embedding_dimensions::text,''),p.configuration::text,p.request_timeout_seconds::text,'{{EmbeddingIndexProfile.PolicyVersion}}'])
+                coalesce(p.embedding_dimensions::text,''),p.configuration::text,p.request_timeout_seconds::text,'{{EmbeddingIndexProfile.PolicyVersion}}']
+                || CASE WHEN p.embedding_space_generation > 0
+                    THEN ARRAY[p.embedding_space_generation::text] ELSE ARRAY[]::text[] END)
                 WITH ORDINALITY AS fields(field,ordinal);
         $profile$;
         CREATE OR REPLACE FUNCTION harness_reset_memory_index_failure()

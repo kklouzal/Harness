@@ -17,7 +17,7 @@ A conversation selects a provider/model/thinking configuration. Admission snapsh
 | Skill learning | Explicit skill-learning default only; independent of goals. |
 | Compaction | Explicit compaction default, otherwise chat default. |
 | Memory curation | Explicit memory-curator default, otherwise compaction, otherwise chat. |
-| Embeddings | Explicit embedding default with matching declared dimensions. |
+| Embeddings | Explicit embedding default with matching declared dimensions; a verified change in the served model or width is adopted automatically and rebuilds every vector ([details](memory.md#served-embedding-space-changes)). |
 | Speech-to-text / text-to-speech | Independent explicit speech defaults. |
 | Image generation | Explicit image-generation default; no chat fallback. |
 

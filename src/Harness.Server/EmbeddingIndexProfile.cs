@@ -10,12 +10,16 @@ internal static class EmbeddingIndexProfile
     // Registry snapshots retain PostgreSQL's canonical configuration::text.
     // Length prefixes make field boundaries unambiguous even with control text.
     // No configuration or credentials are duplicated in durable fingerprint rows.
+    // A nonzero served-space generation is appended so generation 0 keeps the
+    // fingerprints of vectors indexed before space verification existed.
     internal static byte[] Fingerprint(ProviderConfig provider)
     {
         string[] fields = [provider.Id.ToString("D"), provider.Type,
             provider.BaseUrl?.OriginalString ?? "", provider.Model,
             provider.EmbeddingDimensions?.ToString(CultureInfo.InvariantCulture) ?? "",
-            provider.ConfigurationJson, ((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture), PolicyVersion];
+            provider.ConfigurationJson, ((int)provider.RequestTimeout.TotalSeconds).ToString(CultureInfo.InvariantCulture), PolicyVersion,
+            .. provider.EmbeddingSpaceGeneration > 0
+                ? [provider.EmbeddingSpaceGeneration.ToString(CultureInfo.InvariantCulture)] : Array.Empty<string>()];
         var value = string.Concat(fields.Select(field => Encoding.UTF8.GetByteCount(field)
             .ToString(CultureInfo.InvariantCulture) + ":" + field));
         return SHA256.HashData(Encoding.UTF8.GetBytes(value));

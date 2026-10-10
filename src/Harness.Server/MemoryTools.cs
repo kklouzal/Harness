@@ -541,6 +541,14 @@ internal sealed partial class MemoryStore
         _providerRegistry = providerRegistry;
         _providerAdapters = providerAdapters;
     }
+
+    private int _embeddingSpaceVerificationRequested;
+
+    // Set when an index attempt observed a vector width other than the configured one;
+    // MemoryIndexWorker consumes it to verify the served embedding space promptly.
+    internal bool TakeEmbeddingSpaceVerificationRequest() =>
+        Interlocked.Exchange(ref _embeddingSpaceVerificationRequested, 0) != 0;
+
     private sealed record EmbeddingProviderSnapshot(
         ProviderConfig Provider,
         int Dimensions)
@@ -876,6 +884,8 @@ internal sealed partial class MemoryStore
         }
         catch (Exception exception)
         {
+            if (exception is EmbeddingDimensionMismatchException)
+                Volatile.Write(ref _embeddingSpaceVerificationRequested, 1);
             await RetryIndexJobAsync(job, MemoryIndexFailurePolicy.Classify(exception), cancellationToken);
             return true;
         }
@@ -1238,6 +1248,7 @@ internal sealed partial class MemoryStore
 
 internal sealed class MemoryIndexWorker(
     MemoryStore memoryStore,
+    EmbeddingSpaceGuard embeddingSpaceGuard,
     DatabaseInitializationReadiness readiness,
     ILogger<MemoryIndexWorker> logger) : BackgroundService
 {
@@ -1251,6 +1262,9 @@ internal sealed class MemoryIndexWorker(
         {
             try
             {
+                // Verify before backfill so an adopted space generation is enqueued in this pass.
+                if (memoryStore.TakeEmbeddingSpaceVerificationRequest()) embeddingSpaceGuard.Request();
+                if (embeddingSpaceGuard.IsDue) await embeddingSpaceGuard.VerifyAsync(stoppingToken);
                 await memoryStore.EnqueueBackfillAsync(stoppingToken);
                 var processed = false;
                 for (var index = 0; index < 20; index++)

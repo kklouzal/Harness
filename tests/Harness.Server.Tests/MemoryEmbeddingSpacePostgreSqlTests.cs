@@ -1,0 +1,194 @@
+using System.Net;
+using System.Text;
+using System.Text.Json;
+using Microsoft.Extensions.Logging.Abstractions;
+using Npgsql;
+using NpgsqlTypes;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class MemoryStorePostgreSqlTests
+{
+    [PostgreSqlFact]
+    public async Task UnchangedServedSpaceKeepsGenerationAndVectors()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [1, 0, 0]);
+        var store = fixture.Store(handler);
+        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "steady alpha");
+        await IndexAsync(fixture, store, source);
+
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+        Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.False(await fixture.JobExistsAsync(source));
+        Assert.Equal(await fixture.ReadMemoryIdAsync(source),
+            Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "alpha", 10, CancellationToken.None)).Id);
+    }
+
+    [PostgreSqlFact]
+    public async Task SameWidthModelSwapBehindUnchangedRecordRebuildsEveryVector()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var space = 0;
+        var handler = new EmbeddingHandler(_ => space == 0 ? [1, 0, 0] : [0, 1, 0]);
+        var store = fixture.Store(handler);
+        var first = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "first source");
+        var second = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "assistant", "second source");
+        await IndexAsync(fixture, store, first);
+        await IndexAsync(fixture, store, second);
+
+        space = 1;
+        Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+        Assert.Equal((1, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        await AssertFingerprintFormulasAgreeAsync(fixture.OwnerA);
+        // The old-space vectors are no longer current: both sources are queued and hidden from recall.
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.True(await fixture.JobExistsAsync(first));
+        Assert.True(await fixture.JobExistsAsync(second));
+        Assert.Empty(await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "source", 10, CancellationToken.None));
+
+        await IndexAsync(fixture, store, first);
+        await IndexAsync(fixture, store, second);
+        var found = await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "source", 10, CancellationToken.None);
+        Assert.Equal(new[] { await fixture.ReadMemoryIdAsync(first), await fixture.ReadMemoryIdAsync(second) }.Order(),
+            found.Select(result => result.Id).Order());
+        Assert.All(found, result => Assert.Equal(1, result.SemanticScore, 6));
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+    }
+
+    [PostgreSqlFact]
+    public async Task ServedWidthChangeAdoptsDimensionsAndRecoversQuarantinedSources()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var width = 3;
+        var handler = new EmbeddingHandler(_ => width == 3 ? [1, 0, 0] : [0, 1, 0, 0]);
+        var store = fixture.Store(handler);
+        var indexed = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "indexed before");
+        await IndexAsync(fixture, store, indexed);
+
+        width = 4;
+        var rejected = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "arrived after");
+        await IndexAsync(fixture, store, rejected);
+        Assert.Equal(("configuration", "dimension_mismatch", true), await ReadIndexFailureAsync(rejected));
+        Assert.True(store.TakeEmbeddingSpaceVerificationRequest());
+        Assert.False(store.TakeEmbeddingSpaceVerificationRequest());
+
+        Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+        Assert.Equal((1, 4, "4"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        await AssertFingerprintFormulasAgreeAsync(fixture.OwnerA);
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.Equal((null, null, false), await ReadIndexFailureAsync(rejected));
+        Assert.True(await fixture.JobExistsAsync(indexed));
+        await IndexAsync(fixture, store, indexed);
+        await IndexAsync(fixture, store, rejected);
+        Assert.Equal(4, (await fixture.ReadMemoryMetadataAsync(indexed)).Dimensions);
+        Assert.Equal(4, (await fixture.ReadMemoryMetadataAsync(rejected)).Dimensions);
+        Assert.Equal(2, (await store.SearchAsync(fixture.OwnerA, fixture.AgentA, "after", 10, CancellationToken.None)).Count);
+    }
+
+    [PostgreSqlFact]
+    public async Task EmptyIndexStillAdoptsAServedWidthChange()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [0.5f, 0.5f]);
+
+        Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+        Assert.Equal([EmbeddingSpaceGuard.ProbeInput], handler.Inputs);
+        Assert.Equal((1, 2, "2"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+    }
+
+    [PostgreSqlFact]
+    public async Task ConcurrentProviderEditWinsOverStaleSpaceAdoption()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+        await IndexAsync(fixture, store, await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "edited later"));
+        // The operator saves an edit after the guard read the record but before it adopts.
+        var guardHandler = new ResponseHandler(async (_, token) =>
+        {
+            await fixture.UpdateDefaultEmbeddingProviderAsync("operator-edited-model", 3);
+            return JsonResponse("{\"data\":[{\"index\":0,\"embedding\":[0,1,0]}]}");
+        });
+
+        Assert.Equal(0, await SpaceGuard(guardHandler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+        Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        Assert.Equal("operator-edited-model", (string)(await QueryAsync(
+            "SELECT p.model FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id=@owner",
+            fixture.OwnerA))!);
+    }
+
+    private static async Task IndexAsync(Fixture fixture, MemoryStore store, Guid sourceId)
+    {
+        await fixture.PrioritizeJobsAsync(sourceId);
+        Assert.True(await store.ProcessNextIndexJobAsync(CancellationToken.None));
+    }
+
+    private static EmbeddingSpaceGuard SpaceGuard(HttpMessageHandler handler)
+    {
+        var factory = new Factory(handler);
+        var context = new OpenAiCompatibleContextService(factory);
+        var status = new ProviderStatusProbe(factory);
+        var transport = new OpenAiChatTransport(factory);
+        var embeddings = new OpenAiEmbeddingTransport(factory);
+        var catalog = new ProviderAdapterCatalog([
+            new LlamaCppProviderAdapter(context, status, transport, embeddings),
+            new VllmProviderAdapter(context, status, transport, embeddings)]);
+        return new EmbeddingSpaceGuard(PostgreSqlFactAttribute.ConnectionString!, catalog,
+            NullLogger<EmbeddingSpaceGuard>.Instance, TimeProvider.System);
+    }
+
+    private static async Task<(int Generation, int Dimensions, string? ConfiguredDimensions)> ReadEmbeddingSpaceAsync(Guid owner)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand("""
+            SELECT p.embedding_space_generation, p.embedding_dimensions, p.configuration->>'embeddingDimensions'
+            FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id
+            WHERE d.owner_user_id=@owner
+            """, connection);
+        command.Parameters.AddWithValue("owner", owner);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return (reader.GetInt32(0), reader.GetInt32(1), reader.IsDBNull(2) ? null : reader.GetString(2));
+    }
+
+    private static async Task<(string? Kind, string? Code, bool Quarantined)> ReadIndexFailureAsync(Guid sourceId)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(
+            "SELECT failure_kind, failure_code, quarantined_at IS NOT NULL FROM memory_index_jobs WHERE source_message_id=@id",
+            connection);
+        command.Parameters.AddWithValue("id", sourceId);
+        await using var reader = await command.ExecuteReaderAsync();
+        Assert.True(await reader.ReadAsync());
+        return (reader.IsDBNull(0) ? null : reader.GetString(0), reader.IsDBNull(1) ? null : reader.GetString(1), reader.GetBoolean(2));
+    }
+
+    private static async Task AssertFingerprintFormulasAgreeAsync(Guid owner)
+    {
+        var configuration = PostgresTestSupport.Configuration(PostgreSqlFactAttribute.ConnectionString!, "ignored", "Ignored");
+        var provider = Assert.IsType<ProviderConfig>(
+            await new ProviderRegistryStore(configuration).GetDefaultEmbeddingAsync(owner, CancellationToken.None));
+        Assert.True(provider.EmbeddingSpaceGeneration > 0);
+        Assert.Equal(EmbeddingIndexProfile.Fingerprint(provider), (byte[])(await QueryAsync(
+            "SELECT harness_embedding_profile_fingerprint(p) FROM provider_defaults d JOIN providers p ON p.id=d.default_embedding_provider_id WHERE d.owner_user_id=@owner",
+            owner))!);
+    }
+
+    private static async Task<object?> QueryAsync(string sql, Guid owner)
+    {
+        await using var connection = new NpgsqlConnection(PostgreSqlFactAttribute.ConnectionString);
+        await connection.OpenAsync();
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("owner", NpgsqlDbType.Uuid, owner);
+        return await command.ExecuteScalarAsync();
+    }
+}
