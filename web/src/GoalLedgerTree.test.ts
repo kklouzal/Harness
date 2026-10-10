@@ -51,3 +51,20 @@ test('renders relationship references and history availability without inventing
   assert.match(html, /Additional goals are available in goal history/)
   assert.doesNotMatch(html, /1 additional goals/)
 })
+
+test('working view explains compact closed goals while history pages do not', () => {
+  const ledger = {
+    version: 3, scopeId: 'scope', focus: 'Release',
+    goals: [
+      { id: 'done', goalRef: 'g1', outcome: 'Ship parser fix', state: 'satisfied', details: [] },
+      { id: 'open', goalRef: 'g2', outcome: 'Release', state: 'active',
+        details: [{ id: 'detail', detailRef: 'd3', kind: 'progress', text: 'Build is green' }] },
+    ],
+  }
+  const working = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger }))
+  assert.match(working, /Satisfied and cancelled goals show their outcome only; Browse all goals lists their recorded details/)
+  const history = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger, showFocus: false }))
+  assert.doesNotMatch(history, /show their outcome only/)
+  const open = renderToStaticMarkup(createElement(GoalLedgerTree, { ledger: { ...ledger, goals: [ledger.goals[1]!] } }))
+  assert.doesNotMatch(open, /show their outcome only/)
+})

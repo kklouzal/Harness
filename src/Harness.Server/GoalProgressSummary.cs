@@ -56,8 +56,10 @@ internal static class GoalProgressSummary
         Preserve material findings, necessary identifiers, unresolved checks, uncertainty and implementation-versus-verification distinctions. Collapse superseded history only when the selected details establish the update. Mere chronology or omission does not prove a blocker resolved. Keep caveats attached to their claims. Do not invent evidence, stronger conclusions or success. Preserve necessary facts rather than cut off a qualification to meet the length target. Core will count your complete output; the goal observer can split an oversized result. Source references trace existing evidence and are not new independent confirmation.
         """;
 
+    // Closed goals are compact outcome records outside the working budget, so
+    // their progress never needs consolidation.
     internal static bool HasEligibleProgress(PersistentGoalState? state) => state is not null && state.Goals.Any(goal =>
-        !goal.SupportPending && goal.Details.Any(detail => detail.Kind == "progress" && !detail.Retracted
+        !goal.SupportPending && !PersistentGoalState.IsClosed(goal.State) && goal.Details.Any(detail => detail.Kind == "progress" && !detail.Retracted
             && !detail.SupportPending && detail.EvidenceRefs.Count > 0));
 
     internal static IReadOnlyList<string> Parse(string arguments)
@@ -101,6 +103,8 @@ internal static class GoalProgressSummary
             throw Rejected("One or more details are not in the supplied ledger view. Use need_context to retrieve the specific detail before requesting its summary.");
         if (selected.Select(item => item.Goal.Id).Distinct().Count() != 1)
             throw Rejected("Select related progress details belonging to one goal, not different goals.");
+        if (PersistentGoalState.IsClosed(selected[0].Goal.State))
+            throw Rejected("Satisfied and cancelled goals are outcome records whose details are already excluded from the working ledger and its budget; they need no consolidation. Summarize progress of an active or paused goal instead; nothing was changed.");
         if (selected.Any(item => item.Detail.Kind != "progress" || item.Detail.Retracted || item.Detail.SupportPending
                 || item.Detail.EvidenceRefs.Count == 0)
             || selected[0].Goal.SupportPending)

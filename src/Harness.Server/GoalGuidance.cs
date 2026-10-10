@@ -42,8 +42,8 @@ internal static class GoalGuidance
             var withdrawals = previous is null || previous.ScopeId != current.ScopeId ? [] : current.Goals
                 .Where(goal => goal.Id is not null)
                 .SelectMany(goal => previous.Goals.FirstOrDefault(candidate => candidate.Id == goal.Id) is { } prior
-                    ? WithdrawnDetails(prior, goal) : [])
-                .Select(Withdrawal).ToArray();
+                    ? Retired(prior, goal) : [])
+                .ToArray();
             var corrections = outside.Concat(withdrawals).ToArray();
             return new(Snapshot(current) + (corrections.Length == 0 ? "" : "\n" + string.Join("\n", corrections)), true, true);
         }
@@ -78,7 +78,7 @@ internal static class GoalGuidance
                 // explicit withdrawals, but do not repeat that whole section or
                 // its changed rows again in the same notice.
                 if (oldGoals.TryGetValue(renderedId, out var prior))
-                    parts.AddRange(WithdrawnDetails(prior, goal).Select(Withdrawal));
+                    parts.AddRange(Retired(prior, goal));
                 continue;
             }
             if (goal.Id is not { } id || !oldGoals.TryGetValue(id, out var old)
@@ -87,7 +87,7 @@ internal static class GoalGuidance
                 parts.Add(RenderGoal(goal));
                 AddConstraints(parts, goal, currentDetails);
                 if (goal.Id is { } knownId && oldGoals.TryGetValue(knownId, out var known))
-                    parts.AddRange(WithdrawnDetails(known, goal).Select(Withdrawal));
+                    parts.AddRange(Retired(known, goal));
                 critical = true;
                 continue;
             }
@@ -112,7 +112,10 @@ internal static class GoalGuidance
             }
             // Included nodes expose every current detail. Missing whole nodes
             // can be outside the view, so never infer a whole-goal retraction.
-            foreach (var detail in WithdrawnDetails(old, goal))
+            // A closed goal's omitted details are retired as one closure line:
+            // its state change, not each wording, is what supersedes them.
+            if (PersistentGoalState.IsClosed(goal.State)) rows.AddRange(Retired(old, goal));
+            else foreach (var detail in WithdrawnDetails(old, goal))
             {
                 rows.Add(Withdrawal(detail));
                 critical |= detail.Kind != "progress" || detail.SupportPending;
@@ -139,9 +142,14 @@ internal static class GoalGuidance
             .Select(goal => goal.Id!.Value).ToHashSet();
         var terminal = terminalStates.Where(item => item.State is "satisfied" or "cancelled")
             .ToDictionary(item => item.Id, item => item.State);
+        // A closed goal needs only its identity/state to recognize later
+        // transitions; retaining its details would grow this bookkeeping with
+        // every completed goal in a long context window.
         var remembered = previous.Goals.Where(goal => goal.Id is { } id && !currentIds.Contains(id))
             .Select(goal => terminal.TryGetValue(goal.Id!.Value, out var state)
-                ? goal with { State = state } : goal);
+                ? goal with { State = state } : goal)
+            .Select(goal => PersistentGoalState.IsClosed(goal.State) && (goal.Details.Count > 0 || goal.ConstraintRefs is { Count: > 0 })
+                ? goal with { Details = [], ConstraintRefs = goal.ConstraintRefs is null ? null : [] } : goal);
         return current with { Goals = current.Goals.Concat(remembered).ToArray() };
     }
 
@@ -153,6 +161,14 @@ internal static class GoalGuidance
     }
     private static string Withdrawal(GoalLedgerDetail detail) =>
         "Withdrawn detail: " + detail.DetailRef + " (" + detail.Kind + "); its older wording is not current.";
+    private static IEnumerable<string> Retired(GoalLedgerGoal previous, GoalLedgerGoal current)
+    {
+        var withdrawn = WithdrawnDetails(previous, current).ToArray();
+        if (withdrawn.Length == 0) return [];
+        return PersistentGoalState.IsClosed(current.State)
+            ? [$"Details previously listed for {current.GoalRef} are closed history with its [{current.State}] outcome, not current work."]
+            : withdrawn.Select(Withdrawal);
+    }
 
     private static void AddConstraints(List<string> output, GoalLedgerGoal goal,
         IReadOnlyDictionary<string, GoalLedgerDetail> details)
@@ -161,13 +177,14 @@ internal static class GoalGuidance
             if (details.TryGetValue(reference, out var detail)) output.Add(RenderDetail(detail));
     }
     private static string Header(GoalLedgerGoal goal) =>
-        $"{goal.GoalRef} [{goal.State}] {goal.Outcome}; parent: {goal.ParentRef ?? "none"}; bound constraints: "
-        + (goal.ConstraintRefs is { Count: > 0 } ? string.Join(", ", goal.ConstraintRefs) : "none")
+        $"{goal.GoalRef} [{goal.State}] {goal.Outcome}; parent: {goal.ParentRef ?? "none"}"
+        + (PersistentGoalState.IsClosed(goal.State) && goal.ConstraintRefs is not { Count: > 0 } ? ""
+            : "; bound constraints: " + (goal.ConstraintRefs is { Count: > 0 } ? string.Join(", ", goal.ConstraintRefs) : "none"))
         + (goal.SupportPending ? "; supporting evidence needs review" : "");
     private static string RenderDetail(GoalLedgerDetail detail) => $"  {detail.DetailRef} {detail.Kind}: {detail.Text}"
         + (detail.RelatedGoalRef is not null ? " (related goal: " + detail.RelatedGoalRef + ")" : "")
         + (detail.SupportPending ? " [support needs review]" : "");
-    private static string RenderGoal(GoalLedgerGoal goal) => Header(goal) + "\n" + string.Join("\n", goal.Details.Select(RenderDetail));
+    private static string RenderGoal(GoalLedgerGoal goal) => string.Join("\n", goal.Details.Select(RenderDetail).Prepend(Header(goal)));
 
     internal static bool Eligible(GoalGuidanceChange change, DateTimeOffset? lastProgress,
         int used, int cost, DateTimeOffset now, out string status)

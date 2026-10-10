@@ -375,14 +375,27 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         // Aliases are the discoverable references in PromptView. Recover backing events
         // only for explicitly requested nodes, not every node loaded with the branch.
         var requested = request.Refs.ToHashSet(StringComparer.Ordinal);
+        // Explicit lookups reveal retired progress and closed-goal details for this
+        // observation only; already visible rows add nothing new.
+        var carried = persisted.State with
+        {
+            RequestedHistoricalDetailAliases = source.PersistentState.RequestedHistoricalDetailAliases,
+            RequestedGoalAliases = source.PersistentState.RequestedGoalAliases
+        };
+        var visible = carried.DetailVisibility();
         var historicalAliases = source.PersistentState.RequestedHistoricalDetailAliases
-            .Concat(persisted.State.Goals.SelectMany(goal => goal.Details)
-                .Where(detail => detail.Retracted && detail.Kind == "progress" && requested.Contains($"d{detail.Alias}"))
-                .Select(detail => detail.Alias)).Distinct().Order().ToArray();
+            .Concat(persisted.State.Goals.SelectMany(goal => goal.Details
+                .Where(detail => requested.Contains($"d{detail.Alias}") && !visible(goal, detail))
+                .Select(detail => detail.Alias))).Distinct().Order().ToArray();
+        var closedGoalAliases = source.PersistentState.RequestedGoalAliases
+            .Concat(persisted.State.Goals.Where(goal => PersistentGoalState.IsClosed(goal.State)
+                    && requested.Contains($"g{goal.Alias}") && goal.Details.Any(detail => !visible(goal, detail)))
+                .Select(goal => goal.Alias)).Distinct().Order().ToArray();
         // Two observer expansions may each explicitly request at most 32 details.
         if (historicalAliases.Length > 64)
             throw ContextUnavailable("Historical detail limit reached (64). Request fewer specific details or proceed with supplied evidence.");
-        var expandedState = persisted.State with { RequestedHistoricalDetailAliases = historicalAliases };
+        var expandedState = persisted.State with
+        { RequestedHistoricalDetailAliases = historicalAliases, RequestedGoalAliases = closedGoalAliases };
         var supportingRefs = persisted.State.Goals.SelectMany(goal =>
             requested.Contains($"g{goal.Alias}")
                 ? goal.EvidenceRefs.Concat(goal.IntentEvidenceRefs)
@@ -459,7 +472,8 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
         if (evidence.Count > 32) throw ContextUnavailable("Request would exceed 32 recalled evidence events. Request fewer specific detailRefs instead of a whole goal, or proceed with supplied evidence.");
         if (!preserveEvidenceWindow && persisted.State.Goals.Select(goal => goal.Id).ToHashSet().SetEquals(source.PersistentState.Goals.Select(goal => goal.Id))
             && evidence.Count == source.ContextEvidence.Count
-            && historicalAliases.Length == source.PersistentState.RequestedHistoricalDetailAliases.Count)
+            && historicalAliases.Length == source.PersistentState.RequestedHistoricalDetailAliases.Count
+            && closedGoalAliases.Length == source.PersistentState.RequestedGoalAliases.Count)
             throw ContextUnavailable(NoAdditionalContextReason(source, request) + " Query searches saved goal outcomes only, not transcripts. Narrow the request or decide using supplied evidence; do not invent missing support.");
         await transaction.CommitAsync(token);
         var expanded = source with { PersistentState = expandedState, ContextEvidence = evidence };
@@ -570,9 +584,10 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
     {
         // Only classify facts available at this scope/frontier. Never echo model-supplied
         // refs/query or distinguish absent evidence from another scope's private evidence.
-        var suppliedGoals = source.PersistentState!.Goals.Select(goal => $"g{goal.Alias}")
-            .Concat(source.PersistentState.Goals.SelectMany(goal => goal.Details)
-                .Where(source.PersistentState.ShowsDetail).Select(detail => $"d{detail.Alias}"))
+        var visible = source.PersistentState!.DetailVisibility();
+        var suppliedGoals = source.PersistentState.Goals.Select(goal => $"g{goal.Alias}")
+            .Concat(source.PersistentState.Goals.SelectMany(goal => goal.Details
+                .Where(detail => visible(goal, detail)).Select(detail => $"d{detail.Alias}")))
             .ToHashSet(StringComparer.Ordinal);
         var suppliedEvidence = source.Events.Concat(source.ContextEvidence).Select(item => item.Id).ToHashSet();
         var allSupplied = request.Refs.All(reference => suppliedGoals.Contains(reference)
@@ -768,16 +783,22 @@ internal sealed class GoalLedgerStore(IConfiguration configuration)
               AND scope.owner_user_id=@owner AND scope.conversation_id=@conversation AND scope.evidence_epoch=@epoch
               AND ledger.dirty_generation=@generation AND ledger.observed_generation<@generation
               AND ledger.progress_revision=@progress
-              AND EXISTS (
-                SELECT 1 FROM provider_defaults defaults
-                LEFT JOIN providers provider ON provider.id=defaults.default_goal_ledger_provider_id
-                WHERE defaults.owner_user_id=@owner
-                  AND defaults.default_goal_ledger_provider_id IS NOT DISTINCT FROM @provider_id
-                  AND (@provider_id IS NULL OR (provider.owner_user_id=@owner
-                    AND (provider.type,provider.base_url,provider.model,provider.request_timeout_seconds,
-                         provider.enabled,provider.configuration)
-                        IS NOT DISTINCT FROM (@provider_type,@provider_url,@provider_model,@provider_timeout,
-                                              @provider_enabled,@provider_configuration::jsonb))));
+              AND CASE WHEN @provider_id IS NULL
+                -- An owner with no defaults row has no goal provider either. Requiring
+                -- the row made such failures unholdable, so idle catch-up re-dispatched
+                -- the same unchanged evidence on every rotation.
+                THEN NOT EXISTS (
+                    SELECT 1 FROM provider_defaults defaults
+                    WHERE defaults.owner_user_id=@owner AND defaults.default_goal_ledger_provider_id IS NOT NULL)
+                ELSE EXISTS (
+                    SELECT 1 FROM provider_defaults defaults
+                    JOIN providers provider ON provider.id=defaults.default_goal_ledger_provider_id
+                    WHERE defaults.owner_user_id=@owner AND defaults.default_goal_ledger_provider_id=@provider_id
+                      AND provider.owner_user_id=@owner
+                      AND (provider.type,provider.base_url,provider.model,provider.request_timeout_seconds,
+                           provider.enabled,provider.configuration)
+                          IS NOT DISTINCT FROM (@provider_type,@provider_url,@provider_model,@provider_timeout,
+                                                @provider_enabled,@provider_configuration::jsonb)) END;
             """, connection, transaction);
         Identity(command, ownerUserId, conversationId);
         command.Parameters.AddWithValue("id", source.AttemptId);

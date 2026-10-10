@@ -82,8 +82,14 @@ public sealed class GoalLedgerCoverageTests
         var first = await fixture.BeginAsync();
         Assert.True(first.HasMoreEvents);
         Assert.False(first.EarlierEventsOmitted);
+        // A small window above the fixed instruction/ledger envelope forces fragmentation;
+        // derive it rather than coupling the test to the observer prompt's exact size.
+        var fixedBytes = GoalLedgerTokenBudget.MaximumInstructionBytes
+            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.SystemPrompt)
+            + Encoding.UTF8.GetByteCount(GoalLedgerObserver.CreatePayload(first.PreviousLedger, [], false,
+                first.PersistentState, first.ContextEvidence));
         first = await fixture.Store.ResizeAsync(first, fixture.Owner, fixture.Conversation,
-            12_000, CancellationToken.None);
+            fixedBytes + 1_000, CancellationToken.None);
         await fixture.Store.FailAsync(first, fixture.Owner, fixture.Conversation,
             "Synthetic interruption", CancellationToken.None, holdGeneration: false);
         var replay = await fixture.BeginAsync();

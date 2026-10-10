@@ -301,6 +301,8 @@ internal static class GoalLedgerContract
             .Append("Current focus: ").Append(ledger.Focus).Append('\n');
         if (ledger.Version == 3)
             builder.Append("Children inherit ancestor constraints; bound constraint references also apply.\n");
+        if (ledger.Version == 3 && ledger.Goals.Any(goal => PersistentGoalState.IsClosed(goal.State)))
+            builder.Append("Satisfied and cancelled goals are listed by outcome only; their earlier details are closed history.\n");
         foreach (var goal in ledger.Goals)
         {
             builder.Append("- ");
