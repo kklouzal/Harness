@@ -1,0 +1,476 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+// Unit contracts of the central schema-driven normalizer and of the real
+// RunWorker admission path (RunWorker.AdmitToolCall). Nothing executes.
+public sealed class ToolCallNormalizerTests
+{
+    private const string Label = "vLLM";
+    private const string JobId = "11111111-1111-4111-8111-111111111111";
+
+    private static RunWorker.ToolAdmission Admit(string name, string arguments, bool child = false) =>
+        RunWorker.AdmitToolCall(new HarnessToolCall("call_1", name, arguments), Label,
+            child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All);
+
+    private static ToolCallNormalizer.ArgumentsResult Normalize(string tool, string arguments) =>
+        ToolCallNormalizer.NormalizeArguments(tool, ToolCallNormalizer.ForegroundSchema(tool), arguments);
+
+    [Theory]
+    [InlineData("{\"command\":\"true\",\"timeout_seconds\":\"60\"}", "{\"command\":\"true\",\"timeout_seconds\":60}")]
+    [InlineData("{\"command\":\"true\",\"background\":\"true\",\"timeout_seconds\":\"-1\"}", "{\"command\":\"true\",\"background\":true,\"timeout_seconds\":-1}")]
+    [InlineData("{\"command\":\"true\",\"parallel\":\"false\"}", "{\"command\":\"true\",\"parallel\":false}")]
+    public void ExactStringLiteralsOfTypedParametersBecomeTypedValues(string received, string expected)
+    {
+        var result = Normalize(ExecTool.Name, received);
+        Assert.Null(result.Error);
+        Assert.NotEmpty(result.Corrections);
+        Assert.Equal(expected, result.ArgumentsJson);
+        var admission = Admit(ExecTool.Name, received);
+        Assert.Null(admission.Error);
+        Assert.Equal(expected, admission.ExecutedArgumentsJson);
+        Assert.NotNull(admission.Correction);
+        Assert.Equal(received, admission.Correction!.ReceivedArgumentsJson);
+        Assert.Null(admission.Correction.ReceivedName);
+        Assert.Contains("(not the string \"", admission.Correction.Note, StringComparison.Ordinal);
+    }
+
+    [Theory]
+    [InlineData("060")]
+    [InlineData(" 60")]
+    [InlineData("60 ")]
+    [InlineData("60.0")]
+    [InlineData("6e1")]
+    [InlineData("+60")]
+    [InlineData("-0")]
+    [InlineData("sixty")]
+    [InlineData("")]
+    public void NonCanonicalIntegerTextIsNeverCoerced(string literal)
+    {
+        var received = "{\"command\":\"true\",\"timeout_seconds\":" + JsonSerializer.Serialize(literal) + "}";
+        var result = Normalize(ExecTool.Name, received);
+        Assert.Empty(result.Corrections);
+        Assert.Same(received, result.ArgumentsJson);
+        var admission = Admit(ExecTool.Name, received);
+        Assert.NotNull(admission.Error);
+        Assert.Null(admission.Correction);
+        Assert.Equal(received, admission.ExecutedArgumentsJson);
+    }
+
+    [Theory]
+    [InlineData("True")]
+    [InlineData("TRUE")]
+    [InlineData("yes")]
+    [InlineData("1")]
+    [InlineData(" true")]
+    public void NonCanonicalBooleanTextIsNeverCoerced(string literal)
+    {
+        var received = "{\"command\":\"true\",\"background\":" + JsonSerializer.Serialize(literal) + "}";
+        Assert.Empty(Normalize(ExecTool.Name, received).Corrections);
+        Assert.NotNull(Admit(ExecTool.Name, received).Error);
+    }
+
+    [Theory]
+    // Free strings, including literal-looking and security-relevant ones, stay byte-exact.
+    [InlineData("exec", "{\"command\":\"60\"}")]
+    [InlineData("exec", "{\"command\":\" true \"}")]
+    [InlineData("file_read", "{\"path\":\" ../../etc/passwd \"}")]
+    [InlineData("file_edit", "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"expected_sha256\":\"ABCDEF\"}")]
+    [InlineData("playwright_page", "{\"action\":\"open\",\"url\":\"https://user:secret@example.org/\"}")]
+    [InlineData("playwright_page", "{\"action\":\"open\",\"url\":\"FILE:///etc/passwd\"}")]
+    [InlineData("memory_get", "{\"id\":\"MEMORY:" + JobId + "\"}")]
+    [InlineData("web_search", "{\"query\":\"x\",\"freshness\":\" Week \"}")]
+    public void FreeStringArgumentsAreNeverRewritten(string tool, string received)
+    {
+        var result = Normalize(tool, received);
+        Assert.Null(result.Error);
+        Assert.Empty(result.Corrections);
+        Assert.Same(received, result.ArgumentsJson);
+        var admission = Admit(tool, received);
+        Assert.Null(admission.Correction);
+        Assert.Equal(received, admission.ExecutedArgumentsJson);
+    }
+
+    [Fact]
+    public void UnchangedArgumentsKeepTheirExactReceivedText()
+    {
+        const string received = " \n{ \"path\": \"replay-valid.txt\", \"start_line\" : 1 }\n ";
+        var admission = Admit(FileTools.ReadName, received);
+        Assert.Null(admission.Error);
+        Assert.Null(admission.Correction);
+        Assert.Same(received, admission.ExecutedArgumentsJson);
+    }
+
+    [Theory]
+    [InlineData("exec_status", "{\"job_id\":\"" + JobId + "\",\"wait_until\":\"Started \"}", "wait_until", "started")]
+    [InlineData("memory_edit", "{\"action\":\" REMEMBER\",\"content\":\"fact\"}", "action", "remember")]
+    [InlineData("file_read", "{\"path\":\"a.bin\",\"encoding\":\"HEX\"}", "encoding", "hex")]
+    [InlineData("cron_edit", "{\"action\":\"Remove\",\"job_id\":\"" + JobId + "\",\"expected_revision\":\"3\"}", "action", "remove")]
+    public void EnumCaseAndSurroundingWhitespaceFoldToTheUniqueAdvertisedValue(
+        string tool, string received, string property, string expected)
+    {
+        var admission = Admit(tool, received);
+        Assert.Null(admission.Error);
+        using var executed = JsonDocument.Parse(admission.ExecutedArgumentsJson);
+        Assert.Equal(expected, executed.RootElement.GetProperty(property).GetString());
+        Assert.Contains($"{property} \"{expected}\"", admission.Correction!.Note, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ArrayItemEnumsFoldWithoutTouchingOtherItems()
+    {
+        var result = Normalize(PlaywrightPageTool.Name,
+            "{\"action\":\"click\",\"target\":\"e1\",\"modifiers\":[\"shift\",\"Alt\"]}");
+        Assert.Equal("{\"action\":\"click\",\"target\":\"e1\",\"modifiers\":[\"Shift\",\"Alt\"]}", result.ArgumentsJson);
+        Assert.Single(result.Corrections);
+        Assert.Null(Admit(PlaywrightPageTool.Name, result.ArgumentsJson).Error);
+    }
+
+    [Fact]
+    public void AmbiguousOrUnknownEnumValuesAreLeftForTheValidator()
+    {
+        using var schemaDocument = JsonDocument.Parse(
+            "{\"type\":\"object\",\"properties\":{\"mode\":{\"type\":\"string\",\"enum\":[\"fast\",\"FAST\"]}},\"additionalProperties\":false}");
+        var schema = ToolCallNormalizer.Compile(schemaDocument.RootElement);
+        Assert.Empty(ToolCallNormalizer.NormalizeArguments("synthetic", schema, "{\"mode\":\"Fast\"}").Corrections);
+        Assert.Empty(Normalize(MemoryTools.EditName, "{\"action\":\"delete\",\"content\":\"x\"}").Corrections);
+        Assert.Contains("exactly 'remember', 'revise', or 'forget'",
+            Admit(MemoryTools.EditName, "{\"action\":\"delete\",\"content\":\"x\"}").Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UnionBranchesDecideWhetherAStringMayBeCoerced()
+    {
+        using var schemaDocument = JsonDocument.Parse("""
+            {"type":"object","properties":{
+              "strict":{"type":"integer","anyOf":[{"type":"integer","const":-1},{"type":"integer","minimum":1}]},
+              "mixed":{"anyOf":[{"type":"integer"},{"type":"string"}]},
+              "ratio":{"type":["number","null"]},
+              "kind":{"oneOf":[{"enum":["alpha"]},{"enum":["beta"]}]}
+            },"additionalProperties":false}
+            """);
+        var schema = ToolCallNormalizer.Compile(schemaDocument.RootElement);
+        var result = ToolCallNormalizer.NormalizeArguments("synthetic", schema,
+            "{\"strict\":\"-1\",\"mixed\":\"7\",\"ratio\":\"0.25e1\",\"kind\":\"BETA\"}");
+        Assert.Equal("{\"strict\":-1,\"mixed\":\"7\",\"ratio\":0.25e1,\"kind\":\"beta\"}", result.ArgumentsJson);
+        Assert.Equal(3, result.Corrections.Count);
+    }
+
+    [Fact]
+    public void DeclaredAliasesRenameExactlyOnceAndConflictsAreRejected()
+    {
+        var execSchema = ToolCallNormalizer.ForegroundSchema(ExecTool.Name);
+        var schema = execSchema with
+        {
+            Aliases = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["timeout"] = "timeout_seconds",
+                ["time_limit"] = "timeout_seconds",
+                ["cmd"] = "command"
+            }
+        };
+        var renamed = ToolCallNormalizer.NormalizeArguments(ExecTool.Name, schema, "{\"cmd\":\"true\",\"timeout\":\"30\"}");
+        Assert.Null(renamed.Error);
+        Assert.Equal("{\"command\":\"true\",\"timeout_seconds\":30}", renamed.ArgumentsJson);
+        Assert.Contains("property 'timeout_seconds' (not 'timeout')", renamed.Corrections);
+        Assert.Contains("timeout_seconds as JSON 30 (not the string \"30\")", renamed.Corrections);
+
+        var both = ToolCallNormalizer.NormalizeArguments(ExecTool.Name, schema,
+            "{\"command\":\"true\",\"cmd\":\"rm -rf /\"}");
+        Assert.Contains("both 'cmd' and 'command'", both.Error, StringComparison.Ordinal);
+        Assert.Contains("Send only 'command'", both.Error, StringComparison.Ordinal);
+        var twoAliases = ToolCallNormalizer.NormalizeArguments(ExecTool.Name, schema,
+            "{\"command\":\"true\",\"timeout\":1,\"time_limit\":2}");
+        Assert.Contains("both 'timeout' and 'time_limit' for 'timeout_seconds'", twoAliases.Error, StringComparison.Ordinal);
+        // Aliases are exact, case-sensitive names.
+        Assert.Empty(ToolCallNormalizer.NormalizeArguments(ExecTool.Name, schema, "{\"command\":\"true\",\"Timeout\":1}").Corrections);
+    }
+
+    // Shapes requested by the per-tool workstreams; registered at integration.
+    private static readonly Dictionary<string, IReadOnlyDictionary<string, string>> RequestedAliases = new(StringComparer.Ordinal)
+    {
+        [CronTools.EditName] = new Dictionary<string, string>(StringComparer.Ordinal) { ["revision"] = "expected_revision" },
+        [AskUserTool.Name] = new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["question"] = "prompt",
+            ["options"] = "choices",
+            ["multiSelect"] = "allow_multiple"
+        },
+        [SubagentTools.CreateName] = new Dictionary<string, string>(StringComparer.Ordinal) { ["description"] = "title" }
+    };
+
+    private static ToolCallNormalizer.ArgumentsResult NormalizeWithRequestedAliases(string tool, string arguments) =>
+        ToolCallNormalizer.NormalizeArguments(tool, ToolCallNormalizer.Compile(
+            HarnessToolCatalog.All.Single(item => item.Name == tool).InputSchema, RequestedAliases[tool]), arguments);
+
+    [Fact]
+    public void RequestedAliasShapesSatisfyTheRegistryContractAndFeedEveryReparsingProjection()
+    {
+        Assert.Empty(ToolArgumentAliases.Validate(HarnessToolCatalog.All, RequestedAliases));
+
+        // The executed (normalized) arguments are what provider_arguments_json stores, so
+        // the ask_user question projection (UI and channels) re-parses them successfully.
+        var askUser = NormalizeWithRequestedAliases(AskUserTool.Name,
+            "{\"question\":\"Deploy where?\",\"options\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}],\"multiSelect\":\"true\"}");
+        Assert.Null(askUser.Error);
+        Assert.Equal("{\"prompt\":\"Deploy where?\",\"choices\":[{\"label\":\"Staging\"},{\"label\":\"Production\"}],\"allow_multiple\":true}",
+            askUser.ArgumentsJson);
+        var question = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", askUser.ArgumentsJson);
+        Assert.NotNull(question);
+        Assert.Equal("Deploy where?", question.Prompt);
+        Assert.True(question.AllowMultiple);
+        Assert.Equal(2, question.Choices.Count);
+
+        var cron = NormalizeWithRequestedAliases(CronTools.EditName,
+            "{\"action\":\"remove\",\"job_id\":\"" + JobId + "\",\"revision\":\"4\"}");
+        Assert.Equal("{\"action\":\"remove\",\"job_id\":\"" + JobId + "\",\"expected_revision\":4}", cron.ArgumentsJson);
+        Assert.True(CronTools.TryParseEditArguments(cron.ArgumentsJson, out _, out var cronError), cronError);
+
+        var subagent = NormalizeWithRequestedAliases(SubagentTools.CreateName, "{\"description\":\"Review\",\"prompt\":\"Report.\"}");
+        Assert.True(SubagentTools.TryParseArguments(SubagentTools.CreateName, subagent.ArgumentsJson, out _, out var subagentError), subagentError);
+        // Alias and canonical together are refused, never silently resolved.
+        Assert.Contains("both 'description' and 'title'", NormalizeWithRequestedAliases(SubagentTools.CreateName,
+            "{\"title\":\"A\",\"description\":\"B\",\"prompt\":\"p\"}").Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void AliasRegistryContractRejectsCollisionsAndUnknownTargets()
+    {
+        Assert.Empty(ToolArgumentAliases.Validate(HarnessToolCatalog.All, ToolArgumentAliases.ByTool));
+        var invalid = new Dictionary<string, IReadOnlyDictionary<string, string>>(StringComparer.Ordinal)
+        {
+            [ExecTool.Name] = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["background"] = "parallel",
+                ["timeout"] = "time_limit",
+                [" cmd"] = "command"
+            },
+            ["not_a_tool"] = new Dictionary<string, string>(StringComparer.Ordinal) { ["x"] = "y" }
+        };
+        var violations = ToolArgumentAliases.Validate(HarnessToolCatalog.All, invalid);
+        Assert.Contains(violations, item => item.Contains("'background' is already an advertised property", StringComparison.Ordinal));
+        Assert.Contains(violations, item => item.Contains("targets 'time_limit'", StringComparison.Ordinal));
+        Assert.Contains(violations, item => item.Contains("' cmd' must be a nonblank property name", StringComparison.Ordinal));
+        Assert.Contains(violations, item => item.Contains("'not_a_tool', which is not an advertised", StringComparison.Ordinal));
+    }
+
+    [Theory]
+    [InlineData("memory_edits", "memory_edit")]
+    [InlineData("Memory_Edit", "memory_edit")]
+    [InlineData("memory-edit", "memory_edit")]
+    [InlineData("FILE-READ", "file_read")]
+    [InlineData("files_read", "file_read")]
+    [InlineData("subagent_creates", "subagent_create")]
+    [InlineData("Exec", "exec")]
+    public void UniqueNearMissNamesRunTheAdvertisedToolOnlyWithValidArguments(string received, string canonical)
+    {
+        var arguments = canonical switch
+        {
+            "memory_edit" => "{\"action\":\"remember\",\"content\":\"The user prefers tests.\"}",
+            "file_read" => "{\"path\":\"a.txt\"}",
+            "subagent_create" => "{\"title\":\"t\",\"prompt\":\"p\"}",
+            _ => "{\"command\":\"true\"}"
+        };
+        var admission = Admit(received, arguments);
+        Assert.Null(admission.Error);
+        Assert.Equal(canonical, admission.ExecutedName);
+        Assert.Equal(arguments, admission.ExecutedArgumentsJson);
+        Assert.Equal(received, admission.Correction!.ReceivedName);
+        Assert.Null(admission.Correction.ReceivedArgumentsJson);
+        Assert.Contains($"tool name '{canonical}' (not '{received}')", admission.Correction.Note, StringComparison.Ordinal);
+
+        var rejected = Admit(received, "{\"unexpected\":true}");
+        Assert.Equal(received, rejected.ExecutedName);
+        Assert.Equal("{\"unexpected\":true}", rejected.ExecutedArgumentsJson);
+        Assert.Null(rejected.Correction);
+        Assert.Contains($"requested unknown tool '{received}'", rejected.Error, StringComparison.Ordinal);
+        Assert.Contains($"'{canonical}' was not run because the arguments were invalid", rejected.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ChildCatalogRestrictionsBoundNearMissResolution()
+    {
+        var nearMiss = Admit("subagent_creates", "{\"title\":\"t\",\"prompt\":\"p\"}", child: true);
+        Assert.Null(nearMiss.Correction);
+        Assert.Equal("subagent_creates", nearMiss.ExecutedName);
+        Assert.Contains("'subagent_create' is not available in this run.", nearMiss.Error, StringComparison.Ordinal);
+        Assert.DoesNotContain("Closest advertised tools: subagent", nearMiss.Error, StringComparison.Ordinal);
+        // Exact names keep the existing runtime guard as the authority.
+        var exact = Admit("subagent_create", "{\"title\":\"t\",\"prompt\":\"p\"}", child: true);
+        Assert.Null(exact.Error);
+        Assert.Equal("subagent_create", exact.ExecutedName);
+        Assert.Null(Admit("Yield_Until", "{\"delay_seconds\":60,\"reason\":\"r\"}", child: true).Correction);
+    }
+
+    [Fact]
+    public void AmbiguousNearMissesAreNotExecuted()
+    {
+        HarnessToolDefinition[] advertised =
+        [
+            HarnessToolCatalog.All.Single(tool => tool.Name == ExecStatusTool.Name),
+            ExecStatusTool.ToolDefinition with { Name = "exec_statuses" }
+        ];
+        // "Exec_Status" folds to exec_status and is a plural/singular near miss of exec_statuses.
+        var resolution = ToolCallNormalizer.ResolveName("Exec_Status", advertised);
+        Assert.Equal(ToolCallNormalizer.NameMatch.Unknown, resolution.Match);
+        Assert.Null(resolution.Tool);
+        Assert.Equal(ToolCallNormalizer.NameMatch.NearMiss, ToolCallNormalizer.ResolveName("Exec_Status", advertised[..1]).Match);
+    }
+
+    [Theory]
+    [InlineData("file_write", new[] { "file_create", "file_edit", "file_read" }, null)]
+    [InlineData("exec_background", new[] { "Closest advertised tools: exec," }, "call 'exec' with \"background\": true")]
+    [InlineData("== exec", new[] { "exec" }, null)]
+    [InlineData("launch_rocket", new string[0], null)]
+    public void UnknownNamesListTheClosestAdvertisedTools(string received, string[] expected, string? hint)
+    {
+        var admission = Admit(received, "{}");
+        Assert.Null(admission.Correction);
+        Assert.Equal(received, admission.ExecutedName);
+        var error = admission.Error!;
+        Assert.StartsWith($"vLLM requested unknown tool '{received}'.", error, StringComparison.Ordinal);
+        Assert.Contains("advertised in this request", error, StringComparison.Ordinal);
+        Assert.Contains("do not infer names", error, StringComparison.Ordinal);
+        foreach (var name in expected) Assert.Contains(name, error, StringComparison.Ordinal);
+        if (expected.Length == 0) Assert.DoesNotContain("Closest advertised tools", error, StringComparison.Ordinal);
+        if (hint is not null) Assert.Contains(hint, error, StringComparison.Ordinal);
+        Assert.InRange(error.Length, 1, ExecTool.MaxErrorLength);
+    }
+
+    [Fact]
+    public void CutOffArgumentsAreReportedAsTruncatedWithTheRequiredShape()
+    {
+        // Shape of production row a2d694eb (2026-10-06): exec arguments ending mid-string.
+        const string received = "{\"command\":\"cd /workspaces/x && grep -n \\\"const FLOORS\\\" src/js/00_data.js; echo ==09 case15==; s";
+        var admission = Admit(ExecTool.Name, received);
+        Assert.Contains($"ended after {System.Text.Encoding.UTF8.GetByteCount(received)} bytes before the JSON was complete",
+            admission.Error, StringComparison.Ordinal);
+        Assert.Contains("cut off", admission.Error, StringComparison.Ordinal);
+        Assert.Contains("Required: command (string).", admission.Error, StringComparison.Ordinal);
+        Assert.Equal(received, admission.ExecutedArgumentsJson);
+    }
+
+    [Theory]
+    [InlineData("{\"command\":\"true\",}", "not valid JSON")]
+    [InlineData("{command:\"true\"}", "not valid JSON")]
+    [InlineData("{\"command\":\"true\"} trailing", "not valid JSON")]
+    [InlineData("", "were empty")]
+    [InlineData("   ", "were empty")]
+    [InlineData("[{\"command\":\"true\"}]", "must be one JSON object, not an array")]
+    [InlineData("17", "must be one JSON object, not a number")]
+    [InlineData("null", "must be one JSON object, not null")]
+    [InlineData("\"{\\\"command\\\":\\\"true\\\"}\"", "send that object itself, not a quoted string")]
+    [InlineData("{\"command\":\"a\",\"command\":\"b\"}", "repeat property 'command'")]
+    [InlineData("{\"command\":\"a\",\"x\":{\"y\":1,\"y\":2}}", "repeat property 'y' inside $.x")]
+    public void MalformedDocumentsGetOneActionableCentralError(string received, string expected)
+    {
+        var admission = Admit(ExecTool.Name, received);
+        Assert.Contains(expected, admission.Error, StringComparison.Ordinal);
+        Assert.Contains("no tool ran", admission.Error, StringComparison.Ordinal);
+        Assert.Equal(received, admission.ExecutedArgumentsJson);
+        Assert.Null(admission.Correction);
+    }
+
+    [Fact]
+    public void InvalidJsonReportsItsPosition()
+    {
+        var error = Admit(ExecTool.Name, "{\"command\": tru}").Error!;
+        Assert.Matches(@"not valid JSON \(.+ at line 1, byte \d+\)", error);
+    }
+
+    [Theory]
+    [InlineData("exec", "{\"command\":\"true\",\"timeout_timeout_seconds\":60}", "Use 'timeout_seconds' instead of 'timeout_timeout_seconds'.")]
+    [InlineData("exec_interactive", "{\"action\":\"close\",\"session\":\"" + JobId + "\"}", "Use 'session_id' instead of 'session'.")]
+    [InlineData("file_edit", "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"expected_sha256\":\"" + "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "\",\"required_sha256_match\":true}", "Use 'require_sha256_match' instead of 'required_sha256_match'.")]
+    [InlineData("image_generate", "{\"prompt\":\"cup\",\"negative_prompt\":\"blur\",\"et_negative_prompt\":\"x\"}", "Remove 'et_negative_prompt'; 'negative_prompt' is already set.")]
+    [InlineData("file_read", "{\"path\":\"a.txt\",\"limit\":20}", "'limit'. Accepted properties: path, encoding, start_line, end_line, start_byte.")]
+    [InlineData("memory_edit", "{\"action\":\"revise\",\"content\":\"x\",\"id\":\"memory:1\"}", "Accepted properties: action, content.")]
+    [InlineData("playwright_page", "{\"action\":\"snapshot\",\"limit\":5}", "does not accept 'limit'. Accepted fields: action, boxes, depth, path, session, target.")]
+    [InlineData("web_search", "{\"query\":\"x\",\"limit\":3}", "web_search has no 'limit' property.")]
+    public void UnsupportedPropertiesNameTheReplacementOrTheAcceptedSet(string tool, string received, string expected)
+    {
+        var admission = Admit(tool, received);
+        Assert.Contains(expected, admission.Error, StringComparison.Ordinal);
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(admission.Error!, "Accepted (properties|fields)"));
+        Assert.Equal(received, admission.ExecutedArgumentsJson);
+        Assert.InRange(admission.Error!.Length, 1, ExecTool.MaxErrorLength);
+    }
+
+    [Fact]
+    public void MemoryEditKeepsItsSpecificIdGuidance()
+    {
+        var error = Admit(MemoryTools.EditName, "{\"action\":\"revise\",\"content\":\"x\",\"id\":\"memory:1\"}").Error!;
+        Assert.StartsWith("memory_edit has no 'id' field.", error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void UndecodableEscapesAreLeftToTheToolParser()
+    {
+        const string received = "{\"command\":\"\\uD800\",\"timeout_seconds\":\"5\"}";
+        var result = Normalize(ExecTool.Name, received);
+        Assert.Null(result.Error);
+        Assert.Empty(result.Corrections);
+        Assert.Same(received, result.ArgumentsJson);
+    }
+
+    [Fact]
+    public void UntouchedValuesKeepTheirExactJsonText()
+    {
+        const string received = "{\"command\":\"printf '\\u00e9\\n'\",\"timeout_seconds\":\"9\"}";
+        var result = Normalize(ExecTool.Name, received);
+        Assert.Equal("{\"command\":\"printf '\\u00e9\\n'\",\"timeout_seconds\":9}", result.ArgumentsJson);
+    }
+
+    [Theory]
+    [InlineData("{\"ok\":true}", "{\"ok\":true,\"harness_note\":\"N\"}")]
+    [InlineData("{}", "{\"harness_note\":\"N\"}")]
+    [InlineData("{ \"a\" : [1] }\n", "{ \"a\" : [1] ,\"harness_note\":\"N\"}\n")]
+    [InlineData("plain output", "plain output\n\n[N]")]
+    [InlineData("[1,2]", "[1,2]\n\n[N]")]
+    [InlineData("{\"harness_note\":\"x\"}", "{\"harness_note\":\"x\"}\n\n[N]")]
+    public void NotesExtendJsonObjectsAndAppendToOtherResults(string content, string expected)
+    {
+        Assert.Equal(expected, ToolCallNormalizer.WithNote(content, "N"));
+        Assert.Equal(ToolCallNormalizer.WithNote(content, "N"), ToolCallNormalizer.WithNote(content, "N"));
+    }
+
+    [Fact]
+    public void NotedSkillLookupResultsRemainParseableForTranscriptConsumers()
+    {
+        var content = "{\"status\":\"ok\",\"skills\":[],\"truncated\":false}";
+        var noted = ToolCallNormalizer.WithNote(content, "Harness corrected this call before running it. Next time send: tool name 'skill_lookup' (not 'Skill_Lookup').");
+        using var document = JsonDocument.Parse(noted);
+        Assert.Equal(JsonValueKind.Array, document.RootElement.GetProperty("skills").ValueKind);
+        Assert.StartsWith("Harness corrected", document.RootElement.GetProperty(ToolCallNormalizer.NoteProperty).GetString(), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void OversizedArgumentsGetTheLimitAndTheToolsPerCallLimits()
+    {
+        var placeholder = OpenAiChatStreamParser.OversizedArgumentsPlaceholder(70_000);
+        var admission = RunWorker.AdmitToolCall(
+            new HarnessToolCall("big", FileTools.CreateName, placeholder) { OversizedArgumentBytes = 70_000 },
+            Label, HarnessToolCatalog.All);
+        Assert.Equal((FileTools.CreateName, placeholder), (admission.ExecutedName, admission.ExecutedArgumentsJson));
+        Assert.Null(admission.Correction);
+        Assert.Equal("vLLM sent 70000 bytes of arguments for 'file_create', above the 65536-byte limit for one tool call, " +
+            "so no tool ran and the arguments were not kept. Split the work into smaller calls (per call: content at most 30000 characters; path at most 4096 characters).",
+            admission.Error);
+        var unknown = RunWorker.AdmitToolCall(
+            new HarnessToolCall("big", "write_everything", placeholder) { OversizedArgumentBytes = 70_000 },
+            Label, HarnessToolCatalog.All);
+        Assert.EndsWith("Split the work into smaller calls.", unknown.Error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void CorrectionNotesAreOneBoundedLine()
+    {
+        var admission = Admit("Exec", "{\"command\":\"true\",\"background\":\"true\",\"parallel\":\"false\",\"steer_on_complete\":\"true\",\"timeout_seconds\":\"-1\"}");
+        Assert.Null(admission.Error);
+        var note = admission.Correction!.Note;
+        Assert.DoesNotContain('\n', note);
+        Assert.InRange(note.Length, 1, 1000);
+        Assert.StartsWith("Harness corrected this call before running it. Next time send: tool name 'exec' (not 'Exec');", note, StringComparison.Ordinal);
+    }
+}

@@ -145,7 +145,9 @@ internal static class OpenAiChatStreamParser
                 if (string.IsNullOrWhiteSpace(call.Id) || call.Type != "function" || string.IsNullOrWhiteSpace(call.Name))
                     throw Protocol(providerLabel, "returned an incomplete function tool call.");
                 if (!ids.Add(call.Id)) throw Protocol(providerLabel, $"returned duplicate tool-call ID '{Bound(call.Id)}'.");
-                result.Add(new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
+                result.Add(call.Oversized
+                    ? new ProviderToolCall(call.Id, call.Name, OversizedArgumentsPlaceholder(call.ArgumentBytes), call.ArgumentBytes)
+                    : new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
             return new ProviderTurn(
                 hasContent ? content.ToString() : null, reasoningContent, result, finishReason,
@@ -725,9 +727,15 @@ internal static class OpenAiChatStreamParser
                 if (arguments.ValueKind != JsonValueKind.String) throw Protocol(providerLabel, "returned invalid tool arguments.");
                 var fragment = ReadText(arguments, providerLabel, "tool arguments");
                 var fragmentBytes = Encoding.UTF8.GetByteCount(fragment);
-                if (fragmentBytes > MaxToolArgumentsBytes - call.ArgumentBytes)
-                    throw Protocol(providerLabel, $"tool arguments exceeded the {MaxToolArgumentsBytes}-byte limit.");
-                call.Arguments.Append(fragment);
+                if (call.Oversized || fragmentBytes > MaxToolArgumentsBytes - call.ArgumentBytes)
+                {
+                    // The call itself is well-formed; only its arguments exceed what
+                    // Harness keeps. Count the remaining bytes (the stream limit bounds
+                    // them), retain none, and let Core return an actionable receipt.
+                    call.Oversized = true;
+                    call.Arguments.Clear();
+                }
+                else call.Arguments.Append(fragment);
                 call.ArgumentBytes += fragmentBytes;
                 hasOutput |= fragment.Length != 0;
             }
@@ -803,6 +811,7 @@ internal static class OpenAiChatStreamParser
         internal string? Type;
         internal string? Name;
         internal bool StartPublished;
+        internal bool Oversized;
         internal int ArgumentBytes;
         internal StringBuilder Arguments { get; } = new();
     }
@@ -893,6 +902,12 @@ internal static class OpenAiChatStreamParser
         long TotalTokens,
         long? CachedPromptTokens = null,
         long? CacheWritePromptTokens = null);
-    internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson);
+    // OversizedArgumentBytes is set when the provider sent more than
+    // MaxToolArgumentsBytes of arguments; ArgumentsJson is then a placeholder
+    // JSON string that records the omission, not the provider's text.
+    internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson, int? OversizedArgumentBytes = null);
+
+    internal static string OversizedArgumentsPlaceholder(int receivedBytes) => JsonSerializer.Serialize(
+        $"Harness did not keep these tool arguments: {receivedBytes} bytes exceeded the {MaxToolArgumentsBytes}-byte limit.");
     internal sealed record ProviderToolCallStart(string Id, string Name);
 }

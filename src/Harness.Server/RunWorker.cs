@@ -887,11 +887,13 @@ internal sealed class RunWorker(
             }
 
             var parsedCalls = turn.ToolCalls
-                .Select(toolCall => ParseProviderToolCall(toolCall, providerLabel))
+                .Select(toolCall => ParseProviderToolCall(toolCall, providerLabel,
+                    claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All))
                 .ToList();
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
             RejectNonTerminalCalls(acceptedCalls);
+            foreach (var acceptedCall in acceptedCalls) LogCorrection(logger, claim, acceptedCall);
             var reasoningSequence = !string.IsNullOrWhiteSpace(turn.ReasoningContent)
                 ? runSequence++
                 : (int?)null;
@@ -924,7 +926,7 @@ internal sealed class RunWorker(
             deltaBroadcaster?.NotifyDurableStateChanged(
                 claim.OwnerUserId, claim.ConversationId);
 
-            var replays = turn.ToolCalls.Select(ToolCallReplay.Create).ToArray();
+            var replays = acceptedCalls.Select(call => ToolCallReplay.Create(ProviderCall(call))).ToArray();
             messages.Add(HarnessMessage.Assistant(
                 turn.AssistantContent,
                 replays.Select(replay => replay.Call).ToArray()));
@@ -982,7 +984,8 @@ internal sealed class RunWorker(
                         messages.Add(ToolResultMessage(
                             wave[waveIndex].Call.ProviderCallId,
                             replays[callIndex + waveIndex].ResultContent(
-                                results[waveIndex].Content)).WithSource(wave[waveIndex].ExecutionId));
+                                ModelFacingResult(wave[waveIndex], results[waveIndex].Content)))
+                            .WithSource(wave[waveIndex].ExecutionId));
                     }
 
                     callIndex = waveEnd - 1;
@@ -1003,7 +1006,8 @@ internal sealed class RunWorker(
                     return;
                 }
                 messages.Add(HarnessMessage.ToolResult(
-                    parsedCall.Call.ProviderCallId, replays[callIndex].ResultContent(result.Content),
+                    parsedCall.Call.ProviderCallId,
+                    replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
                     result.Image, result.Video).WithSource(parsedCall.ExecutionId));
             }
 
@@ -1455,18 +1459,17 @@ internal sealed class RunWorker(
                 try
                 {
                     parsedCall = ParseProviderToolCall(
-                        invocation.Call, providerDisplayName) with
+                        invocation.Call, providerDisplayName,
+                        claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All) with
                     {
                         ExecutionId = Guid.NewGuid()
                     };
                     if (pendingTerminalContent is not null || contextTools.Pending is not null)
                     {
-                        parsedCall = parsedCall with
-                        {
-                            ArgumentError =
-                                "A terminal tool was already called and must be the final tool call in a turn."
-                        };
+                        parsedCall = RejectAfterParsing(parsedCall,
+                            "A terminal tool was already called and must be the final tool call in a turn.");
                     }
+                    LogCorrection(logger, claim, parsedCall);
                     var precedingOutput = invocation.PrecedingOutput
                         .Where(item => !string.IsNullOrWhiteSpace(item.Content))
                         .ToArray();
@@ -1547,7 +1550,7 @@ internal sealed class RunWorker(
                     // retain it for the next supported request/compaction boundary.
                     await ObserveCompletedToolAsync();
                     return new HarnessToolResult(
-                        toolResult.Content, toolResult.Success,
+                        ModelFacingResult(parsedCall, toolResult.Content), toolResult.Success,
                         ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
                         Image: toolResult.Image, Video: toolResult.Video);
                 }
@@ -1875,14 +1878,71 @@ internal sealed class RunWorker(
         }
     }
 
+    // Central admission: resolve the advertised tool, normalize arguments against
+    // its schema (ToolCallNormalizer), then run the tool's own parser on the
+    // normalized form. The returned Call is what executes and is persisted in
+    // provider_tool_name/provider_arguments_json; Correction keeps the provider's
+    // original name/arguments for replay plus the note shown with the result.
+    // A rejected call keeps its original name and arguments unchanged.
     private static ParsedToolCall ParseProviderToolCall(
         HarnessToolCall call,
-        string providerLabel) =>
-        ParseProviderToolCall(
-            new ToolCall(call.CallId, call.Name, call.ArgumentsJson),
-            providerLabel);
+        string providerLabel,
+        IReadOnlyList<HarnessToolDefinition> advertised)
+    {
+        var received = new ToolCall(call.CallId, call.Name, call.ArgumentsJson);
+        var resolution = ToolCallNormalizer.ResolveName(call.Name, advertised);
+        if (call.OversizedArgumentBytes is { } oversizedBytes)
+            return new(received, null, null, null, null, null, null,
+                ArgumentError: ToolCallNormalizer.OversizedArgumentsError(
+                    providerLabel, call.Name, resolution.Tool, oversizedBytes));
+        if (resolution.Tool is not { } tool)
+            return new(received, null, null, null, null, null, null,
+                ArgumentError: ToolCallNormalizer.UnknownToolError(providerLabel, call.Name, resolution));
 
-    private static ParsedToolCall ParseProviderToolCall(
+        var schema = ToolCallNormalizer.ForegroundSchema(tool.Name);
+        var arguments = ToolCallNormalizer.NormalizeArguments(tool.Name, schema, call.ArgumentsJson);
+        var parsed = arguments.Error is null
+            ? ParseKnownToolCall(new ToolCall(call.CallId, tool.Name, arguments.ArgumentsJson), providerLabel)
+            : null;
+        var error = arguments.Error
+            ?? (parsed!.ArgumentError is { } parserError
+                ? ToolCallNormalizer.ExplainRejection(tool.Name, schema, arguments, parserError)
+                : null);
+        if (error is not null)
+        {
+            if (resolution.Match == ToolCallNormalizer.NameMatch.NearMiss)
+                error = ToolCallNormalizer.NearMissRejectedError(providerLabel, call.Name, tool.Name, error);
+            return new(received, null, null, null, null, null, null, ArgumentError: error);
+        }
+
+        var corrections = new List<string>();
+        if (resolution.Match == ToolCallNormalizer.NameMatch.NearMiss)
+            corrections.Add($"tool name '{tool.Name}' (not '{TextBounds.BoundDiagnostic(call.Name, 100)}')");
+        corrections.AddRange(arguments.Corrections);
+        if (ToolCallNormalizer.Note(corrections) is not { } note) return parsed!;
+        return parsed! with
+        {
+            Correction = new ToolCallCorrection(
+                resolution.Match == ToolCallNormalizer.NameMatch.NearMiss ? call.Name : null,
+                arguments.Corrections.Count > 0 ? call.ArgumentsJson : null,
+                note)
+        };
+    }
+
+    // The admission outcome of one provider call, without persistence or
+    // execution: the executed name/arguments, the model-facing error, and any
+    // correction. Contract tests use it to exercise the real dispatch.
+    internal sealed record ToolAdmission(
+        string ExecutedName, string ExecutedArgumentsJson, string? Error, ToolCallCorrection? Correction);
+
+    internal static ToolAdmission AdmitToolCall(
+        HarnessToolCall call, string providerLabel, IReadOnlyList<HarnessToolDefinition> advertised)
+    {
+        var parsed = ParseProviderToolCall(call, providerLabel, advertised);
+        return new(parsed.Call.Name, parsed.Call.ArgumentsJson, parsed.ArgumentError, parsed.Correction);
+    }
+
+    private static ParsedToolCall ParseKnownToolCall(
         ToolCall call,
         string providerLabel)
     {
@@ -2123,17 +2183,49 @@ internal sealed class RunWorker(
                 ArgumentError: error ?? "Tool arguments were invalid.");
     }
 
+    // The provider's call as received, for replay and provider translation. A
+    // corrected call keeps its original name/arguments; ExecutedName lets
+    // transcript consumers recognize the tool that actually ran.
+    private static HarnessToolCall ProviderCall(ParsedToolCall call) => call.Correction is { } correction
+        ? new HarnessToolCall(call.Call.ProviderCallId, correction.ReceivedName ?? call.Call.Name,
+            correction.ReceivedArgumentsJson ?? call.Call.ArgumentsJson)
+        { ExecutedName = correction.ReceivedName is null ? null : call.Call.Name }
+        : new HarnessToolCall(call.Call.ProviderCallId, call.Call.Name, call.Call.ArgumentsJson);
+
+    // Durable audit lives in tool_executions (received name/arguments and note);
+    // this operational signal names only the tools and correction count, never values.
+    private static void LogCorrection(ILogger<RunWorker>? logger, RunClaim claim, ParsedToolCall call)
+    {
+        if (call.Correction is not { } correction || logger is null || !logger.IsEnabled(LogLevel.Information)) return;
+        logger.LogInformation(
+            "Run {RunId} tool call {ProviderCallId} ran as {ToolName} after normalization (received name {ReceivedName}, arguments normalized {ArgumentsNormalized})",
+            claim.Id, call.Call.ProviderCallId, call.Call.Name, correction.ReceivedName ?? call.Call.Name,
+            correction.ReceivedArgumentsJson is not null);
+    }
+
+    // A call refused after admission did not run, so it is recorded exactly as received.
+    private static ParsedToolCall RejectAfterParsing(ParsedToolCall call, string error)
+    {
+        var received = ProviderCall(call);
+        return call with
+        {
+            Call = new ToolCall(received.CallId, received.Name, received.ArgumentsJson),
+            Correction = null,
+            ArgumentError = error
+        };
+    }
+
+    private static string ModelFacingResult(ParsedToolCall call, string content) =>
+        call.Correction is { } correction ? ToolCallNormalizer.WithNote(content, correction.Note) : content;
+
     private static void RejectNonTerminalCalls(ParsedToolCall[] calls)
     {
         for (var index = 0; index < calls.Length - 1; index++)
         {
             if (calls[index].AskUser is null && calls[index].YieldUntil is null
                 && calls[index].ContextCompact is null && calls[index].Call.Name != SubagentTools.WaitName) continue;
-            calls[index] = calls[index] with
-            {
-                ArgumentError =
-                    $"{calls[index].Call.Name} ends the provider segment and must be the final tool call in a turn."
-            };
+            calls[index] = RejectAfterParsing(calls[index],
+                $"{calls[index].Call.Name} ends the provider segment and must be the final tool call in a turn.");
         }
     }
 
@@ -3077,8 +3169,9 @@ internal sealed class RunWorker(
         string content) =>
         HarnessMessage.ToolResult(providerCallId, content);
 
+    // Model-facing JSON: keep quotes and Unicode in corrective text readable.
     private static string MalformedToolResultContent(string error) =>
-        JsonSerializer.Serialize(new
+        ModelInputJson.Serialize(new
         {
             error = Bound(error, ExecTool.MaxErrorLength)
         });
@@ -3865,7 +3958,8 @@ internal sealed class RunWorker(
                    te.provider_tool_name, te.provider_arguments_json,
                    te.provider_result_content, te.provider_pair_summary,
                    te.provider_turn_id,
-                   te.assistant_message_id, te.requested_at, te.completed_at
+                   te.assistant_message_id, te.requested_at, te.completed_at,
+                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note
             FROM tool_executions te
             INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
             WHERE active_run.id = @run_id
@@ -4076,11 +4170,13 @@ internal sealed class RunWorker(
                     id, owner_user_id, agent_id, conversation_id, run_id,
                     sequence, run_sequence, provider_call_id, provider_turn_id,
                     provider_tool_name, provider_arguments_json, assistant_message_id,
+                    provider_received_tool_name, provider_received_arguments_json, provider_correction_note,
                     command, status, error, provider_result_content,
                     requested_at, completed_at)
                 SELECT @id, @owner_user_id, @agent_id, @conversation_id, @run_id,
                        @sequence, @run_sequence, @provider_call_id, @provider_turn_id,
                        @provider_tool_name, @provider_arguments_json, @assistant_message_id,
+                       @provider_received_tool_name, @provider_received_arguments_json, @provider_correction_note,
                        @command, @status, @error, @provider_result_content,
                        accepted_at.value,
                        CASE WHEN @status = 'malformed_arguments' THEN accepted_at.value ELSE NULL END
@@ -4095,6 +4191,12 @@ internal sealed class RunWorker(
             insert.Parameters.AddWithValue("provider_turn_id", turnGroupId.Value);
             insert.Parameters.AddWithValue("provider_tool_name", parsedCall.Call.Name);
             insert.Parameters.AddWithValue("provider_arguments_json", parsedCall.Call.ArgumentsJson);
+            insert.Parameters.Add("provider_received_tool_name", NpgsqlDbType.Text).Value =
+                (object?)parsedCall.Correction?.ReceivedName ?? DBNull.Value;
+            insert.Parameters.Add("provider_received_arguments_json", NpgsqlDbType.Text).Value =
+                (object?)parsedCall.Correction?.ReceivedArgumentsJson ?? DBNull.Value;
+            insert.Parameters.Add("provider_correction_note", NpgsqlDbType.Text).Value =
+                (object?)parsedCall.Correction?.Note ?? DBNull.Value;
             insert.Parameters.AddWithValue(
                 "assistant_message_id", (object?)assistantMessageId ?? DBNull.Value);
             insert.Parameters.AddWithValue(
@@ -4114,10 +4216,7 @@ internal sealed class RunWorker(
             insert.Parameters.AddWithValue(
                 "provider_result_content", parsedCall.ArgumentError is null
                     ? DBNull.Value
-                    : JsonSerializer.Serialize(new
-                    {
-                        error = Bound(parsedCall.ArgumentError, ExecTool.MaxErrorLength)
-                    }));
+                    : MalformedToolResultContent(parsedCall.ArgumentError));
             if (await insert.ExecuteNonQueryAsync(cancellationToken) != 1)
                 throw new InvalidOperationException("Run was no longer active while saving its accepted provider turn.");
         }
@@ -4954,7 +5053,8 @@ internal sealed class RunWorker(
         string? MediaViewPath = null,
         SkillLookupTool.Arguments? SkillLookup = null,
         SubagentTools.Arguments? Subagent = null,
-        WebSearchTool.Arguments? WebSearch = null);
+        WebSearchTool.Arguments? WebSearch = null,
+        ToolCallCorrection? Correction = null);
     private sealed record ExecutedToolResult(
         string Content,
         bool Success,

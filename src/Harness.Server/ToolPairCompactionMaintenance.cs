@@ -223,8 +223,8 @@ internal sealed class ToolPairCompactionMaintenance(
                         new ToolPairSummarySource(
                             tool.ToolName,
                             tool.Status,
-                            tool.ArgumentsJson,
-                            tool.ResultContent),
+                            tool.ReplayArgumentsJson,
+                            tool.ReplayResultContent),
                         cancellationToken);
                 }
                 catch (CompactionProviderUnavailableException exception)
@@ -393,7 +393,8 @@ internal sealed class ToolPairCompactionMaintenance(
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
                    provider_arguments_json, provider_result_content, provider_pair_summary,
                    provider_turn_id, assistant_message_id, requested_at, status,
-                   raw_payload_retired_at
+                   raw_payload_retired_at, provider_received_tool_name,
+                   provider_received_arguments_json, provider_correction_note
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
@@ -453,7 +454,10 @@ internal sealed class ToolPairCompactionMaintenance(
                 reader.IsDBNull(6) ? pairSummary ?? "" : reader.GetString(6),
                 pairSummary, reader.GetGuid(8),
                 reader.IsDBNull(9) ? null : reader.GetGuid(9), reader.GetDateTime(10),
-                reader.GetString(11)));
+                reader.GetString(11),
+                reader.IsDBNull(13) ? null : reader.GetString(13),
+                reader.IsDBNull(14) ? null : reader.GetString(14),
+                reader.IsDBNull(15) ? null : reader.GetString(15)));
         }
         if (activeCompaction is not null)
         {
@@ -466,13 +470,14 @@ internal sealed class ToolPairCompactionMaintenance(
                     tool.Id, tool.RunId, tool.RunSequence, tool.ProviderCallId,
                     tool.ToolName,
                     tool.PairSummary is null
-                        ? tool.ArgumentsJson
+                        ? tool.ReplayArgumentsJson
                         : HarnessTranscript.SummaryDerivedArguments(),
-                    tool.PairSummary ?? tool.ResultContent,
+                    tool.PairSummary ?? tool.ReplayResultContent,
                     tool.PairSummary is not null,
                     tool.TurnGroupId,
                     tool.AssistantMessageId,
-                    tool.CreatedAt))
+                    tool.CreatedAt,
+                    tool.ReceivedToolName))
                 .ToArray();
             var projected = ConversationCompactionProjection.Apply(
                 durableMessages, durableTools, activeCompaction);
@@ -557,6 +562,8 @@ internal sealed class ToolPairCompactionMaintenance(
             UPDATE tool_executions
             SET provider_arguments_json = NULL,
                 provider_result_content = NULL,
+                provider_received_arguments_json = NULL,
+                provider_correction_note = NULL,
                 raw_payload_retired_at = @as_of
             WHERE owner_user_id = @owner_user_id
               AND conversation_id = @conversation_id
@@ -602,7 +609,7 @@ internal sealed class ToolPairCompactionMaintenance(
         => ToolPairMessages(
             tool,
             tool.PairSummary is null
-                ? tool.ResultContent
+                ? tool.ReplayResultContent
                 : HarnessTranscript.SummaryResultContent(tool.PairSummary));
 
     private static List<HarnessMessage> ToolPairMessages(
@@ -610,10 +617,11 @@ internal sealed class ToolPairCompactionMaintenance(
         string resultContent)
     {
         var argumentsJson = tool.PairSummary is null
-            ? tool.ArgumentsJson
+            ? tool.ReplayArgumentsJson
             : HarnessTranscript.SummaryDerivedArguments();
         var replay = ToolCallReplay.Create(new HarnessToolCall(
-            tool.ProviderCallId, tool.ToolName, argumentsJson));
+            tool.ProviderCallId, tool.ReceivedToolName ?? tool.ToolName, argumentsJson)
+        { ExecutedName = tool.ReceivedToolName is null ? null : tool.ToolName });
         return
         [
             HarnessMessage.Instruction(""),
@@ -683,8 +691,17 @@ internal sealed class ToolPairCompactionMaintenance(
         string? ReasoningEffort, Guid ScopeId);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
+    // ToolName/ArgumentsJson/ResultContent are the stored executed values used for
+    // optimistic persistence checks; the Replay* forms are what the model saw.
     private sealed record LoadedTool(
         Guid Id, Guid RunId, int RunSequence, string ProviderCallId, string ToolName,
         string ArgumentsJson, string ResultContent, string? PairSummary, Guid TurnGroupId,
-        Guid? AssistantMessageId, DateTime CreatedAt, string Status);
+        Guid? AssistantMessageId, DateTime CreatedAt, string Status,
+        string? ReceivedToolName = null, string? ReceivedArgumentsJson = null, string? CorrectionNote = null)
+    {
+        internal string ReplayArgumentsJson => ReceivedArgumentsJson ?? ArgumentsJson;
+        internal string ReplayResultContent => CorrectionNote is null
+            ? ResultContent
+            : ToolCallNormalizer.WithNote(ResultContent, CorrectionNote);
+    }
 }

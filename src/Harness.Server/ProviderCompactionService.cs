@@ -432,7 +432,7 @@ internal sealed class ProviderCompactionService
                     }
                     foreach (var call in message.ToolCalls)
                     {
-                        if (call.Name == SkillLookupTool.Name) skillCalls.Add(call.CallId);
+                        if (call.ToolName == SkillLookupTool.Name) skillCalls.Add(call.CallId);
                         else skillCalls.Remove(call.CallId);
                         rendered.Append("TOOL CALL: ")
                             .Append(EscapeConversationDelimiter(call.CallId))

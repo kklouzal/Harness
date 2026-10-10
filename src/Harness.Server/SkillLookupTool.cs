@@ -79,7 +79,7 @@ internal static class SkillLookupTool
                     if (reference.SkillId == skill.Id && reference.Revision == skill.Revision
                         && message.Content == SkillContextSession.Render(skill)) found.Add(skill.Id);
             if (message.Kind == HarnessMessageKind.Assistant)
-                foreach (var call in message.ToolCalls) pending[call.CallId] = call.Name;
+                foreach (var call in message.ToolCalls) pending[call.CallId] = call.ToolName;
             if (message.Kind != HarnessMessageKind.ToolResult || message.ToolCallId is null
                 || !pending.Remove(message.ToolCallId, out var toolName) || toolName != Name
                 || message.Content is null || Encoding.UTF8.GetByteCount(message.Content) > MaximumResponseBytes) continue;
