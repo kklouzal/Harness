@@ -26,7 +26,8 @@ import {
   type HarnessNotification,
   type PendingUserQuestion,
 } from './notifications.ts'
-import { decodeProviders, decodeProviderPlugins, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, type WorkspaceViewId } from './viewArchitecture.ts'
 import {
   readWorkspaceNavigation,
@@ -263,28 +264,10 @@ export function App() {
     setAgentMutations(next)
   }
 
-  async function loadProviders(
-    signal?: AbortSignal,
-    plugins: ProviderPluginDescriptor[] = providerPlugins,
-  ) {
-    if (signal?.aborted) return
-    const isCurrent = latestRequestGuard(providerLoadGenerationRef, signal)
-    setProvidersLoading(true)
-    setProviderError(null)
-    try {
-      const loaded = decodeProviders(await api<unknown>(
-        '/api/providers', signal ? { signal } : undefined), plugins)
-      if (!isCurrent()) return
-      setProviders(loaded)
-      setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
-        ? current
-        : null)
-    } catch (error) {
-      if (isCurrent()) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
-    } finally {
-      if (isCurrent()) setProvidersLoading(false)
-    }
-  }
+  const loadProviders = createProviderListLoader({
+    providerPlugins, providerLoadGenerationRef, setProviders, setProvidersLoading, setProviderError,
+    setSelectedSettingsProviderId, api,
+  })
 
   async function loadProviderPlugins(signal?: AbortSignal) {
     const loaded = decodeProviderPlugins(await api<unknown>(

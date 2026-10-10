@@ -66,16 +66,11 @@ export const ChatTranscript = memo(function ChatTranscript({
         tools={tools}
       />
     ),
-    (reasoning) => (
-      <article className="reasoning-bubble">
-        <details open={expandReasoningBlocks ? true : undefined}>
-          <summary>Reasoning</summary>
-          <MessageBody content={reasoning.content} kind="plain" />
-        </details>
-      </article>
-    ),
+    (reasoning) => <TranscriptReasoning content={reasoning.content} expand={expandReasoningBlocks} />,
+    // Historical failures are not live alerts; the current run's failure is
+    // announced once by the run-status line above the transcript.
     (run) => (
-      <article className="run-failure" role="alert">
+      <article className="run-failure">
         {hasTerminalRunError(run) && <>
         <div className="message-header">
           <strong>{run.status === 'failed' ? 'Run failed' : 'Run cleanup issue'}</strong>
@@ -134,6 +129,18 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage }: { 
     </article>
   )
 }, (previous, next) => previous.usage === next.usage && renderedMessageEqual(previous.message, next.message))
+
+/** Toggling expansion re-renders only reasoning rows, never message markdown. */
+const TranscriptReasoning = memo(function TranscriptReasoning({ content, expand }: { content: string; expand: boolean }) {
+  return (
+    <article className="reasoning-bubble">
+      <details open={expand ? true : undefined}>
+        <summary>Reasoning</summary>
+        <MessageBody content={content} kind="plain" />
+      </details>
+    </article>
+  )
+})
 
 /** Exported for tests: every Message field that TranscriptMessage renders. */
 export function renderedMessageEqual(left: Message, right: Message): boolean {

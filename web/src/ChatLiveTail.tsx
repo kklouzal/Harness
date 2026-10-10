@@ -76,9 +76,12 @@ const PartialAssistant = memo(function PartialAssistant({ content }: { content: 
 })
 
 /** The selected conversation's goal-ledger inspector; changes only with durable
- * snapshots, so live deltas never rebuild its goal tree or history panel. */
-export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedger, conversationId, latestRunId }: {
-  goalLedger: ConversationGoalLedger; conversationId: string; latestRunId: string | undefined
+ * snapshots, so live deltas never rebuild its goal tree or history panel. Goal
+ * history requests no run selector: the server then resolves the same scope as
+ * the snapshot (a running run first), whereas the newest run can belong to
+ * another execution scope and fail the scope check. */
+export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedger, conversationId }: {
+  goalLedger: ConversationGoalLedger; conversationId: string
 }) {
   return (
     <details className={`goal-ledger-inspector ${goalLedger.status}`}>
@@ -104,7 +107,7 @@ export const GoalLedgerInspector = memo(function GoalLedgerInspector({ goalLedge
         </p>}
         {goalLedger.ledger && <GoalLedgerTree ledger={goalLedger.ledger} />}
         {goalLedger.ledger?.scopeId && <GoalHistory key={goalLedger.ledger.scopeId}
-          conversationId={conversationId} scopeId={goalLedger.ledger.scopeId} runId={latestRunId} />}
+          conversationId={conversationId} scopeId={goalLedger.ledger.scopeId} />}
       </div>
     </details>
   )

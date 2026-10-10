@@ -95,7 +95,7 @@ try {
   await page.getByRole('alert').filter({hasText:'pagination did not advance'}).waitFor()
   assert.equal(await page.getByRole('button',{name:'Next topics',exact:true}).isDisabled(),true)
   repeatCursor=false
-  await page.getByRole('button',{name:'Refresh memory wiki pages',exact:true}).click()
+  await page.getByRole('button',{name:'Refresh pages',exact:true}).click()
   await page.locator('#wiki-page-title').filter({hasText:'Operations'}).waitFor()
   checks.push('Nonadvancing Wiki response is a recoverable error and Refresh restarts the bounded request')
   await page.getByRole('button',{name:'Settings',exact:true}).click()

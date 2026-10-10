@@ -1,6 +1,12 @@
 import { lazy, memo, useEffect, useRef, useState, type Dispatch, type RefObject, type SetStateAction } from 'react'
-import { decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, type WikiDirectoryPage, type WikiLinks } from './wikiNavigation.ts'
-import { reconcileMemoryWikiSelection } from './memoryWikiState.ts'
+import type { WikiLinks } from './wikiNavigation.ts'
+import {
+  startWikiDirectoryRead,
+  startWikiLinksRead,
+  startWikiMaintenanceRead,
+  startWikiPageRead,
+  type WikiRequestEnvironment,
+} from './memoryWikiRequests.ts'
 import { api } from './appApi.ts'
 import type { Agent, MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
 import type { WorkspaceNavigation } from './workspaceNavigation.ts'
@@ -60,139 +66,22 @@ export const MemoryWikiWorkspace = memo(function MemoryWikiWorkspace({
     setWikiMaintenanceUnavailable(false)
   }, [selectedAgentId])
 
-  useEffect(() => {
-    if (!active || !selectedAgentId) {
-      setWikiMaintenance(null)
-      setWikiMaintenanceUnavailable(false)
-      return
-    }
-    const controller = new AbortController()
-    setWikiMaintenanceUnavailable(false)
-    void api<MemoryMaintenanceStatus>(
-      `/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/maintenance`,
-      { signal: controller.signal },
-    ).then((status) => {
-      if (!controller.signal.aborted) setWikiMaintenance(status)
-    }).catch((error) => {
-      if (!controller.signal.aborted && (error as Error).name !== 'AbortError') {
-        setWikiMaintenance(null)
-        setWikiMaintenanceUnavailable(true)
-      }
-    })
-    return () => controller.abort()
-  }, [active, selectedAgentId, wikiMaintenanceRefresh])
+  // Every request effect reads this render's values; each effect re-runs only
+  // when its own dependencies change, exactly as when the bodies were inline.
+  const requestEnvironment: WikiRequestEnvironment = {
+    active, selectedAgentId, selectedWikiPageId, selectedWikiPage, wikiQuery, wikiAfter, wikiDirectoryOwner,
+    wikiCursorHistory, wikiPageNavigationPending, wikiListGenerationRef, wikiPageGenerationRef,
+    initialWorkspaceNavigationRef, api, setWikiMaintenance, setWikiMaintenanceUnavailable, setWikiLoading,
+    setWikiPageLoading, setWikiPages, setSelectedWikiPageId, setSelectedWikiPage, setWikiLinks, setWikiError,
+    setWikiAfter, setWikiNext,
+  }
+  useEffect(() => startWikiMaintenanceRead(requestEnvironment), [active, selectedAgentId, wikiMaintenanceRefresh])
 
-  useEffect(() => {
-    if (!active || !selectedAgentId) {
-      wikiPageNavigationPending.current = false
-      setWikiLoading(false)
-      setWikiPageLoading(false)
-      setWikiPages([])
-      setSelectedWikiPageId(null)
-      setSelectedWikiPage(null)
-      setWikiLinks(null)
-      return
-    }
-    const ownerKey = `${selectedAgentId}:${wikiQuery}`
-    const changedOwner = wikiDirectoryOwner.current !== ownerKey
-    const after = changedOwner ? null : wikiAfter
-    if (changedOwner) {
-      wikiDirectoryOwner.current = ownerKey
-      wikiCursorHistory.current = []
-      setWikiAfter(null)
-    }
-    wikiPageNavigationPending.current = true
-    const agentId = selectedAgentId
-    const generation = ++wikiListGenerationRef.current
-    // Invalidate an old page immediately, including before React processes the
-    // cleared selection. Late responses cannot restore it during a new list load.
-    wikiPageGenerationRef.current++
-    const controller = new AbortController()
-    setWikiLoading(true)
-    setWikiPages([])
-    setSelectedWikiPageId(null)
-    setSelectedWikiPage(null)
-    setWikiLinks(null)
-    setWikiPageLoading(false)
-    setWikiError(null)
-    const params = new URLSearchParams({ limit: '50' })
-    if (wikiQuery) params.set('query', wikiQuery)
-    if (after) params.set('after', after)
-    setWikiNext(null)
-    void api<WikiDirectoryPage>(
-      `/api/agents/${encodeURIComponent(agentId)}/memory-wiki/directory?${params.toString()}`,
-      { signal: controller.signal },
-    ).then((value) => {
-      if (controller.signal.aborted || wikiListGenerationRef.current !== generation) return
-      const page = decodeWikiDirectory(value, after)
-      const pages = page.pages
-      const restored = initialWorkspaceNavigationRef.current
-      const restoredWikiPageId = restored?.agentId === agentId ? restored.wikiPageId : null
-      if (restoredWikiPageId && restored) restored.wikiPageId = null
-      setWikiNext(page.nextCursor)
-      setWikiPages(pages)
-      setSelectedWikiPageId((current) => reconcileMemoryWikiSelection(restoredWikiPageId ?? current, pages))
-    }).catch((error) => {
-      if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiListGenerationRef.current === generation) {
-        setWikiPages([])
-        setSelectedWikiPageId(null)
-        setSelectedWikiPage(null)
-        setWikiLinks(null)
-        setWikiError((error as Error).message)
-      }
-    }).finally(() => {
-      if (!controller.signal.aborted && wikiListGenerationRef.current === generation) {
-        wikiPageNavigationPending.current = false
-        setWikiLoading(false)
-      }
-    })
-    return () => controller.abort()
-  }, [active, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter])
+  useEffect(() => startWikiDirectoryRead(requestEnvironment), [active, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter])
 
-  useEffect(() => {
-    const generation = ++wikiPageGenerationRef.current
-    if (!active || !selectedAgentId || !selectedWikiPageId) {
-      setSelectedWikiPage(null)
-      setWikiLinks(null)
-      return
-    }
-    const controller = new AbortController()
-    setWikiPageLoading(true)
-    setSelectedWikiPage(null)
-    setWikiLinks(null)
-    setWikiError(null)
-    void api<MemoryWikiPage>(
-      wikiPageEndpoint(selectedAgentId, selectedWikiPageId),
-      { signal: controller.signal },
-    ).then((page) => {
-      if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) {
-        setSelectedWikiPage(page)
-      }
-    }).catch((error) => {
-      if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {
-        setSelectedWikiPage(null)
-        setWikiLinks(null)
-        setWikiError((error as Error).message)
-      }
-    }).finally(() => {
-      if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) setWikiPageLoading(false)
-    })
-    return () => controller.abort()
-  }, [active, selectedAgentId, selectedWikiPageId])
+  useEffect(() => startWikiPageRead(requestEnvironment), [active, selectedAgentId, selectedWikiPageId])
 
-  useEffect(() => {
-    setWikiLinks(null)
-    if (!active || !selectedAgentId || !selectedWikiPage) return
-    const controller = new AbortController()
-    const page = selectedWikiPage
-    const generation = wikiPageGenerationRef.current
-    void api<WikiLinks>(`/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/pages/${encodeURIComponent(page.id)}/links`,
-      { signal: controller.signal }).then(value => {
-      if (!controller.signal.aborted && wikiPageGenerationRef.current === generation && value.updatedAt === page.updatedAt)
-        setWikiLinks(decodeWikiLinks(value))
-    }).catch(() => { /* The article stays usable; no claim of complete link inspection. */ })
-    return () => controller.abort()
-  }, [active, selectedAgentId, selectedWikiPage])
+  useEffect(() => startWikiLinksRead(requestEnvironment), [active, selectedAgentId, selectedWikiPage])
 
   if (!active) return null
   return (

@@ -1,0 +1,183 @@
+import type { Dispatch, SetStateAction } from 'react'
+import { ApiError, api as defaultApi, jsonRequest, mergeOrdered } from './appApi.ts'
+import {
+  decodeRunProviderMetrics,
+  decodeRunsProviderMetrics,
+  retainToolCallStartsForRun,
+  RunProviderMetricsDecodeError,
+  type LiveToolCallStart,
+} from './appState.ts'
+import type { Message, Run, Turn } from './appTypes.ts'
+import { retainPartialAssistantForRun, type PartialAssistant } from './assistantDelta.ts'
+import {
+  dispatchableHead,
+  removeDispatchedHead,
+  shouldWaitForTerminalAfterConflict,
+  transitionQueuedTurn,
+  updateQueuedTurn,
+  type QueuedTurn,
+} from './composerQueue.ts'
+import { createTurnRequest } from './composerSession.ts'
+import type { ProviderProgress } from './providerTelemetry.ts'
+import { reconcileRuns } from './runStatus.ts'
+
+/** The chat owner's observation and state seams used by local turn dispatch. */
+export type QueuedTurnDispatchEnvironment = {
+  selectedConversationId: string | null
+  loadingMessages: boolean
+  activeRun: Run | null
+  latestRun: Run | null
+  runs: Run[]
+  queuedTurns: QueuedTurn[]
+  /** Conversations with a dispatch in flight, including conflict recovery. */
+  dispatchingConversationIdsRef: { readonly current: Set<string> }
+  selectedConversationIdRef: { readonly current: string | null }
+  api: typeof defaultApi
+  forceMessagesScrollToBottom: () => void
+  setQueuedTurnsByConversation: Dispatch<SetStateAction<Record<string, QueuedTurn[]>>>
+  setMessages: Dispatch<SetStateAction<Message[]>>
+  setRuns: Dispatch<SetStateAction<Run[]>>
+  setPartialAssistant: Dispatch<SetStateAction<PartialAssistant | null>>
+  setPartialReasoning: Dispatch<SetStateAction<PartialAssistant | null>>
+  setToolCallStarts: Dispatch<SetStateAction<LiveToolCallStart[]>>
+  setProviderProgress: Dispatch<SetStateAction<ProviderProgress | null>>
+  setChannelError: (channel: 'mutation', error: string | null, scope?: { conversationId: string }) => void
+}
+
+/**
+ * Sends the selected conversation's dispatchable queue head at most once at a
+ * time. The per-conversation guard stays held through asynchronous conflict
+ * recovery, so a re-run of this check during that interval cannot send twice.
+ * Run on each change of the selected conversation's queue or run observation.
+ */
+export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): void {
+  const {
+    selectedConversationId, loadingMessages, activeRun, latestRun, runs, queuedTurns,
+    dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
+    setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+    setToolCallStarts, setProviderProgress, setChannelError,
+  } = environment
+  const conversationId = selectedConversationId
+  if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
+  const observation = {
+    activeRun: Boolean(activeRun),
+    latestRun,
+    runs,
+  }
+  const turn = dispatchableHead(queuedTurns, observation)
+  if (!turn) return
+
+  dispatchingConversationIdsRef.current.add(conversationId)
+  setQueuedTurnsByConversation((current) => ({
+    ...current,
+    [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
+      (item) => transitionQueuedTurn(item, 'dispatching')),
+  }))
+
+  void api<Turn>(
+    `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
+    jsonRequest(createTurnRequest(turn)),
+  ).then((created) => {
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
+    }))
+    if (selectedConversationIdRef.current === conversationId) {
+      forceMessagesScrollToBottom()
+      setMessages((current) => current.some((message) => message.id === created.message.id)
+        ? current : mergeOrdered(current, [created.message]))
+      let acceptedRun: Run
+      try {
+        acceptedRun = decodeRunProviderMetrics(created.run)
+      } catch (reason) {
+        if (!(reason instanceof RunProviderMetricsDecodeError)) throw reason
+        setChannelError('mutation',
+          'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.',
+          { conversationId })
+        return
+      }
+      // A fast provider can stream before this creation response returns. Preserve
+      // live state for the validated run while discarding unrelated residue.
+      setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+      setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+      setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
+      setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
+      setRuns((current) => reconcileRuns(current, [acceptedRun]))
+      setChannelError('mutation', null)
+    }
+  }).catch((reason: unknown) => {
+    const conflict = reason instanceof ApiError && reason.status === 409
+      && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending')
+    if (conflict) {
+      const wakePending = reason.code === 'conversation_wake_pending'
+      const conflictedRunId = latestRun?.id ?? null
+      return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`)
+        .then(decodeRunsProviderMetrics).then((observedRuns) => {
+        const observedLatest = observedRuns.at(-1) ?? null
+        const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
+        if (selectedConversationIdRef.current === conversationId) {
+          setRuns((current) => reconcileRuns(current, observedRuns))
+        }
+        setQueuedTurnsByConversation((current) => ({
+          ...current,
+          [conversationId]: updateQueuedTurn(
+            current[conversationId] ?? [],
+            turn.id,
+            (item) => wakePending
+              ? {
+                  ...transitionQueuedTurn(
+                    item, 'waiting-for-terminal', conflictedRunId),
+                  waitForInternalWake: true,
+                }
+              : transitionQueuedTurn(
+                  item,
+                  disposition.wait
+                    ? 'waiting-for-terminal'
+                    : (observedLatest?.id ?? null) !== conflictedRunId
+                      ? 'pending'
+                      : 'failed',
+                  disposition.wait ? disposition.retryAfterRunId : undefined,
+                  disposition.wait || (observedLatest?.id ?? null) !== conflictedRunId
+                    ? undefined
+                    : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
+                ),
+          ),
+        }))
+      }).catch((refreshReason: unknown) => {
+        setQueuedTurnsByConversation((current) => ({
+          ...current,
+          [conversationId]: updateQueuedTurn(
+            current[conversationId] ?? [],
+            turn.id,
+            (item) => transitionQueuedTurn(
+              item,
+              'failed',
+              undefined,
+              refreshReason instanceof Error
+                ? `Could not refresh active run state: ${refreshReason.message}`
+                : 'Could not refresh active run state.',
+            ),
+          ),
+        }))
+      })
+    }
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
+        (item) => transitionQueuedTurn(
+          item,
+          'failed',
+          undefined,
+          reason instanceof Error
+          ? reason.message
+          : 'Could not send message and start assistant.')),
+    }))
+    if (selectedConversationIdRef.current === conversationId) {
+      setChannelError('mutation', null)
+    }
+    return undefined
+  }).finally(() => {
+    if (!dispatchingConversationIdsRef.current.has(conversationId)) return
+    dispatchingConversationIdsRef.current.delete(conversationId)
+  })
+}

@@ -12,21 +12,18 @@ import {
   applyAssistantDelta,
   isAssistantDelta,
   reconcilePartialAssistant,
-  retainPartialAssistantForRun,
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
 import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
-import { decodeExecJobScheduling, decodeExecJobsScheduling, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
-import { isRecord } from './jsonValues.ts'
+import { decodeExecJobsScheduling } from './execJobScheduling.ts'
+import { createExecJobActions } from './execJobActions.ts'
 import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
 import {
   appendQueuedTurn,
-  dispatchableHead,
   removeDispatchedHead,
   removeLocalQueuedTurn,
   restoreEditingQueuedTurn,
-  shouldWaitForTerminalAfterConflict,
   transitionQueuedTurn,
   updateQueuedTurn,
   type QueuedTurn,
@@ -39,7 +36,8 @@ import {
 } from './askUser.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
-import { createQueueItemId, createTurnRequest, type ComposerSessionState } from './composerSession.ts'
+import { createQueueItemId, type ComposerSessionState } from './composerSession.ts'
+import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import {
   canDeleteConversation,
   describeLocalUnsentWork,
@@ -72,8 +70,6 @@ import {
   execJobDetailRevision,
   execJobsPath,
   reconcileExecJobs,
-  requestExecJobCancellation,
-  requestExecJobSettlement,
   type ExecJob,
   type ExecJobDetail,
   type ExecJobDetailRequest,
@@ -106,7 +102,6 @@ import type {
   Run,
   RuntimeSettings,
   ToolExecution,
-  Turn,
 } from './appTypes.ts'
 import {
   acquireRequest,
@@ -122,7 +117,6 @@ import {
   isToolCallStart,
   reconcileToolCallStarts,
   reconcileToolExecutions,
-  retainToolCallStartsForRun,
   reconcileConversationResource,
   releaseRequest,
   RunProviderMetricsDecodeError,
@@ -142,6 +136,10 @@ import { useStableCallback, type WorkspaceControls } from './workspaceControls.t
 const EMPTY_EXEC_JOBS: ExecJob[] = []
 const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
 const ChatRuntimeInspector = memo(RuntimeInspector)
+/** Consecutive invalid conversation snapshots tolerated before live updates stop. */
+const INVALID_SNAPSHOT_RECONNECTS = 3
+/** First reconnect delay after an invalid snapshot; doubles per consecutive one. */
+const INVALID_SNAPSHOT_BACKOFF_MS = 2_000
 
 export type ChatWorkspaceHandle = {
   reloadConversation(): void
@@ -281,6 +279,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const contextEstimateWorkRef = useRef<{ controller: AbortController; timer: number } | null>(null)
   const contextEstimateQueueCountRef = useRef(-1)
   const [loadingMessages, setLoadingMessages] = useState(false)
+  // The conversation whose live stream and history may load: one the chat view
+  // has shown, or one with queued turns to dispatch. It then stays live while
+  // other views are open. Selecting an agent elsewhere loads nothing yet.
+  const [liveConversationId, setLiveConversationId] = useState<string | null>(null)
+  // The conversation whose REST load settled or snapshot applied: its runs are
+  // observed, so queue dispatch and execution-scope reads may use them.
+  const [settledConversationId, setSettledConversationId] = useState<string | null>(null)
   const [conversationReload, setConversationReload] = useState(0)
   const conversationReloadingRef = useRef(false)
   const conversationLifecycleRef = useRef(0)
@@ -360,6 +365,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const queuedTurns = selectedConversationId
     ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
     : EMPTY_QUEUED_TURNS
+  if (selectedConversationId && liveConversationId !== selectedConversationId && (active || queuedTurns.length > 0))
+    setLiveConversationId(selectedConversationId)
+  const conversationLoadEnabled = selectedConversationId !== null && liveConversationId === selectedConversationId
+  const conversationObserved = selectedConversationId !== null && settledConversationId === selectedConversationId
   const presentedQuestionIds = useMemo(
     () => projectedQuestionExecutionIds(toolExecutions, runs),
     [runs, toolExecutions],
@@ -562,7 +571,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     conversationCatalogRequestRef.current = null
     setConversationModelCatalog(null)
     setConversationModelCatalogLoading(false)
-    if (!selectedConversationId || !selectedConversation) return
+    if (!selectedConversationId || !selectedConversation || !conversationLoadEnabled) return
 
     const request = {
       generation: ++conversationCatalogGenerationRef.current,
@@ -616,7 +625,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       if (conversationCatalogAbortRef.current === controller) conversationCatalogAbortRef.current = null
     }
-  }, [selectedConversationId, selectedConversation?.providerId])
+  }, [selectedConversationId, selectedConversation?.providerId, conversationLoadEnabled])
 
   useEffect(() => {
     setConversationDeletionConfirmation(null)
@@ -659,7 +668,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     execJobDetailRequestRef.current = null
     setPartialAssistant(null)
     setPartialReasoning(null)
-    if (!selectedConversationId) return
+    if (!selectedConversationId || !conversationLoadEnabled) return
 
     const conversationId = selectedConversationId
     const lifecycle = ++conversationLifecycleRef.current
@@ -671,6 +680,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let receivedSnapshot = false
     let loadState = initialConversationLoad<ConversationState>()
     let reportedSetupFailure = false
+    let invalidSnapshots = 0
+    let invalidSnapshotRetry: number | null = null
     const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
       // Validate receipt transitions before committing any fields from this
       // snapshot. A conflicting terminal result is a protocol failure, not a
@@ -698,6 +709,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
       setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
+      setSettledConversationId(conversationId)
     }
     const setupFailureTimer = window.setTimeout(() => {
       if (!receivedSnapshot && isCurrentLifecycle()) {
@@ -721,16 +733,30 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         parsed = null
       }
       if (!isConversationState(parsed, conversationId)) {
+        // Never apply it. Reconnect for a fresh snapshot with bounded backoff;
+        // repeated consecutive invalid snapshots stop live updates visibly.
         window.clearTimeout(setupFailureTimer)
-        if (isCurrentLifecycle()) {
-          reportedSetupFailure = true
+        stopEvents()
+        if (!isCurrentLifecycle()) return
+        reportedSetupFailure = true
+        invalidSnapshots += 1
+        if (invalidSnapshots > INVALID_SNAPSHOT_RECONNECTS) {
           setChannelError(
             'conversation',
-            'Live updates returned an invalid response.',
+            'Live updates returned invalid responses and were stopped. Reload the conversation to retry.',
             { conversationId },
           )
+          return
         }
-        stopEvents()
+        setChannelError(
+          'conversation',
+          `Live updates returned an invalid response; reconnecting (attempt ${invalidSnapshots} of ${INVALID_SNAPSHOT_RECONNECTS}).`,
+          { conversationId },
+        )
+        invalidSnapshotRetry = window.setTimeout(() => {
+          invalidSnapshotRetry = null
+          if (isCurrentLifecycle()) openEvents()
+        }, INVALID_SNAPSHOT_BACKOFF_MS * 2 ** (invalidSnapshots - 1))
         return
       }
       const snapshot = parsed as ConversationState
@@ -738,6 +764,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (!isCurrentLifecycle()) return
 
       receivedSnapshot = true
+      invalidSnapshots = 0
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
       loadState = transition.state
       window.clearTimeout(setupFailureTimer)
@@ -811,7 +838,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setProviderProgress(parsed)
     }
 
-    stopEvents = openReconnectingEventSource(
+    const openEvents = () => { stopEvents = openReconnectingEventSource(
       () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
@@ -840,7 +867,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           )
         }
       },
-    )
+    ) }
+    openEvents()
 
     const loadInitialState = async () => {
       try {
@@ -908,18 +936,22 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           )
         }
       } finally {
-        if (!controller.signal.aborted) setLoadingMessages(false)
+        if (!controller.signal.aborted) {
+          setLoadingMessages(false)
+          if (isCurrentLifecycle()) setSettledConversationId(conversationId)
+        }
       }
     }
     void loadInitialState()
 
     return () => {
       window.clearTimeout(setupFailureTimer)
+      if (invalidSnapshotRetry !== null) window.clearTimeout(invalidSnapshotRetry)
       controller.abort()
       stopEvents()
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
-  }, [selectedConversationId, conversationReload])
+  }, [selectedConversationId, conversationReload, conversationLoadEnabled])
 
   useEffect(() => {
     const narrowScreen = window.matchMedia('(max-width: 800px)')
@@ -981,7 +1013,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   useEffect(() => {
     const previous = contextEstimateIdentityRef.current
     const candidateMessage = normalizeCandidateMessage(messageContent)
-    if (previous && previous.conversationId === selectedConversationId
+    // No estimate is requested for a conversation that has not been loaded.
+    const estimateConversationId = conversationLoadEnabled ? selectedConversationId : null
+    if (previous && previous.conversationId === estimateConversationId
         && previous.candidateMessage === candidateMessage && previous.resumeRunId === contextResumeRunId
         && contextEstimateSourcesEqual(previous.source, contextSource)
         && contextEstimateQueueCountRef.current === queuedTurns.length) return
@@ -993,7 +1027,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
     contextEstimateQueueCountRef.current = queuedTurns.length
     const sequence = ++contextEstimateSequenceRef.current
-    const conversationId = selectedConversationId
+    const conversationId = estimateConversationId
     const identity = conversationId ? {
       sequence,
       conversationId,
@@ -1041,7 +1075,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     // Semantically identical SSE snapshots do not cancel/restart this work.
     // Its lifetime is ended only by a changed subject or unmount.
     contextEstimateWorkRef.current = { controller, timer }
-  }, [selectedConversationId, messageContent, contextSource, queuedTurns.length, contextResumeRunId])
+  }, [selectedConversationId, conversationLoadEnabled, messageContent, contextSource, queuedTurns.length, contextResumeRunId])
 
   useEffect(() => () => {
     const work = contextEstimateWorkRef.current
@@ -1298,8 +1332,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  // Read once the selected conversation's runs are observed (not with the
+  // previous conversation's or an empty run list), then again per new run.
   useEffect(() => {
-    if (!selectedConversationId) return
+    if (!selectedConversationId || !conversationObserved) return
     const controller = new AbortController()
     void api<{ selectionRequired: boolean; scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[] }>(
       `/api/conversations/${encodeURIComponent(selectedConversationId)}/execution-scopes`,
@@ -1309,7 +1345,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         if (!controller.signal.aborted) setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not load scheduled occurrences.')
       })
     return () => controller.abort()
-  }, [selectedConversationId, latestRun?.id])
+  }, [selectedConversationId, conversationObserved, latestRun?.id])
 
   function enqueueTurn(
     conversationId: string,
@@ -1377,7 +1413,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function compactConversation() {
     const conversationId = selectedConversationId
-    if (!conversationId || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
+    if (!conversationId || conversationContextEmpty || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
     setManualCompacting(true)
     setChannelError('mutation', null)
     void api<{ status: string; reason: string }>(
@@ -1396,7 +1432,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
   function clearConversationContext() {
     const conversationId = selectedConversationId
-    if (!conversationId || clearingContext || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
+    if (!conversationId || conversationContextEmpty || clearingContext || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
     if (!window.confirm('Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context.')) return
     setClearingContext(true)
     setChannelError('mutation', null)
@@ -1415,131 +1451,12 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     })
   }
 
-  useEffect(() => {
-    const conversationId = selectedConversationId
-    if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
-    const observation = {
-      activeRun: Boolean(activeRun),
-      latestRun,
-      runs,
-    }
-    const turn = dispatchableHead(queuedTurns, observation)
-    if (!turn) return
-
-    dispatchingConversationIdsRef.current.add(conversationId)
-    setQueuedTurnsByConversation((current) => ({
-      ...current,
-      [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
-        (item) => transitionQueuedTurn(item, 'dispatching')),
-    }))
-
-    void api<Turn>(
-      `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
-      jsonRequest(createTurnRequest(turn)),
-    ).then((created) => {
-      setQueuedTurnsByConversation((current) => ({
-        ...current,
-        [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
-      }))
-      if (selectedConversationIdRef.current === conversationId) {
-        forceMessagesScrollToBottom()
-        setMessages((current) => current.some((message) => message.id === created.message.id)
-          ? current : mergeOrdered(current, [created.message]))
-        let acceptedRun: Run
-        try {
-          acceptedRun = decodeRunProviderMetrics(created.run)
-        } catch (reason) {
-          if (!(reason instanceof RunProviderMetricsDecodeError)) throw reason
-          setChannelError('mutation',
-            'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.',
-            { conversationId })
-          return
-        }
-        // A fast provider can stream before this creation response returns. Preserve
-        // live state for the validated run while discarding unrelated residue.
-        setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
-        setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
-        setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
-        setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
-        setRuns((current) => reconcileRuns(current, [acceptedRun]))
-        setChannelError('mutation', null)
-      }
-    }).catch((reason: unknown) => {
-      const conflict = reason instanceof ApiError && reason.status === 409
-        && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending')
-      if (conflict) {
-        const wakePending = reason.code === 'conversation_wake_pending'
-        const conflictedRunId = latestRun?.id ?? null
-        return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`)
-          .then(decodeRunsProviderMetrics).then((observedRuns) => {
-          const observedLatest = observedRuns.at(-1) ?? null
-          const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
-          if (selectedConversationIdRef.current === conversationId) {
-            setRuns((current) => reconcileRuns(current, observedRuns))
-          }
-          setQueuedTurnsByConversation((current) => ({
-            ...current,
-            [conversationId]: updateQueuedTurn(
-              current[conversationId] ?? [],
-              turn.id,
-              (item) => wakePending
-                ? {
-                    ...transitionQueuedTurn(
-                      item, 'waiting-for-terminal', conflictedRunId),
-                    waitForInternalWake: true,
-                  }
-                : transitionQueuedTurn(
-                    item,
-                    disposition.wait
-                      ? 'waiting-for-terminal'
-                      : (observedLatest?.id ?? null) !== conflictedRunId
-                        ? 'pending'
-                        : 'failed',
-                    disposition.wait ? disposition.retryAfterRunId : undefined,
-                    disposition.wait || (observedLatest?.id ?? null) !== conflictedRunId
-                      ? undefined
-                      : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
-                  ),
-            ),
-          }))
-        }).catch((refreshReason: unknown) => {
-          setQueuedTurnsByConversation((current) => ({
-            ...current,
-            [conversationId]: updateQueuedTurn(
-              current[conversationId] ?? [],
-              turn.id,
-              (item) => transitionQueuedTurn(
-                item,
-                'failed',
-                undefined,
-                refreshReason instanceof Error
-                  ? `Could not refresh active run state: ${refreshReason.message}`
-                  : 'Could not refresh active run state.',
-              ),
-            ),
-          }))
-        })
-      }
-      setQueuedTurnsByConversation((current) => ({
-        ...current,
-        [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
-          (item) => transitionQueuedTurn(
-            item,
-            'failed',
-            undefined,
-            reason instanceof Error
-            ? reason.message
-            : 'Could not send message and start assistant.')),
-      }))
-      if (selectedConversationIdRef.current === conversationId) {
-        setChannelError('mutation', null)
-      }
-      return undefined
-    }).finally(() => {
-      if (!dispatchingConversationIdsRef.current.has(conversationId)) return
-      dispatchingConversationIdsRef.current.delete(conversationId)
-    })
-  }, [activeRun, latestRun, loadingMessages, queuedTurns, runs, selectedConversationId])
+  useEffect(() => dispatchQueuedHead({
+    selectedConversationId, loadingMessages: loadingMessages || !conversationObserved, activeRun, latestRun, runs, queuedTurns,
+    dispatchingConversationIdsRef, selectedConversationIdRef, api, forceMessagesScrollToBottom,
+    setQueuedTurnsByConversation, setMessages, setRuns, setPartialAssistant, setPartialReasoning,
+    setToolCallStarts, setProviderProgress, setChannelError,
+  }), [activeRun, latestRun, loadingMessages, conversationObserved, queuedTurns, runs, selectedConversationId])
 
   function retryFailedQueuedTurn() {
     if (!selectedConversationId || !failedQueuedTurn) return
@@ -1953,6 +1870,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const stableCancelExecJob = useStableCallback((job: ExecJob) => { void cancelExecJob(job) })
   const stableSettleExecJob = useStableCallback((job: ExecJob) => { void settleExecJob(job) })
   const toggleExecJobs = useStableCallback(() => setExecJobsOpen((open) => !open))
+  // Nothing to summarize or clear while history is unknown or the conversation is empty.
+  const conversationContextEmpty = loadingMessages || (messages.length === 0 && reasoningMessages.length === 0
+    && toolExecutions.length === 0 && compactions.length === 0)
   const providerActivity = providerActivityVisible && activeRun
     ? activeRun.status === 'queued'
       ? 'Waiting to start…'
@@ -1993,77 +1913,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
-  async function cancelExecJob(job: ExecJob) {
-    if (!selectedConversationId || cancellingExecJobId) return
-    const conversationId = selectedConversationId
-    setCancellingExecJobId(job.id)
-    setExecJobError(null)
-    setExecJobNotice(null)
-    try {
-      const cancelled = await requestExecJobCancellation<ExecJob>(api, conversationId, job.id)
-      if (selectedConversationIdRef.current === conversationId) {
-        try {
-          const receipt = decodeExecJobScheduling(cancelled)
-          setExecJobs((current) => reconcileExecJobs(current, [receipt]))
-        } catch (reason) {
-          if (!(reason instanceof ExecJobSchedulingDecodeError)) throw reason
-          if (reason.receipt?.id === job.id && reason.receipt.status === 'cancelled')
-            setExecJobs((current) => reconcileExecJobs(current, [reason.receipt!]))
-          setExecJobError('Cancellation was acknowledged, but scheduling metadata was invalid. Waiting for canonical state; do not repeat the cancellation.')
-          setExecJobNotice({ conversationId, jobId: job.id, text: 'Cancellation was acknowledged; invalid returned scheduling metadata was discarded. The command was not replayed.' })
-        }
-      }
-    } catch (reason) {
-      if (selectedConversationIdRef.current === conversationId) {
-        const conflict = reason instanceof ApiError && reason.status === 409
-        if (conflict) {
-          setExecJobError('This job is already terminal. Refreshing its durable state…')
-          try {
-            const durable = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
-            if (selectedConversationIdRef.current === conversationId) {
-              setExecJobs((current) => reconcileExecJobs(current, [durable]))
-            }
-          } catch {
-            // SSE remains the durable reconciliation path if the one-shot refresh fails.
-          }
-        } else {
-          setExecJobError(reason instanceof Error ? reason.message : 'Could not cancel background job.')
-        }
-      }
-    } finally {
-      if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
-    }
-  }
-
-  async function settleExecJob(job: ExecJob) {
-    if (!selectedConversationId || cancellingExecJobId) return
-    const conversationId = selectedConversationId
-    setCancellingExecJobId(job.id)
-    setExecJobError(null)
-    setExecJobNotice(null)
-    try {
-      const result = await requestExecJobSettlement<unknown>(api, conversationId, job.id)
-      if (selectedConversationIdRef.current !== conversationId) return
-      setExecJobNotice({ conversationId, jobId: job.id, text: 'Settlement request acknowledged; refreshing canonical process state. The command was not replayed.' })
-      if (!isRecord(result) || result.jobId !== job.id || result.settlementConfirmed !== true)
-        throw new Error('Settlement request was acknowledged, but its confirmation metadata is invalid. Refresh canonical state; do not repeat automatically.')
-      setExecJobNotice({ conversationId, jobId: job.id, text: 'Process settlement confirmed. The command was not replayed.' })
-      try {
-        const receipt = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
-        if (selectedConversationIdRef.current !== conversationId) return
-        if (receipt.id !== job.id) throw new ExecJobSchedulingDecodeError()
-        setExecJobs((current) => reconcileExecJobs(current, [receipt]))
-      } catch (reason) {
-        if (selectedConversationIdRef.current === conversationId)
-          setExecJobError(`Process settlement was confirmed, but canonical state refresh failed: ${reason instanceof Error ? reason.message : 'unavailable'}. The command was not replayed.`)
-      }
-    } catch (reason) {
-      if (selectedConversationIdRef.current === conversationId)
-        setExecJobError(reason instanceof Error ? reason.message : 'Process settlement could not be confirmed; its capacity lease remains held.')
-    } finally {
-      if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
-    }
-  }
+  const { cancelExecJob, settleExecJob } = createExecJobActions({
+    selectedConversationId, cancellingExecJobId, selectedConversationIdRef, setCancellingExecJobId,
+    setExecJobError, setExecJobNotice, setExecJobs, api,
+  })
 
   return (
     active ? <WorkspaceFrame
@@ -2119,6 +1972,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                 disabled={conversationSelectionLocked || enabledProviders.length === 0}
                 id="conversation-provider"
                 onChange={(event) => void switchConversationProvider(event.target.value)}
+                title={selectedConversation.providerName}
                 value={selectedConversation.providerId}
               >
                 {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
@@ -2136,6 +1990,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || conversationModelCatalog.models.length === 0}
                 id="conversation-model"
                 onChange={(event) => switchConversationModel(event.target.value)}
+                title={selectedConversationModel ? providerModelLabel(selectedConversationModel) : selectedConversation.selectedModel}
                 value={selectedConversation.selectedModel}
               >
                 {!selectedConversationModel && (
@@ -2161,6 +2016,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || selectedReasoningEfforts.length === 0}
                 id="conversation-thinking"
                 onChange={(event) => switchConversationReasoning(event.target.value)}
+                title={selectedConversation.reasoningEffort ?? 'Provider default'}
                 value={selectedConversation.reasoningEffort ?? ''}
               >
                 {selectedReasoningEfforts === null
@@ -2182,7 +2038,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
         {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Conversation selection is locked while queued or running work exists.</p>}
         {selectedConversation && goalLedger && <GoalLedgerInspector
-          conversationId={selectedConversation.id} goalLedger={goalLedger} latestRunId={latestRun?.id} />}
+          conversationId={selectedConversation.id} goalLedger={goalLedger} />}
         {selectedConversation && conciseLatestRunStatus && (
           <p
             className={`run-status ${latestRun?.status ?? ''}`}
@@ -2250,6 +2106,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           clearConversationContext={stableClearConversationContext}
           clearingContext={clearingContext}
           compactConversation={stableCompactConversation}
+          contextEmpty={conversationContextEmpty}
           contextStatus={contextStatus}
           discardQueuedTurn={stableDiscardQueuedTurn}
           editedQueuedTurn={editedQueuedTurn}

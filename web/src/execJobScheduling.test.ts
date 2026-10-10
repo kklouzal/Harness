@@ -2,13 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { createElement } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { readFileSync } from 'node:fs'
-import { stripTypeScriptTypes } from 'node:module'
-import { ApiError } from './appApi.ts'
-import { isRecord } from './jsonValues.ts'
 import type { ExecJob, ExecJobScheduling } from './appTypes.ts'
 import { decodeExecJobScheduling, decodeExecJobsScheduling, execJobReadiness, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
-import { reconcileExecJobs, requestExecJobCancellation, requestExecJobSettlement, RuntimeInspector } from './execJobs.ts'
+import { reconcileExecJobs, RuntimeInspector } from './execJobs.ts'
+import { createExecJobActions } from './execJobActions.ts'
 
 const stamp = '2026-10-06T01:00:00Z'
 const capacity = { finiteRunning: 2, finiteLimit: 2, serviceRunning: 2, serviceLimit: 2,
@@ -60,33 +57,24 @@ test('runtime inspector shows real lane limits and says queued is not readiness'
 })
 
 test('acknowledged cancellation retains its valid receipt before malformed scheduling; POST is never replayed', async () => {
-  const source = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8')
-  const start = source.indexOf('  async function cancelExecJob(')
-  const end = source.indexOf('\n  return (', start)
-  assert.ok(start >= 0 && end > start)
-  const identifiers = ['selectedConversationId', 'cancellingExecJobId', 'setCancellingExecJobId', 'setExecJobError',
-    'requestExecJobCancellation', 'api', 'selectedConversationIdRef', 'setExecJobs', 'reconcileExecJobs',
-    'decodeExecJobScheduling', 'ExecJobSchedulingDecodeError', 'ApiError', 'execJobDetailPath', 'setExecJobNotice', 'requestExecJobSettlement', 'isRecord']
-  const js = stripTypeScriptTypes(`function make({${identifiers.join(',')}}) {${source.slice(start, end)}\n return cancelExecJob }`, { mode: 'strip' })
-  const make = new Function(js + '\nreturn make;')() as (environment: Record<string, unknown>) => (job: ExecJob) => Promise<void>
   let writes = 0
   let error: string | null = null
   let jobs = [queued]
   const deferred: Array<(current: ExecJob[]) => ExecJob[]> = []
-  const cancel = make({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
-    setExecJobNotice() {}, requestExecJobSettlement() { throw new Error('No settlement call expected') },
-    setCancellingExecJobId() {}, setExecJobError(value: string | null) { error = value },
-    requestExecJobCancellation, selectedConversationIdRef: { current: 'conversation-a' },
-    setExecJobs(update: (current: ExecJob[]) => ExecJob[]) { deferred.push(update) }, reconcileExecJobs,
-    decodeExecJobScheduling, ExecJobSchedulingDecodeError, ApiError,
-    execJobDetailPath() { throw new Error('No extra request or replay expected') },
-    async api() {
+  const { cancelExecJob } = createExecJobActions({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
+    setExecJobNotice() {}, setCancellingExecJobId() {}, setExecJobError(value: string | null) { error = value },
+    selectedConversationIdRef: { current: 'conversation-a' },
+    setExecJobs(update: (current: ExecJob[]) => ExecJob[]) { deferred.push(update) },
+    async api<T>(path: string, init?: RequestInit) {
+      // Only the cancellation POST: no extra read, settlement or replay.
+      assert.equal(init?.method, 'POST')
+      assert.match(path, /\/cancel$/)
       writes++
       return { ...queued, status: 'cancelled', completedAt: stamp,
-        scheduling: { ...scheduling, capacity: { ...capacity, queued: -1 } } }
+        scheduling: { ...scheduling, capacity: { ...capacity, queued: -1 } } } as T
     },
   })
-  await cancel(queued)
+  await cancelExecJob(queued)
   for (const update of deferred) jobs = update(jobs)
   assert.equal(writes, 1)
   assert.equal(jobs[0].status, 'cancelled')
@@ -95,28 +83,19 @@ test('acknowledged cancellation retains its valid receipt before malformed sched
 })
 
 test('actual settlement handler keeps its confirmed acknowledgment when canonical refresh fails and never replays the write', async () => {
-  const source = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8')
-  const start = source.indexOf('  async function settleExecJob(')
-  const end = source.indexOf('\n  return (', start)
-  const identifiers = ['selectedConversationId', 'cancellingExecJobId', 'setCancellingExecJobId', 'setExecJobError',
-    'setExecJobNotice', 'requestExecJobSettlement', 'api', 'selectedConversationIdRef', 'isRecord',
-    'decodeExecJobScheduling', 'execJobDetailPath', 'ExecJobSchedulingDecodeError', 'setExecJobs', 'reconcileExecJobs']
-  const js = stripTypeScriptTypes(`function make({${identifiers.join(',')}}) {${source.slice(start, end)}\n return settleExecJob }`, { mode: 'strip' })
-  const make = new Function(js + '\nreturn make;')() as (environment: Record<string, unknown>) => (job: ExecJob) => Promise<void>
   let writes = 0, reads = 0
   let error = '', notice = ''
-  const settle = make({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
+  const { settleExecJob } = createExecJobActions({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
     setCancellingExecJobId() {}, setExecJobError(value: string | null) { error = value ?? '' },
-    setExecJobNotice(value: { text: string } | null) { notice = value?.text ?? '' }, requestExecJobSettlement,
-    selectedConversationIdRef: { current: 'conversation-a' }, isRecord, decodeExecJobScheduling,
-    execJobDetailPath: () => '/fixture/detail', ExecJobSchedulingDecodeError, reconcileExecJobs,
+    setExecJobNotice(value: { text: string } | null) { notice = value?.text ?? '' },
+    selectedConversationIdRef: { current: 'conversation-a' },
     setExecJobs() { throw new Error('Failed read must not fabricate a job snapshot') },
-    async api(_path: string, init?: RequestInit) {
-      if (init?.method === 'POST') { writes++; return { jobId: queued.id, settlementConfirmed: true } }
+    async api<T>(_path: string, init?: RequestInit) {
+      if (init?.method === 'POST') { writes++; return { jobId: queued.id, settlementConfirmed: true } as T }
       reads++; throw new Error('Controlled refresh failure')
     },
   })
-  await settle(queued)
+  await settleExecJob(queued)
   assert.equal(writes, 1)
   assert.equal(reads, 1)
   assert.match(notice, /Process settlement confirmed/)

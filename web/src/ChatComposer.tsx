@@ -26,6 +26,8 @@ type ChatComposerProps = {
   uploadingAttachments: boolean
   attachmentError: string | null
   attachmentInputRef: RefObject<HTMLInputElement | null>
+  /** History is loading or empty, so there is no context to clear or compact. */
+  contextEmpty: boolean
   contextStatus: string
   latestRun: Run | null
   activeRun: Run | null
@@ -53,7 +55,7 @@ type ChatComposerProps = {
 export const ChatComposer = memo(function ChatComposer({
   selectedConversationId, messageLabel, messageContent, executionScopes, resumeRuns, editedQueuedTurn,
   queuedTurns, failedQueuedTurn, steeringQueuedTurnId, stagedAttachments, uploadingAttachments,
-  attachmentError, attachmentInputRef, contextStatus, latestRun, activeRun, pendingCompaction,
+  attachmentError, attachmentInputRef, contextEmpty, contextStatus, latestRun, activeRun, pendingCompaction,
   expandReasoningBlocks, clearingContext, manualCompacting, setComposerDrafts, setResumeRuns,
   setExpandReasoningBlocks, postMessage, cancelQueuedTurnEdit, uploadAttachments, removeStagedAttachment,
   retryFailedQueuedTurn, steerQueuedHead, beginQueuedTurnEdit, discardQueuedTurn, clearConversationContext,
@@ -243,14 +245,14 @@ export const ChatComposer = memo(function ChatComposer({
         </label>
         <button
           className="manual-compaction"
-          disabled={clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+          disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
           onClick={clearConversationContext}
           title="Keep the transcript but remove all earlier context from the next model turn."
           type="button"
         >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</button>
         <button
           className="manual-compaction"
-          disabled={clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
+          disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
           onClick={compactConversation}
           title="Summarize older conversation history using the current provider settings."
           type="button"

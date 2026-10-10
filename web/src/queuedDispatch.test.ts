@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { ApiError, mergeOrdered } from './appApi.ts'
 import { decodeRunProviderMetrics, decodeRunsProviderMetrics, retainToolCallStartsForRun, RunProviderMetricsDecodeError } from './appState.ts'
@@ -8,16 +6,11 @@ import { retainPartialAssistantForRun } from './assistantDelta.ts'
 import { createTurnRequest } from './composerSession.ts'
 import { dispatchableHead, removeDispatchedHead, shouldWaitForTerminalAfterConflict, transitionQueuedTurn, updateQueuedTurn } from './composerQueue.ts'
 
-// Execute the actual dispatch effect without loading React or a DOM. Its state
-// setters/HTTP boundaries are controlled here; rendering is tested separately.
-// The chat owner holds dispatch/upload logic; its memoized composer the markup.
-const app = ['./ChatWorkspace.tsx', './ChatComposer.tsx']
-  .map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')
-const anchor = app.indexOf('    dispatchingConversationIdsRef.current.add(conversationId)')
-const start = app.lastIndexOf('  useEffect(() => {', anchor)
-const end = app.indexOf('  function retryFailedQueuedTurn()', anchor)
-assert.ok(start >= 0 && end > start)
-const effect = stripTypeScriptTypes(app.slice(start, end), { mode: 'strip' })
+import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
+
+// Execute the chat owner's actual dispatch step without React or a DOM. Its
+// state setters/HTTP boundaries are controlled here; rendering is tested in
+// the Chromium smokes (scripts/test-app-shell.mjs covers composer paste upload).
 const flush = () => new Promise<void>((resolve) => setImmediate(resolve))
 
 for (const refreshFails of [false, true, 'invalid-metrics']) test(`dispatch guard covers asynchronous conflict recovery (${refreshFails})`, async () => {
@@ -47,7 +40,7 @@ for (const refreshFails of [false, true, 'invalid-metrics']) test(`dispatch guar
     },
     setRuns: () => {}, setChannelError: () => {}, reconcileRuns: (_current: unknown, incoming: unknown) => incoming,
   }
-  new Function(...Object.keys(bindings), effect)(...Object.values(bindings))
+  dispatchQueuedHead(bindings as never)
   await flush()
   assert.equal(requestCount, 2)
   assert.equal(guards.has('conversation'), true)
@@ -92,7 +85,7 @@ test(`accepted turn with invalid run telemetry retains its receipt without repla
     setChannelError: (_channel: string, message: string | null) => notices.push(message),
     reconcileRuns: (_current: unknown, incoming: unknown) => incoming,
   }
-  const execute = () => new Function(...Object.keys(bindings), effect)(...Object.values(bindings))
+  const execute = () => dispatchQueuedHead(bindings as never)
   execute()
   await flush()
   assert.equal(requestCount, 1)
@@ -105,10 +98,4 @@ test(`accepted turn with invalid run telemetry retains its receipt without repla
   execute()
   await flush()
   assert.equal(requestCount, 1)
-})
-
-test('composer pastes clipboard files through the shared attachment uploader', () => {
-  assert.match(app, /onPaste=\{\(event: ClipboardEvent<HTMLTextAreaElement>\) => \{\n\s+const files = Array\.from\(event\.clipboardData\.files\)\n\s+if \(files\.length === 0\) return\n\s+event\.preventDefault\(\)\n\s+void uploadAttachments\(files\)/)
-  assert.match(app, /async function uploadAttachments\(files: Iterable<File> \| null\)/)
-  assert.match(app, /Up to 6 files, 25 MiB each, 150 MiB total\. Paste files into the message box to attach them\./)
 })

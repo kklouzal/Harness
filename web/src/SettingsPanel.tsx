@@ -159,7 +159,7 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         titleId="settings-content-title"
       />
       <WorkspaceBody className="settings-body">
-        {(providerFormMode !== 'closed' || selectedRegistryProvider || settingsSection === 'connections') && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : 'Connections'} className="settings-group">
+        {(providerFormMode !== 'closed' || selectedRegistryProvider || settingsSection === 'connections') && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : undefined} className="settings-group">
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && authenticationPlugin && <ProviderAuthCard settings={settings} />}
         {providerError && <p className="error" role="alert">{providerError}</p>}
         {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
@@ -429,7 +429,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
       <div>
         <strong id="goal-ledger-deployment-title">Goal ledger</strong>
-        <span className={`status-chip ${goalLedgerDeployment.providerEligible ? 'reachable' : 'unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
+        <span className={`status-chip ${goalLedgerDeployment.mode !== 'disabled' && goalLedgerDeployment.providerEligible ? 'reachable' : 'unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
       </div>
       <p>{goalLedgerDeployment.mode === 'disabled'
         ? 'Observer calls and prompt projection are disabled.'

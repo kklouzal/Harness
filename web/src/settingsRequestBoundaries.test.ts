@@ -1,6 +1,4 @@
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { latestRequestGuard } from './appState.ts'
 import { jsonRequest } from './appApi.ts'
@@ -9,50 +7,18 @@ import {
   decodeProviderPlugins, decodeProviders, providerDraft, providerRequest, providerSupports,
   reorderedProviderIds, validateProviderDraft,
 } from './providerRegistry.ts'
+import { createProviderListLoader, createProviderRegistryActions, createRuntimeSettingsActions } from './settingsActions.ts'
 
-// Provider-list loading belongs to the shell; settings requests to the settings
-// owner; the provider form markup to its lazily loaded view.
-const source = ['./App.tsx', './SettingsWorkspace.tsx', './SettingsPanel.tsx']
-  .map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')
-function extract(begin: string, end: string) {
-  const first = source.indexOf(begin), last = source.indexOf(end, first)
-  assert.ok(first >= 0 && last > first, `Actual App methods exist: ${begin}`)
-  return source.slice(first, last)
+// The shell's provider-list loader and the settings owner's actual actions, all
+// created from one controlled environment exactly as one render creates them.
+function create(environment: Record<string, any>): Record<string, (...args: any[]) => any> {
+  const loadProviders = createProviderListLoader(environment as never)
+  return {
+    loadProviders,
+    ...createProviderRegistryActions({ ...environment, loadProviders } as never),
+    ...createRuntimeSettingsActions(environment as never),
+  }
 }
-const methods = extract('  async function loadProviders(', '  async function loadProviderPlugins(') +
-  extract('  async function loadRuntimeSettings()', '  async function loadHttpsAutomation()') +
-  extract('  function openProviderForm(', '  function refreshRegistryProviderStatus(') +
-  extract('  async function saveRuntimeSettings(', '  function updateSettingsPercentage(')
-const keys = [
-  'providers', 'providerPlugins', 'providerMutation', 'providerFormMode', 'editingProviderId', 'providerForm',
-  'providerMutationPendingRef', 'providerDeletionPendingRef', 'providerLoadGenerationRef', 'providerEditorGenerationRef',
-  'providerFormReturnFocusRef', 'selectedSettingsProviderIdRef', 'selectedAgentIdRef',
-  'setProvidersLoading', 'setProviderError', 'setProviders', 'setSelectedSettingsProviderId', 'setSettingsRegistry',
-  'setAuthenticationPluginType', 'setRegistryProviderStatus', 'setRegistryStatusLoading', 'setEditingProviderId',
-  'setProviderForm', 'setProviderFormErrors', 'setProviderNotice', 'setProviderFormMode', 'setProviderMutation',
-  'setProviderModelCatalog', 'setProviderModelCatalogLoading', 'setProviderDiscoveryConnectionStatus',
-  'setProviderStatus', 'setGoalLedgerDeployment', 'setConversations', 'setContextEstimate',
-  'acknowledgeContextControlChange',
-  'refreshRegistryProviderStatus', 'api', 'decodeProviders', 'latestRequestGuard', 'providerSupports',
-  'providerDraft', 'validateProviderDraft', 'providerRequest', 'jsonRequest', 'reorderedProviderIds',
-  'providerDeletionBlocker', 'providerDeletionConfirmation', 'providerDeletionPath', 'HTMLElement', 'window', 'document',
-  'runtimeSettings', 'settingsSaving', 'settingsTokens', 'settingsValidation', 'settingsValidationTarget',
-  'settingsRequestGenerationRef', 'settingsWritePendingRef', 'setSettingsLoading', 'reservePercentage', 'providerStatus', 'setSettingsPercentage',
-  'settingsForegroundExecSeconds', 'settingsBackgroundExecSeconds', 'settingsInteractiveSessionLimit',
-  'settingsArchiveSummaryCharacters', 'settingsRecentSummaryCharacters', 'settingsGoalLedgerMaxTokens',
-  'settingsGoalLedgerMode', 'settingsGoalLedgerEnableThinking', 'settingsCompactionEnableThinking',
-  'settingsGoalLedgerPromptCaching', 'settingsCompactionPromptCaching', 'settingsMemoryPromptCaching', 'settingsSkillLearningPromptCaching',
-  'setSettingsSaving', 'setSettingsError', 'setSettingsStatus', 'setRuntimeSettings', 'setSettingsTokens',
-  'setSettingsForegroundExecSeconds', 'setSettingsBackgroundExecSeconds', 'setSettingsInteractiveSessionLimit',
-  'setSettingsArchiveSummaryCharacters', 'setSettingsRecentSummaryCharacters', 'setSettingsGoalLedgerMaxTokens',
-  'setSettingsGoalLedgerMode', 'setSettingsGoalLedgerEnableThinking', 'setSettingsCompactionEnableThinking',
-  'setSettingsGoalLedgerPromptCaching', 'setSettingsCompactionPromptCaching', 'setSettingsMemoryPromptCaching', 'setSettingsSkillLearningPromptCaching',
-]
-const create = new Function(stripTypeScriptTypes(`function create({${keys.join(',')}}) {
-${methods}
-return { loadProviders, openProviderForm, closeProviderForm, saveProvider, mutateProvider,
-  deleteProvider, reorderProvider, saveRuntimeSettings, loadRuntimeSettings }
-}`, { mode: 'strip' }) + '\nreturn create;')() as (env: Record<string, any>) => Record<string, (...args: any[]) => any>
 const idA = '10000000-0000-0000-0000-000000000001', idB = '10000000-0000-0000-0000-000000000002'
 const plugins = decodeProviderPlugins([{
   type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: ['health'],
@@ -243,13 +209,7 @@ test('rejected provider update leaves its form available and does not claim save
   assert.equal(f.refs.providerMutationPendingRef.current, false)
 })
 
-test('provider draft controls cannot be edited while an admitted mutation is pending', () => {
-  const form = source.slice(source.indexOf('<form aria-labelledby="provider-form-title"'), source.indexOf('</form>', source.indexOf('<form aria-labelledby="provider-form-title"')))
-  const fields = [...form.matchAll(/<input\b[^]*?(?=\s(?:aria-|className|id=|type=|checked=|value=|maxLength=))/g)]
-  assert.ok(fields.length >= 6)
-  assert.equal((form.match(/<input /g) ?? []).length, (form.match(/<input disabled=\{providerMutation !== null\}/g) ?? []).length)
-  assert.match(form, /disabled=\{providerFormMode === 'edit' \|\| providerMutation !== null\}/)
-})
+// Draft controls disabled during an admitted mutation: scripts/test-app-shell.mjs.
 
 const savedRuntime = (mode: string | null) => ({ revision: 2, reservedCompletionTokens: 4096,
   foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,

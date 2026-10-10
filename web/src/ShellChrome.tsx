@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, type KeyboardEvent } from 'react'
 import type { Agent, CurrentUser, Health, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
@@ -15,6 +15,15 @@ type ShellHeaderProps = {
   providerStatus: ProviderStatus | null
   currentUser: CurrentUser | null
   selectView: (view: WorkspaceViewId) => void
+}
+
+/** Escape closes the open status disclosure and returns focus to its summary. */
+function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
+  const details = event.currentTarget
+  if (event.key !== 'Escape' || !details.open) return
+  event.preventDefault()
+  details.open = false
+  details.querySelector('summary')?.focus()
 }
 
 /** Brand, primary navigation and the system status menu. */
@@ -41,8 +50,10 @@ export const ShellHeader = memo(function ShellHeader({
           </button>
         ))}
       </nav>
-      <details className="system-status">
+      <details className="system-status" onKeyDown={closeStatusOnEscape}>
         <summary>
+          {/* Narrow layouts hide the summary's spans and model; this name stays. */}
+          <small className="visually-hidden">System status: </small>
           <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' ? 'checking' : 'ready'}`} aria-hidden="true" />
           <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
           <span className="status-provider">{providerStatus?.provider ?? 'Provider checking'}</span>

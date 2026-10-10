@@ -1,4 +1,6 @@
-import type { Dispatch, RefObject, SetStateAction } from 'react'
+import { memo, useCallback, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
+import { browseWikiTopic, showNextWikiTopics, showPreviousWikiTopics } from './memoryWikiRequests.ts'
 import type { WikiLinks } from './wikiNavigation.ts'
 import { WikiTopicTree } from './WikiTopicTree.tsx'
 import { MemoryIndexPanel } from './MemoryIndexPanel.tsx'
@@ -17,6 +19,10 @@ import {
   WorkspaceHeader,
   WorkspaceRail,
 } from './AppPrimitives.tsx'
+
+// Search typing and maintenance refreshes re-render the panel; an unchanged
+// article must not re-parse its markdown.
+const WikiArticleBody = memo(MessageBody)
 
 export type MemoryWikiPanelProps = {
   selectedAgent: Agent | null
@@ -52,6 +58,9 @@ export function MemoryWikiPanel({
   wikiPages, wikiQuery, wikiQueryInput, setSelectedWikiPageId, setWikiAfter, setWikiLoading,
   setWikiMaintenanceRefresh, setWikiNext, setWikiQuery, setWikiQueryInput, setWikiRefresh,
 }: MemoryWikiPanelProps) {
+  // Identity-stable so the article's markdown is not re-parsed on panel updates.
+  const paging = { wikiNext, wikiAfter, wikiCursorHistory, wikiPageNavigationPending, setWikiLoading, setWikiAfter, setWikiNext }
+  const navigateWikiLink = useCallback((path: string) => setSelectedWikiPageId(`wiki:${path}`), [setSelectedWikiPageId])
   return (
     <WorkspaceFrame
       labelledBy="memory-wiki-title"
@@ -60,7 +69,7 @@ export function MemoryWikiPanel({
         <WorkspaceRail className="memory-wiki-rail" labelledBy="memory-wiki-title">
           <WorkspaceHeader
             actions={<>
-              {selectedAgent && <button aria-label="Refresh memory wiki pages" disabled={wikiLoading} onClick={() => setWikiRefresh((value) => value + 1)} type="button">Refresh pages</button>}
+              {selectedAgent && <button disabled={wikiLoading} onClick={() => setWikiRefresh((value) => value + 1)} type="button">Refresh pages</button>}
               <span className="count-badge" aria-label={`${wikiPages.length} loaded wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`}>{wikiPages.length}</span>
             </>}
             eyebrow={selectedAgent ? `Agent · ${selectedAgent.name}` : 'No agent selected'}
@@ -71,13 +80,13 @@ export function MemoryWikiPanel({
           {selectedAgent && <details className="wiki-maintenance" aria-label="Memory maintenance status">
             <summary><span><strong>Maintenance</strong><small>{wikiMaintenance ? `${wikiMaintenance.pageCount} pages · ${wikiMaintenance.dreamBacklog} awaiting review` : wikiMaintenanceUnavailable ? 'Unavailable' : 'Loading…'}</small></span></summary>
             <div className="wiki-maintenance-body">
-              <button aria-label="Refresh memory maintenance status" className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh status</button>
+              <button className="wiki-maintenance-refresh" onClick={() => setWikiMaintenanceRefresh((value) => value + 1)} type="button">Refresh status</button>
               {wikiMaintenance?.curation && <div className="wiki-curation-status">
                 <strong>Curation · {wikiMaintenance.curation.state.replaceAll('_', ' ')}</strong>
                 <small>{wikiMaintenance.curation.readyExplicit} due explicit edits · {wikiMaintenance.curation.readyDream} due Dream candidates · {wikiMaintenance.curation.processing} processing · {wikiMaintenance.curation.delayed} delayed · {wikiMaintenance.curation.failed} failed</small>
                 <small>Due work may still be behind an earlier ordered edit. {wikiMaintenance.curation.oldestReadyAt ? `Oldest due: ${new Date(wikiMaintenance.curation.oldestReadyAt).toLocaleString()}. ` : ''}{wikiMaintenance.curation.nextRetryAt ? `Next retry eligibility: ${new Date(wikiMaintenance.curation.nextRetryAt).toLocaleString()}.` : ''}</small>
                 {wikiMaintenance.curation.state === 'ordered_head_backoff' && wikiMaintenance.curation.headLastError && <small>
-                  Ordered head last failed with {wikiMaintenance.curation.headLastError}.{wikiMaintenance.curation.headLastError === 'provider_unavailable' ? ' The curator provider is unavailable: requests stay pending without using their attempt budget and retry at most every 15 minutes until it recovers.' : ''}
+                  Ordered head last failed: {maintenanceFailureLabel(wikiMaintenance.curation.headLastError)}.{wikiMaintenance.curation.headLastError === 'provider_unavailable' ? ' The curator provider is unavailable: requests stay pending without using their attempt budget and retry at most every 15 minutes until it recovers.' : ''}
                 </small>}
                 <small>{wikiMaintenance.curation.applied} applied · {wikiMaintenance.curation.alreadyRepresented} already represented · {wikiMaintenance.curation.notRetained} explicitly not retained. Legacy completed work may lack these dispositions.</small>
                 {wikiMaintenance.curation.failed > 0 && <small className="error">
@@ -103,8 +112,8 @@ export function MemoryWikiPanel({
               {wikiMaintenance.dream && <small>{wikiMaintenance.dream.processedCount} stage-message reviews completed · {wikiMaintenance.dream.attempts} consecutive failed attempts</small>}
               {wikiMaintenance.consolidation && <small>{wikiMaintenance.consolidation.processedCount} pages reviewed · {wikiMaintenance.consolidation.databasePages}/{wikiMaintenance.consolidation.databasePageLimit} database-only pages · {wikiMaintenance.consolidation.candidateCount} candidates · {wikiMaintenance.consolidation.chunkCount} bounded chunks · {wikiMaintenance.consolidation.ambiguousCount} retained conservatively · {wikiMaintenance.consolidation.attempts} failed attempts{wikiMaintenance.consolidation.embeddingUnavailable ? ' · semantic routing unavailable this window' : ''}</small>}
               {wikiMaintenance.consolidationProgress?.lastFullSweepAt && <small>Last full assurance sweep {new Date(wikiMaintenance.consolidationProgress.lastFullSweepAt).toLocaleString()} · unchanged pages rotate every {wikiMaintenance.consolidationAssuranceDays} days.</small>}
-              {wikiMaintenance.dream?.lastError && <small className="error">Dreaming · {wikiMaintenance.dream.lastError}</small>}
-              {wikiMaintenance.consolidation?.lastError && <small className="error">Consolidation · {wikiMaintenance.consolidation.lastError}</small>}
+              {wikiMaintenance.dream?.lastError && <small className="error" title={wikiMaintenance.dream.lastError}>Dreaming · {maintenanceFailureLabel(wikiMaintenance.dream.lastError)}</small>}
+              {wikiMaintenance.consolidation?.lastError && <small className="error" title={wikiMaintenance.consolidation.lastError}>Consolidation · {maintenanceFailureLabel(wikiMaintenance.consolidation.lastError)}</small>}
               </>}
             </div>
           </details>}
@@ -125,8 +134,8 @@ export function MemoryWikiPanel({
             </div>
             <div className="wiki-topic-footer">
               <div className="wiki-pagination">
-                <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => { if (!wikiPageNavigationPending.current && wikiCursorHistory.current.length) { wikiPageNavigationPending.current = true; setWikiLoading(true); setWikiAfter(wikiCursorHistory.current.pop() ?? null) } }}>Previous topics</button>
-                <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => { if (wikiNext && !wikiPageNavigationPending.current) { wikiPageNavigationPending.current = true; setWikiLoading(true); wikiCursorHistory.current.push(wikiAfter); setWikiAfter(wikiNext); setWikiNext(null) } }}>Next topics</button>
+                <button type="button" disabled={!selectedAgent || wikiLoading || wikiCursorHistory.current.length === 0} onClick={() => showPreviousWikiTopics(paging)}>Previous topics</button>
+                <button type="button" disabled={!selectedAgent || wikiLoading || !wikiNext} onClick={() => showNextWikiTopics(paging)}>Next topics</button>
               </div>
               {selectedAgent && <small>Folders are derived from page paths.</small>}
             </div>
@@ -140,8 +149,8 @@ export function MemoryWikiPanel({
         {!wikiPageLoading && wikiLoading && !selectedWikiPage && <WorkspaceEmptyState announce description="Fetching this agent’s durable memory pages." title="Loading wiki pages…" />}
         {!wikiPageLoading && selectedWikiPage && <>
           <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${new Date(selectedWikiPage.updatedAt).toLocaleString()}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
-          <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => { const path = parts.slice(0, index + 1).join('/'); wikiCursorHistory.current = []; setWikiQueryInput(path); setWikiQuery(path); setWikiAfter(null) }}>{segment}</button>)}</nav>
-            <MessageBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={path => setSelectedWikiPageId(`wiki:${path}`)} />
+          <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => browseWikiTopic({ wikiCursorHistory, setWikiQueryInput, setWikiQuery, setWikiAfter }, parts.slice(0, index + 1).join('/'))}>{segment}</button>)}</nav>
+            <WikiArticleBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={navigateWikiLink} />
             <aside className="wiki-link-inspection" aria-label="Wiki organization and links">
               {!wikiLinks ? <small>Link and structure inspection is pending or unavailable; article content remains usable.</small> : <>
                 {wikiLinks.lint.map((issue, index) => <p key={index}><strong>{issue.code}</strong>: {issue.message}</p>)}

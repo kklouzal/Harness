@@ -1,41 +1,23 @@
-import { decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint } from './wikiNavigation.ts'
 import assert from 'node:assert/strict'
-import { readFileSync } from 'node:fs'
-import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
-import { reconcileMemoryWikiSelection } from './memoryWikiState.ts'
+import {
+  browseWikiTopic,
+  showNextWikiTopics,
+  showPreviousWikiTopics,
+  startWikiDirectoryRead,
+  startWikiLinksRead,
+  startWikiMaintenanceRead,
+  startWikiPageRead,
+} from './memoryWikiRequests.ts'
 
-// The request effects live in the always-mounted owner; the paging/breadcrumb
-// handlers in its lazily loaded view.
-const source = process.env.HARNESS_WIKI_REQUEST_TEST_SOURCE
-  ? readFileSync(process.env.HARNESS_WIKI_REQUEST_TEST_SOURCE, 'utf8')
-  : ['./MemoryWikiWorkspace.tsx', './MemoryWikiPanel.tsx'].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')
+// The Memory Wiki owner's actual effect bodies, run without React: each call is
+// one effect execution and returns its cleanup.
 type Kind = 'maintenance' | 'list' | 'page' | 'links'
-const requestTypes: Record<Kind, string> = {
-  maintenance: 'void api<MemoryMaintenanceStatus>',
-  list: 'void api<WikiDirectoryPage>',
-  page: 'void api<MemoryWikiPage>',
-  links: 'void api<WikiLinks>',
+const effects = {
+  maintenance: startWikiMaintenanceRead, list: startWikiDirectoryRead, page: startWikiPageRead, links: startWikiLinksRead,
 }
-
 function effect(kind: Kind) {
-  const call = source.indexOf(requestTypes[kind])
-  assert.ok(call >= 0, `${kind} effect request must exist`)
-  const start = source.lastIndexOf('  useEffect(() => {', call)
-  const end = source.indexOf('\n  }, [', call)
-  assert.ok(start >= 0 && end > start, `${kind} effect boundaries must exist`)
-  const body = source.slice(start + '  useEffect(() => {'.length, end)
-  const identifiers = [
-    'active', 'selectedAgentId', 'selectedWikiPageId', 'selectedWikiPage', 'wikiQuery', 'wikiRefresh',
-    'decodeWikiLinks', 'setWikiLinks',
-    'wikiAfter', 'wikiDirectoryOwner', 'wikiCursorHistory', 'wikiPageNavigationPending', 'decodeWikiDirectory', 'wikiPageEndpoint', 'setWikiAfter', 'setWikiNext',
-    'wikiListGenerationRef', 'wikiPageGenerationRef', 'api', 'reconcileMemoryWikiSelection',
-    'initialWorkspaceNavigationRef',
-    'setWikiMaintenance', 'setWikiMaintenanceUnavailable', 'setWikiLoading', 'setWikiPageLoading',
-    'setWikiPages', 'setSelectedWikiPageId', 'setSelectedWikiPage', 'setWikiError',
-  ]
-  const js = stripTypeScriptTypes(`function effect({${identifiers.join(',')}}) {${body}\n}`, { mode: 'strip' })
-  return new Function(js + '\nreturn effect;')() as (environment: Record<string, unknown>) => (() => void) | undefined
+  return (environment: Record<string, unknown>) => effects[kind](environment as never)
 }
 
 function fixture() {
@@ -54,10 +36,9 @@ function fixture() {
   const environment: Record<string, unknown> = {
     active: true, selectedAgentId: 'agent-a', selectedWikiPageId: 'page-a',
     wikiQuery: '', wikiRefresh: 0, wikiAfter: null, wikiDirectoryOwner: { current: '' }, wikiCursorHistory: { current: [] }, wikiPageNavigationPending: { current: false },
-    decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, selectedWikiPage: state.selectedWikiPage,
+    selectedWikiPage: state.selectedWikiPage,
     wikiListGenerationRef: { current: 0 }, wikiPageGenerationRef: { current: 0 },
     initialWorkspaceNavigationRef: { current: null },
-    reconcileMemoryWikiSelection,
     api: (path: string, init: { signal: AbortSignal }) => new Promise((resolve, reject) => {
       pending.push({ path, signal: init.signal, resolve, reject })
     }),
@@ -128,12 +109,12 @@ test('beginning a list reload invalidates an old page before React commits a new
   pageCleanup!(); listCleanup!()
 })
 
-test('empty/error presentation and manual refresh correspond to the bounded page request', () => {
-  assert.match(source, /\[active, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter\]/)
-  assert.match(source, /aria-label="Refresh memory wiki pages"/)
-  assert.match(source, /!wikiLoading && !wikiError && wikiPages\.length === 0/)
-  assert.match(source, /Next topics/); assert.match(source, /No more matching pages at this cursor/)
-  assert.match(source, /new URLSearchParams\(\{ limit: '50' \}\)/)
+// Rendered empty/refresh/paging controls are exercised in scripts/test-app-shell.mjs.
+test('each directory read requests one bounded page', () => {
+  const f = fixture()
+  const cleanup = effect('list')(f.environment)
+  assert.equal(new URL(f.pending[0].path, 'https://example.invalid').searchParams.get('limit'), '50')
+  cleanup!()
 })
 
 test('live results preserve owner/agent route escaping and selection behavior', async () => {
@@ -186,11 +167,8 @@ test('internal link navigation uses the owned path endpoint and leaves the ordin
 })
 
 function navigation(label: 'Next topics' | 'Previous topics') {
-  const end = source.indexOf(`}>${label}</button>`)
-  const start = source.lastIndexOf('onClick={() => ', end)
-  assert.ok(start >= 0 && end > start)
-  const body = source.slice(start + 'onClick={() => '.length, end)
-  return new Function('environment', `const {wikiNext, wikiAfter, wikiCursorHistory, wikiPageNavigationPending, setWikiLoading, setWikiAfter, setWikiNext} = environment; ${body}`) as (environment: Record<string, unknown>) => void
+  const click = label === 'Next topics' ? showNextWikiTopics : showPreviousWikiTopics
+  return (environment: Record<string, unknown>) => click(environment as never)
 }
 
 test('repeated next clicks before React renders cannot push a duplicate cursor', () => {
@@ -273,14 +251,7 @@ test('revisiting the current topic from a later directory page clears obsolete P
   const f = fixture()
   f.environment.wikiCursorHistory = { current: [null] }
   f.state.wikiAfter = 'later-page'
-  const marker = source.indexOf('className="wiki-breadcrumbs"')
-  const start = source.indexOf('onClick={() => {', marker)
-  const end = source.indexOf('}}>{segment}', start)
-  assert.ok(marker >= 0 && start > marker && end > start)
-  const body = source.slice(start + 'onClick={() => {'.length, end)
-  const onClick = new Function('environment', `const {parts, index, wikiCursorHistory, setWikiQueryInput, setWikiQuery, setWikiAfter, setWikiNext} = environment; ${body}`)
-  onClick({ ...f.environment, parts: ['systems', 'database'], index: 0,
-    setWikiQueryInput() {}, setWikiQuery() {} })
+  browseWikiTopic({ ...f.environment, setWikiQueryInput() {}, setWikiQuery() {} } as never, 'systems')
   assert.equal(f.state.wikiAfter, null)
   assert.deepEqual((f.environment.wikiCursorHistory as {current: unknown[]}).current, [])
   // An obsolete null cursor previously set loading without changing wikiAfter,
