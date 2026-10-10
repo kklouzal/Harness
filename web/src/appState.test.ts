@@ -23,7 +23,6 @@ import {
   releaseRequest,
   relevantError,
   RunProviderMetricsDecodeError,
-  selectionMatches,
   setErrorChannel,
   shouldSubmitComposerKey,
   toolBubblePresentation,
@@ -123,11 +122,6 @@ test('live attention invalidates a delayed initial snapshot without suppressing 
     controller.abort()
     assert.equal(initialIsCurrent(), false)
   }
-})
-
-test('conversation creation completion is accepted only for the still-selected agent', () => {
-  assert.equal(selectionMatches('agent-a', 'agent-a'), true)
-  assert.equal(selectionMatches('agent-a', 'agent-b'), false)
 })
 
 test('composer plain Enter submits', () => {

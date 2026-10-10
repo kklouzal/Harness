@@ -172,10 +172,6 @@ export function relevantError(
   return error.message
 }
 
-export function selectionMatches(targetId: string, selectedId: string | null): boolean {
-  return targetId === selectedId
-}
-
 export function shouldSubmitComposerKey(
   key: string,
   shiftKey: boolean,

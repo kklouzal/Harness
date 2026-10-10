@@ -109,7 +109,7 @@ export function notificationText(notification: HarnessNotification) {
   }
 }
 
-export async function registerHarnessServiceWorker(): Promise<ServiceWorkerRegistration | null> {
+async function registerHarnessServiceWorker(): Promise<ServiceWorkerRegistration | null> {
   if (!window.isSecureContext || !('serviceWorker' in navigator)) return null
   const registration = await navigator.serviceWorker.register('/service-worker.js', { scope: '/' })
   await waitForActiveWorker(registration)

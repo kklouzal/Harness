@@ -5,7 +5,6 @@ import {
   createChatScrollState,
   forceChatScrollToBottom,
   layoutChatScroll,
-  shouldForceChatScrollAfterSubmit,
   updateChatScrollFromUser,
   type ChatScrollMetrics,
   type ChatScrollState,
@@ -131,7 +130,6 @@ test('a valid send immediately forces an unlocked chat to full bottom and follow
   const initial = layout(createChatScrollState(), metrics(600))
   const unlocked = updateChatScrollFromUser(initial.state, metrics(250))
   assert.equal(unlocked.bottomLocked, false)
-  assert.equal(shouldForceChatScrollAfterSubmit('Send this'), true)
 
   const submitted = forceChatScrollToBottom(
     unlocked,
@@ -148,15 +146,6 @@ test('a valid send immediately forces an unlocked chat to full bottom and follow
   assert.equal(afterStreamGrowth.scrollTop, 1_250)
   assert.equal(afterStreamGrowth.state.lastScrollTop, 1_250)
   assert.equal(afterStreamGrowth.state.bottomLocked, true)
-})
-
-test('an empty submission does not request a force or change unlocked scroll state', () => {
-  const initial = layout(createChatScrollState(), metrics(600))
-  const unlocked = updateChatScrollFromUser(initial.state, metrics(250))
-
-  assert.equal(shouldForceChatScrollAfterSubmit('  \n '), false)
-  assert.equal(unlocked.bottomLocked, false)
-  assert.equal(unlocked.lastScrollTop, 250)
 })
 
 test('switching or reloading a conversation resets follow and settles at its bottom', () => {

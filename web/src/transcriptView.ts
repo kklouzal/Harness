@@ -75,27 +75,3 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
     )),
   )
 }
-
-export function transcriptNodes<
-  Message extends SequencedMessage & { id: string },
-  Tool extends SequencedTool & { id: string },
-  Reasoning extends SequencedReasoning & { id: string },
-  FailedRun extends SequencedRunError = SequencedRunError,
-  Compaction extends SequencedCompaction = SequencedCompaction,
->(
-  messages: Message[],
-  tools: Tool[],
-  renderMessage: (message: Message) => ReactNode,
-  renderToolGroup: (tools: Tool[]) => ReactNode,
-  reasoning: Reasoning[] = [],
-  renderReasoning: (reasoning: Reasoning) => ReactNode = () => null,
-  failedRuns: FailedRun[] = [],
-  renderFailure: (run: FailedRun) => ReactNode = () => null,
-  compactions: Compaction[] = [],
-  renderCompaction: (compaction: Compaction) => ReactNode = () => null,
-): ReactNode {
-  return renderTranscript(
-    prepareTranscript(messages, tools, reasoning, failedRuns, compactions),
-    renderMessage, renderToolGroup, renderReasoning, renderFailure, renderCompaction,
-  )
-}

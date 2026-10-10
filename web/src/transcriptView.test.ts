@@ -1,9 +1,19 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { createElement } from 'react'
+import { createElement, type ReactNode } from 'react'
 import { renderToStaticMarkup } from 'react-dom/server'
-import { transcriptNodes } from './transcriptView.ts'
+import { prepareTranscript, renderTranscript } from './transcriptView.ts'
 import { hasTerminalRunError } from './transcript.ts'
+
+// The production seam: App prepares rows once, then renders only the supplied rows.
+const transcriptNodes = (
+  messages: Parameters<typeof prepareTranscript>[0], tools: Parameters<typeof prepareTranscript>[1],
+  renderMessage: (message: any) => ReactNode, renderToolGroup: (tools: any[]) => ReactNode,
+  reasoning: Parameters<typeof prepareTranscript>[2] = [], renderReasoning: (reasoning: any) => ReactNode = () => null,
+  failedRuns: Parameters<typeof prepareTranscript>[3] = [], renderFailure: (run: any) => ReactNode = () => null,
+  compactions: Parameters<typeof prepareTranscript>[4] = [], renderCompaction: (compaction: any) => ReactNode = () => null,
+) => renderTranscript(prepareTranscript(messages, tools, reasoning, failedRuns, compactions),
+  renderMessage, renderToolGroup, renderReasoning, renderFailure, renderCompaction)
 
 test('shows terminal cleanup errors without treating healthy or active runs as failures', () => {
   const runs = [
