@@ -100,6 +100,57 @@ public sealed class CronToolsTests
             out _, out _));
     }
 
+    // Production cron_edit rejections named a rule but not which fields to change. Removal
+    // stays strict (it is destructive), but every rejection now says exactly what to send.
+    [Theory]
+    [InlineData("{\"action\":\"remove\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"expected_revision\":2,\"prompt\":\"x\",\"interval_seconds\":60}",
+        "drop prompt, interval_seconds, or use action 'edit'")]
+    [InlineData("{\"action\":\"remove\",\"job_id\":\"11111111-1111-4111-8111-111111111111\"}", "requires expected_revision;")]
+    [InlineData("{\"action\":\"edit\",\"expected_revision\":2,\"prompt\":\"x\"}", "requires job_id;")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"Missing cadence\"}", "also requires interval_seconds,")]
+    [InlineData("{\"action\":\"create\"}", "also requires prompt and interval_seconds,")]
+    [InlineData("{\"action\":\"create\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"prompt\":\"x\",\"interval_seconds\":60}", "use action 'edit'")]
+    [InlineData("{\"action\":\"edit\",\"job_id\":\"11111111-1111-4111-8111-111111111111\",\"expected_revision\":2}", "at least one field to change")]
+    [InlineData("{\"action\":\"create\",\"prompt\":\"x\",\"interval_seconds\":30}", "for example 3600 for hourly")]
+    public void EditRejectionsNameTheFieldsToChange(string json, string expected)
+    {
+        Assert.False(CronTools.TryParseEditArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains(expected, error, StringComparison.Ordinal);
+    }
+
+    // Schema bounds and validator bounds are one contract: each advertised edge parses
+    // and the value just beyond it is rejected.
+    [Theory]
+    [InlineData("list", "limit")]
+    [InlineData("list", "offset")]
+    [InlineData("edit", "interval_seconds")]
+    public void SchemaBoundsMatchTheValidator(string tool, string field)
+    {
+        var definition = tool == "list" ? CronTools.ListToolDefinition : CronTools.EditToolDefinition;
+        var schema = definition.InputSchema.GetProperty("properties").GetProperty(field);
+        Assert.Equal("integer", schema.GetProperty("type").GetString());
+        var minimum = schema.GetProperty("minimum").GetInt32();
+        var maximum = schema.GetProperty("maximum").GetInt32();
+        bool Parse(int value) => tool == "list"
+            ? CronTools.TryParseListArguments($"{{\"{field}\":{value}}}", out _, out _)
+            : CronTools.TryParseEditArguments(
+                $"{{\"action\":\"create\",\"prompt\":\"Check.\",\"{field}\":{value}}}", out _, out _);
+        Assert.True(Parse(minimum));
+        Assert.True(Parse(maximum));
+        Assert.False(Parse(minimum - 1));
+        Assert.False(Parse(maximum + 1));
+    }
+
+    [Fact]
+    public void RevisionAliasTargetsTheOnlyDeclaredConcurrencyField()
+    {
+        var alias = Assert.Single(CronTools.ArgumentAliases);
+        Assert.Equal(("revision", "expected_revision"), (alias.Key, alias.Value));
+        Assert.True(CronTools.EditToolDefinition.InputSchema.GetProperty("properties").TryGetProperty(alias.Value, out _));
+        Assert.False(CronTools.EditToolDefinition.InputSchema.GetProperty("properties").TryGetProperty(alias.Key, out _));
+    }
+
     [Fact]
     public void PromptPreviewIsCompactAndDeterministic()
     {

@@ -1,6 +1,6 @@
 using System.Text.Json;
 
-internal sealed record ContextCompactArguments(string? Hint);
+internal sealed record ContextCompactArguments(string? Hint, string? Note = null);
 
 internal static class ContextTools
 {
@@ -65,6 +65,7 @@ internal static class ContextTools
         using (document)
         {
             string? hint = null;
+            string? note = null;
             if (document.RootElement.TryGetProperty("hint", out var value))
             {
                 string? text = null;
@@ -77,16 +78,25 @@ internal static class ContextTools
                         return false;
                     }
                 }
-                if (text is null
-                    || string.IsNullOrWhiteSpace(text)
-                    || text.EnumerateRunes().Count() > MaxHintCharacters)
+                // An empty or null hint carries no preservation priority, which is
+                // exactly the omitted-hint request; compaction already ignores blanks.
+                if (value.ValueKind == JsonValueKind.Null || text is not null && string.IsNullOrWhiteSpace(text))
                 {
-                    error = $"context_compact hint must be a nonblank string of at most {MaxHintCharacters} characters; omit it when unnecessary.";
+                    note = "Ignored the empty hint; omit hint when there are no preservation priorities.";
+                }
+                else if (text is null)
+                {
+                    error = "context_compact hint must be a string, for example {\"hint\":\"Keep the failing test names.\"}, or omitted.";
                     return false;
                 }
-                hint = text.Trim();
+                else if (text.EnumerateRunes().Count() > MaxHintCharacters)
+                {
+                    error = $"context_compact hint must be at most {MaxHintCharacters} characters; shorten it to the key preservation priorities or omit it.";
+                    return false;
+                }
+                else hint = text.Trim();
             }
-            arguments = new(hint);
+            arguments = new(hint, note);
             return true;
         }
     }

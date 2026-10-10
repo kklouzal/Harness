@@ -56,14 +56,26 @@ public sealed class ContextToolsTests
         Assert.Equal("Preserve exact migration ID.", args!.Hint);
     }
 
+    // Production calls sent an empty hint four times and were rejected. A blank hint
+    // carries no preservation priority, which is exactly the omitted-hint request.
     [Theory]
     [InlineData("{\"hint\":null}")]
+    [InlineData("{\"hint\":\"\"}")]
+    [InlineData("{\"hint\":\" \\n\\t\"}")]
+    public void CompactTreatsABlankHintAsOmittedAndReportsIt(string json)
+    {
+        Assert.True(ContextTools.TryParseCompactArguments(json, out var args, out var error), error);
+        Assert.Null(args!.Hint);
+        Assert.Contains("omit hint", args.Note, StringComparison.Ordinal);
+        Assert.True(ContextTools.TryParseCompactArguments("{}", out args, out _));
+        Assert.Null(args!.Note);
+    }
+
+    [Theory]
     [InlineData("{\"hint\":true}")]
     [InlineData("{\"hint\":1}")]
     [InlineData("{\"hint\":[]}")]
     [InlineData("{\"hint\":{}}")]
-    [InlineData("{\"hint\":\"\"}")]
-    [InlineData("{\"hint\":\" \\n\\t\"}")]
     [InlineData("{\"hint\":\"a\",\"hint\":\"b\"}")]
     [InlineData("{\"hint\":\"a\",\"h\\u0069nt\":\"b\"}")]
     [InlineData("{\"force\":true}")]

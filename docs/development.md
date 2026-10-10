@@ -45,6 +45,8 @@ When a received tool call fails, return its failure through the matching tool re
 
 Recovery belongs to the workflow that owns the operation. Keep attempts, deadlines, input bounds and usage accounting explicit; validate before mutation, and distinguish correctable submissions from cancellation, provider failures and uncertain side effects. Do not fabricate a tool response when no trustworthy call was received.
 
+A tool may accept a non-canonical argument only when it has exactly one meaning and cannot widen scope (for example a bare memory UUID, an empty optional hint, an explicit-offset timestamp). It reports the canonical form in one short `note` on the successful result (`ToolResultNote`); destructive or security-relevant input stays strictly validated. Type coercion and argument-name aliases (`ArgumentAliases`) are not per-tool parser logic.
+
 New user requests, task guidance, historical evidence submitted to a separate summarizer, and later notifications for previously accepted background work have their own input contracts. They do not replace the original tool response. For Chat Completions visual attachments, retain the textual tool receipt before adding the provider's separate visual input.
 
 ## Verification

@@ -16,27 +16,48 @@ internal static class SkillLookupTool
             { query = new { type = "string", minLength = 1, maxLength = 1024 } },
             additionalProperties = false
         }));
-    internal sealed record Arguments(string? Query);
+    internal sealed record Arguments(string? Query, string? Note = null);
     internal static bool TryParseArguments(string json, out Arguments? arguments, out string? error)
     {
         arguments = null;
-        error = "skill_lookup expects {} or one trimmed nonblank query of at most 1,024 Unicode scalar values.";
+        error = "skill_lookup arguments must be {} or {\"query\":\"<operation, tool or obstacle>\"}.";
         try
         {
             using var document = JsonDocument.Parse(json, new JsonDocumentOptions { MaxDepth = 3 });
             if (document.RootElement.ValueKind != JsonValueKind.Object) return false;
             string? query = null;
+            string? note = null;
             var seen = false;
             foreach (var property in document.RootElement.EnumerateObject())
             {
-                if (property.Name != "query" || seen || property.Value.ValueKind != JsonValueKind.String) return false;
+                if (property.Name != "query" || seen)
+                {
+                    error = $"skill_lookup accepts only one optional 'query'; remove '{TextBounds.BoundDiagnostic(property.Name, 100)}'.";
+                    return false;
+                }
                 seen = true;
-                query = property.Value.GetString();
-                if (string.IsNullOrWhiteSpace(query) || query != query.Trim()
-                    || query.EnumerateRunes().Count() > 1024) return false;
+                // An empty query names no operation, which is exactly the {} request
+                // for the current task.
+                if (property.Value.ValueKind == JsonValueKind.Null
+                    || property.Value.ValueKind == JsonValueKind.String && string.IsNullOrWhiteSpace(property.Value.GetString()))
+                {
+                    note = "Searched for the current task because query was empty; send {} for that.";
+                    continue;
+                }
+                if (property.Value.ValueKind != JsonValueKind.String)
+                {
+                    error = "skill_lookup query must be a string such as \"PostgreSQL migration failure recovery\", or omitted.";
+                    return false;
+                }
+                query = property.Value.GetString()!.Trim();
+                if (query.EnumerateRunes().Count() > 1024)
+                {
+                    error = "skill_lookup query must be at most 1,024 Unicode characters; name the operation, tool or obstacle briefly.";
+                    return false;
+                }
                 query = SkillContract.NormalizeQuery(query);
             }
-            arguments = new(query); error = null; return true;
+            arguments = new(query, note); error = null; return true;
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException or ArgumentException) { return false; }
     }

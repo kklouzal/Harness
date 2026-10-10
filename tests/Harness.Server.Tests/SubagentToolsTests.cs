@@ -75,6 +75,18 @@ public sealed class SubagentToolsTests
     }
 
     [Fact]
+    public void DescriptionAliasTargetsOnlyTheCreateTitle()
+    {
+        var alias = Assert.Single(SubagentTools.ArgumentAliases);
+        Assert.Equal(("description", "title"), (alias.Key, alias.Value));
+        var declaring = SubagentTools.ToolDefinitions.Where(tool =>
+            tool.InputSchema.GetProperty("properties").TryGetProperty(alias.Value, out _)).ToArray();
+        Assert.Equal(SubagentTools.CreateName, Assert.Single(declaring).Name);
+        Assert.All(SubagentTools.ToolDefinitions, tool =>
+            Assert.False(tool.InputSchema.GetProperty("properties").TryGetProperty(alias.Key, out _)));
+    }
+
+    [Fact]
     public void StatusCanListOrSelectAndCancelRequiresIdentity()
     {
         var id = Guid.NewGuid();

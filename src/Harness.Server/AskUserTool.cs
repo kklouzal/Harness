@@ -71,6 +71,18 @@ internal static class AskUserTool
             additionalProperties = false
         }));
 
+    // Central argument-name aliases (alias -> canonical top-level property). Common agent
+    // tool conventions (for example AskUserQuestion's question/options/multiSelect) name
+    // the same fields; each alias has exactly one meaning here. ProjectQuestion re-parses
+    // the persisted provider arguments, so those must be stored after normalization.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal)
+        {
+            ["question"] = "prompt",
+            ["options"] = "choices",
+            ["multiSelect"] = "allow_multiple"
+        };
+
     internal static bool TryParseArguments(
         string argumentsJson,
         out Arguments? arguments,
@@ -87,52 +99,105 @@ internal static class AskUserTool
                 AllowTrailingCommas = false
             });
             var root = document.RootElement;
+            if (root.ValueKind != JsonValueKind.Object)
+            {
+                error = "ask_user arguments must be one JSON object with prompt and choices.";
+                return false;
+            }
             var rootProperties = new HashSet<string>(StringComparer.Ordinal);
-            if (root.ValueKind != JsonValueKind.Object
-                || root.EnumerateObject().Any(property =>
-                    !rootProperties.Add(property.Name)
-                    || property.Name is not (
-                        "prompt" or "choices" or "allow_multiple" or
-                        "allow_custom_response"))
-                || !TryString(root, "prompt",
-                    ChannelPresentationContract.MaxQuestionPromptCharacters, out var prompt)
-                || !root.TryGetProperty("choices", out var choicesValue)
+            foreach (var property in root.EnumerateObject())
+            {
+                if (!rootProperties.Add(property.Name))
+                {
+                    error = $"ask_user arguments contain duplicate property '{TextBounds.BoundDiagnostic(property.Name, 100)}'.";
+                    return false;
+                }
+                if (property.Name is not ("prompt" or "choices" or "allow_multiple" or "allow_custom_response"))
+                {
+                    error = $"ask_user arguments contain unsupported property '{TextBounds.BoundDiagnostic(property.Name, 100)}'; " +
+                        "use only prompt, choices, allow_multiple and allow_custom_response.";
+                    return false;
+                }
+            }
+            if (!TryString(root, "prompt", ChannelPresentationContract.MaxQuestionPromptCharacters, out var prompt))
+            {
+                error = $"ask_user requires prompt: one nonblank question of at most {ChannelPresentationContract.MaxQuestionPromptCharacters} characters.";
+                return false;
+            }
+            if (!root.TryGetProperty("choices", out var choicesValue)
                 || choicesValue.ValueKind != JsonValueKind.Array
-                || choicesValue.GetArrayLength() is < 2
-                    or > ChannelPresentationContract.MaxQuestionChoices
-                || !TryBoolean(root, "allow_multiple", out var allowMultiple)
+                || choicesValue.GetArrayLength() is < 2 or > ChannelPresentationContract.MaxQuestionChoices)
+            {
+                error = $"ask_user requires choices: an array of 2 to {ChannelPresentationContract.MaxQuestionChoices} objects, " +
+                    "for example [{\"label\":\"Yes\"},{\"label\":\"No\",\"description\":\"Stop here.\"}]. " +
+                    "Use allow_custom_response for free-form answers.";
+                return false;
+            }
+            if (!TryBoolean(root, "allow_multiple", out var allowMultiple)
                 || !TryBoolean(root, "allow_custom_response", out var allowCustom))
             {
-                error = $"ask_user requires a trimmed prompt of 1 to {ChannelPresentationContract.MaxQuestionPromptCharacters} characters and 2 to {ChannelPresentationContract.MaxQuestionChoices} choices. Optional allow_multiple and allow_custom_response must be booleans; omit unknown or duplicate fields.";
+                error = "ask_user allow_multiple and allow_custom_response must be booleans (true or false) when present.";
                 return false;
             }
 
             var choices = new List<Choice>();
+            var convertedStrings = false;
+            var droppedDescriptions = false;
             foreach (var value in choicesValue.EnumerateArray())
             {
-                var choiceProperties = new HashSet<string>(StringComparer.Ordinal);
-                if (value.ValueKind != JsonValueKind.Object
-                    || value.EnumerateObject().Any(property =>
-                        !choiceProperties.Add(property.Name)
-                        || property.Name is not ("label" or "description"))
-                    || !TryString(value, "label",
-                        ChannelPresentationContract.MaxChoiceLabelCharacters, out var label)
-                    || !TryOptionalString(value, "description",
-                        ChannelPresentationContract.MaxChoiceDescriptionCharacters,
-                        out var description))
+                var number = choices.Count + 1;
+                string? label;
+                string? description = null;
+                // A bare string choice is exactly a label with no description.
+                if (value.ValueKind == JsonValueKind.String)
                 {
-                    error = $"Each ask_user choice requires a trimmed label of 1 to {ChannelPresentationContract.MaxChoiceLabelCharacters} characters. Its optional description must be trimmed and contain 1 to {ChannelPresentationContract.MaxChoiceDescriptionCharacters} characters; omit it when empty. No other or duplicate fields are accepted.";
+                    label = Normalize(value.GetString(), ChannelPresentationContract.MaxChoiceLabelCharacters);
+                    convertedStrings = true;
+                }
+                else
+                {
+                    var choiceProperties = new HashSet<string>(StringComparer.Ordinal);
+                    if (value.ValueKind != JsonValueKind.Object
+                        || value.EnumerateObject().Any(property =>
+                            !choiceProperties.Add(property.Name)
+                            || property.Name is not ("label" or "description")))
+                    {
+                        error = $"ask_user choice {number} must be an object with label and optional description only.";
+                        return false;
+                    }
+                    TryString(value, "label", ChannelPresentationContract.MaxChoiceLabelCharacters, out label);
+                    if (value.TryGetProperty("description", out var descriptionValue))
+                    {
+                        if (descriptionValue.ValueKind == JsonValueKind.Null
+                            || descriptionValue.ValueKind == JsonValueKind.String
+                            && string.IsNullOrWhiteSpace(descriptionValue.GetString()))
+                            droppedDescriptions = true;
+                        else if (!TryString(value, "description",
+                                ChannelPresentationContract.MaxChoiceDescriptionCharacters, out description))
+                        {
+                            error = $"ask_user choice {number} description must be a string of at most {ChannelPresentationContract.MaxChoiceDescriptionCharacters} characters; omit it when there is none.";
+                            return false;
+                        }
+                    }
+                }
+                if (label is null)
+                {
+                    error = $"ask_user choice {number} requires a nonblank label of at most {ChannelPresentationContract.MaxChoiceLabelCharacters} characters.";
                     return false;
                 }
-                choices.Add(new(label!, description));
+                choices.Add(new(label, description));
             }
-            if (choices.Select(choice => choice.Label).Distinct(StringComparer.Ordinal).Count()
-                != choices.Count)
+            var duplicate = choices.GroupBy(choice => choice.Label, StringComparer.Ordinal)
+                .FirstOrDefault(group => group.Count() > 1);
+            if (duplicate is not null)
             {
-                error = "Each ask_user choice label must be unique.";
+                error = $"ask_user choice labels must be unique; '{TextBounds.BoundDiagnostic(duplicate.Key, 100)}' appears more than once.";
                 return false;
             }
-            arguments = new(prompt!, choices.AsReadOnly(), allowMultiple, allowCustom);
+            arguments = new(prompt!, choices.AsReadOnly(), allowMultiple, allowCustom,
+                ToolResultNote.Join(
+                    convertedStrings ? "Read string choices as labels; send choices as {\"label\":...} objects." : null,
+                    droppedDescriptions ? "Dropped empty choice descriptions; omit description when there is none." : null));
             return true;
         }
         catch (JsonException)
@@ -171,36 +236,30 @@ internal static class AskUserTool
     internal static string AssistantContent(UserQuestion question) =>
         ChannelPresentationContract.QuestionFallback(question);
 
-    internal static string ProviderResult() =>
-        JsonSerializer.Serialize(new
+    internal static string ProviderResult(string? note = null) =>
+        ToolResultNote.Append(JsonSerializer.Serialize(new
         {
             status = "awaiting_user",
             instruction = "Stop now and wait for the user's next message."
-        });
+        }), note);
 
+    // Surrounding whitespace carries no meaning in a rendered question or choice.
     private static bool TryString(
         JsonElement value,
         string name,
         int maximum,
         out string? result)
     {
-        result = null;
-        if (!value.TryGetProperty(name, out var property)
-            || property.ValueKind != JsonValueKind.String) return false;
-        result = property.GetString();
-        return !string.IsNullOrWhiteSpace(result) && TextBounds.IsPersistable(result) && result.Length <= maximum
-            && result == result.Trim();
+        result = value.TryGetProperty(name, out var property) && property.ValueKind == JsonValueKind.String
+            ? Normalize(property.GetString(), maximum)
+            : null;
+        return result is not null;
     }
 
-    private static bool TryOptionalString(
-        JsonElement value,
-        string name,
-        int maximum,
-        out string? result)
+    private static string? Normalize(string? text, int maximum)
     {
-        result = null;
-        return !value.TryGetProperty(name, out var property)
-            || TryString(value, name, maximum, out result);
+        text = text?.Trim();
+        return !string.IsNullOrEmpty(text) && TextBounds.IsPersistable(text) && text.Length <= maximum ? text : null;
     }
 
     private static bool TryBoolean(JsonElement value, string name, out bool result)
@@ -217,5 +276,6 @@ internal static class AskUserTool
         string Prompt,
         IReadOnlyList<Choice> Choices,
         bool AllowMultiple,
-        bool AllowCustomResponse);
+        bool AllowCustomResponse,
+        string? Note = null);
 }

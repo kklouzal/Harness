@@ -183,7 +183,7 @@ internal sealed class ConversationWakeStore(
         var wakeId = Guid.NewGuid();
         var content = YieldUntilTool.WakeContent(wakeId, wakeAtUtc, arguments.Reason);
         EnsureContent(content);
-        var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc);
+        var providerResult = YieldUntilTool.ProviderResult(wakeId, wakeAtUtc, arguments.Note);
 
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);

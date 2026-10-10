@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using Npgsql;
@@ -2132,7 +2133,8 @@ internal sealed class RunWorker(
             calls[index] = calls[index] with
             {
                 ArgumentError =
-                    $"{calls[index].Call.Name} ends the provider segment and must be the final tool call in a turn."
+                    $"{calls[index].Call.Name} ends the provider segment, so it must be the final tool call in a turn; " +
+                    "it was not run. Call it again as the last (or only) tool call after the other results arrive."
             };
         }
     }
@@ -2211,7 +2213,8 @@ internal sealed class RunWorker(
                 }
                 else if (session.PreviousNoOp is not null)
                 {
-                    content = JsonSerializer.Serialize(session.PreviousNoOp, ContextTools.JsonOptions);
+                    content = ToolResultNote.Append(JsonSerializer.Serialize(session.PreviousNoOp, ContextTools.JsonOptions),
+                        call.ContextCompact!.Note);
                 }
                 else
                 {
@@ -2220,9 +2223,9 @@ internal sealed class RunWorker(
                     session.Pending = call;
                     // Keep the execution running until the provider is quiescent and
                     // maintenance has a truthful outcome. Recovery marks it interrupted.
-                    return new(JsonSerializer.Serialize(new ConversationCompactionOutcome(
+                    return new(ToolResultNote.Append(JsonSerializer.Serialize(new ConversationCompactionOutcome(
                         "deferred", "Accepted for the next safe provider checkpoint; not yet compacted."),
-                        ContextTools.JsonOptions), Success: true);
+                        ContextTools.JsonOptions), call.ContextCompact!.Note), Success: true);
                 }
                 status = "succeeded";
                 error = null;
@@ -2524,7 +2527,8 @@ internal sealed class RunWorker(
                         }
                     }
                     content = await SkillLookupDelivery.CompleteAsync(context.ConnectionString, context.Claim,
-                        context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt, knownProcedures: context.KnownSkillRevisions);
+                        context.AgentId, call.ExecutionId, context.Skills, selected, lookupDeadline.Token, searchPerformed, currentPrompt: context.CurrentPrompt, knownProcedures: context.KnownSkillRevisions,
+                        inputNote: call.SkillLookup.Note);
                 }
                 catch (OperationCanceledException exception) when (!cancellationToken.IsCancellationRequested && lookupDeadline.IsCancellationRequested)
                 {
@@ -2579,8 +2583,13 @@ internal sealed class RunWorker(
                 foreach (var result in storedRecall)
                     AddResult(result.Id, result.Content);
 
+                // Saved memories are searched lexically; conversation history needs the
+                // embedding provider and a current index. Report any reduced coverage so
+                // an empty or short result is never presented as complete recall.
+                string? recallNote = null;
                 if (results.Count < call.Search.Limit && context.MemoryStore is not null)
                 {
+                    var conversationSearched = false;
                     try
                     {
                         var messageResults = await context.MemoryStore.SearchAsync(
@@ -2589,32 +2598,57 @@ internal sealed class RunWorker(
                             call.Search.Query,
                             call.Search.Limit,
                             cancellationToken);
+                        conversationSearched = true;
                         foreach (var result in messageResults)
                             AddResult(result.Id, result.Content);
+                        var pending = await context.MemoryStore.CountPendingIndexMessagesAsync(
+                            context.Claim.OwnerUserId, context.AgentId, context.Claim.Id, cancellationToken);
+                        if (pending > 0)
+                            recallNote = (pending >= MemoryStore.MaxReportedPendingIndexMessages ? "At least " : "")
+                                + pending.ToString(CultureInfo.InvariantCulture)
+                                + (pending == 1
+                                    ? " conversation message is still being indexed and is not searchable yet; "
+                                    : " conversation messages are still being indexed and are not searchable yet; ")
+                                + "retry later if older conversation details may matter.";
                     }
                     catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
                     {
                         throw;
                     }
-                    catch (Exception exception) when (results.Count > 0)
+                    catch (ConversationRecallUnavailableException unavailable)
+                    {
+                        if (context.Logger?.IsEnabled(LogLevel.Information) == true) context.Logger.LogInformation(
+                            unavailable.InnerException,
+                            "Conversation-memory recall was unavailable for run {RunId}; returning {ResultCount} saved-memory results",
+                            context.Claim.Id,
+                            results.Count);
+                        recallNote = unavailable.Message
+                            + " Only saved memories were searched; missing results are not proof of absence.";
+                    }
+                    catch (Exception exception) when (results.Count > 0 || conversationSearched)
                     {
                         if (context.Logger?.IsEnabled(LogLevel.Warning) == true) context.Logger.LogWarning(
                             exception,
                             "Conversation-memory fallback failed for run {RunId}; returning {ResultCount} durable-memory results",
                             context.Claim.Id,
                             results.Count);
+                        // Only the informational pending-index count can fail after a
+                        // completed conversation search; recall itself was not reduced.
+                        if (!conversationSearched)
+                            recallNote = "Conversation-history recall failed; only saved memories were searched, "
+                                + "so missing results are not proof of absence.";
                     }
                 }
                 else if (results.Count == 0 && context.MemoryStore is null)
                     throw new InvalidOperationException("Memory tools are unavailable for this run.");
-                content = JsonSerializer.Serialize(new
+                content = ToolResultNote.Append(JsonSerializer.Serialize(new
                 {
                     results = results.Select(result => new
                     {
                         id = result.Id,
                         snippet = result.Snippet
                     })
-                });
+                }), recallNote);
                 status = "succeeded";
                 error = null;
             }
@@ -2681,6 +2715,7 @@ internal sealed class RunWorker(
                             content = rememberedContent
                         }
                     });
+                content = ToolResultNote.Append(content, call.Get.Note);
                 status = "succeeded";
                 error = null;
             }
@@ -2751,7 +2786,7 @@ internal sealed class RunWorker(
                 // The question itself is durable in provider_arguments_json.
                 // Channel and first-party UI projections can render it without
                 // holding this run open or coupling tool execution to a provider.
-                content = AskUserTool.ProviderResult();
+                content = AskUserTool.ProviderResult(call.AskUser.Note);
                 status = "succeeded";
                 error = null;
             }
@@ -2826,7 +2861,11 @@ internal sealed class RunWorker(
                     "Memory tool {MemoryTool} failed for run {RunId}",
                     call.Call.Name,
                     context.Claim.Id);
-                publicError = "Memory operation failed. A failed response does not prove that a write made no changes. Check the known memory/receipt with memory_get before retrying an edit; report uncertainty if it cannot be read.";
+                // Only memory_edit writes. A failed read changed nothing, so its receipt must
+                // not send the model to verify a write that never existed.
+                publicError = call.Call.Name == MemoryTools.EditName
+                    ? "Memory operation failed. A failed response does not prove that a write made no changes. Check the known memory/receipt with memory_get before retrying an edit; report uncertainty if it cannot be read."
+                    : $"{call.Call.Name} could not read memory right now; nothing was changed. Retry once later, or continue without recalled memory and say that recall was unavailable.";
             }
             else if (CronTools.IsKnown(call.Call.Name))
             {
@@ -2912,6 +2951,9 @@ internal sealed class RunWorker(
         };
     }
 
+    private const string CronJobNotFoundError = "Scheduled job was not found for this agent. It may have been " +
+        "removed or finished as one_shot; call cron_list for current job_id values and do not guess IDs.";
+
     private static async Task<CronToolExecutionResult> ExecuteCronEditAsync(
         ToolExecutionContext context,
         CronTools.EditArguments arguments,
@@ -2959,7 +3001,7 @@ internal sealed class RunWorker(
             new CronTools.ListArguments(jobId, 1, 0),
             cancellationToken);
         var current = page?.Jobs.SingleOrDefault();
-        if (current is null) return Failure("Scheduled job was not found for this agent.");
+        if (current is null) return Failure(CronJobNotFoundError);
 
         if (arguments.Action == "remove")
         {
@@ -3022,11 +3064,12 @@ internal sealed class RunWorker(
 
         static string MutationError(CronMutationStatus status) => status switch
         {
-            CronMutationStatus.NotFound => "Scheduled job was not found for this agent.",
+            CronMutationStatus.NotFound => CronJobNotFoundError,
             CronMutationStatus.Active =>
                 "A scheduled job cannot be changed while its run is queued or active; deletion also requires delegated and background processes to settle. Wait or inspect execution status before retrying.",
             CronMutationStatus.Conflict =>
-                "The scheduled job changed since it was listed; call cron_list before retrying.",
+                "The scheduled job changed since it was listed; call cron_list with this job_id to read its current " +
+                "definition and revision, then decide whether the change is still needed.",
             _ => "Scheduled job mutation failed."
         };
     }
@@ -5030,7 +5073,7 @@ internal sealed class RunWorker(
             : await maintenance.CompactAsync(claim.OwnerUserId, claim.ConversationId, claim.Id,
                 provider, call.ContextCompact!.Hint, cancellationToken);
         await PersistStructuredToolCompletedAsync(connectionString, claim, call.ExecutionId,
-            JsonSerializer.Serialize(outcome, ContextTools.JsonOptions),
+            ToolResultNote.Append(JsonSerializer.Serialize(outcome, ContextTools.JsonOptions), call.ContextCompact!.Note),
             outcome.Status == "failed" ? "execution_failed" : "succeeded",
             outcome.Status == "failed" ? outcome.Reason : null, cancellationToken);
         session.Pending = null;

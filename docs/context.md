@@ -54,7 +54,7 @@ Native Codex may perform its own internal reduction. Harness does not interrupt 
 {"hint":"Preserve the migration identifier, unresolved failure and required next verification."}
 ```
 
-The hint is optional; `{}` is valid. A supplied hint must be nonblank and at most 1,024 Unicode scalar values. It can prioritize supported details but adds no new fact, permission, memory entry or guarantee of verbatim preservation.
+The hint is optional; `{}` is valid. An empty, whitespace-only or `null` hint carries no priority and is treated as omitted; the result's `note` says so. A supplied hint must be at most 1,024 Unicode scalar values. It can prioritize supported details but adds no new fact, permission, memory entry or guarantee of verbatim preservation.
 
 Request compaction as the final tool in a provider segment. Earlier accepted work must settle at the existing safe boundary. The explicit request bypasses the automatic trigger, not integrity checks: current inputs, pending work, newest iteration and the protected suffix still constrain eligibility. Native continuation uses its established acknowledgement/drain transition before adopting rebuilt context. It is not a general task-reexecution system.
 

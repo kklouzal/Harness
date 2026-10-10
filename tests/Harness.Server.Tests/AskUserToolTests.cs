@@ -45,9 +45,11 @@ public sealed class AskUserToolTests
     [Theory]
     [InlineData("{}")]
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"Only\"}]}")]
-    [InlineData("{\"prompt\":\" Question?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}")]
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"extra\":true}")]
-    [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"description\":null},{\"label\":\"B\"}]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"description\":7},{\"label\":\"B\"}]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[\"A\",{\"label\":\"A \"}]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[\"A\",\"  \"]}")]
+    [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"value\":\"a\"},{\"label\":\"B\"}]}")]
     [InlineData("{\"prompt\":\"Question?\",\"prompt\":\"Other?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}")]
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"A\",\"label\":\"B\"},{\"label\":\"C\"}]}")]
     [InlineData("{\"prompt\":\"Question?\",\"choices\":[{\"label\":\"Same\"},{\"label\":\"Same\"}]}")]
@@ -55,6 +57,64 @@ public sealed class AskUserToolTests
     {
         Assert.False(AskUserTool.TryParseArguments(json, out _, out var error));
         Assert.False(string.IsNullOrWhiteSpace(error));
+    }
+
+    // Production failures included unspecific choice rejections. Unambiguous shapes
+    // (string labels, padded text, empty or null descriptions) now render the intended
+    // question and report the canonical form; the same parse drives the UI projection.
+    [Fact]
+    public void AcceptsUnambiguousChoiceShapesAndReportsTheCanonicalForm()
+    {
+        const string json = """
+            {"prompt":"  Which target?\n","choices":["Staging",{"label":" Production ","description":""},{"label":"Neither","description":null}]}
+            """;
+        Assert.True(AskUserTool.TryParseArguments(json, out var arguments, out var error), error);
+        Assert.Equal("Which target?", arguments!.Prompt);
+        Assert.Equal(["Staging", "Production", "Neither"], arguments.Choices.Select(choice => choice.Label));
+        Assert.All(arguments.Choices, choice => Assert.Null(choice.Description));
+        Assert.Contains("{\"label\":", arguments.Note, StringComparison.Ordinal);
+        Assert.Contains("omit description", arguments.Note, StringComparison.Ordinal);
+        using var result = JsonDocument.Parse(AskUserTool.ProviderResult(arguments.Note));
+        Assert.Equal("awaiting_user", result.RootElement.GetProperty("status").GetString());
+        Assert.Equal(arguments.Note, result.RootElement.GetProperty("note").GetString());
+        var projected = AskUserTool.ProjectQuestion(Guid.NewGuid(), AskUserTool.Name, "succeeded", json);
+        Assert.Equal(["Staging", "Production", "Neither"], projected!.Choices.Select(choice => choice.Label));
+
+        Assert.True(AskUserTool.TryParseArguments(
+            "{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}]}", out arguments, out _));
+        Assert.Null(arguments!.Note);
+        Assert.DoesNotContain("note", AskUserTool.ProviderResult(arguments.Note), StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void ArgumentAliasesTargetDeclaredFieldsOnly()
+    {
+        var properties = AskUserTool.ToolDefinition.InputSchema.GetProperty("properties");
+        Assert.Equal(new Dictionary<string, string>
+        {
+            ["question"] = "prompt",
+            ["options"] = "choices",
+            ["multiSelect"] = "allow_multiple"
+        }, AskUserTool.ArgumentAliases);
+        Assert.All(AskUserTool.ArgumentAliases, alias =>
+        {
+            Assert.True(properties.TryGetProperty(alias.Value, out _));
+            Assert.False(properties.TryGetProperty(alias.Key, out _));
+        });
+    }
+
+    [Theory]
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"extra\":true}", "unsupported property 'extra'")]
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"text\":\"B\"}]}", "choice 2")]
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"\"}]}", "choice 2 requires a nonblank label")]
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"Same\"},{\"label\":\"Same\"}]}", "'Same' appears more than once")]
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"}]}", "2 to 12")]
+    [InlineData("{\"prompt\":\"Q?\",\"choices\":[{\"label\":\"A\"},{\"label\":\"B\"}],\"allow_multiple\":\"yes\"}", "must be booleans")]
+    public void RejectionsNameTheFieldToChange(string json, string expected)
+    {
+        Assert.False(AskUserTool.TryParseArguments(json, out var arguments, out var error));
+        Assert.Null(arguments);
+        Assert.Contains(expected, error, StringComparison.Ordinal);
     }
 
     [Theory]

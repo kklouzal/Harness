@@ -8,7 +8,7 @@ internal static class SkillLookupDelivery
     internal static async Task<string> CompleteAsync(string connectionString, RunWorker.RunClaim claim,
         Guid agentId, Guid executionId, SkillStore? catalog, IReadOnlyList<StoredSkill> selected,
         CancellationToken cancellationToken, bool searchPerformed = true, IReadOnlyList<HarnessMessage>? currentPrompt = null,
-        IReadOnlySet<SkillRevisionIdentity>? knownProcedures = null)
+        IReadOnlySet<SkillRevisionIdentity>? knownProcedures = null, string? inputNote = null)
     {
         if (selected.Count > 3 || selected.Select(skill => skill.Id).Distinct().Count() != selected.Count)
             throw new ArgumentException("Skill lookup delivery requires at most three distinct skills.");
@@ -143,8 +143,9 @@ internal static class SkillLookupDelivery
 
         string Serialize() => SkillLookupTool.Result(disabled ? "disabled" : delivered.Count > 0 ? "matched"
             : omitted ? "budget_exceeded" : withdrawn || !searchPerformed ? "unavailable" : "no_match", delivered, omitted,
-            disabled ? "Skill delivery is disabled or in shadow mode."
+            ToolResultNote.Join(inputNote, disabled ? "Skill delivery is disabled or in shadow mode."
                 : withdrawn ? "Some selected guidance was withdrawn or changed before delivery."
-                    : !searchPerformed ? "No lookup was performed because task context or delivery configuration was unavailable." : null, alreadyAvailable);
+                    : !searchPerformed ? "No lookup was performed because task context or delivery configuration was unavailable." : null),
+            alreadyAvailable);
     }
 }

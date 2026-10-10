@@ -157,10 +157,15 @@ public sealed class MemoryToolsTests
             $"{{\"id\":\"message:{id:D}\"}}", out arguments, out _));
         Assert.Equal("message", arguments!.Source);
 
+        Assert.Null(arguments!.Note);
         Assert.False(MemoryTools.TryParseGetArguments(
-            "{\"id\":\"not-a-uuid\"}", out _, out _));
+            "{\"id\":\"not-a-uuid\"}", out _, out var invalidError));
+        Assert.Contains("memory:<uuid>", invalidError, StringComparison.Ordinal);
+        Assert.Contains("\"id\":\"memory:", invalidError, StringComparison.Ordinal);
         Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"{id:D}\"}}", out _, out _));
+            $"{{\"id\":\"other:{id:D}\"}}", out _, out _));
+        Assert.False(MemoryTools.TryParseGetArguments(
+            $"{{\"id\":\"memory:{id:N}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
             $"{{\"id\":\"memory:{id:D}\",\"agentId\":\"{Guid.NewGuid():D}\"}}", out _, out _));
         Assert.False(MemoryTools.TryParseGetArguments(
@@ -168,10 +173,23 @@ public sealed class MemoryToolsTests
         Assert.True(MemoryTools.TryParseGetArguments(
             $"{{\"id\":\"MEMORY:{id.ToString("D").ToUpperInvariant()}\"}}", out arguments, out _));
         Assert.Equal("memory", arguments!.Source);
-        Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"memory: {id:D}\"}}", out _, out _));
-        Assert.False(MemoryTools.TryParseGetArguments(
-            $"{{\"id\":\"memory:{id:D} \"}}", out _, out _));
+    }
+
+    // Production memory_get calls were rejected four times for a bare UUID, which has
+    // exactly one meaning: every memory tool result uses the neutral memory namespace.
+    [Theory]
+    [InlineData("{0:D}")]
+    [InlineData(" {0:D} ")]
+    [InlineData("memory: {0:D}")]
+    [InlineData("memory:{0:D} ")]
+    public void GetArguments_AcceptUnambiguousIdFormsAndReportTheCanonicalForm(string format)
+    {
+        var id = Guid.NewGuid();
+        var json = JsonSerializer.Serialize(new { id = string.Format(System.Globalization.CultureInfo.InvariantCulture, format, id) });
+        Assert.True(MemoryTools.TryParseGetArguments(json, out var arguments, out var error), error);
+        Assert.Equal("memory", arguments!.Source);
+        Assert.Equal(id, arguments.Id);
+        Assert.Equal($"Interpreted id as memory:{id:D}; pass ids in that form.", arguments.Note);
     }
 
     [Fact]

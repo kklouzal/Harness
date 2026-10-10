@@ -123,7 +123,7 @@ never authorizes replaying the command.
 
 Completion wakes contain bounded status metadata rather than entire logs. `steer_on_complete: false` uses a safe provider-call boundary or an eligible later run; true permits the existing compatible native steering path. A provider lacking native steering is not cancelled to force delivery. Wakes retain originating scope, channel and authority so a late result cannot enter another scheduled occurrence.
 
-`yield_until` accepts one supported relative delay or absolute UTC time and a concise reason. It records a timer and ends the turn without holding a process or provider request open. Due internal work is durably ordered/batched; the nominal scheduler polling interval is not a delivery guarantee. Active work, disabled providers and capacity can delay it. Old-epoch wakes remain evidence after a stop but cannot restart revoked work.
+`yield_until` accepts one supported relative delay or absolute UTC time and a concise reason. An RFC 3339 time with an explicit numeric offset names the same instant and is converted to UTC with a result `note`; a time without `Z` or an offset is rejected as ambiguous. It records a timer and ends the turn without holding a process or provider request open. Due internal work is durably ordered/batched; the nominal scheduler polling interval is not a delivery guarantee. Active work, disabled providers and capacity can delay it. Old-epoch wakes remain evidence after a stop but cannot restart revoked work.
 
 ## Interactive terminals
 
@@ -140,6 +140,8 @@ The browser’s terminal inspector is read-only. It has an independent output cu
 Cron jobs retain provider/model/thinking, cadence, maximum duration, isolation and one-shot policy. Their private conversations stay out of normal Chat lists. A continuous job reuses its ordinary scope; each isolated occurrence gets a new scope, including its authorized question answers and internal follow-ups. The audit transcript can remain conversation-wide while provider context is scope-specific.
 
 A new job first runs after its configured interval. Changing cadence schedules from that change; unrelated jobs do not shift its schedule. Recurrence advances persisted due times, never overlaps the same job, and collapses missed ticks into bounded pending work. Maximum duration starts at actual execution start. Active jobs cannot be edited/deleted in violation of their current-work guards.
+
+For `cron_edit`, copy `job_id` and the listed `revision` (as `expected_revision`) from `cron_list`. Rejections name the missing or extra fields. `remove` stays strict: extra definition fields are rejected rather than dropped, because they may mean an edit was intended.
 
 The Cron editor retains an acknowledged saved identity/revision or confirmed removal before refreshing the list. A failed follow-up read is reported separately from the successful change; it is not a reason to create the schedule again. Stale refresh failures cannot overwrite a newer list, and cancelling a one-shot does not create a recurring cadence.
 

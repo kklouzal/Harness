@@ -20,9 +20,9 @@ internal static class CronTools
             type = "object",
             properties = new
             {
-                job_id = new { type = "string" },
-                limit = new { type = "integer" },
-                offset = new { type = "integer" }
+                job_id = new { type = "string", description = "UUID from cron_list; omit to list jobs." },
+                limit = new { type = "integer", minimum = 1, maximum = MaxLimit },
+                offset = new { type = "integer", minimum = 0, maximum = MaxOffset }
             },
             additionalProperties = false
         }));
@@ -31,18 +31,19 @@ internal static class CronTools
         EditName,
         "Schedule requested recurring work, or a separate one-shot job. create: prompt + interval_seconds " +
         "(60..31536000), no job_id/revision; first run after one interval, repeats at that cadence. Inherits " +
-        "provider/model/thinking. edit/remove: copy job_id + expected_revision from cron_list, re-read conflicts. " +
-        "edit sends changes only. isolated separates occurrences; one_shot deletes job/history when done.",
+        "provider/model/thinking. edit/remove: copy job_id + revision (as expected_revision) from cron_list, " +
+        "re-read conflicts. edit sends changes only; remove sends nothing else. isolated separates occurrences; " +
+        "one_shot deletes job/history when done.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
             properties = new
             {
                 action = new { type = "string", @enum = new[] { "create", "edit", "remove" } },
-                job_id = new { type = "string" },
-                expected_revision = new { type = "integer" },
-                prompt = new { type = "string" },
-                interval_seconds = new { type = "integer" },
+                job_id = new { type = "string", description = "edit/remove: UUID from cron_list." },
+                expected_revision = new { type = "integer", minimum = 0, description = "edit/remove: the job's revision from cron_list." },
+                prompt = new { type = "string", minLength = 1, maxLength = MaxPromptLength },
+                interval_seconds = new { type = "integer", minimum = CronSchedule.MinimumIntervalSeconds, maximum = CronSchedule.MaximumIntervalSeconds, description = "Seconds between runs, e.g. 3600 hourly, 86400 daily." },
                 max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds; not the schedule interval." },
                 isolated = new { type = "boolean" },
                 one_shot = new { type = "boolean" }
@@ -50,6 +51,13 @@ internal static class CronTools
             required = new[] { "action" },
             additionalProperties = false
         }));
+
+    // Central argument-name aliases (alias -> canonical top-level property); the
+    // normalizer applies one only to a tool whose schema declares the canonical name.
+    // cron_list reports each job's concurrency token as `revision`; copying that name
+    // into cron_edit has exactly one meaning and cannot widen what the guard admits.
+    internal static readonly IReadOnlyDictionary<string, string> ArgumentAliases =
+        new Dictionary<string, string>(StringComparer.Ordinal) { ["revision"] = "expected_revision" };
 
     internal static bool IsKnown(string name) => name is ListName or EditName;
 
@@ -188,31 +196,50 @@ internal static class CronTools
                 || !TryOptionalBoolean(root, "one_shot", out var oneShot, out error))
                 return false;
 
-            var definitionFields = new[]
+            var definitionFields = new (string Name, bool Present)[]
             {
-                prompt is not null,
-                intervalSeconds is not null,
-                maxRunDurationSeconds is not null,
-                isolated is not null,
-                oneShot is not null
+                ("prompt", prompt is not null),
+                ("interval_seconds", intervalSeconds is not null),
+                ("max_run_duration_seconds", maxRunDurationSeconds is not null),
+                ("isolated", isolated is not null),
+                ("one_shot", oneShot is not null)
             };
-            if (action == "create"
-                && (jobId is not null || expectedRevision is not null
-                    || prompt is null || intervalSeconds is null))
+            string Missing(params (string Name, bool Present)[] fields) =>
+                string.Join(" and ", fields.Where(field => !field.Present).Select(field => field.Name));
+            if (action == "create")
             {
-                error = "cron_edit create requires prompt and interval_seconds, and does not accept job_id or expected_revision.";
+                if (jobId is not null || expectedRevision is not null)
+                {
+                    error = "cron_edit create makes a new job and does not accept job_id or expected_revision; " +
+                        "omit them, or use action 'edit' to change an existing job.";
+                    return false;
+                }
+                if (prompt is null || intervalSeconds is null)
+                {
+                    error = $"cron_edit create also requires {Missing(("prompt", prompt is not null), ("interval_seconds", intervalSeconds is not null))}, " +
+                        "for example {\"action\":\"create\",\"prompt\":\"Check the build.\",\"interval_seconds\":3600}.";
+                    return false;
+                }
+            }
+            if (action is "edit" or "remove" && (jobId is null || expectedRevision is null))
+            {
+                error = $"cron_edit {action} requires {Missing(("job_id", jobId is not null), ("expected_revision", expectedRevision is not null))}; " +
+                    "copy job_id and revision from cron_list.";
                 return false;
             }
-            if (action == "edit"
-                && (jobId is null || expectedRevision is null || !definitionFields.Any(value => value)))
+            if (action == "edit" && !definitionFields.Any(field => field.Present))
             {
-                error = "cron_edit edit requires job_id, expected_revision, and at least one changed field.";
+                error = "cron_edit edit requires at least one field to change: prompt, interval_seconds, " +
+                    "max_run_duration_seconds, isolated or one_shot.";
                 return false;
             }
-            if (action == "remove"
-                && (jobId is null || expectedRevision is null || definitionFields.Any(value => value)))
+            // Removal is destructive, so extra definition fields are not silently
+            // dropped: they may mean the caller intended an edit.
+            if (action == "remove" && definitionFields.Any(field => field.Present))
             {
-                error = "cron_edit remove requires only job_id and expected_revision in addition to action.";
+                error = "cron_edit remove accepts only action, job_id and expected_revision; drop " +
+                    string.Join(", ", definitionFields.Where(field => field.Present).Select(field => field.Name)) +
+                    ", or use action 'edit' to change the job instead.";
                 return false;
             }
 
@@ -327,7 +354,9 @@ internal static class CronTools
             || !element.TryGetInt32(out var parsed)
             || parsed < minimum || parsed > maximum)
         {
-            error = $"cron_edit {name} must be an integer from {minimum} to {maximum}.";
+            error = name == "interval_seconds"
+                ? $"cron_edit interval_seconds must be an integer from {minimum} to {maximum} seconds, for example 3600 for hourly or 86400 for daily."
+                : $"cron_edit {name} must be an integer from {minimum} to {maximum}.";
             return false;
         }
         value = parsed;
