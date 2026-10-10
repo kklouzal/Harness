@@ -165,6 +165,12 @@ internal sealed class EmbeddingSpaceGuard
             JOIN providers p ON p.id=d.default_embedding_provider_id AND p.owner_user_id=d.owner_user_id
             WHERE p.enabled AND p.embedding_dimensions IS NOT NULL
               AND (@owner::uuid IS NULL OR d.owner_user_id=@owner)
+              -- An owner with nothing indexed or queued has no vectors to protect;
+              -- its first failing index attempt requests verification instead.
+              AND (EXISTS (SELECT 1 FROM agent_memories am WHERE am.owner_user_id=d.owner_user_id)
+                OR EXISTS (SELECT 1 FROM memory_index_jobs job
+                           JOIN messages m ON m.id=job.source_message_id
+                           WHERE m.owner_user_id=d.owner_user_id))
             ORDER BY d.owner_user_id
             LIMIT @limit;
             """;

@@ -92,15 +92,29 @@ public sealed partial class MemoryStorePostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task EmptyIndexStillAdoptsAServedWidthChange()
+    public async Task QueuedSourcesWithoutVectorsStillAdoptAServedWidthChange()
     {
         await using var fixture = await Fixture.CreateAsync();
         var handler = new EmbeddingHandler(_ => [0.5f, 0.5f]);
+        var queued = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA, "user", "first source");
+        Assert.True(await fixture.JobExistsAsync(queued));
 
         Assert.Equal(1, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
 
         Assert.Equal([EmbeddingSpaceGuard.ProbeInput], handler.Inputs);
         Assert.Equal((1, 2, "2"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+    }
+
+    [PostgreSqlFact]
+    public async Task OwnerWithNothingIndexedOrQueuedIsNeitherProbedNorChanged()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var handler = new EmbeddingHandler(_ => [0.5f, 0.5f]);
+
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerB));
+
+        Assert.Equal(0, handler.CallCount);
+        Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerB));
     }
 
     [PostgreSqlFact]
