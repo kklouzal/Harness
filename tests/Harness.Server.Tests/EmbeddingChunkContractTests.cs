@@ -64,6 +64,48 @@ public sealed class EmbeddingChunkContractTests
     }
 
     [Fact]
+    public async Task PhysicalBatchRejectionIsANonTransientContextLimit()
+    {
+        var batch = EmbeddingProviderFailure.FromBody(HttpStatusCode.InternalServerError,
+            await BatchTooLarge(19_203, 8_192).Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken));
+        Assert.Equal(("context_exceeded", (int?)8_192, (long?)19_203), (batch.ErrorCode, batch.ContextLimit, batch.RequestedTokens));
+        Assert.False(batch.Transient);
+        Assert.False(MemoryIndexFailurePolicy.Classify(batch).Retryable);
+        foreach (var response in new[] { BatchTooLarge(19_203, 8_192, " private"), BatchTooLarge(8_192, 8_192) })
+        {
+            var generic = EmbeddingProviderFailure.FromBody(HttpStatusCode.InternalServerError,
+                await response.Content.ReadAsByteArrayAsync(TestContext.Current.CancellationToken));
+            Assert.Equal("http_500", generic.ErrorCode); Assert.True(generic.Transient);
+            Assert.DoesNotContain("private", generic.Message);
+        }
+    }
+
+    [Fact]
+    public async Task PhysicalBatchRejectionChunksBelowTheBatchSize()
+    {
+        var windows = new List<int[]>();
+        var transport = new OpenAiEmbeddingTransport(new Factory(async (request, token) =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/props", StringComparison.Ordinal))
+                return Json("{\"default_generation_settings\":{\"n_ctx\":8}}");
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsByteArrayAsync(token));
+            if (request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal))
+                return Json("{\"tokens\":[101,2,3,4,102]}");
+            var input = body.RootElement.GetProperty("input");
+            if (input.ValueKind == JsonValueKind.String) return BatchTooLarge(5, 3);
+            windows.AddRange(input.EnumerateArray().Select(window => window.EnumerateArray().Select(value => value.GetInt32()).ToArray()));
+            return Json("{\"data\":[" + string.Join(",", Enumerable.Range(0, input.GetArrayLength())
+                .Select(index => $"{{\"index\":{index},\"embedding\":[1,0]}}")) + "]}");
+        }));
+
+        var vectors = await transport.EmbedChunksAsync(Provider(), "long source", 2, TestContext.Current.CancellationToken);
+
+        // The physical batch (3), not the larger slot context (8), bounds every window.
+        Assert.Equal(3, vectors.Count);
+        Assert.Equal([[101, 2], [3, 4], [102]], windows);
+    }
+
+    [Fact]
     public async Task NativeChunkingRetainsSpecialTokensPrefixAndOrderedVectors()
     {
         var seen = new List<string>(); int tokenPosts = 0; int props = 0;
@@ -193,6 +235,11 @@ public sealed class EmbeddingChunkContractTests
     {
         Content = new StringContent(
         $"{{\"error\":{{\"type\":\"exceed_context_size_error\",\"message\":\"request ({tokens} tokens) exceeds the available context size ({context} tokens), try increasing it\"}}}}", Encoding.UTF8, "application/json")
+    };
+    private static HttpResponseMessage BatchTooLarge(int tokens, int batch, string suffix = "") => new(HttpStatusCode.InternalServerError)
+    {
+        Content = new StringContent(
+        $"{{\"error\":{{\"code\":500,\"message\":\"input ({tokens} tokens) is too large to process. increase the physical batch size (current batch size: {batch}){suffix}\",\"type\":\"server_error\"}}}}", Encoding.UTF8, "application/json")
     };
     private sealed class Factory(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> respond) : IHttpClientFactory
     {

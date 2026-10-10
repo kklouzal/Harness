@@ -10,8 +10,9 @@ internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
     internal string ErrorCode { get; }
     internal int? ContextLimit { get; }
     internal long? RequestedTokens { get; }
-    internal bool Transient => Status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests
-        || (int)Status >= 500;
+    // A request-size rejection never succeeds by repetition, whatever its status.
+    internal bool Transient => ErrorCode != "context_exceeded"
+        && (Status is HttpStatusCode.RequestTimeout or HttpStatusCode.TooManyRequests || (int)Status >= 500);
 
     private EmbeddingProviderFailure(HttpStatusCode status, string code, int? limit, long? tokens)
         : base($"Embedding provider rejected the request (HTTP {(int)status}; {code})"
@@ -42,6 +43,25 @@ internal sealed class EmbeddingProviderFailure : ProviderUnavailableException
                         && maximum is > 0 and <= HarnessProviderLimits.MaxEmbeddingInputTokens && requested <= ProviderTelemetryContract.MaxJsonSafeInteger)
                         (tokens, limit) = (requested, maximum);
                 }
+            }
+            // llama.cpp rejects a non-causal (embedding) input that exceeds its physical
+            // batch with a generic 500 server_error before its context check. The whole
+            // input must fit one batch, so that batch size is the native window bound.
+            else if ((int)status == 500 && json.RootElement.ValueKind == JsonValueKind.Object
+                && json.RootElement.TryGetProperty("error", out var batchError) && batchError.ValueKind == JsonValueKind.Object
+                && batchError.TryGetProperty("type", out var batchType) && batchType.ValueKind == JsonValueKind.String
+                && batchType.GetString() == "server_error"
+                && batchError.TryGetProperty("message", out var batchMessage) && batchMessage.ValueKind == JsonValueKind.String
+                && batchMessage.GetString() is { Length: <= 1000 } batchText)
+            {
+                var match = Regex.Match(batchText,
+                    @"\Ainput \(([0-9]+) tokens\) is too large to process\. increase the physical batch size \(current batch size: ([0-9]+)\)\z",
+                    RegexOptions.CultureInvariant, TimeSpan.FromMilliseconds(20));
+                if (match.Success && long.TryParse(match.Groups[1].Value, out var requested)
+                    && int.TryParse(match.Groups[2].Value, out var batch) && requested > batch
+                    && batch is > 1 and <= HarnessProviderLimits.MaxEmbeddingInputTokens
+                    && requested <= ProviderTelemetryContract.MaxJsonSafeInteger)
+                    (code, tokens, limit) = ("context_exceeded", requested, batch);
             }
         }
         catch (Exception exception) when (exception is JsonException or RegexMatchTimeoutException or InvalidOperationException) { }
