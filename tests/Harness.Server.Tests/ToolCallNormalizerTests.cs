@@ -387,12 +387,13 @@ public sealed class ToolCallNormalizerTests
     [InlineData("file_read", "{\"path\":\"a.txt\",\"limit\":20}", "'limit'. Accepted properties: path, encoding, start_line, end_line, start_byte.")]
     [InlineData("memory_edit", "{\"action\":\"revise\",\"content\":\"x\",\"id\":\"memory:1\"}", "Accepted properties: action, content.")]
     [InlineData("playwright_page", "{\"action\":\"snapshot\",\"limit\":5}", "does not accept 'limit'. Accepted fields: action, boxes, depth, path, session, target.")]
-    [InlineData("web_search", "{\"query\":\"x\",\"limit\":3}", "web_search has no 'limit' property.")]
+    [InlineData("web_search", "{\"query\":\"x\",\"limit\":3}", "does not accept 'limit'; accepted fields: ")]
     public void UnsupportedPropertiesNameTheReplacementOrTheAcceptedSet(string tool, string received, string expected)
     {
         var admission = Admit(tool, received);
         Assert.Contains(expected, admission.Error, StringComparison.Ordinal);
-        Assert.Single(System.Text.RegularExpressions.Regex.Matches(admission.Error!, "Accepted (properties|fields)"));
+        Assert.Single(System.Text.RegularExpressions.Regex.Matches(admission.Error!, "accepted (properties|fields)",
+            System.Text.RegularExpressions.RegexOptions.IgnoreCase));
         Assert.Equal(received, admission.ExecutedArgumentsJson);
         Assert.InRange(admission.Error!.Length, 1, ExecTool.MaxErrorLength);
     }
