@@ -1012,3 +1012,31 @@ test('interactive sessions may outlive their run in a reused listing but must re
     ...state, interactiveSessions: [{ ...state.interactiveSessions[0], runId: 'run-missing' }],
   }, 'conversation-a'), false)
 })
+
+test('REST history reads use the same row contracts as the live snapshot', async () => {
+  const {
+    decodeConversationMessages, decodeConversationReasoning, decodeConversationRuns,
+    decodeConversationToolExecutions, decodeStagedAttachments,
+  } = await import('./appState.ts')
+  const state = representativeConversationState()
+  const attachment = {
+    id: 'attachment-a', fileName: 'report.txt', kind: 'file', mediaType: 'text/plain', previewable: false,
+    byteLength: 12, sha256: 'a'.repeat(64), workspacePath: 'uploads/report.txt', createdAt: '2026-01-01T00:00:00Z',
+  }
+  const reasoning = { id: 'reasoning-a', conversationId: 'conversation-a', runId: 'run-a', runSequence: 1, content: 'Thinking.', createdAt: '2026-01-01T00:00:01Z' }
+  const messages = [{ ...state.messages[0], attachments: [attachment] }]
+  assert.equal(decodeConversationMessages(messages, 'conversation-a'), messages)
+  assert.deepEqual(decodeConversationReasoning([reasoning], 'conversation-a'), [reasoning])
+  assert.deepEqual(decodeConversationRuns(state.runs, 'conversation-a'), state.runs)
+  assert.deepEqual(decodeConversationToolExecutions(state.toolExecutions, 'conversation-a'), state.toolExecutions)
+  assert.deepEqual(decodeStagedAttachments([attachment]), [attachment])
+  for (const [decode, value] of [
+    [() => decodeConversationMessages({}, 'conversation-a'), 'messages'],
+    [() => decodeConversationMessages([{ ...messages[0], content: null }], 'conversation-a'), 'messages'],
+    [() => decodeConversationMessages(messages, 'conversation-b'), 'messages'],
+    [() => decodeConversationReasoning([{ ...reasoning, content: '' }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationRuns([{ ...state.runs[0], totalTokens: 13 }], 'conversation-a'), 'runs'],
+    [() => decodeConversationToolExecutions([{ ...state.toolExecutions[0], status: 'done' }], 'conversation-a'), 'tool executions'],
+    [() => decodeStagedAttachments([{ ...attachment, sha256: 'not-a-digest' }]), 'attachments'],
+  ] as const) assert.throws(decode, new RegExp(`Conversation ${value} returned an invalid response`))
+})

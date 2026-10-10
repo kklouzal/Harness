@@ -30,3 +30,11 @@ test('legacy and unknown assistant usage never falls back to run totals', () => 
   assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a' }, runs), null)
   assert.equal(messageUsageLabel({ role: 'assistant', runId: 'run-a', completionTokens: null }, runs), null)
 })
+
+test('a run index gives the same labels as the run list', () => {
+  const indexed = new Map(runs.map((run) => [run.id, run]))
+  for (const message of [
+    { role: 'user' as const, runId: 'run-a' }, { role: 'user' as const, runId: 'missing' },
+    { role: 'user' as const, runId: null }, { role: 'assistant' as const, runId: 'run-a', completionTokens: 7 },
+  ]) assert.equal(messageUsageLabel(message, indexed), messageUsageLabel(message, runs))
+})
