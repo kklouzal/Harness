@@ -102,7 +102,7 @@ try {
   assert.equal(settings.goalLedgerMode, 'activeCanary'); assert.equal(settings.goalLedgerEnableThinking, true); assert.equal(settings.compactionEnableThinking, false)
   checks.push('Configured canary mode is retained when changing an independent thinking flag')
   assert.deepEqual(errors, [])
-  const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/appTypes.ts', 'web/src/SkillModeSettings.tsx', 'scripts/test-runtime-settings.mjs'].map(async source => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
+  const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/SettingsPanel.tsx', 'web/src/settingsActions.ts', 'web/src/appTypes.ts', 'web/src/SkillModeSettings.tsx', 'scripts/test-runtime-settings.mjs'].map(async source => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
   const report = { environment: { node: process.version, chromium: browser.version(), productionBuild: true, mockedHttp: true }, checks, sources }
   if (process.env.HARNESS_RUNTIME_SETTINGS_REPORT) await fs.writeFile(process.env.HARNESS_RUNTIME_SETTINGS_REPORT, JSON.stringify(report, null, 2) + '\n')
   console.log(JSON.stringify(report, null, 2))

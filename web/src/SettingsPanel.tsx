@@ -429,7 +429,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
       <div>
         <strong id="goal-ledger-deployment-title">Goal ledger</strong>
-        <span className={`status-chip ${goalLedgerDeployment.mode !== 'disabled' && goalLedgerDeployment.providerEligible ? 'reachable' : 'unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
+        <span className={`status-chip${goalLedgerDeployment.mode === 'disabled' ? '' : goalLedgerDeployment.providerEligible ? ' reachable' : ' unavailable'}`}>{goalLedgerDeployment.mode === 'activeCanary' ? 'active canary' : goalLedgerDeployment.mode}</span>
       </div>
       <p>{goalLedgerDeployment.mode === 'disabled'
         ? 'Observer calls and prompt projection are disabled.'

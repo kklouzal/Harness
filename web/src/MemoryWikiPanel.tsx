@@ -90,7 +90,7 @@ export function MemoryWikiPanel({
                 </small>}
                 <small>{wikiMaintenance.curation.applied} applied · {wikiMaintenance.curation.alreadyRepresented} already represented · {wikiMaintenance.curation.notRetained} explicitly not retained. Legacy completed work may lack these dispositions.</small>
                 {wikiMaintenance.curation.failed > 0 && <small className="error">
-                  Failed: {describeCurationFailures(wikiMaintenance.curation.failedErrors) || wikiMaintenance.curation.failed}. Failed requests are not retried automatically; correct the cause, then requeue them explicitly.
+                  Failed: {describeCurationFailures(wikiMaintenance.curation.failedErrors?.map((failure) => ({ ...failure, error: failure.error && maintenanceFailureLabel(failure.error) }))) || wikiMaintenance.curation.failed}. Failed requests are not retried automatically; correct the cause, then requeue them explicitly.
                 </small>}
               </div>}
               <CurationRecoveryControl agentId={selectedAgent.id} failed={wikiMaintenance?.curation?.failed ?? 0} key={selectedAgent.id}

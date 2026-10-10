@@ -282,7 +282,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 </section>
                 <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
                   <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB)`} title="System prompt" titleId="agent-prompt-title" />
-                  <label className="agent-visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
+                  <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
                   <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
                   {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds 32 KiB of UTF-8 text; shorten it to save.</small>}
                 </section>
