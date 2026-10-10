@@ -4,12 +4,7 @@ import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { formatProviderAuthenticationExpiry, providerAccountDetails } from './providerAuth.ts'
 import {
-  defaultGoalLedgerProviderPath,
-  defaultImageGenerationProviderPath,
-  defaultMemoryCuratorProviderPath,
-  defaultSkillLearningProviderPath,
-  defaultSpeechToTextProviderPath,
-  defaultTextToSpeechProviderPath,
+  defaultProviderPath,
   providerModelValue,
   providerSupports,
   providerSupportsPurpose,
@@ -311,29 +306,29 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
     </div>
     <div className="provider-detail-actions">
       {hasHealth && <button aria-label={`Refresh status for ${provider.name}`} disabled={providerMutation !== null} onClick={() => void refreshRegistryProviderStatus(provider.id)} type="button">Refresh status</button>}
-      {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-chat/${encodeURIComponent(provider.id)}`, 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
+      {supportsChat && <button disabled={!provider.enabled || provider.isDefaultChat || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('chat', provider.id), 'PUT', `default-chat:${provider.id}`, 'Default chat provider saved.')} type="button">Set chat default</button>}
       {supportsGoalLedger && (provider.isDefaultGoalLedger
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultGoalLedgerProviderPath(), 'DELETE', 'clear-goal-ledger', 'Goal-ledger observer provider cleared.')} type="button">Clear goal ledger</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultGoalLedgerProviderPath(provider.id), 'PUT', `default-goal-ledger:${provider.id}`, 'Goal-ledger observer provider saved.')} type="button">Set goal ledger</button>)}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('goal-ledger'), 'DELETE', 'clear-goal-ledger', 'Goal-ledger observer provider cleared.')} type="button">Clear goal ledger</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('goal-ledger', provider.id), 'PUT', `default-goal-ledger:${provider.id}`, 'Goal-ledger observer provider saved.')} type="button">Set goal ledger</button>)}
       {supportsSkillLearning && (provider.isDefaultSkillLearning
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultSkillLearningProviderPath(), 'DELETE', 'clear-skill-learning', 'Skill-learning provider cleared.')} type="button">Clear skill learning</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultSkillLearningProviderPath(provider.id), 'PUT', `default-skill-learning:${provider.id}`, 'Skill-learning provider saved.')} type="button">Set skill learning</button>)}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('skill-learning'), 'DELETE', 'clear-skill-learning', 'Skill-learning provider cleared.')} type="button">Clear skill learning</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('skill-learning', provider.id), 'PUT', `default-skill-learning:${provider.id}`, 'Skill-learning provider saved.')} type="button">Set skill learning</button>)}
       {supportsCompaction && (provider.isDefaultCompaction
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider('/api/providers/default-compaction', 'DELETE', 'clear-compaction', 'Compaction now follows the chat default.')} type="button">Use chat fallback</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-compaction/${encodeURIComponent(provider.id)}`, 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>)}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('compaction'), 'DELETE', 'clear-compaction', 'Compaction now follows the chat default.')} type="button">Use chat fallback</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('compaction', provider.id), 'PUT', `default-compaction:${provider.id}`, 'Explicit compaction provider saved.')} type="button">Set compaction default</button>)}
       {supportsMemoryCurator && (provider.isDefaultMemoryCurator
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(), 'DELETE', 'clear-memory-curator', 'Memory curation now follows its fallback chain.')} type="button">Use curator fallback</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultMemoryCuratorProviderPath(provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>)}
-      {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(`/api/providers/default-embedding/${encodeURIComponent(provider.id)}`, 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('memory-curator'), 'DELETE', 'clear-memory-curator', 'Memory curation now follows its fallback chain.')} type="button">Use curator fallback</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('memory-curator', provider.id), 'PUT', `default-memory-curator:${provider.id}`, 'Explicit memory curator provider saved.')} type="button">Set memory curator default</button>)}
+      {supportsEmbeddings && <button disabled={!provider.enabled || (plugin?.configurationFields.some((field) => field.projectionName === 'embeddingDimensions') && provider.embeddingDimensions === null) || provider.isDefaultEmbedding || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('embedding', provider.id), 'PUT', `default-embedding:${provider.id}`, 'Default embedding provider saved.')} type="button">Set embedding default</button>}
       {supportsSpeechToText && (provider.isDefaultSpeechToText
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultSpeechToTextProviderPath(provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>)}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('speech-to-text'), 'DELETE', 'clear-speech-to-text', 'Speech-to-text default cleared.')} type="button">Clear STT default</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('speech-to-text', provider.id), 'PUT', `default-speech-to-text:${provider.id}`, 'Default speech-to-text provider saved.')} type="button">Set STT default</button>)}
       {supportsTextToSpeech && (provider.isDefaultTextToSpeech
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultTextToSpeechProviderPath(provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>)}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('text-to-speech'), 'DELETE', 'clear-text-to-speech', 'Text-to-speech default cleared.')} type="button">Clear TTS default</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('text-to-speech', provider.id), 'PUT', `default-text-to-speech:${provider.id}`, 'Default text-to-speech provider saved.')} type="button">Set TTS default</button>)}
       {supportsImageGeneration && (provider.isDefaultImageGeneration
-        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultImageGenerationProviderPath(), 'DELETE', 'clear-image-generation', 'Image-generation default cleared.')} type="button">Clear image default</button>
-        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultImageGenerationProviderPath(provider.id), 'PUT', `default-image-generation:${provider.id}`, 'Default image-generation provider saved.')} type="button">Set image default</button>)}
+        ? <button disabled={providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('image-generation'), 'DELETE', 'clear-image-generation', 'Image-generation default cleared.')} type="button">Clear image default</button>
+        : <button disabled={!provider.enabled || providerMutation !== null} onClick={() => void mutateProvider(defaultProviderPath('image-generation', provider.id), 'PUT', `default-image-generation:${provider.id}`, 'Default image-generation provider saved.')} type="button">Set image default</button>)}
     </div>
     <details className="provider-danger-zone">
       <summary><span><strong>Remove provider</strong><small>Move conversations to the chat default; preserve history.</small></span><span aria-hidden="true">›</span></summary>

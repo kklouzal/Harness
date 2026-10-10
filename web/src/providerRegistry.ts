@@ -193,14 +193,6 @@ export function defaultProviderPath(role: DefaultProviderRole, providerId?: stri
   return providerId ? `${path}/${encodeURIComponent(providerId)}` : path
 }
 
-// Role-specific aliases retained for existing call sites; prefer defaultProviderPath.
-export const defaultMemoryCuratorProviderPath = (providerId?: string) => defaultProviderPath('memory-curator', providerId)
-export const defaultGoalLedgerProviderPath = (providerId?: string) => defaultProviderPath('goal-ledger', providerId)
-export const defaultSkillLearningProviderPath = (providerId?: string) => defaultProviderPath('skill-learning', providerId)
-export const defaultSpeechToTextProviderPath = (providerId?: string) => defaultProviderPath('speech-to-text', providerId)
-export const defaultTextToSpeechProviderPath = (providerId?: string) => defaultProviderPath('text-to-speech', providerId)
-export const defaultImageGenerationProviderPath = (providerId?: string) => defaultProviderPath('image-generation', providerId)
-
 const requireString = (value: unknown, field: string) => {
   if (typeof value !== 'string' || value.length === 0) throw new Error(`Provider ${field} is invalid.`)
   return value

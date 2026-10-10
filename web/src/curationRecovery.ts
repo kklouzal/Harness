@@ -1,4 +1,5 @@
 import { isRecord } from './jsonValues.ts'
+import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 
 export type CurationRequeueResult = { requeued: number; remainingFailed: number }
 export type CurationFailureCount = { error: string | null; count: number }
@@ -17,7 +18,8 @@ export function curationRetryPath(agentId: string): string {
 // Coarse persisted categories only; a missing/unrecognized category is shown as such.
 export function describeCurationFailures(failures: CurationFailureCount[] | undefined): string {
   if (!failures || failures.length === 0) return ''
-  return failures.map((failure) => `${failure.count} ${failure.error ?? 'unclassified'}`).join(' · ')
+  return failures.map((failure) =>
+    `${failure.count} ${failure.error === null ? 'unclassified' : maintenanceFailureLabel(failure.error)}`).join(' · ')
 }
 
 export async function requeueFailedCuration(

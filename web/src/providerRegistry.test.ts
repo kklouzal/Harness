@@ -1,12 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
-  defaultGoalLedgerProviderPath,
-  defaultSkillLearningProviderPath,
-  defaultImageGenerationProviderPath,
-  defaultMemoryCuratorProviderPath,
-  defaultSpeechToTextProviderPath,
-  defaultTextToSpeechProviderPath,
+  defaultProviderPath,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
   providerDraft as makeProviderDraft,
@@ -294,11 +289,11 @@ test('goal-ledger role and default actions remain provider driven', () => {
   assert.equal(provider.isDefaultGoalLedger, true)
   assert.equal(providerSupportsPurpose(plugins[0], 'goalLedger'), true)
   assert.equal(providerSupportsPurpose(plugins[2], 'goalLedger'), false)
-  assert.equal(defaultGoalLedgerProviderPath('provider-1'),
+  assert.equal(defaultProviderPath('goal-ledger', 'provider-1'),
     '/api/providers/default-goal-ledger/provider-1')
-  assert.equal(defaultGoalLedgerProviderPath('../provider/1'),
+  assert.equal(defaultProviderPath('goal-ledger', '../provider/1'),
     '/api/providers/default-goal-ledger/..%2Fprovider%2F1')
-  assert.equal(defaultGoalLedgerProviderPath(), '/api/providers/default-goal-ledger')
+  assert.equal(defaultProviderPath('goal-ledger'), '/api/providers/default-goal-ledger')
 })
 
 test('skill-learning selection is independent of the goal-ledger selection', () => {
@@ -309,24 +304,24 @@ test('skill-learning selection is independent of the goal-ledger selection', () 
   assert.throws(() => decodeProviders([rawProvider({ isDefaultSkillLearning: 'true' })]), /state is invalid/)
   assert.equal(providerSupportsPurpose(plugins[0], 'skillLearning'), true)
   assert.equal(providerSupportsPurpose(plugins[2], 'skillLearning'), false)
-  assert.equal(defaultSkillLearningProviderPath('provider-1'), '/api/providers/default-skill-learning/provider-1')
-  assert.equal(defaultSkillLearningProviderPath('../provider/1'), '/api/providers/default-skill-learning/..%2Fprovider%2F1')
-  assert.equal(defaultSkillLearningProviderPath(), '/api/providers/default-skill-learning')
+  assert.equal(defaultProviderPath('skill-learning', 'provider-1'), '/api/providers/default-skill-learning/provider-1')
+  assert.equal(defaultProviderPath('skill-learning', '../provider/1'), '/api/providers/default-skill-learning/..%2Fprovider%2F1')
+  assert.equal(defaultProviderPath('skill-learning'), '/api/providers/default-skill-learning')
 })
 
 test('memory-curator default actions use the provider registry API routes', () => {
-  assert.equal(defaultMemoryCuratorProviderPath('provider-1'), '/api/providers/default-memory-curator/provider-1')
-  assert.equal(defaultMemoryCuratorProviderPath('../provider/1'), '/api/providers/default-memory-curator/..%2Fprovider%2F1')
-  assert.equal(defaultMemoryCuratorProviderPath(), '/api/providers/default-memory-curator')
+  assert.equal(defaultProviderPath('memory-curator', 'provider-1'), '/api/providers/default-memory-curator/provider-1')
+  assert.equal(defaultProviderPath('memory-curator', '../provider/1'), '/api/providers/default-memory-curator/..%2Fprovider%2F1')
+  assert.equal(defaultProviderPath('memory-curator'), '/api/providers/default-memory-curator')
 })
 
 test('speech default actions use the provider registry API routes', () => {
-  assert.equal(defaultSpeechToTextProviderPath('provider-1'), '/api/providers/default-speech-to-text/provider-1')
-  assert.equal(defaultSpeechToTextProviderPath(), '/api/providers/default-speech-to-text')
-  assert.equal(defaultTextToSpeechProviderPath('provider-1'), '/api/providers/default-text-to-speech/provider-1')
-  assert.equal(defaultSpeechToTextProviderPath('../provider/1'), '/api/providers/default-speech-to-text/..%2Fprovider%2F1')
-  assert.equal(defaultTextToSpeechProviderPath('../provider/1'), '/api/providers/default-text-to-speech/..%2Fprovider%2F1')
-  assert.equal(defaultTextToSpeechProviderPath(), '/api/providers/default-text-to-speech')
+  assert.equal(defaultProviderPath('speech-to-text', 'provider-1'), '/api/providers/default-speech-to-text/provider-1')
+  assert.equal(defaultProviderPath('speech-to-text'), '/api/providers/default-speech-to-text')
+  assert.equal(defaultProviderPath('text-to-speech', 'provider-1'), '/api/providers/default-text-to-speech/provider-1')
+  assert.equal(defaultProviderPath('speech-to-text', '../provider/1'), '/api/providers/default-speech-to-text/..%2Fprovider%2F1')
+  assert.equal(defaultProviderPath('text-to-speech', '../provider/1'), '/api/providers/default-text-to-speech/..%2Fprovider%2F1')
+  assert.equal(defaultProviderPath('text-to-speech'), '/api/providers/default-text-to-speech')
 })
 
 test('image generation is a descriptor-driven optional role, not a chat provider', () => {
@@ -385,11 +380,11 @@ test('image default parsing supports older responses and rejects malformed flags
 })
 
 test('image default actions use encoded provider IDs and support clearing', () => {
-  assert.equal(defaultImageGenerationProviderPath('provider-1'),
+  assert.equal(defaultProviderPath('image-generation', 'provider-1'),
     '/api/providers/default-image-generation/provider-1')
-  assert.equal(defaultImageGenerationProviderPath('../provider/1'),
+  assert.equal(defaultProviderPath('image-generation', '../provider/1'),
     '/api/providers/default-image-generation/..%2Fprovider%2F1')
-  assert.equal(defaultImageGenerationProviderPath(), '/api/providers/default-image-generation')
+  assert.equal(defaultProviderPath('image-generation'), '/api/providers/default-image-generation')
 })
 
 test('provider validation mirrors registry input bounds', () => {

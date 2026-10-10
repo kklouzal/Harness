@@ -36,7 +36,7 @@ import {
 } from './askUser.ts'
 import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
-import { createQueueItemId, type ComposerSessionState } from './composerSession.ts'
+import type { ComposerSessionState } from './composerSession.ts'
 import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import {
   canDeleteConversation,
@@ -87,7 +87,7 @@ import {
   type ProviderModelCatalog,
   type ProviderSelectionRequestIdentity,
 } from './providerSelection.ts'
-import { ApiError, api, jsonRequest, mergeOrdered } from './appApi.ts'
+import { ApiError, api, createRequestId, jsonRequest, mergeOrdered } from './appApi.ts'
 import { WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
 import type {
   Agent,
@@ -110,7 +110,12 @@ import {
   conversationDeletionConfirmationMatches,
   conversationSelectionMatches,
   decodeRunProviderMetrics,
+  decodeConversationMessages,
+  decodeConversationReasoning,
+  decodeConversationRuns,
+  decodeConversationToolExecutions,
   decodeRunsProviderMetrics,
+  decodeStagedAttachments,
   decodeSteerRunResponse,
   initialConversationLoad,
   isConversationState,
@@ -874,25 +879,26 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const loadInitialState = async () => {
       try {
         const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all([
-          api<Message[]>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
             signal: controller.signal,
-          }),
-          api<ReasoningMessage[]>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages`, {
+          }).then((value) => decodeConversationMessages(value, conversationId)),
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages`, {
             signal: controller.signal,
-          }),
+          }).then((value) => decodeConversationReasoning(value, conversationId)),
+          // Metrics first: an invalid telemetry DTO keeps its specific error.
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
             signal: controller.signal,
-          }).then(decodeRunsProviderMetrics),
-          api<ToolExecution[]>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions`, {
+          }).then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions`, {
             signal: controller.signal,
-          }),
+          }).then((value) => decodeConversationToolExecutions(value, conversationId)),
           api<unknown>(execJobsPath(conversationId), {
             signal: controller.signal,
           }).then(decodeExecJobsScheduling),
           loadRecentCompactions(conversationId, controller.signal),
-          api<Attachment[]>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
             signal: controller.signal,
-          }),
+          }).then(decodeStagedAttachments),
         ])
         if (isCurrentLifecycle()) {
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
@@ -1289,10 +1295,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       for (const file of selected) {
         const form = new FormData()
         form.append('file', file, file.name)
-        const uploaded = await api<Attachment>(
+        const [uploaded] = decodeStagedAttachments([await api<unknown>(
           `/api/conversations/${encodeURIComponent(conversationId)}/attachments`,
           { method: 'POST', body: form, signal: operation.controller.signal },
-        )
+        )]) as [Attachment]
         if (attachmentUploadRef.current === operation &&
             selectedConversationIdRef.current === conversationId) {
           setStagedAttachments((current) => [...current, uploaded])
@@ -1356,7 +1362,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   ) {
     forceMessagesScrollToBottom()
     const turn: QueuedTurn = {
-      id: `queued-turn-${createQueueItemId()}`,
+      id: `queued-turn-${createRequestId()}`,
       content,
       ...(attachmentIds.length ? { attachmentIds } : {}),
       ...(answerToQuestionId ? { answerToQuestionId } : resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}),
@@ -1606,8 +1612,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             current[conversationId] ?? [], turn.id),
         }))
         try {
-          const refreshed = await api<Message[]>(
-            `/api/conversations/${encodeURIComponent(conversationId)}/messages`)
+          const refreshed = decodeConversationMessages(await api<unknown>(
+            `/api/conversations/${encodeURIComponent(conversationId)}/messages`), conversationId)
           if (selectedConversationIdRef.current === conversationId)
             setMessages((current) => mergeOrdered(current, refreshed))
         } catch { /* The durable SSE snapshot remains the fallback. */ }

@@ -26,8 +26,6 @@ function setOwnEntry<T>(record: Record<string, T>, key: string, value: T): void 
   Object.defineProperty(record, key, { value, enumerable: true, configurable: true, writable: true })
 }
 
-export { createRequestId as createQueueItemId } from './appApi.ts'
-
 export function createTurnRequest(turn: Pick<QueuedTurn, 'id' | 'content' | 'attachmentIds' | 'answerToQuestionId' | 'resumeRunId'>): { content: string; requestId: string; attachmentIds?: string[]; answerToQuestionId?: string; resumeRunId?: string } {
   return {
     content: turn.content,

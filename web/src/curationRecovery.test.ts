@@ -40,8 +40,11 @@ test('a rejected curation requeue (for example 409 nothing eligible) never claim
 test('failure categories are summarized without inventing a cause', () => {
   assert.equal(describeCurationFailures(undefined), '')
   assert.equal(describeCurationFailures([]), '')
+  // Stored categories are worded; an unknown category stays visible, unhidden.
   assert.equal(describeCurationFailures([{ error: 'provider_unavailable', count: 17 }, { error: null, count: 1 }]),
-    '17 provider_unavailable · 1 unclassified')
+    '17 provider unavailable · 1 unclassified')
+  assert.equal(describeCurationFailures([{ error: 'context_unavailable', count: 2 }, { error: 'new_server_code', count: 1 }]),
+    '2 provider could not measure or admit the context · 1 new server code')
 })
 
 // Its placement outside the gated status (an acknowledgement survives a failing

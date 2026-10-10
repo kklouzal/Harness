@@ -175,8 +175,6 @@ type AllowedUserDraft = {
   enabled: boolean
 }
 
-export { createRequestId as createChannelRequestId } from './appApi.ts'
-
 const object = (value: unknown): Record<string, unknown> | null =>
   isRecord(value) ? value : null
 

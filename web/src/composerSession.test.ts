@@ -4,29 +4,12 @@ import {
   AMBIGUOUS_EDIT_ERROR,
   AMBIGUOUS_DISPATCH_ERROR,
   COMPOSER_SESSION_KEY,
-  createQueueItemId,
   createTurnRequest,
   decodeComposerSession,
   encodeComposerSession,
   normalizeComposerSession,
   recoverComposerSession,
 } from './composerSession.ts'
-
-test('queue item IDs prefer randomUUID when available', () => {
-  assert.equal(createQueueItemId({ randomUUID: () => 'preferred-id' }), 'preferred-id')
-})
-
-test('queue item IDs outside a secure context are cryptographically random UUIDs', () => {
-  // Plain-HTTP LAN origins have no randomUUID; getRandomValues is available in every context.
-  const insecure = { getRandomValues: (array: Uint8Array<ArrayBuffer>) => globalThis.crypto.getRandomValues(array) }
-  const first = createQueueItemId(insecure)
-  const second = createQueueItemId(insecure)
-  assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
-  assert.notEqual(first, second)
-  const fixed = createQueueItemId({ getRandomValues: (array: Uint8Array<ArrayBuffer>) => array.fill(0xff) })
-  assert.equal(fixed, 'ffffffff-ffff-4fff-bfff-ffffffffffff')
-  assert.throws(() => createQueueItemId(null), /Web Crypto is unavailable/)
-})
 
 test('turn requests reuse the stable queued-turn identity', () => {
   assert.deepEqual(

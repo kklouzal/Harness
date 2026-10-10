@@ -1,4 +1,4 @@
-import { memo, useCallback, type Dispatch, type RefObject, type SetStateAction } from 'react'
+import { useCallback, type Dispatch, type RefObject, type SetStateAction } from 'react'
 import { maintenanceFailureLabel } from './wikiMaintenanceLabels.ts'
 import { browseWikiTopic, showNextWikiTopics, showPreviousWikiTopics } from './memoryWikiRequests.ts'
 import type { WikiLinks } from './wikiNavigation.ts'
@@ -19,10 +19,6 @@ import {
   WorkspaceHeader,
   WorkspaceRail,
 } from './AppPrimitives.tsx'
-
-// Search typing and maintenance refreshes re-render the panel; an unchanged
-// article must not re-parse its markdown.
-const WikiArticleBody = memo(MessageBody)
 
 export type MemoryWikiPanelProps = {
   selectedAgent: Agent | null
@@ -90,7 +86,7 @@ export function MemoryWikiPanel({
                 </small>}
                 <small>{wikiMaintenance.curation.applied} applied · {wikiMaintenance.curation.alreadyRepresented} already represented · {wikiMaintenance.curation.notRetained} explicitly not retained. Legacy completed work may lack these dispositions.</small>
                 {wikiMaintenance.curation.failed > 0 && <small className="error">
-                  Failed: {describeCurationFailures(wikiMaintenance.curation.failedErrors?.map((failure) => ({ ...failure, error: failure.error && maintenanceFailureLabel(failure.error) }))) || wikiMaintenance.curation.failed}. Failed requests are not retried automatically; correct the cause, then requeue them explicitly.
+                  Failed: {describeCurationFailures(wikiMaintenance.curation.failedErrors) || wikiMaintenance.curation.failed}. Failed requests are not retried automatically; correct the cause, then requeue them explicitly.
                 </small>}
               </div>}
               <CurationRecoveryControl agentId={selectedAgent.id} failed={wikiMaintenance?.curation?.failed ?? 0} key={selectedAgent.id}
@@ -150,7 +146,7 @@ export function MemoryWikiPanel({
         {!wikiPageLoading && selectedWikiPage && <>
           <WorkspaceHeader eyebrow={selectedWikiPage.path} meta={`Updated ${new Date(selectedWikiPage.updatedAt).toLocaleString()}`} title={selectedWikiPage.title} titleId="wiki-page-title" />
           <WorkspaceBody as="article" className="wiki-page" labelledBy="wiki-page-title"><nav className="wiki-breadcrumbs" aria-label="Wiki topic path">{selectedWikiPage.path.split('/').map((segment, index, parts) => <button key={index} type="button" onClick={() => browseWikiTopic({ wikiCursorHistory, setWikiQueryInput, setWikiQuery, setWikiAfter }, parts.slice(0, index + 1).join('/'))}>{segment}</button>)}</nav>
-            <WikiArticleBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={navigateWikiLink} />
+            <MessageBody kind="wiki" content={selectedWikiPage.markdown} onWikiNavigate={navigateWikiLink} />
             <aside className="wiki-link-inspection" aria-label="Wiki organization and links">
               {!wikiLinks ? <small>Link and structure inspection is pending or unavailable; article content remains usable.</small> : <>
                 {wikiLinks.lint.map((issue, index) => <p key={index}><strong>{issue.code}</strong>: {issue.message}</p>)}

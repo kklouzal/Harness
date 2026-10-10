@@ -1,4 +1,4 @@
-import { memo } from 'react'
+import { memo, useMemo } from 'react'
 import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
@@ -39,10 +39,11 @@ export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
   presentedQuestionIds, expandReasoningBlocks, answerQuestion, dismissQuestion,
 }: ChatTranscriptProps) {
+  const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
   return renderTranscript(
     rows,
     (message) => {
-      const usage = messageUsageLabel(message, runs)
+      const usage = messageUsageLabel(message, runsById)
       const questionTool = questionByTerminalMessageId.get(message.id)
       return questionTool ? (
         <UserQuestionCard

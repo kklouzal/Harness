@@ -1,9 +1,8 @@
 import { FormEvent, ReactNode, useEffect, useId, useMemo, useRef, useState } from 'react'
-import { jsonRequest } from './appApi.ts'
+import { createRequestId, jsonRequest } from './appApi.ts'
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
-  createChannelRequestId,
   decodeChannelAuthentication,
   decodeChannelAccounts,
   decodeChannelBindings,
@@ -773,7 +772,7 @@ export function ChannelSettings({
       const rotation = decodeChannelConversationRotation(await request<unknown>(
         `/api/channel-bindings/${encodeURIComponent(binding.id)}/conversation`,
         jsonRequest({
-          requestId: createChannelRequestId(),
+          requestId: createRequestId(),
           expectedRevision: binding.revision,
         }, 'POST'),
       ))

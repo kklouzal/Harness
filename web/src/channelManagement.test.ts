@@ -3,7 +3,6 @@ import test from 'node:test'
 import {
   accountAuthenticationReady,
   applyChannelAuthentication,
-  createChannelRequestId,
   decodeChannelAccounts,
   decodeChannelAuthentication,
   decodeChannelBindings,
@@ -209,12 +208,6 @@ test('conversation rotations retain the active and preserved conversation identi
   assert.throws(() => decodeChannelConversationRotation({
     bindingId: 'binding', conversationId: 'new-conversation',
   }))
-})
-
-test('channel mutation IDs remain available outside a secure browser context', () => {
-  assert.equal(createChannelRequestId({ randomUUID: () => 'native-random-id' }), 'native-random-id')
-  const insecure = { getRandomValues: (array: Uint8Array<ArrayBuffer>) => globalThis.crypto.getRandomValues(array) }
-  assert.match(createChannelRequestId(insecure), /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/)
 })
 
 test('runtime diagnostics accept an empty stored bridge error but keep its length bound', () => {
