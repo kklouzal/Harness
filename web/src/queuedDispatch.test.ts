@@ -10,7 +10,9 @@ import { dispatchableHead, removeDispatchedHead, shouldWaitForTerminalAfterConfl
 
 // Execute the actual dispatch effect without loading React or a DOM. Its state
 // setters/HTTP boundaries are controlled here; rendering is tested separately.
-const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
+// The chat owner holds dispatch/upload logic; its memoized composer the markup.
+const app = ['./ChatWorkspace.tsx', './ChatComposer.tsx']
+  .map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')
 const anchor = app.indexOf('    dispatchingConversationIdsRef.current.add(conversationId)')
 const start = app.lastIndexOf('  useEffect(() => {', anchor)
 const end = app.indexOf('  function retryFailedQueuedTurn()', anchor)

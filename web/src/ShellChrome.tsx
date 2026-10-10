@@ -1,0 +1,154 @@
+import { memo } from 'react'
+import type { Agent, CurrentUser, Health, ProviderStatus } from './appTypes.ts'
+import { notificationText, type HarnessNotification } from './notifications.ts'
+import { compactModelName, shellHealthLabel } from './shellStatus.ts'
+import type { summarizeUnsentWork } from './unsentWork.ts'
+import { workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
+
+type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number]
+
+type ShellHeaderProps = {
+  activeView: WorkspaceViewId
+  pendingQuestionCount: number
+  apiStatus: Health
+  databaseStatus: Health
+  providerStatus: ProviderStatus | null
+  currentUser: CurrentUser | null
+  selectView: (view: WorkspaceViewId) => void
+}
+
+/** Brand, primary navigation and the system status menu. */
+export const ShellHeader = memo(function ShellHeader({
+  activeView, pendingQuestionCount, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
+}: ShellHeaderProps) {
+  return (
+    <header className="topbar">
+      <div className="brand">
+        <h1>Harness</h1>
+        <span>Local command center</span>
+      </div>
+      <nav className="primary-navigation" aria-label="Primary navigation">
+        {workspaceViewIds.map((viewId) => (
+          <button
+            aria-current={activeView === viewId ? 'page' : undefined}
+            key={viewId}
+            onClick={() => selectView(viewId)}
+            type="button"
+          >
+            {workspaceViews[viewId].label}
+            {viewId === 'chat' && pendingQuestionCount > 0 &&
+              <span className="nav-attention-count" aria-label={`${pendingQuestionCount} ${pendingQuestionCount === 1 ? 'conversation needs' : 'conversations need'} input`}>{pendingQuestionCount}</span>}
+          </button>
+        ))}
+      </nav>
+      <details className="system-status">
+        <summary>
+          <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' ? 'checking' : 'ready'}`} aria-hidden="true" />
+          <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
+          <span className="status-provider">{providerStatus?.provider ?? 'Provider checking'}</span>
+          <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
+        </summary>
+        <dl className="status-list" aria-label="System status">
+          <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
+          <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
+          <div><dt>Provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
+          <div><dt>Model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
+          <div><dt>Context</dt><dd>{providerStatus
+            ? providerStatus.contextMaximum === null
+              ? providerStatus.contextCapabilityStatus
+              : `${providerStatus.contextMaximum.toLocaleString()} · ${providerStatus.contextCapabilityStatus}`
+            : 'checking'}</dd></div>
+          <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
+          <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
+          <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
+          <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
+        </dl>
+      </details>
+    </header>
+  )
+})
+
+/** Transient notification toasts; activating one opens its conversation. */
+export const NotificationToasts = memo(function NotificationToasts({ toasts, openToast }: {
+  toasts: HarnessNotification[]
+  openToast: (notification: HarnessNotification) => void
+}) {
+  if (toasts.length === 0) return null
+  return (
+    <aside aria-label="Notifications" className="notification-toasts">
+      {toasts.map((notification) => {
+        const copy = notificationText(notification)
+        return <button key={notification.id} onClick={() => openToast(notification)} type="button">
+          <strong>{copy.title}</strong><span>{copy.body}</span>
+        </button>
+      })}
+    </aside>
+  )
+})
+
+/** Shell-level error channels relevant to the current selection. */
+export const ShellErrors = memo(function ShellErrors({
+  bootstrapError, conversationError, conversationErrorReloadable, mutationError, composerStorageWarning, reloadConversation,
+}: {
+  bootstrapError: string | null
+  conversationError: string | null
+  /** Whether the conversation error belongs to the selected conversation and may be retried by reloading it. */
+  conversationErrorReloadable: boolean
+  mutationError: string | null
+  composerStorageWarning: string | null
+  reloadConversation: () => void
+}) {
+  return (
+    <div className="error-list">
+      {bootstrapError && <p className="error" role="alert">{bootstrapError}</p>}
+      {conversationError && (
+        <div className="error" role="alert">
+          <span>{conversationError}</span>
+          {conversationErrorReloadable && (
+            <button type="button" onClick={reloadConversation}>Reload conversation</button>
+          )}
+        </div>
+      )}
+      {mutationError && <p className="error" role="alert">{mutationError}</p>}
+      {composerStorageWarning && <p className="storage-warning" role="status">{composerStorageWarning}</p>}
+    </div>
+  )
+})
+
+/** Navigation to drafts and queued turns in other conversations. */
+export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
+  unsentWork, agents, reconciledConversationAgentId, openUnsentWork, removeOrphanedUnsentWork,
+}: {
+  unsentWork: UnsentWorkItem[]
+  agents: Agent[]
+  reconciledConversationAgentId: string | null
+  openUnsentWork: (conversationId: string, agentId: string | null) => void
+  removeOrphanedUnsentWork: (conversationId: string) => void
+}) {
+  if (unsentWork.length === 0) return null
+  return (
+    <nav className="unsent-work" aria-label="Unsent work in other conversations">
+      <strong>Unsent work</strong>
+      <div>
+        {unsentWork.map((item) => {
+          const agentAvailable = item.agentId !== null && agents.some((agent) => agent.id === item.agentId)
+          const loadingTarget = agentAvailable && item.agentId !== reconciledConversationAgentId
+          const navigable = item.routeStatus === 'routable' || loadingTarget
+          const removable = item.routeStatus !== 'routable'
+          return <span className={item.headStatus !== 'ready' ? 'attention' : ''} key={item.conversationId}>
+            <button disabled={!navigable} onClick={() => openUnsentWork(item.conversationId, item.agentId)} type="button">
+              {item.title} · {item.draft ? 'draft' : 'no draft'} · {item.queuedCount} queued
+              {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
+              {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
+            </button>
+            {removable && <button aria-label={`Remove orphaned unsent work for ${item.title}`} onClick={() => removeOrphanedUnsentWork(item.conversationId)} type="button">Remove</button>}
+          </span>
+        })}
+      </div>
+    </nav>
+  )
+}, (previous, next) => previous.agents === next.agents
+  && previous.reconciledConversationAgentId === next.reconciledConversationAgentId
+  && previous.openUnsentWork === next.openUnsentWork
+  && previous.removeOrphanedUnsentWork === next.removeOrphanedUnsentWork
+  && JSON.stringify(previous.unsentWork) === JSON.stringify(next.unsentWork))

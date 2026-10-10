@@ -45,7 +45,7 @@ test('failure categories are summarized without inventing a cause', () => {
 })
 
 test('the recovery control stays mounted outside the status read and posts only from its explicit action', () => {
-  const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
+  const app = readFileSync(new URL('./MemoryWikiPanel.tsx', import.meta.url), 'utf8')
   const control = readFileSync(new URL('./CurationRecoveryControl.tsx', import.meta.url), 'utf8')
   const mount = app.indexOf('<CurationRecoveryControl')
   const curation = app.indexOf('className="wiki-curation-status"')

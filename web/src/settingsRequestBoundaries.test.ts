@@ -10,7 +10,10 @@ import {
   reorderedProviderIds, validateProviderDraft,
 } from './providerRegistry.ts'
 
-const source = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
+// Provider-list loading belongs to the shell; settings requests to the settings
+// owner; the provider form markup to its lazily loaded view.
+const source = ['./App.tsx', './SettingsWorkspace.tsx', './SettingsPanel.tsx']
+  .map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')
 function extract(begin: string, end: string) {
   const first = source.indexOf(begin), last = source.indexOf(end, first)
   assert.ok(first >= 0 && last > first, `Actual App methods exist: ${begin}`)
@@ -18,7 +21,7 @@ function extract(begin: string, end: string) {
 }
 const methods = extract('  async function loadProviders(', '  async function loadProviderPlugins(') +
   extract('  async function loadRuntimeSettings()', '  async function loadHttpsAutomation()') +
-  extract('  function openProviderForm(', '  function applyConversationProviderSelection(') +
+  extract('  function openProviderForm(', '  function refreshRegistryProviderStatus(') +
   extract('  async function saveRuntimeSettings(', '  function updateSettingsPercentage(')
 const keys = [
   'providers', 'providerPlugins', 'providerMutation', 'providerFormMode', 'editingProviderId', 'providerForm',

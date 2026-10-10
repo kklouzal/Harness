@@ -1,0 +1,310 @@
+import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes } from './agentView.ts'
+import { api, jsonRequest } from './appApi.ts'
+import type { RequestGuard } from './appState.ts'
+import type { Agent } from './appTypes.ts'
+import {
+  describeLocalUnsentWork,
+  knownConversationIdsForAgent,
+  removeAgentFromComposerSession,
+  removeConversationsFromComposerSession,
+  summarizeAgentUnsentWork,
+} from './unsentWork.ts'
+import { workspaceClasses } from './viewArchitecture.ts'
+import {
+  WorkspaceBody,
+  WorkspaceContent,
+  WorkspaceEmptyState,
+  WorkspaceFrame,
+  WorkspaceHeader,
+  WorkspaceRail,
+  WorkspaceSurfaceHeader,
+} from './AppPrimitives.tsx'
+import type { WorkspaceControls } from './workspaceControls.ts'
+
+type AgentsWorkspaceProps = {
+  /** Whether the Agents view is shown. Hidden owners keep unsaved drafts. */
+  active: boolean
+  controls: WorkspaceControls
+  agents: Agent[]
+  selectedAgent: Agent | null
+  selectedAgentId: string | null
+  loadingAgents: boolean
+  agentMutations: RequestGuard
+}
+
+/** Agent directory, creation and editing. Drafts survive switching views. */
+export const AgentsWorkspace = memo(function AgentsWorkspace({
+  active, controls, agents, selectedAgent, selectedAgentId, loadingAgents, agentMutations,
+}: AgentsWorkspaceProps) {
+  const {
+    selectedAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents, setSelectedAgentId,
+    setConversations, setSelectedConversationId, setComposerDrafts, setQueuedTurnsByConversation,
+    setComposerConversations, setChannelError, acknowledgeContextControlChange, tryAcquireAgentMutation,
+    releaseAgentMutation, selectAgent, resetConversationState,
+  } = controls
+  const [agentName, setAgentName] = useState('')
+  const [systemPrompt, setSystemPrompt] = useState('')
+  const [createAgentOpen, setCreateAgentOpen] = useState(false)
+  const [creatingAgent, setCreatingAgent] = useState(false)
+  const creatingAgentRef = useRef(false)
+  const [editAgentName, setEditAgentName] = useState('')
+  const [editSystemPrompt, setEditSystemPrompt] = useState('')
+  const [savingAgentId, setSavingAgentId] = useState<string | null>(null)
+  const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
+  const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
+
+  const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const systemPromptBytes = useMemo(() => agentSystemPromptBytes(systemPrompt), [systemPrompt])
+  const editSystemPromptBytes = useMemo(() => agentSystemPromptBytes(editSystemPrompt), [editSystemPrompt])
+  const systemPromptTooLarge = systemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
+  const editSystemPromptTooLarge = editSystemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
+  const selectedAgentDirty = selectedAgent
+    ? agentDraftIsDirty(selectedAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
+    : false
+
+  useEffect(() => {
+    const agent = agents.find((item) => item.id === selectedAgentId)
+    setEditAgentName(agent?.name ?? '')
+    setEditSystemPrompt(agent?.systemPrompt ?? '')
+    setAgentEditStatus(null)
+  }, [selectedAgentId])
+
+  useEffect(() => {
+    if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
+  }, [loadingAgents, agents.length])
+
+  async function createAgent(event: FormEvent) {
+    event.preventDefault()
+    if (creatingAgentRef.current || systemPromptTooLarge) return
+    creatingAgentRef.current = true
+    setCreatingAgent(true)
+    setChannelError('mutation', null)
+    try {
+      const created = await api<Agent>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
+      setAgents((current) => [...current, created]
+        .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)))
+      setAgentName('')
+      setSystemPrompt('')
+      setCreateAgentOpen(false)
+      setSelectedAgentId(created.id)
+      window.requestAnimationFrame(() => document.getElementById('edit-agent-name')?.focus())
+    } catch (reason) {
+      setChannelError(
+        'mutation',
+        reason instanceof Error ? reason.message : 'Could not create agent.',
+      )
+    } finally {
+      creatingAgentRef.current = false
+      setCreatingAgent(false)
+    }
+  }
+
+  async function updateAgent(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAgentId || editSystemPromptTooLarge || !tryAcquireAgentMutation(selectedAgentId)) return
+    const agentId = selectedAgentId
+    setSavingAgentId(agentId)
+    setAgentEditStatus(null)
+    setChannelError('mutation', null)
+    try {
+      const updated = await api<Agent>(
+        `/api/agents/${encodeURIComponent(agentId)}`,
+        jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
+      )
+      acknowledgeContextControlChange()
+      setAgents((current) =>
+        current.map((agent) => agent.id === updated.id ? updated : agent)
+          .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
+      )
+      if (selectedAgentIdRef.current === agentId) {
+        setEditAgentName(updated.name)
+        setEditSystemPrompt(updated.systemPrompt)
+        setAgentEditStatus('Saved.')
+      }
+    } catch (reason) {
+      if (selectedAgentIdRef.current === agentId) {
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not update agent.',
+          { agentId },
+        )
+      }
+    } finally {
+      releaseAgentMutation(agentId)
+      setSavingAgentId((current) => current === agentId ? null : current)
+    }
+  }
+
+  async function deleteAgent() {
+    if (!selectedAgent) return
+    const agentId = selectedAgent.id
+    if (agentMutationsRef.current.has(agentId)) return
+    const knownAgentConversations = conversationsRef.current.filter((conversation) => conversation.agentId === agentId)
+    const localSummary = summarizeAgentUnsentWork(composerSessionRef.current, agentId, knownAgentConversations)
+    const localDescription = localSummary.conversationCount === 0
+      ? 'No local drafts or queued turns are known for this agent.'
+      : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)}`
+    if (!window.confirm(`Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? ${localDescription} That local unsent work will also be permanently deleted from this tab. This cannot be undone.`)) return
+    if (!tryAcquireAgentMutation(agentId)) return
+    setDeletingAgentId(agentId)
+    setChannelError('mutation', null)
+    try {
+      await api<void>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' })
+      const conversationIds = knownConversationIdsForAgent(
+        composerSessionRef.current,
+        agentId,
+        knownAgentConversations,
+      )
+      setComposerDrafts((current) => removeAgentFromComposerSession(
+        { ...composerSessionRef.current, drafts: current }, agentId, knownAgentConversations,
+      ).drafts)
+      setQueuedTurnsByConversation((current) => removeAgentFromComposerSession(
+        { ...composerSessionRef.current, queues: current }, agentId, knownAgentConversations,
+      ).queues)
+      setComposerConversations((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, conversations: current }, conversationIds,
+      ).conversations)
+      setAgents((current) => {
+        const remaining = current.filter((agent) => agent.id !== agentId)
+        if (selectedAgentIdRef.current === agentId) setSelectedAgentId(remaining[0]?.id ?? null)
+        return remaining
+      })
+      if (selectedAgentIdRef.current === agentId) {
+        setConversations([]); setSelectedConversationId(null); resetConversationState()
+      }
+    } catch (reason) {
+      if (selectedAgentIdRef.current === agentId)
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not delete agent.',
+          { agentId },
+        )
+    } finally {
+      releaseAgentMutation(agentId)
+      setDeletingAgentId((current) => current === agentId ? null : current)
+    }
+  }
+
+  if (!active) return null
+  return (
+      <WorkspaceFrame
+      labelledBy="agents-title"
+      view="agents"
+      rail={(
+      <WorkspaceRail label="Agent directory">
+        <WorkspaceHeader
+          actions={<span className="count-badge" aria-label={`${agents.length} ${agents.length === 1 ? 'agent' : 'agents'}`}>{agents.length}</span>}
+          eyebrow="Workspace"
+          title="Agents"
+          titleId="agents-title"
+        />
+        <button
+          aria-controls="agent-create-panel"
+          aria-expanded={createAgentOpen}
+          className="rail-action"
+          id="agent-create-toggle"
+          onClick={() => {
+            const opening = !createAgentOpen
+            setCreateAgentOpen(opening)
+            window.requestAnimationFrame(() => document.getElementById(opening ? 'new-agent-name' : 'agent-create-toggle')?.focus())
+          }}
+          type="button"
+        >
+          <span className="rail-action-icon" aria-hidden="true">+</span>
+          <span><strong>Create agent</strong><small>Define a new assistant</small></span>
+          <span className="row-arrow" aria-hidden="true">{createAgentOpen ? '−' : '›'}</span>
+        </button>
+        <div className="rail-form" hidden={!createAgentOpen} id="agent-create-panel">
+          <WorkspaceSurfaceHeader
+            actions={<button className="icon-button" aria-label="Close new agent form" onClick={() => {
+              setCreateAgentOpen(false)
+              window.requestAnimationFrame(() => document.getElementById('agent-create-toggle')?.focus())
+            }} type="button">×</button>}
+            description="Start with a name; instructions are optional."
+            title="New agent"
+          />
+          <form aria-label="Create agent" className={workspaceClasses.form} onSubmit={createAgent}>
+            <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
+            <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} />
+            <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
+            <textarea id="new-agent-prompt" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
+            <div className={workspaceClasses.toolbar}>
+              <small id="new-agent-prompt-size">{systemPromptBytes.toLocaleString()} / {AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB){systemPromptTooLarge ? ' — shorten the prompt to save.' : ''}</small>
+              <button disabled={creatingAgent || deletingAgentId !== null || systemPromptTooLarge} type="submit">
+                {creatingAgent ? 'Creating…' : 'Create agent'}
+              </button>
+            </div>
+          </form>
+        </div>
+        <div className={workspaceClasses.list} aria-busy={loadingAgents}>
+          {loadingAgents && <p className="muted" role="status">Loading agents…</p>}
+          {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">No agents yet. Use the create form above to add your first.</p>}
+          {agents.map((agent) => (
+            <button
+              aria-current={agent.id === selectedAgentId ? 'true' : undefined}
+              className={workspaceClasses.row}
+              key={agent.id}
+              onClick={() => selectAgent(agent.id)}
+              type="button"
+            >
+              <span className="agent-avatar" aria-hidden="true">{agent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
+              <span className="agent-list-copy"><strong>{agent.name}</strong><small>{agentPromptPreview(agent.systemPrompt)}</small></span>
+              <span className="row-arrow" aria-hidden="true">›</span>
+            </button>
+          ))}
+        </div>
+      </WorkspaceRail>
+      )}
+    >
+      <WorkspaceContent label="Agent editor">
+        {selectedAgent ? (
+          <>
+            <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
+              <WorkspaceHeader
+                titleId="agent-editor-title"
+                title={selectedAgent.name}
+                eyebrow="Agent configuration"
+                actions={<>
+                  <span className={selectedAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
+                    {savingAgentId === selectedAgent.id ? 'Saving…' : agentEditStatus ?? (selectedAgentDirty ? 'Unsaved changes' : 'Up to date')}
+                  </span>
+                  <button disabled={selectedAgentMutating || !selectedAgentDirty || editSystemPromptTooLarge} type="submit">
+                    {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
+                  </button>
+                </>}
+              />
+              <WorkspaceBody className="agent-editor-body">
+                <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
+                  <WorkspaceSurfaceHeader description="The display name used throughout Harness." title="Identity" titleId="agent-identity-title" />
+                  <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
+                  <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
+                </section>
+                <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
+                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB)`} title="System prompt" titleId="agent-prompt-title" />
+                  <label className="agent-visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
+                  <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
+                  {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds 32 KiB of UTF-8 text; shorten it to save.</small>}
+                </section>
+              </WorkspaceBody>
+            </form>
+            <details className="agent-danger-zone">
+              <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
+              <div>
+                <div><strong>Delete this agent</strong><p>Deletes this agent and its conversations and history. Shared skills remain in the Skill Library; delete a skill there to withdraw it from every agent. You will be asked to confirm before anything is removed.</p></div>
+                <button className="danger-button" disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
+                  {deletingAgentId === selectedAgent.id ? 'Deleting…' : `Delete ${selectedAgent.name}`}
+                </button>
+              </div>
+            </details>
+          </>
+        ) : (
+          <WorkspaceEmptyState
+            description={loadingAgents ? 'The editor will be ready shortly.' : 'Select an agent or create a new one.'}
+            title={loadingAgents ? 'Loading agents…' : 'No agent selected'}
+          />
+        )}
+      </WorkspaceContent>
+    </WorkspaceFrame>
+  )
+})

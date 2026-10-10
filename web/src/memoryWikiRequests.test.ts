@@ -5,7 +5,11 @@ import { stripTypeScriptTypes } from 'node:module'
 import test from 'node:test'
 import { reconcileMemoryWikiSelection } from './memoryWikiState.ts'
 
-const source = readFileSync(process.env.HARNESS_WIKI_REQUEST_TEST_SOURCE ?? new URL('./App.tsx', import.meta.url), 'utf8')
+// The request effects live in the always-mounted owner; the paging/breadcrumb
+// handlers in its lazily loaded view.
+const source = process.env.HARNESS_WIKI_REQUEST_TEST_SOURCE
+  ? readFileSync(process.env.HARNESS_WIKI_REQUEST_TEST_SOURCE, 'utf8')
+  : ['./MemoryWikiWorkspace.tsx', './MemoryWikiPanel.tsx'].map((file) => readFileSync(new URL(file, import.meta.url), 'utf8')).join('\n')
 type Kind = 'maintenance' | 'list' | 'page' | 'links'
 const requestTypes: Record<Kind, string> = {
   maintenance: 'void api<MemoryMaintenanceStatus>',
@@ -22,7 +26,7 @@ function effect(kind: Kind) {
   assert.ok(start >= 0 && end > start, `${kind} effect boundaries must exist`)
   const body = source.slice(start + '  useEffect(() => {'.length, end)
   const identifiers = [
-    'activeView', 'selectedAgentId', 'selectedWikiPageId', 'selectedWikiPage', 'wikiQuery', 'wikiRefresh',
+    'active', 'selectedAgentId', 'selectedWikiPageId', 'selectedWikiPage', 'wikiQuery', 'wikiRefresh',
     'decodeWikiLinks', 'setWikiLinks',
     'wikiAfter', 'wikiDirectoryOwner', 'wikiCursorHistory', 'wikiPageNavigationPending', 'decodeWikiDirectory', 'wikiPageEndpoint', 'setWikiAfter', 'setWikiNext',
     'wikiListGenerationRef', 'wikiPageGenerationRef', 'api', 'reconcileMemoryWikiSelection',
@@ -48,7 +52,7 @@ function fixture() {
     resolve(value: unknown): void; reject(error: Error): void;
   }> = []
   const environment: Record<string, unknown> = {
-    activeView: 'memory-wiki', selectedAgentId: 'agent-a', selectedWikiPageId: 'page-a',
+    active: true, selectedAgentId: 'agent-a', selectedWikiPageId: 'page-a',
     wikiQuery: '', wikiRefresh: 0, wikiAfter: null, wikiDirectoryOwner: { current: '' }, wikiCursorHistory: { current: [] }, wikiPageNavigationPending: { current: false },
     decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, selectedWikiPage: state.selectedWikiPage,
     wikiListGenerationRef: { current: 0 }, wikiPageGenerationRef: { current: 0 },
@@ -125,7 +129,7 @@ test('beginning a list reload invalidates an old page before React commits a new
 })
 
 test('empty/error presentation and manual refresh correspond to the bounded page request', () => {
-  assert.match(source, /\[activeView, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter\]/)
+  assert.match(source, /\[active, selectedAgentId, wikiQuery, wikiRefresh, wikiAfter\]/)
   assert.match(source, /aria-label="Refresh memory wiki pages"/)
   assert.match(source, /!wikiLoading && !wikiError && wikiPages\.length === 0/)
   assert.match(source, /Next topics/); assert.match(source, /No more matching pages at this cursor/)

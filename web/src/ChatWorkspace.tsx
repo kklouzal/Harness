@@ -1,0 +1,2298 @@
+import {
+  memo,
+  useEffect,
+  useImperativeHandle,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type Ref,
+} from 'react'
+import {
+  applyAssistantDelta,
+  isAssistantDelta,
+  reconcilePartialAssistant,
+  retainPartialAssistantForRun,
+  type PartialAssistant,
+} from './assistantDelta.ts'
+import { useChatHistory } from './useChatHistory.ts'
+import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
+import { decodeExecJobScheduling, decodeExecJobsScheduling, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
+import { isRecord } from './jsonValues.ts'
+import { stagedAttachmentRetirementConfirmed } from './attachmentRetirement.ts'
+import {
+  appendQueuedTurn,
+  dispatchableHead,
+  removeDispatchedHead,
+  removeLocalQueuedTurn,
+  restoreEditingQueuedTurn,
+  shouldWaitForTerminalAfterConflict,
+  transitionQueuedTurn,
+  updateQueuedTurn,
+  type QueuedTurn,
+} from './composerQueue.ts'
+import { composerDraft, setComposerDraft } from './composerDrafts.ts'
+import {
+  activeQuestionExecutionId,
+  projectedQuestionExecutionIds,
+  questionTerminalMessageIds,
+} from './askUser.ts'
+import { prepareTranscript } from './transcriptView.ts'
+import { hasRunDiagnostic } from './transcript.ts'
+import { createQueueItemId, createTurnRequest, type ComposerSessionState } from './composerSession.ts'
+import {
+  canDeleteConversation,
+  describeLocalUnsentWork,
+  removeConversationsFromComposerSession,
+  summarizeConversationUnsentWork,
+} from './unsentWork.ts'
+import {
+  candidateMessageLabel,
+  captureContextEstimateSource,
+  composerContextStatus,
+  contextEstimateDurableSubjectMatches,
+  contextEstimateIdentityMatches,
+  contextEstimateSubjectMatches,
+  contextEstimateSourcesEqual,
+  decodeContextEstimate,
+  normalizeCandidateMessage,
+  type ContextEstimate,
+  type ContextEstimateIdentity,
+} from './contextEstimate.ts'
+import { createdConversationNavigation } from './conversationCreation.ts'
+import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
+import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import type { PendingUserQuestion } from './notifications.ts'
+import { isProviderProgress, providerProgressLabel, type ProviderProgress } from './providerTelemetry.ts'
+import {
+  RuntimeInspector,
+  decodeExecJobDetail,
+  execJobDetailRequestMatches,
+  execJobDetailPath,
+  execJobDetailRevision,
+  execJobsPath,
+  reconcileExecJobs,
+  requestExecJobCancellation,
+  requestExecJobSettlement,
+  type ExecJob,
+  type ExecJobDetail,
+  type ExecJobDetailRequest,
+  type InteractiveSession,
+} from './execJobs.ts'
+import { providerSupportsPurpose, type ProviderPluginDescriptor, type ProviderRecord } from './providerRegistry.ts'
+import {
+  decodeProviderModelCatalog,
+  deriveProviderSelection,
+  providerModelLabel,
+  providerSelectionRequest,
+  providerSelectionRequestIsCurrent,
+  selectionForModel,
+  type ConversationProviderSelection,
+  type ProviderModelCatalog,
+  type ProviderSelectionRequestIdentity,
+} from './providerSelection.ts'
+import { ApiError, api, jsonRequest, mergeOrdered } from './appApi.ts'
+import { WorkspaceContent, WorkspaceFrame, WorkspaceHeader } from './AppPrimitives.tsx'
+import type {
+  Agent,
+  Attachment,
+  Conversation,
+  ConversationCompaction,
+  MaintenanceFailure,
+  ConversationGoalLedger,
+  ConversationState,
+  Message,
+  ReasoningMessage,
+  Run,
+  RuntimeSettings,
+  ToolExecution,
+  Turn,
+} from './appTypes.ts'
+import {
+  acquireRequest,
+  adjacentConversationIdAfterDelete,
+  applyToolCallStart,
+  conversationDeletionConfirmationMatches,
+  conversationSelectionMatches,
+  decodeRunProviderMetrics,
+  decodeRunsProviderMetrics,
+  decodeSteerRunResponse,
+  initialConversationLoad,
+  isConversationState,
+  isToolCallStart,
+  reconcileToolCallStarts,
+  reconcileToolExecutions,
+  retainToolCallStartsForRun,
+  reconcileConversationResource,
+  releaseRequest,
+  RunProviderMetricsDecodeError,
+  transitionConversationDeletion,
+  transitionConversationLoad,
+  type ConversationDeletionConfirmation,
+  type LiveToolCallStart,
+  type RequestGuard,
+} from './appState.ts'
+import { TurnTimer } from './TurnTimer.tsx'
+import { ChatComposer, type ExecutionScopes } from './ChatComposer.tsx'
+import { ChatLiveTail, GoalLedgerInspector } from './ChatLiveTail.tsx'
+import { ChatTranscript } from './ChatTranscript.tsx'
+import { ConversationRail } from './ConversationRail.tsx'
+import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
+
+const EMPTY_EXEC_JOBS: ExecJob[] = []
+const EMPTY_QUEUED_TURNS: QueuedTurn[] = []
+const ChatRuntimeInspector = memo(RuntimeInspector)
+
+export type ChatWorkspaceHandle = {
+  reloadConversation(): void
+  resetConversationState(): void
+  setContextEstimate(value: null): void
+}
+
+type ChatWorkspaceProps = {
+  /** Whether the chat view is shown. The owner stays mounted while hidden so the
+   * selected conversation's live state, queue dispatch and estimates continue. */
+  active: boolean
+  controls: WorkspaceControls
+  agents: Agent[]
+  selectedAgent: Agent | null
+  selectedAgentId: string | null
+  conversations: Conversation[]
+  selectedConversationId: string | null
+  loadingConversations: boolean
+  providers: ProviderRecord[]
+  providerPlugins: ProviderPluginDescriptor[]
+  runtimeSettings: RuntimeSettings | null
+  contextControlRevision: number
+  composerDrafts: Record<string, string>
+  queuedTurnsByConversation: Record<string, QueuedTurn[]>
+  composerSession: ComposerSessionState
+  /** Recovered queues, read once to restore an in-progress queued-turn edit. */
+  initialQueues: Record<string, QueuedTurn[]>
+  pendingQuestions: PendingUserQuestion[]
+  agentMutations: RequestGuard
+  ref?: Ref<ChatWorkspaceHandle>
+}
+
+/**
+ * Owner of the selected conversation: its durable/live state, SSE lifecycle,
+ * local turn dispatch, context estimates and chat view. Selection, the composer
+ * session and cross-view navigation stay with the shell (WorkspaceControls).
+ */
+export const ChatWorkspace = memo(function ChatWorkspace({
+  active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
+  loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
+  queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, ref,
+}: ChatWorkspaceProps) {
+  const {
+    selectedAgentIdRef, selectedConversationIdRef, composerSessionRef, explicitNavigationGenerationRef,
+    pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
+    setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
+    setComposerConversations, setPendingQuestions, setChannelError, tryAcquireAgentMutation,
+    releaseAgentMutation, agentMutationsRef, selectView, selectConversation, openChannelConversation,
+  } = controls
+  const [switchingProvider, setSwitchingProvider] = useState(false)
+  const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
+  const [conversationModelCatalog, setConversationModelCatalog] = useState<ProviderModelCatalog | null>(null)
+  const [conversationModelCatalogLoading, setConversationModelCatalogLoading] = useState(false)
+  const conversationCatalogGenerationRef = useRef(0)
+  const conversationCatalogRequestRef = useRef<ProviderSelectionRequestIdentity | null>(null)
+  const conversationCatalogAbortRef = useRef<AbortController | null>(null)
+  const conversationSelectionGenerationRef = useRef(0)
+  const conversationSelectionRequestRef = useRef<ProviderSelectionRequestIdentity | null>(null)
+  const conversationSelectionAbortRef = useRef<AbortController | null>(null)
+  const [messages, setMessages] = useState<Message[]>([])
+  const [stagedAttachments, setStagedAttachments] = useState<Attachment[]>([])
+  const [uploadingAttachments, setUploadingAttachments] = useState(false)
+  const [attachmentError, setAttachmentError] = useState<string | null>(null)
+  const attachmentInputRef = useRef<HTMLInputElement>(null)
+  const attachmentUploadRef = useRef<{
+    conversationId: string
+    controller: AbortController
+  } | null>(null)
+  const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
+  const [runs, setRuns] = useState<Run[]>([])
+  const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
+  const [compactions, setCompactionState] = useState<ConversationCompaction[]>([])
+  const compactionsRef = useRef<ConversationCompaction[]>([])
+  // Observed receipt authority advances synchronously before React publication,
+  // so deferred first SSE can be checked against the just-loaded REST receipt.
+  const setCompactions = (update: ConversationCompaction[] | ((current: ConversationCompaction[]) => ConversationCompaction[])) => {
+    const next = typeof update === 'function' ? update(compactionsRef.current) : update
+    compactionsRef.current = next
+    setCompactionState(next)
+  }
+  const [maintenanceFailures, setMaintenanceFailures] = useState<MaintenanceFailure[]>([])
+  const [goalLedger, setGoalLedger] = useState<ConversationGoalLedger | null>(null)
+  const [toolCallStarts, setToolCallStarts] = useState<LiveToolCallStart[]>([])
+  const [providerProgress, setProviderProgress] = useState<ProviderProgress | null>(null)
+  const [partialAssistant, setPartialAssistant] = useState<PartialAssistant | null>(null)
+  const [partialReasoning, setPartialReasoning] = useState<PartialAssistant | null>(null)
+  const [expandReasoningBlocks, setExpandReasoningBlocks] = useState(false)
+  const [editingQueuedTurn, setEditingQueuedTurn] = useState<{
+    conversationId: string
+    original: QueuedTurn
+  } | null>(() => {
+    for (const [conversationId, queue] of Object.entries(initialQueues)) {
+      const original = queue.find((turn) => turn.phase === 'editing')
+      if (original) return {
+        conversationId,
+        original: restoreEditingQueuedTurn(original),
+      }
+    }
+    return null
+  })
+  const [executionScopes, setExecutionScopes] = useState<ExecutionScopes | null>(null)
+  const [resumeRuns, setResumeRuns] = useState<Record<string, string>>({})
+  const [steeringQueuedTurnId, setSteeringQueuedTurnId] = useState<string | null>(null)
+  const dispatchingConversationIdsRef = useRef(new Set<string>())
+  const [cancellingRunId, setCancellingRunId] = useState<string | null>(null)
+  const [execJobsOpen, setExecJobsOpen] = useState(false)
+  const [execJobs, setExecJobs] = useState<ExecJob[]>([])
+  const [interactiveSessions, setInteractiveSessions] = useState<InteractiveSession[]>([])
+  const [execJobsConversationId, setExecJobsConversationId] = useState<string | null>(null)
+  const [selectedExecJobId, setSelectedExecJobId] = useState<string | null>(null)
+  const [execJobDetail, setExecJobDetail] = useState<ExecJobDetail | null>(null)
+  const [execJobDetailLoading, setExecJobDetailLoading] = useState(false)
+  const [execJobError, setExecJobError] = useState<string | null>(null)
+  const [execJobNotice, setExecJobNotice] = useState<{ conversationId: string; jobId: string; text: string } | null>(null)
+  const [cancellingExecJobId, setCancellingExecJobId] = useState<string | null>(null)
+  const execJobDetailRequestRef = useRef<ExecJobDetailRequest | null>(null)
+  const [conversationTitle, setConversationTitle] = useState('')
+  const [newConversationAgentId, setNewConversationAgentId] = useState('')
+  const [creatingConversation, setCreatingConversation] = useState(false)
+  const creatingConversationRef = useRef(false)
+  const [editConversationTitle, setEditConversationTitle] = useState('')
+  const [conversationMutations, setConversationMutations] = useState<RequestGuard>(() => new Set())
+  const conversationMutationsRef = useRef<RequestGuard>(new Set())
+  const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
+  const [deletingConversationId, setDeletingConversationId] = useState<string | null>(null)
+  const [conversationDeletionConfirmation, setConversationDeletionConfirmation] =
+    useState<ConversationDeletionConfirmation | null>(null)
+  const [conversationEditStatus, setConversationEditStatus] = useState<string | null>(null)
+  const [contextEstimate, setContextEstimate] = useState<ContextEstimate | null>(null)
+  const [contextEstimateIdentity, setContextEstimateIdentity] = useState<ContextEstimateIdentity | null>(null)
+  const [contextEstimateStatus, setContextEstimateStatus] = useState<'pending' | 'loading' | 'unavailable'>('pending')
+  const [contextEstimateStatusIdentity, setContextEstimateStatusIdentity] = useState<ContextEstimateIdentity | null>(null)
+  const [manualCompacting, setManualCompacting] = useState(false)
+  const [clearingContext, setClearingContext] = useState(false)
+  const contextEstimateSequenceRef = useRef(0)
+  const contextEstimateIdentityRef = useRef<ContextEstimateIdentity | null>(null)
+  const contextEstimateWorkRef = useRef<{ controller: AbortController; timer: number } | null>(null)
+  const contextEstimateQueueCountRef = useRef(-1)
+  const [loadingMessages, setLoadingMessages] = useState(false)
+  const [conversationReload, setConversationReload] = useState(0)
+  const conversationReloadingRef = useRef(false)
+  const conversationLifecycleRef = useRef(0)
+  const conversationSelectionVersionRef = useRef(0)
+  const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; coverage: 'unknown' | 'exhausted' } | null>(null)
+  const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
+  const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
+  const compactionSnapshotRef = useRef<ConversationCompaction[] | null>(null)
+
+  const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
+  const selectedConversation =
+    conversations.find((conversation) => conversation.id === selectedConversationId) ?? null
+  const selectedConversationModel = selectedConversation && conversationModelCatalog?.providerId === selectedConversation.providerId
+    ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
+    : null
+  const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
+  const visibleExecJobs = execJobsConversationId === selectedConversationId
+    ? execJobs
+    : EMPTY_EXEC_JOBS
+  const selectedExecJob = visibleExecJobs.find((job) => job.id === selectedExecJobId) ?? null
+  const selectedExecJobRevision = execJobDetailRevision(selectedExecJob)
+  const enabledProviders = providers.filter((provider) => provider.enabled
+    && providerSupportsPurpose(providerPlugins.find((plugin) => plugin.type === provider.type), 'chat'))
+  const activeRun = runs.find((run) => run.status === 'queued' || run.status === 'running') ?? null
+  const pendingCompaction = compactions.find((compaction) => compaction.status === 'pending') ?? null
+  const successfulCompactions = useMemo(() => {
+    // Only an explicit latest/previous-success lookup advances this floor.
+    // An old active SSE outlier must not skip unloaded successful boundaries.
+    const floor = hasEarlierCompactions
+      ? compactions.find((item) => item.id === compactionPagingRef.current?.beforeId) : undefined
+    return compactions.filter((item) => item.status === 'succeeded'
+      && (!floor || compareCompactions(item, floor) >= 0))
+  }, [compactions, hasEarlierCompactions])
+  const completedCompactionForActiveRun = activeRun
+    ? [...successfulCompactions].reverse().find((compaction) =>
+        compaction.triggerRunId === activeRun.id) ?? null
+    : null
+  const latestCompaction = compactions.length > 0 ? compactions[compactions.length - 1] : null
+  const latestRun = runs.at(-1) ?? null
+  const timerRun = activeRun ?? latestRun
+  const latestFailedCompaction = latestCompaction?.status === 'failed'
+    && (latestCompaction.triggerRunId === null
+      || latestCompaction.triggerRunId === (activeRun?.id ?? latestRun?.id))
+    ? latestCompaction
+    : null
+  const visiblePartialAssistant = reconcilePartialAssistant(partialAssistant, messages, runs)
+  const reasoningRunMessages = useMemo(
+    () => reasoningMessages.map((message) => ({
+      role: 'assistant' as const,
+      runId: message.runId,
+    })),
+    [reasoningMessages],
+  )
+  const visiblePartialReasoning = reconcilePartialAssistant(
+    partialReasoning, reasoningRunMessages, runs)
+  const visibleToolCallStarts = useMemo(
+    () => reconcileToolCallStarts(toolCallStarts, toolExecutions, runs),
+    [runs, toolCallStarts, toolExecutions],
+  )
+  const visibleProviderProgress = providerProgress?.runId === activeRun?.id
+    ? providerProgress
+    : null
+  const hasVisiblePartialReasoning = Boolean(
+    visiblePartialReasoning && !visiblePartialReasoning.suppressed &&
+    visiblePartialReasoning.content.trim().length > 0,
+  )
+  const hasVisiblePartialAssistant = Boolean(
+    visiblePartialAssistant && !visiblePartialAssistant.suppressed &&
+    visiblePartialAssistant.content.trim().length > 0,
+  )
+  const activeToolExecution = activeRun && toolExecutions.some((tool) =>
+    tool.runId === activeRun.id && (tool.status === 'pending' || tool.status === 'running'))
+  const goalAnalysisActive = activeRun?.status === 'running' && goalLedger?.status === 'pending'
+  const providerActivityVisible = Boolean(activeRun && (goalAnalysisActive ||
+    !hasVisiblePartialReasoning && !hasVisiblePartialAssistant &&
+    visibleToolCallStarts.length === 0 && !activeToolExecution && !pendingCompaction))
+  const queuedTurns = selectedConversationId
+    ? queuedTurnsByConversation[selectedConversationId] ?? EMPTY_QUEUED_TURNS
+    : EMPTY_QUEUED_TURNS
+  const presentedQuestionIds = useMemo(
+    () => projectedQuestionExecutionIds(toolExecutions, runs),
+    [runs, toolExecutions],
+  )
+  const pendingQuestionExecutionId = pendingQuestions.find((question) =>
+    question.conversationId === selectedConversationId)?.executionId ?? null
+  const latestQuestionExecutionId = useMemo(
+    () => activeQuestionExecutionId(toolExecutions, pendingQuestionExecutionId),
+    [pendingQuestionExecutionId, toolExecutions],
+  )
+  const queuedQuestionIds = useMemo(() => new Set(queuedTurns.flatMap((turn) =>
+    turn.answerToQuestionId ? [turn.answerToQuestionId] : [])), [queuedTurns])
+  const activeQuestionId = queuedTurns.length === 0 ? latestQuestionExecutionId : null
+  const terminalMessageIds = useMemo(
+    () => questionTerminalMessageIds(toolExecutions, presentedQuestionIds, messages),
+    [messages, presentedQuestionIds, toolExecutions],
+  )
+  const { questionByTerminalMessageId, deferredQuestionIds } = useMemo(() => {
+    const questions = new Map<string, ToolExecution & {
+      question: NonNullable<ToolExecution['question']>
+    }>()
+    const deferred = new Set<string>()
+    for (const tool of toolExecutions) {
+      const terminalMessageId = terminalMessageIds.get(tool.id)
+      if (!terminalMessageId || tool.question === null) continue
+      questions.set(terminalMessageId, { ...tool, question: tool.question })
+      deferred.add(tool.id)
+    }
+    return {
+      questionByTerminalMessageId: questions,
+      deferredQuestionIds: deferred,
+    }
+  }, [terminalMessageIds, toolExecutions])
+  const editedQueuedTurn = editingQueuedTurn?.conversationId === selectedConversationId
+    ? queuedTurns.find((turn) => turn.id === editingQueuedTurn.original.id) ?? null
+    : null
+  const conversationSelectionLocked = switchingProvider || Boolean(activeRun) || queuedTurns.length > 0
+  const messageContent = composerDraft(composerDrafts, selectedConversationId)
+  const contextSource = useMemo(
+    () => captureContextEstimateSource({
+      agent: selectedAgent, conversation: selectedConversation,
+      provider: providers.find((provider) => provider.id === selectedConversation?.providerId) ?? null,
+      settings: runtimeSettings, messages, tools: toolExecutions, runs, compactions, goals: goalLedger,
+      acknowledgedControlRevision: contextControlRevision,
+    }),
+    [selectedAgent, selectedConversation, providers, runtimeSettings, messages, toolExecutions, runs, compactions, goalLedger, contextControlRevision],
+  )
+  const contextResumeRunId = selectedConversationId ? resumeRuns[selectedConversationId] || undefined : undefined
+  const normalizedCandidateMessage = normalizeCandidateMessage(messageContent)
+  const contextEstimateIsCurrent = contextEstimateSubjectMatches(
+    contextEstimateIdentity,
+    selectedConversationId,
+    normalizedCandidateMessage,
+    contextSource,
+    contextResumeRunId,
+  )
+  const contextEstimateDurableIsCurrent = contextEstimateDurableSubjectMatches(
+    contextEstimateIdentity,
+    selectedConversationId,
+    contextSource,
+    contextResumeRunId,
+  )
+  const exactEstimateReadyForCurrentDraft = queuedTurns.length === 0 && contextEstimateIsCurrent
+  const messageLabel = candidateMessageLabel(
+    normalizedCandidateMessage !== null,
+    exactEstimateReadyForCurrentDraft,
+    contextEstimate,
+  )
+  const conciseLatestRunStatus = latestRun
+    ? conciseTerminalRunStatus(latestRun.status, latestRun.error)
+    : null
+  const failedQueuedTurn = queuedTurns[0]?.phase === 'failed' ? queuedTurns[0] : null
+  const contextStatus = composerContextStatus(
+    contextEstimate,
+    contextEstimateDurableIsCurrent,
+    contextEstimateStatusIdentity
+      && contextEstimateStatusIdentity.conversationId === selectedConversationId
+      && contextEstimateSourcesEqual(contextEstimateStatusIdentity.source, contextSource)
+      && contextEstimateStatusIdentity.resumeRunId === contextResumeRunId
+      ? contextEstimateStatus
+      : 'pending',
+    queuedTurns.length,
+    failedQueuedTurn?.error ?? null,
+  )
+  const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const newConversationAgentMutating = newConversationAgent
+    ? agentMutations.has(newConversationAgent.id)
+    : false
+  const selectedConversationMutating = selectedConversation
+    ? conversationMutations.has(selectedConversation.id)
+    : false
+  const conversationDeletionAllowed = canDeleteConversation({
+    selectedAgentId,
+    selectedConversationId,
+    activeRun: Boolean(activeRun),
+    conversationMutationInFlight: selectedConversationMutating,
+    agentMutationInFlight: selectedAgentMutating,
+    deletionInProgress: deletingConversationId === selectedConversationId,
+    localQueuedTurnCount: queuedTurns.length,
+  })
+  const conversationDeletionArmed = conversationDeletionAllowed &&
+    conversationDeletionConfirmationMatches(
+      conversationDeletionConfirmation,
+      selectedAgentId && selectedConversationId
+        ? { agentId: selectedAgentId, conversationId: selectedConversationId }
+        : null,
+    )
+  const selectedConversationUnsentWork = selectedConversationId
+    ? summarizeConversationUnsentWork(composerSession, selectedConversationId)
+    : null
+  const conversationDeletionAriaLabel = selectedConversation
+    ? conversationDeletionArmed
+      ? `Confirm deletion of conversation ${selectedConversation.title}. This cannot be undone.${
+          selectedConversationUnsentWork?.conversationCount
+            ? ` Local unsent work will also be deleted: ${describeLocalUnsentWork(selectedConversationUnsentWork)}`
+            : ''
+        }`
+      : `Delete conversation ${selectedConversation.title}`
+    : undefined
+
+  useEffect(() => {
+    if (!editingQueuedTurn) return
+    const current = queuedTurnsByConversation[editingQueuedTurn.conversationId]
+      ?.find((turn) => turn.id === editingQueuedTurn.original.id)
+    if (!current || current.phase !== 'editing') setEditingQueuedTurn(null)
+  }, [editingQueuedTurn, queuedTurnsByConversation])
+
+  const transcriptRows = useMemo(() => prepareTranscript(
+    messages, toolExecutions, reasoningMessages, runs.filter(hasRunDiagnostic), successfulCompactions,
+  ), [messages, toolExecutions, reasoningMessages, runs, successfulCompactions])
+  // An unanswered question owns an unsent answer inside its card. Keep its one
+  // carrier mounted even when background work advances the history window.
+  const retainedQuestionRowKey = useMemo(() => {
+    if (!latestQuestionExecutionId) return null
+    const messageId = terminalMessageIds.get(latestQuestionExecutionId)
+    if (messageId) return `message:${messageId}`
+    return transcriptRows.find((row) => row.kind === 'tool-group'
+      && row.tools.some((tool) => tool.id === latestQuestionExecutionId))?.key ?? null
+  }, [latestQuestionExecutionId, terminalMessageIds, transcriptRows])
+  const chatHistory = useChatHistory(
+    transcriptRows, `${selectedConversationId ?? 'none'}:${conversationReload}`, active,
+    hasEarlierCompactions,
+    async (signal) => {
+      const paging = compactionPagingRef.current
+      if (!paging || paging.coverage !== 'unknown' || !paging.beforeId || paging.conversationId !== selectedConversationId)
+        throw new Error('Older history is no longer available. Reload the conversation.')
+      const cursor = compactions.find((item) => item.id === paging.beforeId)
+      if (!cursor) throw new Error('The history boundary changed. Reload the conversation.')
+      const boundary = await loadSuccessfulCompaction(paging.conversationId, cursor, signal)
+      if (signal.aborted || compactionPagingRef.current !== paging
+        || selectedConversationIdRef.current !== paging.conversationId) return
+      compactionPagingRef.current = { conversationId: paging.conversationId,
+        beforeId: boundary?.id ?? paging.beforeId, coverage: boundary ? 'unknown' : 'exhausted' }
+      const snapshot = compactionSnapshotRef.current
+      setCompactions((current) => mergeHistoricalCompactions(current, boundary ? [boundary] : [], snapshot))
+      setHasEarlierCompactions(boundary !== null)
+    },
+    retainedQuestionRowKey,
+  )
+  const forceMessagesScrollToBottom = chatHistory.forceBottom
+
+  const tryAcquireConversationMutation = (conversationId: string) => {
+    const next = acquireRequest(conversationMutationsRef.current, conversationId)
+    if (next === conversationMutationsRef.current) return false
+    conversationMutationsRef.current = next
+    setConversationMutations(next)
+    return true
+  }
+
+  const releaseConversationMutation = (conversationId: string) => {
+    const next = releaseRequest(conversationMutationsRef.current, conversationId)
+    conversationMutationsRef.current = next
+    setConversationMutations(next)
+  }
+
+  useEffect(() => {
+    setNewConversationAgentId((current) => {
+      if (selectedAgentId && agents.some((agent) => agent.id === selectedAgentId)) return selectedAgentId
+      if (current && agents.some((agent) => agent.id === current)) return current
+      return agents[0]?.id ?? ''
+    })
+  }, [agents, selectedAgentId])
+
+  useEffect(() => {
+    conversationSelectionVersionRef.current += 1
+    conversationSelectionGenerationRef.current += 1
+    conversationSelectionAbortRef.current?.abort()
+    conversationSelectionAbortRef.current = null
+    conversationSelectionRequestRef.current = null
+    setSwitchingProvider(false)
+    const conversation = conversations.find((item) => item.id === selectedConversationId)
+    setEditConversationTitle(conversation?.title ?? '')
+    setConversationEditStatus(null)
+    setConversationProviderError(null)
+  }, [selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    conversationCatalogAbortRef.current?.abort()
+    conversationCatalogAbortRef.current = null
+    conversationCatalogRequestRef.current = null
+    setConversationModelCatalog(null)
+    setConversationModelCatalogLoading(false)
+    if (!selectedConversationId || !selectedConversation) return
+
+    const request = {
+      generation: ++conversationCatalogGenerationRef.current,
+      conversationId: selectedConversationId,
+      providerId: selectedConversation.providerId,
+    }
+    const controller = new AbortController()
+    conversationCatalogRequestRef.current = request
+    conversationCatalogAbortRef.current = controller
+    setConversationModelCatalogLoading(true)
+    setConversationProviderError(null)
+    void api<unknown>(`/api/providers/${encodeURIComponent(request.providerId)}/models`, { signal: controller.signal })
+      .then((value) => {
+        if (!providerSelectionRequestIsCurrent(
+          request,
+          conversationCatalogRequestRef.current,
+          selectedConversationIdRef.current,
+        )) return
+        const catalog = decodeProviderModelCatalog(value)
+        if (catalog.providerId !== request.providerId) {
+          throw new Error('Provider model catalog returned for an unexpected provider.')
+        }
+        setConversationModelCatalog(catalog)
+        if (catalog.availability === 'unavailable') {
+          setConversationProviderError(catalog.error ?? 'Provider model catalog is unavailable.')
+        } else if (catalog.models.length === 0) {
+          setConversationProviderError('Provider returned no selectable models.')
+        }
+      })
+      .catch((error) => {
+        if (controller.signal.aborted || !providerSelectionRequestIsCurrent(
+          request,
+          conversationCatalogRequestRef.current,
+          selectedConversationIdRef.current,
+        )) return
+        setConversationModelCatalog(null)
+        setConversationProviderError(error instanceof Error ? error.message : 'Provider model catalog could not be loaded.')
+      })
+      .finally(() => {
+        if (providerSelectionRequestIsCurrent(
+          request,
+          conversationCatalogRequestRef.current,
+          selectedConversationIdRef.current,
+        )) setConversationModelCatalogLoading(false)
+      })
+
+    return () => {
+      controller.abort()
+      if (conversationCatalogRequestRef.current?.generation === request.generation) {
+        conversationCatalogRequestRef.current = null
+      }
+      if (conversationCatalogAbortRef.current === controller) conversationCatalogAbortRef.current = null
+    }
+  }, [selectedConversationId, selectedConversation?.providerId])
+
+  useEffect(() => {
+    setConversationDeletionConfirmation(null)
+  }, [active, selectedAgentId, selectedConversationId])
+
+  useEffect(() => {
+    if (!conversationDeletionAllowed) setConversationDeletionConfirmation(null)
+  }, [conversationDeletionAllowed])
+
+  useEffect(() => {
+    conversationReloadingRef.current = false
+    attachmentUploadRef.current?.controller.abort()
+    attachmentUploadRef.current = null
+    setUploadingAttachments(false)
+    if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+    setMessages([])
+    setReasoningMessages([])
+    setStagedAttachments([])
+    setAttachmentError(null)
+    setRuns([])
+    setToolExecutions([])
+    setCompactions([])
+    compactionPagingRef.current = null
+    setCompactionAttemptPage(null)
+    compactionSnapshotRef.current = null
+    setMaintenanceFailures([])
+    setHasEarlierCompactions(false)
+    setGoalLedger(null)
+    setToolCallStarts([])
+    setProviderProgress(null)
+    setExecJobs([])
+    setInteractiveSessions([])
+    setExecJobsConversationId(null)
+    setSelectedExecJobId(null)
+    setExecJobDetail(null)
+    setExecJobDetailLoading(false)
+    setExecJobError(null)
+    setExecJobNotice(null)
+    setCancellingExecJobId(null)
+    execJobDetailRequestRef.current = null
+    setPartialAssistant(null)
+    setPartialReasoning(null)
+    if (!selectedConversationId) return
+
+    const conversationId = selectedConversationId
+    const lifecycle = ++conversationLifecycleRef.current
+    const isCurrentLifecycle = () =>
+      conversationLifecycleRef.current === lifecycle &&
+      selectedConversationIdRef.current === conversationId
+    const controller = new AbortController()
+    let stopEvents = () => {}
+    let receivedSnapshot = false
+    let loadState = initialConversationLoad<ConversationState>()
+    let reportedSetupFailure = false
+    const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
+      // Validate receipt transitions before committing any fields from this
+      // snapshot. A conflicting terminal result is a protocol failure, not a
+      // React updater exception after partially applying the foreign response.
+      const nextCompactions = reconcileCompactionSnapshot(merge ? compactionsRef.current : [], snapshot.compactions)
+      setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
+      setReasoningMessages((current) => merge
+        ? mergeOrdered(current, snapshot.reasoningMessages)
+        : snapshot.reasoningMessages)
+      setRuns((current) => merge ? reconcileRuns(current, snapshot.runs) : snapshot.runs)
+      setToolExecutions((current) => merge
+        ? reconcileToolExecutions(current, snapshot.toolExecutions)
+        : snapshot.toolExecutions)
+      compactionSnapshotRef.current = snapshot.compactions
+      setCompactions(nextCompactions)
+      setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
+      setGoalLedger(snapshot.goalLedger)
+      setToolCallStarts((current) => reconcileToolCallStarts(
+        current, snapshot.toolExecutions, snapshot.runs,
+      ))
+      setProviderProgress((current) => current && snapshot.runs.some((run) =>
+        run.id === current.runId && (run.status === 'queued' || run.status === 'running'))
+        ? current
+        : null)
+      setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
+      setInteractiveSessions(snapshot.interactiveSessions)
+      setExecJobsConversationId(conversationId)
+    }
+    const setupFailureTimer = window.setTimeout(() => {
+      if (!receivedSnapshot && isCurrentLifecycle()) {
+        reportedSetupFailure = true
+        setChannelError(
+          'conversation',
+          'Live updates are unavailable; reconnecting in the background.',
+          { conversationId },
+        )
+      }
+    }, 10_000)
+
+    setLoadingMessages(true)
+    setChannelError('conversation', null)
+
+    const consumeConversationState = (event: Event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        parsed = null
+      }
+      if (!isConversationState(parsed, conversationId)) {
+        window.clearTimeout(setupFailureTimer)
+        if (isCurrentLifecycle()) {
+          reportedSetupFailure = true
+          setChannelError(
+            'conversation',
+            'Live updates returned an invalid response.',
+            { conversationId },
+          )
+        }
+        stopEvents()
+        return
+      }
+      const snapshot = parsed as ConversationState
+
+      if (!isCurrentLifecycle()) return
+
+      receivedSnapshot = true
+      const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
+      loadState = transition.state
+      window.clearTimeout(setupFailureTimer)
+      try {
+        if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+      } catch (reason) {
+        if (!(reason instanceof CompactionSnapshotProtocolError)) throw reason
+        reportedSetupFailure = true
+        setChannelError('conversation', reason.message, { conversationId })
+        stopEvents()
+        return
+      }
+      if (!loadState.restFailed && reportedSetupFailure) {
+        reportedSetupFailure = false
+        setChannelError('conversation', null)
+      }
+    }
+
+    const resetPartial = () => {
+      if (isCurrentLifecycle()) {
+        setPartialAssistant(null)
+        setPartialReasoning(null)
+        setProviderProgress(null)
+      }
+    }
+    const consumeDelta = (event: MessageEvent, reset: boolean) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse(event.data)
+      } catch {
+        resetPartial()
+        return
+      }
+      if (!isAssistantDelta(parsed, conversationId)) {
+        resetPartial()
+        return
+      }
+      const delta = parsed
+      if (!isCurrentLifecycle()) return
+      setProviderProgress((current) => current?.runId === delta.runId ? null : current)
+      if (delta.reasoning)
+        setPartialReasoning((partial) => applyAssistantDelta(partial, delta, reset))
+      else
+        setPartialAssistant((partial) => applyAssistantDelta(partial, delta, reset))
+    }
+    const consumeToolCallStart = (event: Event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isToolCallStart(parsed, conversationId)) return
+      setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
+      setToolCallStarts((current) => applyToolCallStart(current, parsed))
+    }
+    const consumeProviderProgress = (event: Event) => {
+      let parsed: unknown
+      try {
+        parsed = JSON.parse((event as MessageEvent).data)
+      } catch {
+        return
+      }
+      if (!isCurrentLifecycle() || !isProviderProgress(parsed, conversationId)) return
+      if (parsed.reset) {
+        setProviderProgress((current) => current?.runId === parsed.runId ? null : current)
+        return
+      }
+      // Progress sequence numbers restart at each provider-turn boundary. SSE delivery is
+      // ordered, so the most recently received valid report is authoritative.
+      setProviderProgress(parsed)
+    }
+
+    stopEvents = openReconnectingEventSource(
+      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events`),
+      (events) => {
+        events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('assistant-delta', (event) =>
+          consumeDelta(event as MessageEvent, false))
+        events.addEventListener('assistant-reset', (event) =>
+          consumeDelta(event as MessageEvent, true))
+        events.addEventListener('tool-call-started', consumeToolCallStart)
+        events.addEventListener('provider-progress', consumeProviderProgress)
+      },
+      () => {
+        resetPartial()
+        if (isCurrentLifecycle()) {
+          setToolCallStarts([])
+          setProviderProgress(null)
+        }
+      },
+      () => {
+        resetPartial()
+        if (isCurrentLifecycle() && !loadState.restFailed) {
+          reportedSetupFailure = true
+          setChannelError(
+            'conversation',
+            'Live updates disconnected; reconnecting in the background.',
+            { conversationId },
+          )
+        }
+      },
+    )
+
+    const loadInitialState = async () => {
+      try {
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all([
+          api<Message[]>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
+            signal: controller.signal,
+          }),
+          api<ReasoningMessage[]>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages`, {
+            signal: controller.signal,
+          }),
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
+            signal: controller.signal,
+          }).then(decodeRunsProviderMetrics),
+          api<ToolExecution[]>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions`, {
+            signal: controller.signal,
+          }),
+          api<unknown>(execJobsPath(conversationId), {
+            signal: controller.signal,
+          }).then(decodeExecJobsScheduling),
+          loadRecentCompactions(conversationId, controller.signal),
+          api<Attachment[]>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
+            signal: controller.signal,
+          }),
+        ])
+        if (isCurrentLifecycle()) {
+          const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
+          loadState = transition.state
+          setMessages(loadedMessages)
+          setReasoningMessages(loadedReasoning)
+          setRuns(loadedRuns)
+          setToolExecutions(loadedTools)
+          setCompactions(loadedCompactions.items)
+          compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,
+            coverage: loadedCompactions.boundary ? 'unknown' : 'exhausted' }
+          setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
+          setHasEarlierCompactions(loadedCompactions.boundary !== null)
+          setExecJobs(loadedExecJobs)
+          const queuedAttachmentIds = new Set(
+            (composerSessionRef.current.queues[conversationId] ?? [])
+              .flatMap((turn) => turn.attachmentIds ?? []),
+          )
+          setStagedAttachments(loadedAttachments.filter(
+            (attachment) => !queuedAttachmentIds.has(attachment.id),
+          ))
+          setExecJobsConversationId(conversationId)
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+          if (!reportedSetupFailure) setChannelError('conversation', null)
+        }
+      } catch (reason) {
+        if (!controller.signal.aborted && isCurrentLifecycle()) {
+          if (reason instanceof CompactionSnapshotProtocolError) {
+            reportedSetupFailure = true
+            stopEvents()
+            setChannelError('conversation', reason.message, { conversationId })
+            return
+          }
+          const transition = transitionConversationLoad(loadState, { type: 'rest-failed' })
+          loadState = transition.state
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
+          const detail = reason instanceof Error ? reason.message : 'Could not load conversation.'
+          setChannelError(
+            'conversation',
+            `Full conversation history could not be loaded (${detail}). Showing bounded live state; history may be incomplete.`,
+            { conversationId },
+          )
+        }
+      } finally {
+        if (!controller.signal.aborted) setLoadingMessages(false)
+      }
+    }
+    void loadInitialState()
+
+    return () => {
+      window.clearTimeout(setupFailureTimer)
+      controller.abort()
+      stopEvents()
+      if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
+    }
+  }, [selectedConversationId, conversationReload])
+
+  useEffect(() => {
+    const narrowScreen = window.matchMedia('(max-width: 800px)')
+    const collapse = (event: MediaQueryListEvent | MediaQueryList) => {
+      if (event.matches) setExecJobsOpen(false)
+    }
+    collapse(narrowScreen)
+    narrowScreen.addEventListener('change', collapse)
+    return () => narrowScreen.removeEventListener('change', collapse)
+  }, [])
+
+  useEffect(() => {
+    if (!execJobsOpen || visibleExecJobs.length === 0) return
+    if (!selectedExecJobId || !visibleExecJobs.some((job) => job.id === selectedExecJobId)) {
+      setSelectedExecJobId(visibleExecJobs[0]?.id ?? null)
+    }
+  }, [execJobsOpen, visibleExecJobs, selectedExecJobId])
+
+  useEffect(() => {
+    if (!execJobsOpen || !selectedConversationId || !selectedExecJob) {
+      execJobDetailRequestRef.current = null
+      setExecJobDetail(null)
+      setExecJobDetailLoading(false)
+      return
+    }
+    const controller = new AbortController()
+    const conversationId = selectedConversationId
+    const jobId = selectedExecJob.id
+    const request = { conversationId, jobId, revision: selectedExecJobRevision }
+    execJobDetailRequestRef.current = request
+    setExecJobDetailLoading(true)
+    setExecJobError(null)
+    api<unknown>(execJobDetailPath(conversationId, jobId), { signal: controller.signal })
+      .then(decodeExecJobDetail)
+      .then((detail) => {
+        if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+          setExecJobDetail(detail)
+        }
+      })
+      .catch((reason: Error) => {
+        if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+          setExecJobDetail(null)
+          setExecJobError(reason.message || 'Could not load job output tails.')
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted && execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+          setExecJobDetailLoading(false)
+        }
+      })
+    return () => {
+      controller.abort()
+      if (execJobDetailRequestMatches(request, execJobDetailRequestRef.current)) {
+        execJobDetailRequestRef.current = null
+      }
+    }
+  }, [execJobsOpen, selectedConversationId, selectedExecJobId, selectedExecJobRevision])
+
+  useEffect(() => {
+    const previous = contextEstimateIdentityRef.current
+    const candidateMessage = normalizeCandidateMessage(messageContent)
+    if (previous && previous.conversationId === selectedConversationId
+        && previous.candidateMessage === candidateMessage && previous.resumeRunId === contextResumeRunId
+        && contextEstimateSourcesEqual(previous.source, contextSource)
+        && contextEstimateQueueCountRef.current === queuedTurns.length) return
+    const oldWork = contextEstimateWorkRef.current
+    if (oldWork) {
+      window.clearTimeout(oldWork.timer)
+      oldWork.controller.abort()
+      contextEstimateWorkRef.current = null
+    }
+    contextEstimateQueueCountRef.current = queuedTurns.length
+    const sequence = ++contextEstimateSequenceRef.current
+    const conversationId = selectedConversationId
+    const identity = conversationId ? {
+      sequence,
+      conversationId,
+      candidateMessage,
+      source: contextSource,
+      ...(contextResumeRunId ? { resumeRunId: contextResumeRunId } : {}),
+    } : null
+    contextEstimateIdentityRef.current = identity
+    setContextEstimateStatus('pending')
+    setContextEstimateStatusIdentity(identity)
+
+    if (!identity) {
+      setContextEstimate(null)
+      setContextEstimateIdentity(null)
+      setContextEstimateStatus('pending')
+      setContextEstimateStatusIdentity(null)
+      return
+    }
+    if (queuedTurns.length > 0) return
+
+    const controller = new AbortController()
+    const timer = window.setTimeout(() => {
+      setContextEstimateStatus('loading')
+      setContextEstimateStatusIdentity(identity)
+      api<unknown>(
+        `/api/conversations/${encodeURIComponent(identity.conversationId)}/context-estimate`,
+        { ...jsonRequest({ candidateMessage, resumeRunId: contextResumeRunId }), signal: controller.signal },
+      ).then(decodeContextEstimate).then((estimate) => {
+        const current = contextEstimateIdentityRef.current
+        if (!controller.signal.aborted && current && contextEstimateIdentityMatches(identity, current)) {
+          setContextEstimate(estimate)
+          setContextEstimateIdentity(identity)
+          setContextEstimateStatus('pending')
+          setContextEstimateStatusIdentity(identity)
+        }
+      }).catch(() => {
+        const current = contextEstimateIdentityRef.current
+        if (!controller.signal.aborted && current && contextEstimateIdentityMatches(identity, current)) {
+          setContextEstimateStatus('unavailable')
+          setContextEstimateStatusIdentity(identity)
+        }
+      })
+    }, 500)
+
+    // Semantically identical SSE snapshots do not cancel/restart this work.
+    // Its lifetime is ended only by a changed subject or unmount.
+    contextEstimateWorkRef.current = { controller, timer }
+  }, [selectedConversationId, messageContent, contextSource, queuedTurns.length, contextResumeRunId])
+
+  useEffect(() => () => {
+    const work = contextEstimateWorkRef.current
+    if (work) {
+      window.clearTimeout(work.timer)
+      work.controller.abort()
+      contextEstimateWorkRef.current = null
+    }
+    contextEstimateIdentityRef.current = null
+  }, [])
+
+  const reloadConversation = () => {
+    if (!selectedConversationId || conversationReloadingRef.current) return
+    conversationReloadingRef.current = true
+    setPartialAssistant(null)
+    setPartialReasoning(null)
+    setToolCallStarts([])
+    setConversationReload((current) => current + 1)
+  }
+
+  async function createConversation(event: FormEvent) {
+    event.preventDefault()
+    if (!newConversationAgent || creatingConversationRef.current) return
+    const agentId = newConversationAgent.id
+    if (!tryAcquireAgentMutation(agentId)) return
+    const request = {
+      agentId,
+      explicitNavigationGeneration: explicitNavigationGenerationRef.current,
+    }
+    creatingConversationRef.current = true
+    setCreatingConversation(true)
+    setChannelError('mutation', null)
+    try {
+      const created = await api<Conversation>(
+        `/api/agents/${encodeURIComponent(agentId)}/conversations`,
+        jsonRequest({ title: conversationTitle }),
+      )
+      if (created.agentId !== agentId)
+        throw new Error('Created conversation returned an unexpected agent owner.')
+      setConversationTitle('')
+      const navigation = createdConversationNavigation(
+        request,
+        selectedAgentIdRef.current,
+        explicitNavigationGenerationRef.current,
+        created,
+      )
+      if (navigation) {
+        pendingUnsentNavigationRef.current = {
+          generation: ++unsentNavigationGenerationRef.current,
+          agentId: navigation.agentId,
+          conversationId: navigation.conversationId,
+        }
+        if (navigation.reloadCurrentAgent) setConversationListRevision((current) => current + 1)
+        else setSelectedAgentId(navigation.agentId)
+      }
+    } catch (reason) {
+      setChannelError(
+        'mutation',
+        reason instanceof Error ? reason.message : 'Could not create conversation.',
+      )
+    } finally {
+      releaseAgentMutation(agentId)
+      creatingConversationRef.current = false
+      setCreatingConversation(false)
+    }
+  }
+
+  async function updateConversation(event: FormEvent) {
+    event.preventDefault()
+    if (!selectedAgentId || !selectedConversationId ||
+        !tryAcquireConversationMutation(selectedConversationId)) return
+    const agentId = selectedAgentId
+    const conversationId = selectedConversationId
+    const requestSelection = {
+      agentId,
+      conversationId,
+      version: conversationSelectionVersionRef.current,
+    }
+    setSavingConversationId(conversationId)
+    setConversationEditStatus(null)
+    setChannelError('mutation', null)
+    try {
+      const updated = await api<Conversation>(
+        `/api/conversations/${encodeURIComponent(conversationId)}`,
+        jsonRequest({ title: editConversationTitle }, 'PUT'),
+      )
+      setConversations((current) => reconcileConversationResource(
+        current,
+        updated,
+        selectedAgentIdRef.current,
+      ))
+      const currentSelection = {
+        agentId: selectedAgentIdRef.current,
+        conversationId: selectedConversationIdRef.current,
+        version: conversationSelectionVersionRef.current,
+      }
+      if (conversationSelectionMatches(requestSelection, currentSelection)) {
+        setEditConversationTitle(updated.title)
+        setConversationEditStatus('Saved.')
+      }
+    } catch (reason) {
+      const currentSelection = {
+        agentId: selectedAgentIdRef.current,
+        conversationId: selectedConversationIdRef.current,
+        version: conversationSelectionVersionRef.current,
+      }
+      if (conversationSelectionMatches(requestSelection, currentSelection)) {
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not rename conversation.',
+          { agentId, conversationId },
+        )
+      }
+    } finally {
+      releaseConversationMutation(conversationId)
+      setSavingConversationId((current) => current === conversationId ? null : current)
+    }
+  }
+
+  async function deleteConversation() {
+    if (!canDeleteConversation({
+      selectedAgentId,
+      selectedConversationId,
+      activeRun: Boolean(activeRun),
+      conversationMutationInFlight: selectedConversationId
+        ? conversationMutationsRef.current.has(selectedConversationId)
+        : false,
+      agentMutationInFlight: selectedAgentId ? agentMutationsRef.current.has(selectedAgentId) : false,
+      deletionInProgress: deletingConversationId === selectedConversationId,
+      localQueuedTurnCount: queuedTurns.length,
+    })) return
+    const agentId = selectedAgentId
+    const conversationId = selectedConversationId
+    if (!agentId || !conversationId) return
+    const selectionVersion = conversationSelectionVersionRef.current
+    const adjacentConversationId = adjacentConversationIdAfterDelete(conversations, conversationId)
+    if (!tryAcquireConversationMutation(conversationId)) return
+    setConversationDeletionConfirmation(null)
+    setDeletingConversationId(conversationId)
+    setChannelError('mutation', null)
+    try {
+      await api<void>(`/api/conversations/${encodeURIComponent(conversationId)}`, { method: 'DELETE' })
+      setComposerDrafts((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, drafts: current }, [conversationId],
+      ).drafts)
+      setQueuedTurnsByConversation((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, queues: current }, [conversationId],
+      ).queues)
+      setComposerConversations((current) => removeConversationsFromComposerSession(
+        { ...composerSessionRef.current, conversations: current }, [conversationId],
+      ).conversations)
+      if (selectedAgentIdRef.current === agentId)
+        setConversations((current) => current.filter((item) => item.id !== conversationId))
+      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId) {
+        setSelectedConversationId(adjacentConversationId)
+        setMessages([]); setReasoningMessages([]); setRuns([]); setToolExecutions([]); setCompactions([]); setToolCallStarts([]); setInteractiveSessions([])
+        setPartialAssistant(null); setPartialReasoning(null); setProviderProgress(null)
+      }
+    } catch (reason) {
+      if (conversationSelectionVersionRef.current === selectionVersion && selectedAgentIdRef.current === agentId && selectedConversationIdRef.current === conversationId)
+        setChannelError(
+          'mutation',
+          reason instanceof Error ? reason.message : 'Could not delete conversation.',
+          { agentId, conversationId },
+        )
+    } finally {
+      setConversationDeletionConfirmation(null)
+      releaseConversationMutation(conversationId)
+      setDeletingConversationId((current) => current === conversationId ? null : current)
+    }
+  }
+
+  function confirmConversationDeletion() {
+    const selection = selectedAgentId && selectedConversationId
+      ? { agentId: selectedAgentId, conversationId: selectedConversationId }
+      : null
+    const transition = transitionConversationDeletion(
+      conversationDeletionConfirmation,
+      selection,
+      conversationDeletionAllowed,
+    )
+    setConversationDeletionConfirmation(transition.confirmation)
+    if (transition.shouldDelete) void deleteConversation()
+  }
+
+  async function uploadAttachments(files: Iterable<File> | null) {
+    const conversationId = selectedConversationId
+    if (!conversationId || !files || uploadingAttachments) return
+    const selected = Array.from(files)
+    if (selected.length === 0) return
+    if (stagedAttachments.length + selected.length > 6) {
+      setAttachmentError('A turn can include at most 6 files.')
+      return
+    }
+    if (selected.some((file) => file.size > 25 * 1024 * 1024)) {
+      setAttachmentError('Each file must be no larger than 25 MiB.')
+      return
+    }
+    const currentBytes = stagedAttachments.reduce((sum, attachment) => sum + attachment.byteLength, 0)
+    if (currentBytes + selected.reduce((sum, file) => sum + file.size, 0) > 150 * 1024 * 1024) {
+      setAttachmentError('Files in one turn can total at most 150 MiB.')
+      return
+    }
+    attachmentUploadRef.current?.controller.abort()
+    const operation = { conversationId, controller: new AbortController() }
+    attachmentUploadRef.current = operation
+    setUploadingAttachments(true)
+    setAttachmentError(null)
+    try {
+      for (const file of selected) {
+        const form = new FormData()
+        form.append('file', file, file.name)
+        const uploaded = await api<Attachment>(
+          `/api/conversations/${encodeURIComponent(conversationId)}/attachments`,
+          { method: 'POST', body: form, signal: operation.controller.signal },
+        )
+        if (attachmentUploadRef.current === operation &&
+            selectedConversationIdRef.current === conversationId) {
+          setStagedAttachments((current) => [...current, uploaded])
+        }
+      }
+    } catch (reason) {
+      if (attachmentUploadRef.current === operation && !operation.controller.signal.aborted &&
+          selectedConversationIdRef.current === conversationId) {
+        setAttachmentError(reason instanceof Error ? reason.message : 'File upload failed.')
+      }
+    } finally {
+      if (attachmentUploadRef.current === operation) {
+        attachmentUploadRef.current = null
+        setUploadingAttachments(false)
+        if (attachmentInputRef.current) attachmentInputRef.current.value = ''
+      }
+    }
+  }
+
+  async function removeStagedAttachment(attachmentId: string) {
+    const conversationId = selectedConversationId
+    if (!conversationId) return
+    try {
+      await api<void>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { method: 'DELETE' },
+      )
+      if (selectedConversationIdRef.current === conversationId) {
+        setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
+        setAttachmentError(null)
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId) {
+        if (stagedAttachmentRetirementConfirmed(reason, attachmentId))
+          setStagedAttachments((current) => current.filter((item) => item.id !== attachmentId))
+        setAttachmentError(reason instanceof Error ? reason.message : 'Could not remove file.')
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!selectedConversationId) return
+    const controller = new AbortController()
+    void api<{ selectionRequired: boolean; scopes: { resumeRunId: string; createdAt: string; kind: 'ordinary' | 'isolated' }[] }>(
+      `/api/conversations/${encodeURIComponent(selectedConversationId)}/execution-scopes`,
+      { signal: controller.signal },
+    ).then((result) => setExecutionScopes({ conversationId: selectedConversationId, ...result }))
+      .catch((reason: unknown) => {
+        if (!controller.signal.aborted) setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not load scheduled occurrences.')
+      })
+    return () => controller.abort()
+  }, [selectedConversationId, latestRun?.id])
+
+  function enqueueTurn(
+    conversationId: string,
+    content: string,
+    attachmentIds: string[] = [],
+    answerToQuestionId?: string,
+  ) {
+    forceMessagesScrollToBottom()
+    const turn: QueuedTurn = {
+      id: `queued-turn-${createQueueItemId()}`,
+      content,
+      ...(attachmentIds.length ? { attachmentIds } : {}),
+      ...(answerToQuestionId ? { answerToQuestionId } : resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}),
+      phase: 'pending',
+    }
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: appendQueuedTurn(current[conversationId] ?? [], turn),
+    }))
+    setChannelError('mutation', null)
+  }
+
+  function answerQuestion(executionId: string, content: string) {
+    const conversationId = selectedConversationId
+    if (!conversationId || executionId !== activeQuestionId || queuedTurns.length > 0)
+      return false
+    enqueueTurn(conversationId, content, [], executionId)
+    return true
+  }
+
+  function postMessage(event: FormEvent) {
+    event.preventDefault()
+    const content = messageContent
+    if (selectedConversationId && editedQueuedTurn) {
+      if (!content.trim() && (editedQueuedTurn.attachmentIds?.length ?? 0) === 0) return
+      const conversationId = selectedConversationId
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: updateQueuedTurn(
+          current[conversationId] ?? [],
+          editedQueuedTurn.id,
+          (turn) => transitionQueuedTurn({ ...turn, content, ...(!turn.answerToQuestionId && !turn.resumeRunId && resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}) }, 'pending'),
+        ),
+      }))
+      setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+      setEditingQueuedTurn(null)
+      setChannelError('mutation', null)
+      return
+    }
+    if (!selectedConversationId || clearingContext || manualCompacting || pendingCompaction || uploadingAttachments
+        || (!content.trim() && stagedAttachments.length === 0)) return
+    const conversationId = selectedConversationId
+    if (executionScopes?.conversationId === conversationId && executionScopes.selectionRequired && !resumeRuns[conversationId]) {
+      setChannelError('mutation', 'Choose the conversation or scheduled occurrence to continue.')
+      return
+    }
+    enqueueTurn(
+      conversationId,
+      content,
+      stagedAttachments.map((attachment) => attachment.id),
+    )
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+    setStagedAttachments([])
+  }
+
+  function compactConversation() {
+    const conversationId = selectedConversationId
+    if (!conversationId || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
+    setManualCompacting(true)
+    setChannelError('mutation', null)
+    void api<{ status: string; reason: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/compactions`,
+      { method: 'POST' },
+    ).then((outcome) => {
+      if (selectedConversationIdRef.current !== conversationId) return
+      if (outcome.status === 'failed') setChannelError('mutation', outcome.reason)
+    }).catch((reason: unknown) => {
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not compact conversation context.')
+    }).finally(() => {
+      setManualCompacting(false)
+    })
+  }
+
+  function clearConversationContext() {
+    const conversationId = selectedConversationId
+    if (!conversationId || clearingContext || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
+    if (!window.confirm('Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context.')) return
+    setClearingContext(true)
+    setChannelError('mutation', null)
+    void api<{ status: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/context-reset`,
+      { method: 'POST' },
+    ).then(() => {
+      if (selectedConversationIdRef.current !== conversationId) return
+      // The durable-state event reloads the compaction projection. Keeping the
+      // transcript intact is intentional; only its model-visible boundary moves.
+    }).catch((reason: unknown) => {
+      if (selectedConversationIdRef.current === conversationId)
+        setChannelError('mutation', reason instanceof Error ? reason.message : 'Could not clear conversation context.')
+    }).finally(() => {
+      setClearingContext(false)
+    })
+  }
+
+  useEffect(() => {
+    const conversationId = selectedConversationId
+    if (!conversationId || loadingMessages || dispatchingConversationIdsRef.current.has(conversationId)) return
+    const observation = {
+      activeRun: Boolean(activeRun),
+      latestRun,
+      runs,
+    }
+    const turn = dispatchableHead(queuedTurns, observation)
+    if (!turn) return
+
+    dispatchingConversationIdsRef.current.add(conversationId)
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
+        (item) => transitionQueuedTurn(item, 'dispatching')),
+    }))
+
+    void api<Turn>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
+      jsonRequest(createTurnRequest(turn)),
+    ).then((created) => {
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
+      }))
+      if (selectedConversationIdRef.current === conversationId) {
+        forceMessagesScrollToBottom()
+        setMessages((current) => current.some((message) => message.id === created.message.id)
+          ? current : mergeOrdered(current, [created.message]))
+        let acceptedRun: Run
+        try {
+          acceptedRun = decodeRunProviderMetrics(created.run)
+        } catch (reason) {
+          if (!(reason instanceof RunProviderMetricsDecodeError)) throw reason
+          setChannelError('mutation',
+            'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.',
+            { conversationId })
+          return
+        }
+        // A fast provider can stream before this creation response returns. Preserve
+        // live state for the validated run while discarding unrelated residue.
+        setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+        setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+        setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
+        setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
+        setRuns((current) => reconcileRuns(current, [acceptedRun]))
+        setChannelError('mutation', null)
+      }
+    }).catch((reason: unknown) => {
+      const conflict = reason instanceof ApiError && reason.status === 409
+        && (reason.code === 'conversation_busy' || reason.code === 'conversation_wake_pending')
+      if (conflict) {
+        const wakePending = reason.code === 'conversation_wake_pending'
+        const conflictedRunId = latestRun?.id ?? null
+        return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`)
+          .then(decodeRunsProviderMetrics).then((observedRuns) => {
+          const observedLatest = observedRuns.at(-1) ?? null
+          const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
+          if (selectedConversationIdRef.current === conversationId) {
+            setRuns((current) => reconcileRuns(current, observedRuns))
+          }
+          setQueuedTurnsByConversation((current) => ({
+            ...current,
+            [conversationId]: updateQueuedTurn(
+              current[conversationId] ?? [],
+              turn.id,
+              (item) => wakePending
+                ? {
+                    ...transitionQueuedTurn(
+                      item, 'waiting-for-terminal', conflictedRunId),
+                    waitForInternalWake: true,
+                  }
+                : transitionQueuedTurn(
+                    item,
+                    disposition.wait
+                      ? 'waiting-for-terminal'
+                      : (observedLatest?.id ?? null) !== conflictedRunId
+                        ? 'pending'
+                        : 'failed',
+                    disposition.wait ? disposition.retryAfterRunId : undefined,
+                    disposition.wait || (observedLatest?.id ?? null) !== conflictedRunId
+                      ? undefined
+                      : 'The server rejected this turn because an active run was not visible yet. Retry after the run state updates.',
+                  ),
+            ),
+          }))
+        }).catch((refreshReason: unknown) => {
+          setQueuedTurnsByConversation((current) => ({
+            ...current,
+            [conversationId]: updateQueuedTurn(
+              current[conversationId] ?? [],
+              turn.id,
+              (item) => transitionQueuedTurn(
+                item,
+                'failed',
+                undefined,
+                refreshReason instanceof Error
+                  ? `Could not refresh active run state: ${refreshReason.message}`
+                  : 'Could not refresh active run state.',
+              ),
+            ),
+          }))
+        })
+      }
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: updateQueuedTurn(current[conversationId] ?? [], turn.id,
+          (item) => transitionQueuedTurn(
+            item,
+            'failed',
+            undefined,
+            reason instanceof Error
+            ? reason.message
+            : 'Could not send message and start assistant.')),
+      }))
+      if (selectedConversationIdRef.current === conversationId) {
+        setChannelError('mutation', null)
+      }
+      return undefined
+    }).finally(() => {
+      if (!dispatchingConversationIdsRef.current.has(conversationId)) return
+      dispatchingConversationIdsRef.current.delete(conversationId)
+    })
+  }, [activeRun, latestRun, loadingMessages, queuedTurns, runs, selectedConversationId])
+
+  function retryFailedQueuedTurn() {
+    if (!selectedConversationId || !failedQueuedTurn) return
+    if (failedQueuedTurn.steerRunId) {
+      void steerQueuedTurn(failedQueuedTurn, failedQueuedTurn.steerRunId)
+      return
+    }
+    const conversationId = selectedConversationId
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [],
+        failedQueuedTurn.id,
+        (turn) => transitionQueuedTurn({ ...turn, ...(!turn.answerToQuestionId && !turn.resumeRunId && resumeRuns[conversationId] ? { resumeRunId: resumeRuns[conversationId] } : {}) }, 'pending'),
+      ),
+    }))
+    setChannelError('mutation', null)
+  }
+
+  function discardQueuedTurn(turnId: string) {
+    if (!selectedConversationId) return
+    const conversationId = selectedConversationId
+    const discarded = (queuedTurnsByConversation[conversationId] ?? [])
+      .find((turn) => turn.id === turnId)
+    if (editingQueuedTurn?.conversationId === conversationId
+        && editingQueuedTurn.original.id === turnId) {
+      setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+      setEditingQueuedTurn(null)
+    }
+    setQueuedTurnsByConversation((current) => {
+      const queue = current[conversationId] ?? []
+      const remaining = removeLocalQueuedTurn(queue, turnId)
+      if (remaining === queue) return current
+      if (remaining.length === 0) {
+        const { [conversationId]: _removed, ...rest } = current
+        return rest
+      }
+      return { ...current, [conversationId]: remaining }
+    })
+    const discardedAttachmentIds = discarded?.attachmentIds ?? []
+    if (discardedAttachmentIds.length > 0) void Promise.allSettled(
+      discardedAttachmentIds.map((attachmentId) => api<void>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/attachments/${encodeURIComponent(attachmentId)}`,
+        { method: 'DELETE' },
+      )),
+    ).then((outcomes) => {
+      const failed = outcomes.filter((item): item is PromiseRejectedResult => item.status === 'rejected')
+      if (failed.length === 0) return
+      if (selectedConversationIdRef.current === conversationId) {
+        setAttachmentError(
+          'The queued turn was removed, but one or more file removals did not complete. ' +
+          failed.map(item => item.reason instanceof Error ? item.reason.message : 'Removal status is unavailable.').join(' '),
+        )
+      }
+    })
+  }
+
+  function beginQueuedTurnEdit(turn: QueuedTurn) {
+    const conversationId = selectedConversationId
+    if (!conversationId || turn.phase === 'dispatching') return
+    if (turn.steerRunId) {
+      setChannelError(
+        'mutation',
+        'Resolve or delete this ambiguous steering attempt before editing it.',
+        { conversationId },
+      )
+      return
+    }
+    if (editingQueuedTurn) {
+      setChannelError(
+        'mutation',
+        'Finish or cancel the queued message edit already in progress.',
+        { conversationId },
+      )
+      return
+    }
+    if (messageContent.trim() || stagedAttachments.length > 0) {
+      setChannelError(
+        'mutation',
+        'Queue or clear the current draft before editing a queued message.',
+        { conversationId },
+      )
+      return
+    }
+    setEditingQueuedTurn({ conversationId, original: turn })
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [], turn.id,
+        (item) => ({ ...item, phase: 'editing' }),
+      ),
+    }))
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, turn.content))
+    setChannelError('mutation', null)
+  }
+
+  function cancelQueuedTurnEdit() {
+    if (!editingQueuedTurn) return
+    const { conversationId, original } = editingQueuedTurn
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [], original.id,
+        (turn) => turn.phase === 'editing' ? original : turn,
+      ),
+    }))
+    setComposerDrafts((current) => setComposerDraft(current, conversationId, ''))
+    setEditingQueuedTurn(null)
+  }
+
+  function steerQueuedHead() {
+    const conversationId = selectedConversationId
+    const turn = queuedTurns[0]
+    const run = activeRun
+    if (!conversationId || !run || run.status !== 'running' || !turn
+        || turn.phase === 'dispatching' || turn.phase === 'editing'
+        || turn.steerRunId || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0
+        || steeringQueuedTurnId) return
+    void steerQueuedTurn(turn, run.id)
+  }
+
+  async function steerQueuedTurn(turn: QueuedTurn, runId: string) {
+    const conversationId = selectedConversationId
+    if (!conversationId || queuedTurns[0]?.id !== turn.id
+        || turn.phase === 'dispatching' || turn.phase === 'editing'
+        || turn.answerToQuestionId || turn.resumeRunId || (turn.attachmentIds?.length ?? 0) > 0 || steeringQueuedTurnId) return
+    setSteeringQueuedTurnId(turn.id)
+    setQueuedTurnsByConversation((current) => ({
+      ...current,
+      [conversationId]: updateQueuedTurn(
+        current[conversationId] ?? [], turn.id,
+        (item) => transitionQueuedTurn(
+          item, 'dispatching', undefined, undefined, runId),
+      ),
+    }))
+    try {
+      const result = decodeSteerRunResponse(await api<unknown>(
+        `/api/runs/${encodeURIComponent(runId)}/steer`,
+        jsonRequest({ content: turn.content, requestId: turn.id }),
+      ))
+      let metricsRefreshError: string | null = null
+      if (result.disposition === 'steered') {
+        setQueuedTurnsByConversation((current) => ({
+          ...current,
+          [conversationId]: removeDispatchedHead(
+            current[conversationId] ?? [], turn.id),
+        }))
+        try {
+          const refreshed = await api<Message[]>(
+            `/api/conversations/${encodeURIComponent(conversationId)}/messages`)
+          if (selectedConversationIdRef.current === conversationId)
+            setMessages((current) => mergeOrdered(current, refreshed))
+        } catch { /* The durable SSE snapshot remains the fallback. */ }
+      } else {
+        setQueuedTurnsByConversation((current) => ({
+          ...current,
+          [conversationId]: updateQueuedTurn(
+            current[conversationId] ?? [], turn.id,
+            (item) => transitionQueuedTurn(item, 'pending'),
+          ),
+        }))
+        try {
+          const cancelled = await api<unknown>(`/api/runs/${encodeURIComponent(runId)}`)
+            .then(decodeRunProviderMetrics)
+          if (selectedConversationIdRef.current === conversationId)
+            setRuns((current) => reconcileRuns(current, [cancelled]))
+        } catch (reason) {
+          // The restart is acknowledged; failed telemetry must not requeue its effects.
+          if (reason instanceof RunProviderMetricsDecodeError) metricsRefreshError = reason.message
+        }
+      }
+      setChannelError('mutation', metricsRefreshError, { conversationId })
+    } catch (reason) {
+      const sendAsNextTurn = reason instanceof ApiError
+        && reason.status === 409
+        && (reason.code === 'run_terminal' || reason.code === 'transcript_limit')
+      setQueuedTurnsByConversation((current) => ({
+        ...current,
+        [conversationId]: updateQueuedTurn(
+          current[conversationId] ?? [], turn.id,
+          (item) => transitionQueuedTurn(
+            item,
+            sendAsNextTurn ? 'pending' : 'failed',
+            undefined,
+            sendAsNextTurn
+              ? undefined
+              : reason instanceof Error ? reason.message : 'Could not steer the active run.',
+            sendAsNextTurn ? undefined : runId,
+          ),
+        ),
+      }))
+      try {
+        const observed = await api<unknown>(`/api/runs/${encodeURIComponent(runId)}`)
+          .then(decodeRunProviderMetrics)
+        if (selectedConversationIdRef.current === conversationId)
+          setRuns((current) => reconcileRuns(current, [observed]))
+      } catch (refreshReason) {
+        if (refreshReason instanceof RunProviderMetricsDecodeError && selectedConversationIdRef.current === conversationId)
+          setChannelError('mutation', refreshReason.message, { conversationId })
+      }
+    } finally {
+      setSteeringQueuedTurnId((current) => current === turn.id ? null : current)
+    }
+  }
+
+  async function dismissQuestion(executionId: string) {
+    if (!selectedConversationId) return
+    const conversationId = selectedConversationId
+    try {
+      await api(`/api/conversations/${encodeURIComponent(conversationId)}/pending-question/${encodeURIComponent(executionId)}`, {
+        method: 'DELETE',
+      })
+      setPendingQuestions((current) => current.filter((question) =>
+        question.executionId !== executionId))
+    } catch (error) {
+      setChannelError('mutation', error instanceof Error ? error.message : 'Could not dismiss the question.',
+        { conversationId })
+    }
+  }
+
+  function applyConversationProviderSelection(conversationId: string, updated: Conversation) {
+    setConversations((current) => current.map((conversation) => conversation.id === conversationId
+      ? updated
+      : conversation))
+    setContextEstimate(null)
+  }
+
+  async function persistConversationProviderSelection(selection: ConversationProviderSelection) {
+    if (!selectedConversation || conversationSelectionLocked) return
+    const conversationId = selectedConversation.id
+    const request = {
+      generation: ++conversationSelectionGenerationRef.current,
+      conversationId,
+      providerId: selection.providerId,
+    }
+    conversationSelectionAbortRef.current?.abort()
+    const controller = new AbortController()
+    conversationSelectionRequestRef.current = request
+    conversationSelectionAbortRef.current = controller
+    setSwitchingProvider(true)
+    setConversationProviderError(null)
+    try {
+      const updated = await api<Conversation>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/provider-selection`,
+        { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
+      )
+      if (!providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) return
+      applyConversationProviderSelection(conversationId, updated)
+    } catch (error) {
+      if (!controller.signal.aborted && providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) {
+        setConversationProviderError(error instanceof Error ? error.message : 'Conversation selection could not be saved.')
+      }
+    } finally {
+      if (providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) setSwitchingProvider(false)
+    }
+  }
+
+  async function switchConversationProvider(providerId: string) {
+    if (!selectedConversation || providerId === selectedConversation.providerId || conversationSelectionLocked) return
+    const provider = enabledProviders.find((item) => item.id === providerId)
+    if (!provider) return
+    const conversationId = selectedConversation.id
+    const request = {
+      generation: ++conversationSelectionGenerationRef.current,
+      conversationId,
+      providerId,
+    }
+    conversationCatalogAbortRef.current?.abort()
+    conversationCatalogAbortRef.current = null
+    conversationCatalogRequestRef.current = null
+    conversationSelectionAbortRef.current?.abort()
+    const controller = new AbortController()
+    conversationSelectionRequestRef.current = request
+    conversationSelectionAbortRef.current = controller
+    setSwitchingProvider(true)
+    setConversationModelCatalogLoading(true)
+    setConversationProviderError(null)
+    try {
+      const catalog = decodeProviderModelCatalog(await api<unknown>(
+        `/api/providers/${encodeURIComponent(providerId)}/models`,
+        { signal: controller.signal },
+      ))
+      if (catalog.providerId !== providerId) {
+        throw new Error('Provider model catalog returned for an unexpected provider.')
+      }
+      const selection = deriveProviderSelection(catalog, {
+        providerId: selectedConversation.providerId,
+        model: selectedConversation.selectedModel,
+        reasoningEffort: selectedConversation.reasoningEffort,
+      })
+      if (!selection) {
+        throw new Error(catalog.error ?? (catalog.availability === 'unavailable'
+          ? 'Provider model catalog is unavailable.'
+          : 'Provider returned no selectable models.'))
+      }
+      const updated = await api<Conversation>(
+        `/api/conversations/${encodeURIComponent(conversationId)}/provider-selection`,
+        { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
+      )
+      if (!providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) return
+      setConversationModelCatalog(catalog)
+      applyConversationProviderSelection(conversationId, updated)
+    } catch (error) {
+      if (!controller.signal.aborted && providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) {
+        setConversationProviderError(error instanceof Error ? error.message : 'Provider could not be switched.')
+      }
+    } finally {
+      if (providerSelectionRequestIsCurrent(
+        request,
+        conversationSelectionRequestRef.current,
+        selectedConversationIdRef.current,
+      )) {
+        setSwitchingProvider(false)
+        setConversationModelCatalogLoading(false)
+      }
+    }
+  }
+
+  function switchConversationModel(modelId: string) {
+    if (!selectedConversation || !conversationModelCatalog || conversationSelectionLocked) return
+    const selection = selectionForModel(conversationModelCatalog, modelId)
+    if (selection) void persistConversationProviderSelection(selection)
+  }
+
+  function switchConversationReasoning(reasoningEffort: string) {
+    if (!selectedConversation || !selectedConversationModel || conversationSelectionLocked) return
+    const selection = {
+      providerId: selectedConversation.providerId,
+      model: selectedConversationModel.id,
+      reasoningEffort: reasoningEffort || null,
+    }
+    if (selection.reasoningEffort !== null
+        && !selectedConversationModel.supportedReasoningEfforts?.includes(selection.reasoningEffort)) return
+    void persistConversationProviderSelection(selection)
+  }
+
+  // The shell clears the selected conversation's state in the same commit that
+  // changes or removes the agent selection, before the new list loads.
+  const resetConversationState = () => {
+    setMessages([])
+    setStagedAttachments([])
+    setAttachmentError(null)
+    setUploadingAttachments(false)
+    setReasoningMessages([])
+    setRuns([])
+    setToolExecutions([])
+    setCompactions([])
+    compactionPagingRef.current = null
+    setCompactionAttemptPage(null)
+    compactionSnapshotRef.current = null
+    setMaintenanceFailures([])
+    setHasEarlierCompactions(false)
+    setGoalLedger(null)
+    setToolCallStarts([])
+    setProviderProgress(null)
+    setExecJobs([])
+    setInteractiveSessions([])
+    setExecJobsConversationId(null)
+    setSelectedExecJobId(null)
+    setExecJobDetail(null)
+    setExecJobError(null)
+    setExecJobNotice(null)
+    setPartialAssistant(null)
+    setPartialReasoning(null)
+  }
+  const stableReloadConversation = useStableCallback(reloadConversation)
+  const stableResetConversationState = useStableCallback(resetConversationState)
+  useImperativeHandle(ref, () => ({
+    reloadConversation: stableReloadConversation,
+    resetConversationState: stableResetConversationState,
+    setContextEstimate: (value: null) => setContextEstimate(value),
+  }), [stableReloadConversation, stableResetConversationState])
+
+  // Identity-stable handlers keep the memoized rail, transcript, composer and
+  // inspector from re-rendering when only unrelated chat state changes.
+  const stableUpdateConversation = useStableCallback(updateConversation)
+  const stableCreateConversation = useStableCallback(createConversation)
+  const stableConfirmConversationDeletion = useStableCallback(confirmConversationDeletion)
+  const stableAnswerQuestion = useStableCallback(answerQuestion)
+  const stableDismissQuestion = useStableCallback((executionId: string) => { void dismissQuestion(executionId) })
+  const stablePostMessage = useStableCallback(postMessage)
+  const stableCancelQueuedTurnEdit = useStableCallback(cancelQueuedTurnEdit)
+  const stableUploadAttachments = useStableCallback((files: Iterable<File> | null) => { void uploadAttachments(files) })
+  const stableRemoveStagedAttachment = useStableCallback((attachmentId: string) => { void removeStagedAttachment(attachmentId) })
+  const stableRetryFailedQueuedTurn = useStableCallback(retryFailedQueuedTurn)
+  const stableSteerQueuedHead = useStableCallback(steerQueuedHead)
+  const stableBeginQueuedTurnEdit = useStableCallback(beginQueuedTurnEdit)
+  const stableDiscardQueuedTurn = useStableCallback(discardQueuedTurn)
+  const stableClearConversationContext = useStableCallback(clearConversationContext)
+  const stableCompactConversation = useStableCallback(compactConversation)
+  const stableCancelExecJob = useStableCallback((job: ExecJob) => { void cancelExecJob(job) })
+  const stableSettleExecJob = useStableCallback((job: ExecJob) => { void settleExecJob(job) })
+  const toggleExecJobs = useStableCallback(() => setExecJobsOpen((open) => !open))
+  const providerActivity = providerActivityVisible && activeRun
+    ? activeRun.status === 'queued'
+      ? 'Waiting to start…'
+      : goalAnalysisActive
+        ? 'Processing goal ledger…'
+        : visibleProviderProgress
+          ? providerProgressLabel(visibleProviderProgress)
+          : 'Waiting for provider output…'
+    : null
+
+  async function cancelRun() {
+    if (!activeRun || cancellingRunId) return
+    const runId = activeRun.id
+    const conversationId = activeRun.conversationId
+    setCancellingRunId(runId)
+    setChannelError('mutation', null)
+    try {
+      const cancelled = await api<unknown>(`/api/runs/${encodeURIComponent(runId)}/cancel`, { method: 'POST' })
+        .then(decodeRunProviderMetrics)
+      if (selectedConversationIdRef.current === conversationId) {
+        setPartialAssistant(null)
+        setPartialReasoning(null)
+        setToolCallStarts((current) => current.filter((item) => item.runId !== runId))
+        setRuns((current) => reconcileRuns(current, [cancelled]))
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId) {
+        setChannelError(
+          'mutation',
+          reason instanceof RunProviderMetricsDecodeError
+            ? 'Cancellation accepted, but returned provider metrics are invalid; awaiting refreshed run state.'
+            : reason instanceof Error ? reason.message : 'Could not cancel assistant run.',
+          { conversationId },
+        )
+      }
+    } finally {
+      setCancellingRunId(null)
+    }
+  }
+
+  async function cancelExecJob(job: ExecJob) {
+    if (!selectedConversationId || cancellingExecJobId) return
+    const conversationId = selectedConversationId
+    setCancellingExecJobId(job.id)
+    setExecJobError(null)
+    setExecJobNotice(null)
+    try {
+      const cancelled = await requestExecJobCancellation<ExecJob>(api, conversationId, job.id)
+      if (selectedConversationIdRef.current === conversationId) {
+        try {
+          const receipt = decodeExecJobScheduling(cancelled)
+          setExecJobs((current) => reconcileExecJobs(current, [receipt]))
+        } catch (reason) {
+          if (!(reason instanceof ExecJobSchedulingDecodeError)) throw reason
+          if (reason.receipt?.id === job.id && reason.receipt.status === 'cancelled')
+            setExecJobs((current) => reconcileExecJobs(current, [reason.receipt!]))
+          setExecJobError('Cancellation was acknowledged, but scheduling metadata was invalid. Waiting for canonical state; do not repeat the cancellation.')
+          setExecJobNotice({ conversationId, jobId: job.id, text: 'Cancellation was acknowledged; invalid returned scheduling metadata was discarded. The command was not replayed.' })
+        }
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId) {
+        const conflict = reason instanceof ApiError && reason.status === 409
+        if (conflict) {
+          setExecJobError('This job is already terminal. Refreshing its durable state…')
+          try {
+            const durable = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
+            if (selectedConversationIdRef.current === conversationId) {
+              setExecJobs((current) => reconcileExecJobs(current, [durable]))
+            }
+          } catch {
+            // SSE remains the durable reconciliation path if the one-shot refresh fails.
+          }
+        } else {
+          setExecJobError(reason instanceof Error ? reason.message : 'Could not cancel background job.')
+        }
+      }
+    } finally {
+      if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
+    }
+  }
+
+  async function settleExecJob(job: ExecJob) {
+    if (!selectedConversationId || cancellingExecJobId) return
+    const conversationId = selectedConversationId
+    setCancellingExecJobId(job.id)
+    setExecJobError(null)
+    setExecJobNotice(null)
+    try {
+      const result = await requestExecJobSettlement<unknown>(api, conversationId, job.id)
+      if (selectedConversationIdRef.current !== conversationId) return
+      setExecJobNotice({ conversationId, jobId: job.id, text: 'Settlement request acknowledged; refreshing canonical process state. The command was not replayed.' })
+      if (!isRecord(result) || result.jobId !== job.id || result.settlementConfirmed !== true)
+        throw new Error('Settlement request was acknowledged, but its confirmation metadata is invalid. Refresh canonical state; do not repeat automatically.')
+      setExecJobNotice({ conversationId, jobId: job.id, text: 'Process settlement confirmed. The command was not replayed.' })
+      try {
+        const receipt = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
+        if (selectedConversationIdRef.current !== conversationId) return
+        if (receipt.id !== job.id) throw new ExecJobSchedulingDecodeError()
+        setExecJobs((current) => reconcileExecJobs(current, [receipt]))
+      } catch (reason) {
+        if (selectedConversationIdRef.current === conversationId)
+          setExecJobError(`Process settlement was confirmed, but canonical state refresh failed: ${reason instanceof Error ? reason.message : 'unavailable'}. The command was not replayed.`)
+      }
+    } catch (reason) {
+      if (selectedConversationIdRef.current === conversationId)
+        setExecJobError(reason instanceof Error ? reason.message : 'Process settlement could not be confirmed; its capacity lease remains held.')
+    } finally {
+      if (selectedConversationIdRef.current === conversationId) setCancellingExecJobId(null)
+    }
+  }
+
+  return (
+    active ? <WorkspaceFrame
+      labelledBy="conversations-title"
+      view="chat"
+      rail={<ConversationRail
+        agents={agents}
+        conversations={conversations}
+        pendingQuestions={pendingQuestions}
+        selectedAgent={selectedAgent}
+        selectedConversation={selectedConversation}
+        selectedConversationId={selectedConversationId}
+        loadingConversations={loadingConversations}
+        editConversationTitle={editConversationTitle}
+        conversationEditStatus={conversationEditStatus}
+        savingConversationId={savingConversationId}
+        deletingConversationId={deletingConversationId}
+        selectedConversationMutating={selectedConversationMutating}
+        selectedAgentMutating={selectedAgentMutating}
+        conversationDeletionAllowed={conversationDeletionAllowed}
+        conversationDeletionArmed={conversationDeletionArmed}
+        conversationDeletionAriaLabel={conversationDeletionAriaLabel}
+        conversationTitle={conversationTitle}
+        newConversationAgentId={newConversationAgentId}
+        creatingConversation={creatingConversation}
+        newConversationAgentMutating={newConversationAgentMutating}
+        setEditConversationTitle={setEditConversationTitle}
+        setConversationTitle={setConversationTitle}
+        setNewConversationAgentId={setNewConversationAgentId}
+        updateConversation={stableUpdateConversation}
+        createConversation={stableCreateConversation}
+        confirmConversationDeletion={stableConfirmConversationDeletion}
+        selectConversation={selectConversation}
+        selectView={selectView}
+        openChannelConversation={openChannelConversation}
+      />}
+    >
+      <WorkspaceContent labelledBy="messages-title">
+        <WorkspaceHeader
+          eyebrow="Messages"
+          title={<span className="conversation-title-with-timer">
+            <span>{selectedConversation?.title ?? 'No conversation selected'}</span>
+            {selectedConversation && timerRun?.conversationId === selectedConversation.id
+              && <TurnTimer key={timerRun.id} run={timerRun} />}
+          </span>}
+          titleId="messages-title"
+          actions={selectedConversation ? (<>
+            <label className="conversation-selection-field" htmlFor="conversation-provider">
+              <span>Provider</span>
+              <select
+                aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                aria-label={`Provider: ${selectedConversation.providerName}`}
+                disabled={conversationSelectionLocked || enabledProviders.length === 0}
+                id="conversation-provider"
+                onChange={(event) => void switchConversationProvider(event.target.value)}
+                value={selectedConversation.providerId}
+              >
+                {!enabledProviders.some((provider) => provider.id === selectedConversation.providerId) && <option value={selectedConversation.providerId}>{selectedConversation.providerName} (disabled)</option>}
+                {enabledProviders.map((provider) => <option key={provider.id} value={provider.id}>{provider.name}</option>)}
+              </select>
+            </label>
+            <label className="conversation-selection-field" htmlFor="conversation-model">
+              <span>Model</span>
+              <select
+                aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                aria-label={`Model: ${selectedConversation.selectedModel}`}
+                disabled={conversationSelectionLocked
+                  || conversationModelCatalogLoading
+                  || conversationModelCatalog?.availability !== 'available'
+                  || conversationModelCatalog.models.length === 0}
+                id="conversation-model"
+                onChange={(event) => switchConversationModel(event.target.value)}
+                value={selectedConversation.selectedModel}
+              >
+                {!selectedConversationModel && (
+                  <option value={selectedConversation.selectedModel}>
+                    {selectedConversation.selectedModel}{conversationModelCatalogLoading ? ' (loading…)' : ' (unavailable)'}
+                  </option>
+                )}
+                {conversationModelCatalog?.availability === 'available'
+                  && conversationModelCatalog.models.map((model) => (
+                    <option key={model.id} value={model.id}>{providerModelLabel(model)}</option>
+                  ))}
+              </select>
+            </label>
+            <label className="conversation-selection-field" htmlFor="conversation-thinking">
+              <span>Thinking</span>
+              <select
+                aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
+                aria-label={`Thinking: ${selectedConversation.reasoningEffort ?? 'provider default'}`}
+                disabled={conversationSelectionLocked
+                  || conversationModelCatalogLoading
+                  || !selectedConversationModel
+                  || selectedReasoningEfforts === null
+                  || selectedReasoningEfforts.length === 0}
+                id="conversation-thinking"
+                onChange={(event) => switchConversationReasoning(event.target.value)}
+                value={selectedConversation.reasoningEffort ?? ''}
+              >
+                {selectedReasoningEfforts === null
+                  ? <option value="">Effort selection unavailable</option>
+                  : <option value="">Provider default</option>}
+                {selectedConversation.reasoningEffort !== null
+                  && !selectedReasoningEfforts?.includes(selectedConversation.reasoningEffort)
+                  && <option value={selectedConversation.reasoningEffort}>{selectedConversation.reasoningEffort} (unavailable)</option>}
+                {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
+              </select>
+            </label>
+            {activeRun && <button className="run-button" disabled={cancellingRunId === activeRun.id} onClick={cancelRun} type="button">
+              {cancellingRunId === activeRun.id ? 'Cancelling…' : 'Cancel run'}
+            </button>}
+          </>) : undefined}
+        />
+        {conversationProviderError && <p className="provider-switch-error" id="conversation-provider-error" role="alert">{conversationProviderError}</p>}
+        {selectedConversation && !conversationProviderError && conversationModelCatalogLoading && <p className="provider-switch-note" role="status">Loading model catalog…</p>}
+        {selectedConversation && !conversationProviderError && conversationModelCatalog?.availability === 'available' && !selectedConversationModel && <p className="provider-switch-note" role="status">The saved model is not in the current provider catalog.</p>}
+        {selectedConversation && (activeRun || queuedTurns.length > 0) && <p className="provider-switch-note">Conversation selection is locked while queued or running work exists.</p>}
+        {selectedConversation && goalLedger && <GoalLedgerInspector
+          conversationId={selectedConversation.id} goalLedger={goalLedger} latestRunId={latestRun?.id} />}
+        {selectedConversation && conciseLatestRunStatus && (
+          <p
+            className={`run-status ${latestRun?.status ?? ''}`}
+            role={latestRun?.status === 'failed' ? 'alert' : 'status'}
+          >
+            {conciseLatestRunStatus}
+          </p>
+        )}
+        <div
+          className="messages"
+          onScroll={chatHistory.onScroll}
+          onWheel={chatHistory.onWheel}
+          onTouchMove={chatHistory.onTouchMove}
+          ref={chatHistory.messagesRef}
+        >
+          <div ref={chatHistory.contentRef}>
+            {selectedConversation && chatHistory.hasOlder && (
+              <div className="history-loader">
+                <button type="button" disabled={chatHistory.loadingOlder} onClick={chatHistory.loadOlder}>
+                  {chatHistory.loadingOlder ? 'Loading older history…' : 'Load older history'}
+                </button>
+                {chatHistory.olderError && <p role="alert">{chatHistory.olderError}</p>}
+                {compactionAttemptPage?.hasMore && compactionAttemptPage.beforeId && <small>
+                  Older compaction-attempt metadata is outside the loaded window; this control loads successful context boundaries and preserves the raw transcript.
+                </small>}
+              </div>
+            )}
+            {!selectedConversation && <p className="muted">Choose a conversation to view its messages.</p>}
+            {selectedConversation && loadingMessages && <p className="muted" role="status">Loading messages…</p>}
+            {selectedConversation && !loadingMessages && messages.length === 0
+              && reasoningMessages.length === 0 && toolExecutions.length === 0
+              && visibleToolCallStarts.length === 0
+              && <p className="muted">No messages yet.</p>}
+            <ChatTranscript
+              activeQuestionId={activeQuestionId}
+              answerQuestion={stableAnswerQuestion}
+              deferredQuestionIds={deferredQuestionIds}
+              dismissQuestion={stableDismissQuestion}
+              expandReasoningBlocks={expandReasoningBlocks}
+              presentedQuestionIds={presentedQuestionIds}
+              questionByTerminalMessageId={questionByTerminalMessageId}
+              queuedQuestionIds={queuedQuestionIds}
+              rows={chatHistory.rows}
+              runs={runs}
+            />
+            <ChatLiveTail
+              completedCompactionForActiveRun={completedCompactionForActiveRun}
+              expandReasoningBlocks={expandReasoningBlocks}
+              latestFailedCompaction={latestFailedCompaction}
+              maintenanceFailures={maintenanceFailures}
+              partialAssistant={hasVisiblePartialAssistant && visiblePartialAssistant ? visiblePartialAssistant.content : null}
+              partialReasoning={hasVisiblePartialReasoning && visiblePartialReasoning ? visiblePartialReasoning.content : null}
+              pendingCompaction={pendingCompaction}
+              providerActivity={providerActivity}
+              toolCallStarts={visibleToolCallStarts}
+            />
+          </div>
+        </div>
+        {selectedConversation && <ChatComposer
+          activeRun={activeRun}
+          attachmentError={attachmentError}
+          attachmentInputRef={attachmentInputRef}
+          beginQueuedTurnEdit={stableBeginQueuedTurnEdit}
+          cancelQueuedTurnEdit={stableCancelQueuedTurnEdit}
+          clearConversationContext={stableClearConversationContext}
+          clearingContext={clearingContext}
+          compactConversation={stableCompactConversation}
+          contextStatus={contextStatus}
+          discardQueuedTurn={stableDiscardQueuedTurn}
+          editedQueuedTurn={editedQueuedTurn}
+          executionScopes={executionScopes}
+          expandReasoningBlocks={expandReasoningBlocks}
+          failedQueuedTurn={failedQueuedTurn}
+          latestRun={latestRun}
+          manualCompacting={manualCompacting}
+          messageContent={messageContent}
+          messageLabel={messageLabel}
+          pendingCompaction={Boolean(pendingCompaction)}
+          postMessage={stablePostMessage}
+          queuedTurns={queuedTurns}
+          removeStagedAttachment={stableRemoveStagedAttachment}
+          resumeRuns={resumeRuns}
+          retryFailedQueuedTurn={stableRetryFailedQueuedTurn}
+          selectedConversationId={selectedConversationId}
+          setComposerDrafts={setComposerDrafts}
+          setExpandReasoningBlocks={setExpandReasoningBlocks}
+          setResumeRuns={setResumeRuns}
+          stagedAttachments={stagedAttachments}
+          steerQueuedHead={stableSteerQueuedHead}
+          steeringQueuedTurnId={steeringQueuedTurnId}
+          uploadAttachments={stableUploadAttachments}
+          uploadingAttachments={uploadingAttachments}
+        />}
+      </WorkspaceContent>
+      <ChatRuntimeInspector
+        cancellingJobId={cancellingExecJobId}
+        conversationId={selectedConversationId}
+        detail={execJobDetail}
+        detailLoading={execJobDetailLoading}
+        error={execJobError}
+        jobs={visibleExecJobs}
+        interactiveSessions={interactiveSessions}
+        onCancel={stableCancelExecJob}
+        onSettle={stableSettleExecJob}
+        notice={execJobNotice?.conversationId === selectedConversationId && execJobNotice.jobId === selectedExecJobId ? execJobNotice.text : null}
+        onSelect={setSelectedExecJobId}
+        onToggle={toggleExecJobs}
+        open={execJobsOpen}
+        selectedJobId={selectedExecJobId}
+      />
+    </WorkspaceFrame> : null
+  )
+})

@@ -60,7 +60,7 @@ test('runtime inspector shows real lane limits and says queued is not readiness'
 })
 
 test('acknowledged cancellation retains its valid receipt before malformed scheduling; POST is never replayed', async () => {
-  const source = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8')
   const start = source.indexOf('  async function cancelExecJob(')
   const end = source.indexOf('\n  return (', start)
   assert.ok(start >= 0 && end > start)
@@ -95,7 +95,7 @@ test('acknowledged cancellation retains its valid receipt before malformed sched
 })
 
 test('actual settlement handler keeps its confirmed acknowledgment when canonical refresh fails and never replays the write', async () => {
-  const source = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
+  const source = readFileSync(new URL('./ChatWorkspace.tsx', import.meta.url), 'utf8')
   const start = source.indexOf('  async function settleExecJob(')
   const end = source.indexOf('\n  return (', start)
   const identifiers = ['selectedConversationId', 'cancellingExecJobId', 'setCancellingExecJobId', 'setExecJobError',

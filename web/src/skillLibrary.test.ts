@@ -20,7 +20,7 @@ test('top navigation owns one agent-independent Skill Library view', () => {
   const selected = Object.fromEntries(workspaceViewIds.map(view => [view, () => view])) as WorkspaceViewRenderers<string>
   assert.equal(renderWorkspaceView('skill-library', selected), 'skill-library')
   const app = readFileSync(new URL('./App.tsx', import.meta.url), 'utf8')
-  assert.match(app, /'skill-library': \(\) => <SkillLibraryView onContextChange=\{acknowledgeContextControlChange\} \/>/)
+  assert.match(app, /'skill-library': \(\) => <LazyView label="Skill Library"><SkillLibraryView onContextChange=\{acknowledgeContextControlChange\} \/><\/LazyView>/)
   assert.doesNotMatch(app, /SkillsPanel|<SkillLibraryView[^>]*agentId=/)
   const view = readFileSync(new URL('./SkillLibraryView.tsx', import.meta.url), 'utf8')
   assert.doesNotMatch(view, /api\/agents|selectedAgent|<details|onToggle/)
