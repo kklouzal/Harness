@@ -97,7 +97,7 @@ with a channel event or retained native attachment ID.
 {"path":"artifacts/preview.png"}
 ```
 
-The path can also name a video. Detection uses file bytes, not an extension or model-supplied MIME hint. Unsupported modality is rejected before expensive full reads or provider calls. No captioning model, frame-image fallback, transcoding or automatic attachment is added.
+`path` is relative to the agent workspace root (absolute paths are rejected at parsing), names one file per call, and is the `workspace_path` returned by `image_generate` or an earlier view. View several files with several calls in the same turn. A missing file is reported with the path it looked for. The path can also name a video. Detection uses file bytes, not an extension or model-supplied MIME hint. Unsupported modality is rejected before expensive full reads or provider calls. No captioning model, frame-image fallback, transcoding or automatic attachment is added.
 
 | Provider path | Images | Video |
 |---|---|---|

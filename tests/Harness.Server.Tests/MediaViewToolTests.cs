@@ -13,6 +13,46 @@ public sealed class MediaViewToolTests
     public void RejectsInvalidArguments(string json) =>
         Assert.False(MediaViewTool.TryParseArguments(json, out _, out _));
 
+    [Theory]
+    [InlineData("{\"path\":\"/workspaces/8e2b4492/shots/a.png\"}", "relative to the agent workspace root")]
+    [InlineData("{\"path\":[\"a.png\",\"b.png\"]}", "one media_view call per file")]
+    [InlineData("{\"file\":\"a.png\"}", "accepts only 'path'")]
+    public void RejectedArgumentsSayHowToCallMediaView(string json, string expected)
+    {
+        Assert.False(MediaViewTool.TryParseArguments(json, out var path, out var error));
+        Assert.Null(path);
+        Assert.Contains(expected, error, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public void DeclaredAliasMapsTheReceiptFieldNameToTheAdvertisedPath()
+    {
+        var properties = MediaViewTool.ToolDefinition.InputSchema.GetProperty("properties");
+        foreach (var (alias, canonical) in MediaViewTool.ArgumentAliases)
+        {
+            Assert.False(properties.TryGetProperty(alias, out _));
+            Assert.True(properties.TryGetProperty(canonical, out _));
+        }
+        Assert.Equal("path", MediaViewTool.ArgumentAliases["workspace_path"]);
+    }
+
+    [Theory]
+    [InlineData("shots/missing.png")]
+    [InlineData("no-such-dir/shot.png")]
+    public async Task MissingFilesNameThePathAndHowToFindIt(string path)
+    {
+        var workspace = Directory.CreateTempSubdirectory("harness-media-missing-");
+        try
+        {
+            Directory.CreateDirectory(Path.Combine(workspace.FullName, "shots"));
+            var missing = await Assert.ThrowsAsync<IOException>(() =>
+                MediaViewTool.ReadAsync(path, workspace.FullName, true, true, CancellationToken.None));
+            Assert.Contains($"no file at workspace path '{path}'", missing.Message, StringComparison.Ordinal);
+            Assert.Contains("file_list", missing.Message, StringComparison.Ordinal);
+        }
+        finally { workspace.Delete(true); }
+    }
+
     [Fact]
     public void ToolIsDiscoverableWithOneRequiredPath()
     {

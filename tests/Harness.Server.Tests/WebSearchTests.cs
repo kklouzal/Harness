@@ -42,6 +42,22 @@ public sealed class WebSearchTests
         Assert.DoesNotContain("DO_NOT_ECHO", error); Assert.True(TextBounds.IsPersistable(error));
     }
 
+    [Theory]
+    [InlineData("{\"query\":\"x\",\"num_results\":3}", "does not accept 'num_results'")]
+    [InlineData("{\"query\":\"x\",\"site\":\"learn.microsoft.com\"}", "does not accept 'site'")]
+    [InlineData("{\"query\":\"x\",\"BSAkey-91f2\":true}", "does not accept an unrecognized field")]
+    [InlineData("{\"query\":\"x\",\"has space\":1}", "does not accept an unrecognized field")]
+    [InlineData("{\"query\":\"x\",\"query\":\"y\"}", "repeat 'query'")]
+    public void FieldErrorsNameParameterLikeKeysAndListAcceptedFields(string json, string expected)
+    {
+        Assert.False(WebSearchTool.TryParseArguments(json, out _, out var error));
+        Assert.Contains(expected, error, StringComparison.Ordinal);
+        Assert.DoesNotContain("BSAkey", error, StringComparison.Ordinal);
+        Assert.DoesNotContain("learn.microsoft.com", error, StringComparison.Ordinal);
+        if (!expected.StartsWith("repeat", StringComparison.Ordinal))
+            Assert.Contains("accepted fields: query, count, freshness, country, language, page, spellcheck, refresh", error, StringComparison.Ordinal);
+    }
+
     [Fact]
     public void QueryLimitsCountUnicodeScalarsAndWhitespaceSeparatedWords()
     {

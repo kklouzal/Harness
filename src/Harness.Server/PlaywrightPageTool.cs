@@ -44,9 +44,13 @@ internal static partial class PlaywrightPageTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Browse/test web UIs in conversation-scoped Playwright. Verify HTTP server, open/find/snapshot/act. " +
-        "Queued/stub work is unverified. 75s/action; pages untrusted. state_save/load retains auth. " +
-        "run_code must not close page/context/browser.",
+        "Browse/test web UIs in conversation-scoped Playwright: open a URL, find/snapshot, act on returned refs, " +
+        "verify. Local pages: serve over http://127.0.0.1 and confirm the server runs. Queued/stub work is " +
+        "unverified. Required: goto url (opens a missing session); click/double_click/hover/check/uncheck " +
+        "target; fill target+text; type text; select target+value; drag target+target2; drop target+paths or " +
+        "text; press key; find text or pattern; upload paths; evaluate/run_code code; resize width+height; " +
+        "tab_select index; request index; state_save/state_load path; route pattern; network state. " +
+        "75s/action; pages untrusted. state_save/load keeps auth.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -57,20 +61,20 @@ internal static partial class PlaywrightPageTool
                     type = "string",
                     @enum = Actions
                 },
-                url = new { type = "string", minLength = 1, maxLength = MaxUrlLength, description = "http(s) without credentials/about:blank; No file://; serve via HTTP; open before goto." },
+                url = new { type = "string", minLength = 1, maxLength = MaxUrlLength, description = "open/goto/tab_new: http(s) or about:blank. No file://; serve via HTTP." },
                 device = new { type = "string", minLength = 1, maxLength = 128, description = "open: device preset; excludes mobile." },
                 target = new
                 {
                     type = "string",
                     minLength = 1,
                     maxLength = MaxTargetLength,
-                    description = "find/snapshot element ref or unique selector."
+                    description = "Ref from snapshot/find (e.g. e12) or unique selector; refs change after navigation."
                 },
                 target2 = new { type = "string", minLength = 1, maxLength = MaxTargetLength, description = "Drag destination." },
-                text = new { type = "string", maxLength = MaxTextLength, description = "Text, prompt, or mocked response body." },
+                text = new { type = "string", maxLength = MaxTextLength, description = "fill/type/find text; prompt or route/drop body." },
                 value = new { type = "string", maxLength = MaxTextLength, description = "select option." },
-                key = new { type = "string", minLength = 1, maxLength = MaxKeyLength, description = "Key chord for press." },
-                code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "JavaScript. evaluate: DOM; run_code: async function(page), no require; DOM via page.evaluate." },
+                key = new { type = "string", minLength = 1, maxLength = MaxKeyLength, description = "press: e.g. Enter, Control+A." },
+                code = new { type = "string", minLength = 1, maxLength = MaxCodeLength, description = "evaluate: one expression or function run in the page, e.g. () => document.title (bare const/return statements fail). run_code: one async page => {...} function; only page + JS built-ins (no window/require/timers: use page.evaluate, page.waitForTimeout); never close page/context/browser." },
                 pattern = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "find: regex; route/unroute: URL glob." },
                 filter = new { type = "string", minLength = 1, maxLength = MaxPatternLength, description = "requests: URL regex." },
                 content_type = new { type = "string", minLength = 1, maxLength = 256, description = "route/drop: response or drag-data MIME type." },
@@ -84,8 +88,8 @@ internal static partial class PlaywrightPageTool
                     description = "upload/drop: workspace-relative files."
                 },
                 index = new { type = "integer", minimum = 0, maximum = MaximumIndex, description = "tab: 0-based; request: 1-based from requests." },
-                width = new { type = "integer", minimum = 1, maximum = MaximumDimension },
-                height = new { type = "integer", minimum = 1, maximum = MaximumDimension },
+                width = new { type = "integer", minimum = 1, maximum = MaximumDimension, description = "resize/video_start pixels." },
+                height = new { type = "integer", minimum = 1, maximum = MaximumDimension, description = "resize/video_start pixels." },
                 depth = new { type = "integer", minimum = 1, maximum = MaximumSnapshotDepth, @default = DefaultSnapshotDepth },
                 status_code = new { type = "integer", minimum = 100, maximum = 599, description = "route: status (default 200)." },
                 button = new { type = "string", @enum = MouseButtons },
@@ -97,7 +101,7 @@ internal static partial class PlaywrightPageTool
                     items = new { type = "string", @enum = Modifiers }
                 },
                 level = new { type = "string", @enum = ConsoleLevels, description = "console: minimum severity (info default)." },
-                state = new { type = "string", @enum = NetworkStates },
+                state = new { type = "string", @enum = NetworkStates, description = "network: connectivity." },
                 mobile = new { type = "boolean", @default = false, description = "open: generic mobile emulation." },
                 idle_minutes = new { type = "integer", minimum = 1, maximum = MaximumIdleMinutes, @default = DefaultIdleMinutes, description = "open/state_load; omission retains lifetime." },
                 submit = new { type = "boolean", @default = false, description = "fill/type: submit text." },
@@ -151,7 +155,13 @@ internal static partial class PlaywrightPageTool
         string? Device = null,
         bool Mobile = false,
         string? Session = null,
-        int? IdleMinutes = null);
+        int? IdleMinutes = null)
+    {
+        // A high-confidence correction applied by the parser (for example a loopback URL
+        // without its scheme), reported once in the tool result. It is not serialized to
+        // the execution runtime, which receives and revalidates only the corrected value.
+        internal string? Correction { get; init; }
+    }
 
     internal static bool TryParseArguments(
         string argumentsJson,
@@ -162,6 +172,7 @@ internal static partial class PlaywrightPageTool
         error = null;
         Arguments? parsedArguments = null;
         string? parsedError = null;
+        var seen = new HashSet<string>(StringComparer.Ordinal);
         try
         {
             using var document = JsonDocument.Parse(argumentsJson, new JsonDocumentOptions
@@ -207,7 +218,6 @@ internal static partial class PlaywrightPageTool
             var mobile = false;
             string? session = null;
             int? idleMinutes = null;
-            var seen = new HashSet<string>(StringComparer.Ordinal);
 
             foreach (var property in document.RootElement.EnumerateObject())
             {
@@ -217,7 +227,7 @@ internal static partial class PlaywrightPageTool
                 {
                     case "action":
                         if (!TryString(property.Value, MaxKeyLength, false, out action))
-                            return Fail("playwright_page argument 'action' must be a nonblank string.");
+                            return Fail(UnsupportedAction);
                         break;
                     case "url":
                         if (!TryString(property.Value, MaxUrlLength, false, out url))
@@ -350,20 +360,21 @@ internal static partial class PlaywrightPageTool
                         break;
                     default:
                         if (actionForFieldErrors is not null)
-                        {
-                            var accepted = AllowedFields(actionForFieldErrors);
-                            return Fail(
-                                $"playwright_page action '{actionForFieldErrors}' does not accept '{Bound(property.Name)}'. " +
-                                $"Accepted fields: {string.Join(", ", accepted.Order(StringComparer.Ordinal))}.");
-                        }
+                            return Fail(NotAccepted(
+                                actionForFieldErrors, Bound(property.Name), AllowedFields(actionForFieldErrors)));
                         return Fail($"playwright_page arguments contain unsupported property '{Bound(property.Name)}'.");
                 }
             }
 
             if (action is null || !Actions.Contains(action, StringComparer.Ordinal))
-                return Fail("playwright_page requires a supported 'action'.");
-            if (url is not null && !ValidUrl(url))
-                return Fail("playwright_page 'url' must be an absolute http(s) URL or about:blank, without embedded credentials.");
+                return Fail(UnsupportedAction);
+            string? correction = null;
+            if (url is not null)
+            {
+                if (!TryNormalizeUrl(url, out var normalizedUrl, out correction, out var urlError))
+                    return Fail(urlError!);
+                url = normalizedUrl;
+            }
             if (path is not null && !ValidWorkspacePath(path))
                 return Fail("playwright_page 'path' must be workspace-relative without empty, '.' or '..' segments.");
             if (paths is not null && paths.Any(candidate => !ValidWorkspacePath(candidate)))
@@ -374,35 +385,35 @@ internal static partial class PlaywrightPageTool
             var allowed = AllowedFields(action);
             var irrelevant = seen.FirstOrDefault(name => !allowed.Contains(name));
             if (irrelevant is not null)
-                return Fail(
-                    $"playwright_page action '{action}' does not accept '{irrelevant}'. " +
-                    $"Accepted fields: {string.Join(", ", allowed.Order(StringComparer.Ordinal))}.");
+                return Fail(NotAccepted(action, irrelevant, allowed));
 
             if (action == "goto" && url is null) return Required("goto", "url");
             if (action == "find" && ((text is null) == (pattern is null)
                                      || text is not null && string.IsNullOrWhiteSpace(text)))
-                return Fail("playwright_page action 'find' requires exactly one of 'text' or 'pattern'.");
+                return Fail("playwright_page action 'find' requires exactly one of 'text' or 'pattern'. " +
+                            $"Example: {Example("find")}.");
             if (action is "click" or "double_click" or "hover" or "fill" or "select"
                 or "check" or "uncheck" or "drag" or "drop" && target is null)
                 return Required(action, "target");
             if (action == "drag" && target2 is null) return Required("drag", "target2");
             if (action == "drop" && paths is null && !seen.Contains("text"))
-                return Fail("playwright_page action 'drop' requires 'paths' and/or 'text'.");
+                return Fail($"playwright_page action 'drop' requires 'paths' and/or 'text'. Example: {Example("drop")}.");
             if (action == "drop" && contentType is not null && !seen.Contains("text"))
                 return Fail("playwright_page action 'drop' accepts 'content_type' only with 'text'.");
             if (action == "fill" && !seen.Contains("text"))
-                return Fail("playwright_page action 'fill' requires 'text'; an empty string clears the field.");
+                return Fail("playwright_page action 'fill' requires 'text'; an empty string clears the field. " +
+                            $"Example: {Example("fill")}.{Received()}");
             if (action == "type" && !seen.Contains("text")) return Required("type", "text");
             if (action == "press" && key is null) return Required("press", "key");
             if (action == "select" && !seen.Contains("value")) return Required("select", "value");
             if (action == "upload" && paths is null) return Required("upload", "paths");
             if (action == "resize" && (width is null || height is null))
-                return Fail("playwright_page action 'resize' requires 'width' and 'height'.");
+                return Fail($"playwright_page action 'resize' requires 'width' and 'height'. Example: {Example("resize")}.");
             if (action == "tab_select" && index is null) return Required("tab_select", "index");
             if (action == "state_save" && path is null) return Required("state_save", "path");
             if (action == "state_load" && path is null) return Required("state_load", "path");
             if (action == "request" && (index is null || index == 0))
-                return Fail("playwright_page action 'request' requires 1-based 'index'.");
+                return Fail($"playwright_page action 'request' requires 1-based 'index' from requests. Example: {Example("request")}.");
             if (action == "route" && pattern is null) return Required("route", "pattern");
             if (action == "network" && state is null) return Required("network", "state");
             if (action is "evaluate" or "run_code" && code is null) return Required(action, "code");
@@ -415,7 +426,10 @@ internal static partial class PlaywrightPageTool
                 action, url, target, target2, text, value, key, code, pattern, filter,
                 contentType, path, paths, index, width, height, depth, statusCode, button,
                 modifiers, level, state, submit, fullPage, highResolution, boxes,
-                includeStatic, clear, device, mobile, session, idleMinutes);
+                includeStatic, clear, device, mobile, session, idleMinutes)
+            {
+                Correction = correction
+            };
             return true;
         }
         catch (Exception exception) when (exception is JsonException or InvalidOperationException)
@@ -428,8 +442,14 @@ internal static partial class PlaywrightPageTool
             error = parsedError;
         }
 
+        // Names only validated field names, never values, so the model can see what
+        // actually arrived (a provider parser may have dropped an argument).
         bool Required(string requiredAction, string field) =>
-            Fail($"playwright_page action '{requiredAction}' requires '{field}'.");
+            Fail($"playwright_page action '{requiredAction}' requires '{field}'. " +
+                 $"Example: {Example(requiredAction)}.{Received()}");
+
+        string Received() =>
+            $" Received fields: {string.Join(", ", seen.Order(StringComparer.Ordinal))}.";
 
         bool Fail(string message)
         {
@@ -450,6 +470,57 @@ internal static partial class PlaywrightPageTool
             ? action
             : null;
     }
+
+    private static readonly string UnsupportedAction =
+        $"playwright_page requires 'action' as a string, one of: {string.Join(", ", Actions)}. " +
+        "Example: {\"action\":\"open\",\"url\":\"https://example.com/\"}.";
+
+    private static string NotAccepted(string action, string field, HashSet<string> allowed) =>
+        $"playwright_page action '{action}' does not accept '{field}'. " +
+        $"Accepted fields: {string.Join(", ", allowed.Order(StringComparer.Ordinal))}." +
+        (action, field) switch
+        {
+            ("type", "target") => " type writes into the focused element; use fill with target and text, or click the target first.",
+            ("fill" or "type" or "find" or "dialog_accept", "value") => " Put the text in 'text'.",
+            ("find", "target") => " find searches the whole page; use snapshot with target to inspect one element.",
+            ("open" or "goto" or "tab_new", "target") => " Put the address in 'url'.",
+            (_, "paths") when allowed.Contains("path") => " Use one 'path' string.",
+            (_, "path") when allowed.Contains("paths") => " Use 'paths', an array of workspace-relative files.",
+            _ => $" Example: {Example(action)}."
+        };
+
+    // One valid call per action, used only in corrective errors (zero recurring prompt cost).
+    internal static string Example(string action) => action switch
+    {
+        "open" or "goto" or "tab_new" => $"{{\"action\":\"{action}\",\"url\":\"https://example.com/\"}}",
+        "click" or "double_click" or "hover" or "check" or "uncheck" =>
+            $"{{\"action\":\"{action}\",\"target\":\"e12\"}} (a ref from snapshot/find or a unique selector)",
+        "fill" => "{\"action\":\"fill\",\"target\":\"e12\",\"text\":\"hello\"}",
+        "type" => "{\"action\":\"type\",\"text\":\"hello\"}",
+        "press" => "{\"action\":\"press\",\"key\":\"Enter\"}",
+        "select" => "{\"action\":\"select\",\"target\":\"e5\",\"value\":\"CA\"}",
+        "drag" => "{\"action\":\"drag\",\"target\":\"e3\",\"target2\":\"e4\"}",
+        "drop" => "{\"action\":\"drop\",\"target\":\"e3\",\"paths\":[\"fixtures/a.txt\"]}",
+        "upload" => "{\"action\":\"upload\",\"paths\":[\"fixtures/a.txt\"]}",
+        "find" => "{\"action\":\"find\",\"text\":\"Sign in\"}",
+        "snapshot" => "{\"action\":\"snapshot\",\"depth\":4}",
+        "resize" => "{\"action\":\"resize\",\"width\":1280,\"height\":720}",
+        "tab_select" or "tab_close" => $"{{\"action\":\"{action}\",\"index\":0}}",
+        "screenshot" => "{\"action\":\"screenshot\",\"path\":\"shots/page.png\"}",
+        "pdf" => "{\"action\":\"pdf\",\"path\":\"out/page.pdf\"}",
+        "state_save" or "state_load" => $"{{\"action\":\"{action}\",\"path\":\"auth/state.json\"}}",
+        "request" => "{\"action\":\"request\",\"index\":1}",
+        "route" => "{\"action\":\"route\",\"pattern\":\"**/api/*\",\"text\":\"[]\"}",
+        "unroute" => "{\"action\":\"unroute\",\"pattern\":\"**/api/*\"}",
+        "network" => "{\"action\":\"network\",\"state\":\"offline\"}",
+        "console" => "{\"action\":\"console\",\"level\":\"error\"}",
+        "requests" => "{\"action\":\"requests\",\"filter\":\"/api/\"}",
+        "evaluate" => "{\"action\":\"evaluate\",\"code\":\"() => document.title\"}",
+        "run_code" => "{\"action\":\"run_code\",\"code\":\"async page => await page.title()\"}",
+        "dialog_accept" => "{\"action\":\"dialog_accept\",\"text\":\"yes\"}",
+        "video_start" => "{\"action\":\"video_start\",\"path\":\"out/demo.webm\"}",
+        _ => $"{{\"action\":\"{action}\"}}"
+    };
 
     private static HashSet<string> AllowedFields(string action)
     {
@@ -717,7 +788,7 @@ internal static partial class PlaywrightPageTool
 
     internal static string SessionLabel(Arguments arguments) => arguments.Session ?? "default";
 
-    internal static object ToProviderPayload(PlaywrightPageResult result)
+    internal static object ToProviderPayload(PlaywrightPageResult result, string? argumentCorrection = null)
     {
         var payload = new Dictionary<string, object?>
         {
@@ -727,12 +798,52 @@ internal static partial class PlaywrightPageTool
             ["result"] = result.Result,
             ["error"] = result.Error
         };
-        if (result.Status == "succeeded" && result.Action is "screenshot" or "video_stop")
-            payload["guidance"] = "Artifact captured; its pixels have not been supplied to you. For visual inspection, call media_view with the returned workspace path; do not encode media into text.";
-        else if (result.Status != "succeeded" && result.Action is "run_code" or "evaluate")
-            payload["guidance"] = "Earlier page changes or artifact writes may have completed; failure does not roll them back. Inspect current state before repeating mutations.";
+        var note = string.Join(" ", new[] { argumentCorrection, result.Note }
+            .Where(value => !string.IsNullOrWhiteSpace(value)));
+        if (note.Length > 0) payload["note"] = note;
+        var guidance = Guidance(result);
+        if (guidance is not null) payload["guidance"] = guidance;
         return payload;
     }
+
+    // Translates recurring pinned-CLI failure shapes into the next correct Harness call.
+    // Matching is on the CLI's own fixed wording; page-originated errors (prefixed
+    // "page.evaluate:") are never attributed to the run_code sandbox.
+    private static string? Guidance(PlaywrightPageResult result)
+    {
+        if (result.Status == "succeeded")
+            return result.Action is "screenshot" or "video_stop"
+                ? "Artifact captured; its pixels have not been supplied to you. For visual inspection, call media_view with the returned workspace path; do not encode media into text."
+                : null;
+        var error = result.Error ?? "";
+        var specific =
+            error.Contains("does not handle the modal state", StringComparison.Ordinal)
+                ? "A JavaScript dialog or file chooser is blocking the page. Resolve it first with dialog_accept (text answers a prompt), dialog_dismiss, or upload for a file chooser, then retry."
+            : error.Contains("can only be used when there is related modal state present", StringComparison.Ordinal)
+                ? "No dialog or file chooser is open. Trigger it first (for example click the button or file input), then call this action."
+            : error.Contains("does not match any elements", StringComparison.Ordinal)
+                ? "target matched nothing. Locate the element with find (text or pattern) or snapshot and pass its ref (e.g. e12) as target; refs change after navigation."
+            : error.Contains("ERR_CONNECTION_REFUSED", StringComparison.Ordinal)
+                ? "Nothing accepted the connection at that address. Start the server first (exec with background true), confirm with exec_status that the job is running (a queued job has not started) and listens on this host/port, then retry."
+            : result.Action == "evaluate" && error.StartsWith("SyntaxError", StringComparison.Ordinal)
+              && !error.Contains("JSON", StringComparison.Ordinal)
+                ? "evaluate parses code as one JavaScript expression run in the page: pass an expression (document.title) or a function (() => { const n = 1; return n; }). Statements such as const, let, return or ';' need the function form."
+            : result.Action == "run_code" && (error.StartsWith("SyntaxError", StringComparison.Ordinal)
+                                              && !error.Contains("JSON", StringComparison.Ordinal)
+                                              || error.Contains("__fn__ is not a function", StringComparison.Ordinal))
+                ? "run_code code must be one JavaScript function expression called with page, e.g. async page => { await page.click('#go'); return await page.title(); }. Put statements inside its body; TypeScript syntax is not supported."
+            : result.Action == "run_code" && RunCodeMissingGlobal().IsMatch(error)
+                ? "run_code runs in an isolated context with only page and JavaScript built-ins: use page.waitForTimeout(ms) instead of timers, page.evaluate(() => ...) for window/document state, and no require/process/fetch."
+            : null;
+        var rollback = result.Action is "run_code" or "evaluate"
+            ? "Earlier page changes or artifact writes may have completed; failure does not roll them back. Inspect current state before repeating mutations."
+            : null;
+        return specific is null ? rollback : rollback is null ? specific : $"{specific} {rollback}";
+    }
+
+    [GeneratedRegex("^ReferenceError: (?:setTimeout|setInterval|clearTimeout|clearInterval|requestAnimationFrame|window|document|navigator|location|localStorage|sessionStorage|fetch|require|process|module|exports|Buffer) is not defined",
+        RegexOptions.CultureInvariant)]
+    private static partial Regex RunCodeMissingGlobal();
 
     internal static string RuntimeSession(Arguments arguments, Guid conversationId) =>
         $"conversation-{conversationId:N}" +
@@ -815,6 +926,65 @@ internal static partial class PlaywrightPageTool
                && !string.IsNullOrEmpty(uri.Host)
                && string.IsNullOrEmpty(uri.UserInfo);
     }
+
+    private const string ServeWorkspaceFile =
+        "To view a workspace file, serve its directory over loopback HTTP first, e.g. exec " +
+        "{\"command\":\"python3 -m http.server 8765 --bind 127.0.0.1 --directory site\",\"background\":true,\"timeout_seconds\":-1}, " +
+        "then use http://127.0.0.1:8765/index.html.";
+
+    // Applies only corrections whose meaning is unambiguous and grants no new reach:
+    // surrounding whitespace, and a missing http:// on an explicit loopback host (local
+    // servers are plain HTTP; a schemeless public name could be a file name, so it is
+    // rejected). Errors never echo the URL, which may carry tokens.
+    internal static bool TryNormalizeUrl(
+        string value,
+        out string? normalized,
+        out string? correction,
+        out string? error)
+    {
+        normalized = null;
+        correction = null;
+        error = null;
+        var trimmed = value.Trim();
+        var notes = new List<string>(2);
+        if (trimmed.Length != value.Length) notes.Add("surrounding whitespace was removed");
+        if (!ValidUrl(trimmed) && LoopbackWithoutScheme().IsMatch(trimmed)
+            && ValidUrl("http://" + trimmed))
+        {
+            trimmed = "http://" + trimmed;
+            notes.Add("http:// was added to the loopback address");
+        }
+        if (ValidUrl(trimmed))
+        {
+            normalized = trimmed;
+            if (notes.Count > 0)
+                correction = $"url corrected: {string.Join("; ", notes)}. Send absolute URLs such as http://127.0.0.1:8000/.";
+            return true;
+        }
+
+        const string allowed = "playwright_page 'url' must be an absolute http(s) URL (e.g. https://example.com/) or about:blank.";
+        Uri.TryCreate(trimmed, UriKind.Absolute, out var parsed);
+        error = trimmed.StartsWith("file:", StringComparison.OrdinalIgnoreCase)
+            ? $"{allowed} file: URLs are blocked. {ServeWorkspaceFile}"
+            : parsed is { Scheme: "http" or "https" } && !string.IsNullOrEmpty(parsed.UserInfo)
+                ? $"{allowed} Remove the embedded credentials (user:password@); sign in through the page or restore saved state with state_load."
+                : trimmed.StartsWith("http:", StringComparison.OrdinalIgnoreCase)
+                  || trimmed.StartsWith("https:", StringComparison.OrdinalIgnoreCase)
+                    ? $"{allowed} Write it as scheme://host/path."
+                    : !trimmed.Contains(':', StringComparison.Ordinal) || trimmed.StartsWith('/')
+                      || LoopbackWithoutScheme().IsMatch(trimmed) || SchemelessHost().IsMatch(trimmed)
+                        ? $"{allowed} Add the scheme: https:// for websites, http:// for local servers (http://127.0.0.1:PORT/path). {ServeWorkspaceFile}"
+                        : $"{allowed} Other schemes (data:, javascript:, chrome:, ...) are blocked.";
+        return false;
+    }
+
+    [GeneratedRegex("^(?:localhost|127\\.\\d{1,3}\\.\\d{1,3}\\.\\d{1,3}|\\[::1\\])(?::\\d{1,5})?(?:[/?#].*)?\\z",
+        RegexOptions.CultureInvariant | RegexOptions.IgnoreCase | RegexOptions.Singleline)]
+    private static partial Regex LoopbackWithoutScheme();
+
+    [GeneratedRegex("^[A-Za-z0-9-]+(?:\\.[A-Za-z0-9-]+)+(?::\\d{1,5})?(?:[/?#].*)?\\z",
+        RegexOptions.CultureInvariant | RegexOptions.Singleline)]
+    private static partial Regex SchemelessHost();
 
     private static bool ValidWorkspacePath(string value)
     {

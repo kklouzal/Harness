@@ -44,7 +44,9 @@ public sealed class ModelFacingContractTests
             .GetProperty("url").GetProperty("description").GetString();
         Assert.Contains("http(s)", url);
         Assert.Contains("No file://", url);
-        Assert.Contains("open before goto", url);
+        // goto/tab_new open a missing session at their URL (with a note), so the URL
+        // contract names the navigation actions rather than requiring open first.
+        Assert.Contains("open/goto/tab_new", url);
         Assert.False(PlaywrightPageTool.TryParseArguments("""{"action":"open","url":"file:///workspace/index.html"}""",
             out _, out _));
         Assert.True(PlaywrightPageTool.TryParseArguments("""{"action":"open","url":"http://127.0.0.1:8731/index.html"}""",

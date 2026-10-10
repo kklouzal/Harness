@@ -2352,7 +2352,8 @@ internal sealed class RunWorker(
                     context.Claim.ConversationId,
                     call.Playwright,
                     cancellationToken);
-                content = JsonSerializer.Serialize(PlaywrightPageTool.ToProviderPayload(result));
+                content = JsonSerializer.Serialize(
+                    PlaywrightPageTool.ToProviderPayload(result, call.Playwright.Correction));
                 EnsureProviderToolResultBound(content);
                 status = result.Status switch
                 {
