@@ -373,6 +373,25 @@ public sealed class ToolCallNormalizerTests
     }
 
     [Fact]
+    public void NullForAnOptionalNonNullablePropertyIsOmittedWithANote()
+    {
+        const string received = "{\"path\":\"a\",\"old_text\":\"1\",\"new_text\":\"2\",\"expected_sha256\":null}";
+        var admission = Admit(FileTools.EditName, received);
+        Assert.Null(admission.Error);
+        using var executed = System.Text.Json.JsonDocument.Parse(admission.ExecutedArgumentsJson);
+        Assert.False(executed.RootElement.TryGetProperty("expected_sha256", out _));
+        Assert.Contains("no 'expected_sha256' when you have no value (not null)", admission.Correction!.Note, StringComparison.Ordinal);
+        Assert.Equal(received, admission.Correction.ReceivedArgumentsJson);
+
+        // A required property is never dropped: its parser still reports it.
+        Assert.NotNull(Admit(FileTools.EditName, "{\"path\":null,\"old_text\":\"1\",\"new_text\":\"2\"}").Error);
+        // A schema that explicitly allows null keeps the value for the tool to interpret.
+        var nullable = ToolCallNormalizer.Compile(System.Text.Json.JsonDocument.Parse(
+            "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":[\"string\",\"null\"]}}}").RootElement);
+        Assert.Empty(ToolCallNormalizer.NormalizeArguments("probe", nullable, "{\"x\":null}").Corrections);
+    }
+
+    [Fact]
     public void InvalidJsonReportsItsPosition()
     {
         var error = Admit(ExecTool.Name, "{\"command\": tru}").Error!;

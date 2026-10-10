@@ -239,12 +239,22 @@ internal static class ToolCallNormalizer
 
         var corrections = new List<string>();
         var replacements = new Dictionary<string, Action<Utf8JsonWriter>>(StringComparer.Ordinal);
+        var omitted = new HashSet<string>(StringComparer.Ordinal);
         foreach (var property in root.EnumerateObject())
         {
             var name = renamed.GetValueOrDefault(property.Name, property.Name);
             if (renamed.ContainsKey(property.Name))
                 corrections.Add($"property '{name}' (not '{TextBounds.BoundDiagnostic(property.Name, 100)}')");
             if (!schema.Properties.TryGetValue(name, out var parameter)) continue;
+            // An explicit null for an optional property whose schema has no null type
+            // can only mean "not provided"; required properties still fail in the parser.
+            if (property.Value.ValueKind == JsonValueKind.Null && parameter.Types.Count > 0
+                && !parameter.Types.Contains("null") && !schema.Required.Contains(name))
+            {
+                omitted.Add(property.Name);
+                corrections.Add($"no '{name}' when you have no value (not null)");
+                continue;
+            }
             if (CorrectValue(parameter, property.Value, corrections) is { } replacement)
                 replacements[property.Name] = replacement;
         }
@@ -258,6 +268,7 @@ internal static class ToolCallNormalizer
             writer.WriteStartObject();
             foreach (var property in root.EnumerateObject())
             {
+                if (omitted.Contains(property.Name)) continue;
                 writer.WritePropertyName(renamed.GetValueOrDefault(property.Name, property.Name));
                 if (replacements.TryGetValue(property.Name, out var replacement)) replacement(writer);
                 else writer.WriteRawValue(property.Value.GetRawText(), skipInputValidation: true);
