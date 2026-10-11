@@ -600,9 +600,24 @@ internal static class HarnessReasoningReplay
     internal static async Task MaterializeAsync(List<HarnessMessage> messages, ProviderReasoningReplayPolicy policy,
         string connectionString, Guid owner, Guid conversation, Guid scope, CancellationToken token)
     {
-        if (HarnessTranscript.MeasureUtf8(messages, policy) > HarnessProviderLimits.MaxConversationContextContentBytes)
-            throw new ProviderProtocolException("Provider context exceeded the aggregate UTF-8 content limit while restoring reasoning.");
         var boundary = LastUserBoundary(messages);
+        // Tool arguments and identifiers have a separate request budget; they do
+        // not consume the established conversation content allowance. Both raw
+        // text bounds are necessary before restoring strings, while the provider
+        // serializer still bounds the complete escaped/framed request afterward.
+        var contentBytes = 0L;
+        for (var index = 0; index < messages.Count; index++)
+        {
+            var message = messages[index];
+            if (message.Content is not null) contentBytes += Encoding.UTF8.GetByteCount(message.Content);
+            if (Includes(messages, index, policy, boundary))
+                contentBytes += message.ReasoningSource?.Utf8Bytes
+                    ?? (message.ReasoningContent is null ? 0 : Encoding.UTF8.GetByteCount(message.ReasoningContent));
+            if (contentBytes > HarnessProviderLimits.MaxConversationContextContentBytes)
+                throw new ProviderProtocolException("Provider context exceeded the aggregate UTF-8 content limit while restoring reasoning.");
+        }
+        if (HarnessTranscript.MeasureUtf8(messages, policy) > HarnessProviderLimits.MaxConversationRequestBytes)
+            throw new ProviderProtocolException("Provider context exceeded the aggregate UTF-8 request limit while restoring reasoning.");
         var needed = new Dictionary<Guid, HarnessReasoningReference>();
         var staged = messages.ToArray();
         for (var index = 0; index < staged.Length; index++)

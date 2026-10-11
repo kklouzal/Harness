@@ -6,6 +6,32 @@ namespace Harness.Server.Tests;
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
+    [PostgreSqlFact]
+    public async Task ReasoningRestoreAcceptsToolArgumentsOutsideTheContentBudget()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            const string analysis = "r";
+            await RunWorker.PersistPartialProviderTurnAsync(fixture.ConnectionString, claim, 1,
+                new("answer", analysis), TestContext.Current.CancellationToken);
+            var (reference, scope) = await ReadReasoningReference(fixture);
+            var messages = ReasoningReferenceCacheTests.CreateArgumentTranscript(128, reference);
+            var fullTextBytes = HarnessTranscript.MeasureUtf8(messages, ProviderReasoningReplayPolicy.CurrentUserTurn);
+            Assert.True(fullTextBytes > HarnessProviderLimits.MaxConversationContextContentBytes);
+            Assert.True(fullTextBytes < HarnessProviderLimits.MaxConversationRequestBytes);
+
+            await HarnessReasoningReplay.MaterializeAsync(messages, ProviderReasoningReplayPolicy.CurrentUserTurn,
+                fixture.ConnectionString, fixture.UserId, fixture.ConversationId, scope, TestContext.Current.CancellationToken);
+
+            Assert.Equal(analysis, messages[1].ReasoningContent);
+            Assert.Equal(reference, messages[1].ReasoningSource);
+            Assert.Equal(fullTextBytes, HarnessTranscript.MeasureUtf8(messages, ProviderReasoningReplayPolicy.CurrentUserTurn));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
     [PostgreSqlTheory]
     [InlineData(false)]
     [InlineData(true)]
@@ -101,7 +127,23 @@ public sealed partial class RunWorkerPostgreSqlTests
 public sealed class ReasoningReferenceCacheTests
 {
     [Fact]
-    public async Task ToolCallArgumentsAreIncludedBeforeReasoningDatabaseAccess()
+    public async Task FullRequestArgumentsAreBoundedBeforeReasoningDatabaseAccess()
+    {
+        var messages = CreateArgumentTranscript(512, new(Guid.NewGuid(), 1));
+        var assistant = messages[1];
+        Assert.True(HarnessTranscript.MeasureUtf8(messages, ProviderReasoningReplayPolicy.CurrentUserTurn)
+            > HarnessProviderLimits.MaxConversationRequestBytes);
+        var contentBytes = messages.Sum(message => Encoding.UTF8.GetByteCount(message.Content ?? "")) + 1;
+        Assert.True(contentBytes < HarnessProviderLimits.MaxConversationContextContentBytes);
+
+        var failure = await Assert.ThrowsAsync<ProviderProtocolException>(() => HarnessReasoningReplay.MaterializeAsync(messages,
+            ProviderReasoningReplayPolicy.CurrentUserTurn, "not a connection string", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken));
+        Assert.Contains("aggregate UTF-8 request limit", failure.Message);
+        Assert.Same(assistant, messages[1]);
+        Assert.Null(messages[1].ReasoningContent);
+    }
+
+    internal static List<HarnessMessage> CreateArgumentTranscript(int callCount, HarnessReasoningReference reference)
     {
         const string prefix = "{\"path\":\"fixture.txt\",\"content\":\"";
         const string suffix = "\"}";
@@ -109,17 +151,13 @@ public sealed class ReasoningReferenceCacheTests
         var arguments = prefix + new string('界', available / 3) + new string('x', available % 3) + suffix;
         Assert.Equal(HarnessProviderLimits.MaxToolArgumentsBytes, Encoding.UTF8.GetByteCount(arguments));
         Assert.True(FileTools.TryParseCreateArguments(arguments, out _, out var argumentError), argumentError);
-        var calls = Enumerable.Range(0, 128).Select(index => new HarnessToolCall($"call-{index}", FileTools.CreateName, arguments)).ToArray();
-        var assistant = HarnessMessage.Assistant(null, calls).WithReasoningSource(new(Guid.NewGuid(), 1));
+        var calls = Enumerable.Range(0, callCount).Select(index => new HarnessToolCall($"call-{index}", FileTools.CreateName, arguments)).ToArray();
+        var assistant = HarnessMessage.Assistant(null, calls).WithReasoningSource(reference);
         var messages = new List<HarnessMessage> { HarnessMessage.User("task"), assistant };
         messages.AddRange(calls.Select(call => HarnessMessage.ToolResult(call.CallId, "receipt")));
         HarnessTranscript.Validate(messages);
 
-        var failure = await Assert.ThrowsAsync<ProviderProtocolException>(() => HarnessReasoningReplay.MaterializeAsync(messages,
-            ProviderReasoningReplayPolicy.CurrentUserTurn, "not a connection string", Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), TestContext.Current.CancellationToken));
-        Assert.Contains("aggregate UTF-8 content limit", failure.Message);
-        Assert.Same(assistant, messages[1]);
-        Assert.Null(messages[1].ReasoningContent);
+        return messages;
     }
 
     [Fact]

@@ -110,7 +110,7 @@ public sealed class CorrectedToolReplayTests
                 """ + "\n\n", Encoding.UTF8, "text/event-stream") };
         });
         var history = History(corrected: true);
-        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
         Assert.Equal(80, await adapter.CountPromptTokensAsync(provider, history, HarnessToolChoice.Auto,
             HarnessToolCatalog.All, TestContext.Current.CancellationToken));

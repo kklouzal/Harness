@@ -87,9 +87,9 @@ internal static class ImageGenerateTool
     internal const string Name = "image_generate";
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Create or transform images: enabled default; prompt and negative_prompt required. " +
-        "Use instead of scripts/API unless requested. 1024x1024; workspace_path, auto-attaches. " +
-        "Inspect with media_view. Cancelled work may still run; no blind retry.",
+        "Create or transform images: enabled default; prompt and negative_prompt required; " +
+        "not scripts/direct API calls unless requested. 1024x1024; workspace_path, auto-attaches. " +
+        "Inspect with media_view. Cancelled work may run; no blind retry.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",

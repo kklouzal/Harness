@@ -1059,6 +1059,21 @@ public sealed class RunWorkerContextToolsTests
             CancellationToken cancellationToken) => compactable
                 ? Task.FromResult(Count(messages) / countDivisor)
                 : throw new InvalidOperationException("Unexpected summarizer admission.");
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        }
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature,
+            int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options,
+            CancellationToken cancellationToken)
+        {
+            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            return CompleteNonStreamingAsync(provider, messages, maxCompletionTokens, temperature,
+                maxResponseBytes, promptCaching, cancellationToken);
+        }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature,
             int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken)

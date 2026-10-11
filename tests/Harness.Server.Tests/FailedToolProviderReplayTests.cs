@@ -47,7 +47,7 @@ public sealed class FailedToolProviderReplayTests
             [new HarnessDurableMessage(Guid.NewGuid(), run, 0, "user", "Continue", time)],
             [new HarnessDurableToolExecution(Guid.NewGuid(), run, 1, "same-id", "exec", arguments,
                 "Original rejected tool result", false, Guid.NewGuid(), null, time)]);
-        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
         Assert.Equal(80, await adapter.CountPromptTokensAsync(provider, history, HarnessToolChoice.Auto,
             HarnessToolCatalog.All, TestContext.Current.CancellationToken));

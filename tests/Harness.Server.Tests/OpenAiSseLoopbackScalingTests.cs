@@ -21,7 +21,8 @@ public sealed class OpenAiSseLoopbackScalingTests(ITestOutputHelper output)
             var bytes = BuildWire(lines);
             await using var server = new LoopbackServer(bytes);
             using var factory = new LoopbackFactory();
-            var adapter = new LlamaCppProviderAdapter(new(factory), new(factory), new(factory), new(factory));
+            var discovery = ThinkingTestConfiguration.UnavailableMetadata();
+            var adapter = new LlamaCppProviderAdapter(new(factory, discovery), new(factory), new(factory, discovery), new(factory));
             var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Loopback", ProviderTypes.LlamaCpp,
                 server.BaseUrl, "model", TimeSpan.FromSeconds(30), true, 0,
                 ConfigurationJson: ThinkingTestConfiguration.Boolean);
