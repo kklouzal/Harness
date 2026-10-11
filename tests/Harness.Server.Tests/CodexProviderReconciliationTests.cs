@@ -237,6 +237,10 @@ public sealed class CodexProviderReconciliationTests
         internal CodexAccountStatus Status { get; init; } = new(null, null, null, null, true);
         internal IReadOnlyList<CodexAppServerProtocol.Model> Models { get; init; } = [];
 
+        public Task<CodexLoginCompletion> CancelLoginAsync(
+            string loginId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(Status);
 

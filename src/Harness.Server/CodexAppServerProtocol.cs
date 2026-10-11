@@ -22,6 +22,7 @@ internal static class CodexAppServerProtocol
     internal const string AccountReadMethod = "account/read";
     internal const string AccountUpdatedMethod = "account/updated";
     internal const string AccountLoginStartMethod = "account/login/start";
+    internal const string AccountLoginCancelMethod = "account/login/cancel";
     internal const string AccountLoginCompletedMethod = "account/login/completed";
     internal const string ModelListMethod = "model/list";
     internal const string ConfigReadMethod = "config/read";
@@ -46,7 +47,7 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("platformOs")] string PlatformOs,
         [property: JsonPropertyName("codexHome")] string CodexHome);
 
-    // Codex 0.149.0 app-server v2 protocol. These shapes are intentionally
+    // Codex 0.162.1 app-server v2 protocol. These shapes are intentionally
     // limited to non-secret account state, device-code data, and model metadata.
     internal sealed record GetAccountParams(
         [property: JsonPropertyName("refreshToken")] bool RefreshToken = false);
@@ -69,6 +70,12 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("loginId")] string LoginId,
         [property: JsonPropertyName("verificationUrl")] string VerificationUrl,
         [property: JsonPropertyName("userCode")] string UserCode);
+
+    internal sealed record CancelLoginParams(
+        [property: JsonPropertyName("loginId")] string LoginId);
+
+    internal sealed record CancelLoginResponse(
+        [property: JsonPropertyName("status"), JsonRequired] string Status);
 
     internal sealed record AccountLoginCompletedNotification(
         [property: JsonPropertyName("loginId")] string? LoginId,

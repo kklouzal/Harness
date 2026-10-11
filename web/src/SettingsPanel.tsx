@@ -2,7 +2,7 @@ import type { ComponentProps } from 'react'
 import { ChannelSettings } from './ChannelsView.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
-import { formatProviderAuthenticationExpiry, providerAccountDetails } from './providerAuth.ts'
+import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength, providerAccountDetails } from './providerAuth.ts'
 import {
   defaultProviderPath,
   providerModelValue,
@@ -166,7 +166,7 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         {/* Registry results (e.g. "Provider added.") stay visible in every section. */}
         {!providerGroupShown && providerMessages}
         {providerGroupShown && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : undefined} className="settings-group">
-        {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && authenticationPlugin && <ProviderAuthCard settings={settings} />}
+        {authenticationPlugin && <ProviderAuthCard settings={settings} />}
         {providerMessages}
         {providerFormMode !== 'closed' && <ProviderFormCard settings={settings} />}
         {selectedRegistryProvider && <ProviderDetailCard key={selectedRegistryProvider.id} provider={selectedRegistryProvider} settings={settings} />}
@@ -185,18 +185,20 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
 }
 
 function ProviderAuthCard({ settings }: { settings: SettingsController }) {
-  const { authenticationPlugin, authenticationPlugins, providerAccount, providerAccountError,
-    providerAccountLoading, providerLogin, providerLoginError, providerLoginStarting, restartProviderLogin,
+  const { authenticationPlugin, authenticationPlugins, authenticationScopedToProvider, providerAccount, providerAccountError,
+    providerAccountLoading, providerLogin, providerLoginCancelling, providerLoginError, providerLoginStarting, cancelProviderLogin,
+    providerAuthorizationCode, providerAuthorizationCodeError, providerAuthorizationCodeInputRef, providerCodeSubmission,
+    pasteProviderAuthorizationCode, setProviderAuthorizationCode, submitProviderAuthorizationCode,
     setAuthenticationPluginType, setProviderAccountRevision, startProviderLogin } = settings
   if (!authenticationPlugin) return null
   return (
     <section className={`${workspaceClasses.surface} provider-auth-card`} aria-labelledby="provider-auth-title">
       <WorkspaceSurfaceHeader
         actions={<div className="provider-auth-actions">
-          {authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
+          {!authenticationScopedToProvider && authenticationPlugins.length > 1 && <label>Authentication provider<select value={authenticationPlugin.type} onChange={(event) => setAuthenticationPluginType(event.target.value)}>{authenticationPlugins.map((plugin) => <option key={plugin.type} value={plugin.type}>{plugin.displayName}</option>)}</select></label>}
           <button className="secondary-button" disabled={providerAccountLoading || providerLoginStarting} onClick={() => setProviderAccountRevision((current) => current + 1)} type="button">Refresh</button>
         </div>}
-        description="Connect this Harness workspace to the provider."
+        description={`This account is shared by all ${authenticationPlugin.displayName} providers in this workspace.`}
         title={`${authenticationPlugin.displayName} account`}
         titleId="provider-auth-title"
       />
@@ -209,24 +211,35 @@ function ProviderAuthCard({ settings }: { settings: SettingsController }) {
             {providerAccountDetails(providerAccount).map((detail) => <div key={detail.label}><dt>{detail.label}</dt><dd>{detail.value}</dd></div>)}
           </dl>}
         </>}
-        {!providerAccountLoading && !providerAccountError && providerAccount && !providerAccount.authenticated && <>
-          {!providerLogin && <>
-            <p className="muted">No {authenticationPlugin.displayName} account is connected. Connect it here.</p>
-            {providerLoginError && <p className="provider-auth-login-error" role="alert">{providerLoginError}</p>}
-            <button className="provider-auth-connect-button" disabled={providerLoginStarting} onClick={() => void startProviderLogin()} type="button">{providerLoginStarting ? `Starting ${authenticationPlugin.displayName} sign-in…` : `Connect ${authenticationPlugin.displayName}`}</button>
-          </>}
-          {providerLogin && <div className="provider-auth-login-flow">
-            <p className="provider-auth-login-status" role="status"><strong>Waiting for sign-in</strong><span>Complete the device sign-in before {formatProviderAuthenticationExpiry(providerLogin.expiresAt)}.</span></p>
-            <p className="provider-auth-user-code" aria-label={`${authenticationPlugin.displayName} sign-in code: ${providerLogin.userCode}`}>{providerLogin.userCode}</p>
+        {!providerAccountLoading && !providerAccountError && providerAccount && !providerAccount.authenticated && !providerLogin &&
+          <p className="muted">No {authenticationPlugin.displayName} account is connected. Connect it here.</p>}
+        {providerLoginError && <p className="provider-auth-login-error" role="alert">{providerLoginError}</p>}
+        {!providerAccountLoading && !providerLogin &&
+          <button className="provider-auth-connect-button" disabled={providerLoginStarting} onClick={() => void startProviderLogin()} type="button">{providerLoginStarting ? `Starting ${authenticationPlugin.displayName} sign-in…` : `${providerAccount?.authenticated ? 'Reconnect' : 'Connect'} ${authenticationPlugin.displayName}`}</button>}
+        {providerLogin && <div className="provider-auth-login-flow">
+            <p className="provider-auth-login-status" role="status"><strong>{providerLoginCancelling ? 'Cancelling sign-in' : providerLoginError ? 'Sign-in needs attention' : 'Waiting for sign-in'}</strong><span>Complete sign-in before {formatProviderAuthenticationExpiry(providerLogin.expiresAt)}.</span></p>
+            {providerLogin.flowKind === 'deviceCode' && <p className="provider-auth-user-code" aria-label={`${authenticationPlugin.displayName} sign-in code: ${providerLogin.userCode}`}>{providerLogin.userCode}</p>}
             <a className="provider-auth-verification-link" href={providerLogin.verificationUrl} rel="noopener noreferrer" target="_blank">Open {authenticationPlugin.displayName} verification page</a>
-            <ol>
+            {providerLogin.flowKind === 'deviceCode' ? <ol>
               <li>Open the verification page in a new tab.</li>
               <li>Enter the code shown above.</li>
               <li>Finish sign-in and keep this page open.</li>
-            </ol>
-            <button className="secondary-button" onClick={restartProviderLogin} type="button">Start over</button>
+            </ol> : <>
+              <p>Sign in on the verification page, then paste the full authorization code it shows. Keep this page open while sign-in completes.</p>
+              {providerCodeSubmission === 'idle' ? <form onSubmit={(event) => void submitProviderAuthorizationCode(event)}>
+                <label htmlFor="provider-authorization-code">Authorization code</label>
+                <input autoCapitalize="none" autoComplete="off" disabled={providerLoginCancelling} id="provider-authorization-code"
+                  maxLength={maxProviderAuthorizationCodeLength} name="authorizationCode" ref={providerAuthorizationCodeInputRef}
+                  spellCheck={false} type="password" value={providerAuthorizationCode}
+                  onChange={(event) => setProviderAuthorizationCode(event.target.value)} onPaste={pasteProviderAuthorizationCode} />
+                {providerAuthorizationCode && providerAuthorizationCodeError && <p className="field-error" role="alert">{providerAuthorizationCodeError}</p>}
+                <button disabled={providerLoginCancelling || Boolean(providerAuthorizationCodeError)} type="submit">Submit authorization code</button>
+              </form> : <p role="status">{providerCodeSubmission === 'submitting' ? 'Submitting authorization code…'
+                : providerCodeSubmission === 'accepted' ? 'Authorization code submitted. Waiting for sign-in to finish.'
+                  : 'Waiting for sign-in status. Your pasted code has been cleared.'}</p>}
+            </>}
+            <button className="secondary-button" disabled={providerLoginCancelling} onClick={() => void cancelProviderLogin()} type="button">{providerLoginCancelling ? 'Cancelling sign-in…' : 'Cancel sign-in'}</button>
           </div>}
-        </>}
       </div>
     </section>
   )

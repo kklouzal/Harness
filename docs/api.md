@@ -57,9 +57,11 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `PUT /api/conversations/{conversationId}/provider-selection` | `{ providerId, model, reasoningEffort }` | Validate the requested model's thinking choices and replace the owned idle conversation selection; advertised aliases are saved as their canonical effort. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L80) |
 | `PUT /api/conversations/{conversationId}/provider/{providerId}` | empty | switches to an enabled owned provider (`204`); missing conversation/provider or not-owned resources return `404`; disabled providers or queued/running conversation work return `409` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L69) |
 | `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L295) |
-| `GET /api/provider-plugins/{providerType}/authentication` | — | capability-driven plugin authentication status; authenticated reads reconcile managed provider records | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L9) |
-| `POST /api/provider-plugins/{providerType}/authentication/login` | — | starts the plugin's interactive authentication flow and returns its bounded browser challenge | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L10) |
-| `GET /api/provider-plugins/{providerType}/authentication/login/{loginId}` | `waitSeconds?` | polls an opaque authentication session for up to 25 seconds | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L11) |
+| `GET /api/provider-plugins/{providerType}/authentication` | — | capability-driven plugin authentication status; authenticated reads reconcile managed provider records | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs) |
+| `POST /api/provider-plugins/{providerType}/authentication/login` | — | starts the plugin's interactive authentication flow and returns its bounded browser challenge | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs) |
+| `POST /api/provider-plugins/{providerType}/authentication/login/{loginId}/code` | `{ authorizationCode }` | submits an ephemeral browser authorization code to its owned native login; maximum 4096 UTF-16 units and 16 KiB JSON body; invalid 400, unsupported 404; never persisted or logged | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs) |
+| `GET /api/provider-plugins/{providerType}/authentication/login/{loginId}` | `waitSeconds?` | polls an opaque authentication session for up to 25 seconds | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs) |
+| `DELETE /api/provider-plugins/{providerType}/authentication/login/{loginId}` | — | cancels and settles the owned native sign-in; returns terminal `cancelled`, `succeeded` or `failed`, with unknown sessions `404`, expired sessions `410` and unavailable cleanup `503` | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs) |
 | `GET /api/provider/status` | — | `{ provider, model, status, contextMaximum, contextCapabilityStatus, compatibilityStatus, reservedCompletionTokens, exactPromptCountingStatus: "not_probed" }`; context maximum is nullable and never inferred from training context; status reads do not run exact-count requests | [handler](../src/Harness.Server/Program.cs#L241) |
 | `GET /api/providers` | — | ordered owned `[{ id, ownerUserId, name, type, baseUrl, model, requestTimeoutSeconds, enabled, displayOrder, embeddingDimensions, configuration, isDefaultChat, isDefaultCompaction, isDefaultMemoryCurator, isDefaultEmbedding, isDefaultSpeechToText, isDefaultTextToSpeech, isDefaultGoalLedger, isDefaultImageGeneration, isDefaultSkillLearning }]`; typed transport fields remain compatibility projections of plugin-defined `configuration` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L43) |
 | `POST /api/providers` | `{ name, type, model, requestTimeoutSeconds, enabled, displayOrder, configuration }` | created provider for an installed plugin; normalizes its descriptor-defined configuration and clamps insertion order; legacy `baseUrl`/`embeddingDimensions` inputs remain accepted; invalid fields return `400` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L44) |
@@ -302,3 +304,18 @@ The existing conversation-state response can include `goalLedger.delivery` with 
 | `GET /api/web-search/settings` | — | Owner-scoped defaults, configured-key flag, supported locales and actual last-observed status; never returns the key. | [handler](../src/Harness.Server/WebSearchEndpoints.cs#L8) |
 | `PUT /api/web-search/settings` | `{ expectedRevision, enabled, safeSearch, country, language, keyAction?, apiKey? }` | Atomic saved settings/key replacement; keep, replace and remove are explicit. Stale revisions conflict; no-store responses. | [handler](../src/Harness.Server/WebSearchEndpoints.cs#L10) |
 | `POST /api/web-search/test` | `{ expectedRevision }` | One fixed quota-consuming test of the saved key/defaults, even while agent searches are disabled. No test evidence is cached or published. | [handler](../src/Harness.Server/WebSearchEndpoints.cs#L25) |
+
+
+Interactive authentication challenges include `flowKind`: `deviceCode` supplies a
+nonempty `userCode`; `browserAuthorizationCode` supplies `userCode: null` and uses the
+code-submission route. Both include an opaque login ID, HTTPS verification URL,
+expiry and bounded polling guidance. DELETE returns `cancelled`, `succeeded` or
+`failed` after native settlement; an authoritative expired session returns HTTP 410
+with `{ status: "expired", expiresAt }`. Uncertain native cleanup returns 503 and
+keeps replacement admission unavailable. Authentication responses use `no-store`.
+
+The browser bounds start/cancel transport waits to 60 seconds as a diagnostic
+resource limit. A timed-out request is an unknown outcome, not proof of native
+cancellation. Known login receipts remain cancellable. If the server accepted start
+but the receipt never reached the browser, the native session's 15-minute lifetime
+remains the cleanup backstop.

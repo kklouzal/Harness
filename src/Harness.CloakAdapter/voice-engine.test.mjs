@@ -1,5 +1,8 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import { createRequire } from 'node:module'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
 import * as ffi from '@livekit/rtc-ffi-bindings'
 import { KeyProvider } from '@livekit/rtc-node'
 import { createHarnessVoiceEngine, createVoiceInputOwner, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure } from './voice-engine.mjs'
@@ -114,6 +117,22 @@ test('pinned upstream layout and injected engine load without opening a room', a
   const engine = await loadHarnessVoiceEngine()
   assert.equal(typeof engine.Room, 'function')
   assert.equal(typeof engine.AudioSource, 'function')
+})
+
+test('qualified RTC ESM and input source share the supported CJS runtime without loading the SDK old engine', async () => {
+  const require = createRequire(import.meta.url)
+  const entry = import.meta.resolve('@livekit/rtc-node')
+  const rtc = await import('@livekit/rtc-node')
+  const cjs = require(fileURLToPath(new URL('./index.cjs', entry)))
+  const source = await import(new URL('./audio_stream.cjs', entry).href)
+  assert.equal(rtc.Room, cjs.Room)
+  assert.equal(typeof source.AudioStreamSource, 'function')
+  const version = JSON.parse(await readFile(new URL('../package.json', entry), 'utf8'))
+  assert.equal(version.version, '1.1.0')
+  assert.equal(version.dependencies['@livekit/rtc-ffi-bindings'], '0.12.73')
+  await loadHarnessVoiceEngine()
+  assert.equal(Object.keys(require.cache).some((path) => path.includes('/@cloak-software/bot-sdk/node_modules/@livekit/rtc-node/')
+    || path.includes('/@cloak-software/bot-sdk/node_modules/@livekit/rtc-ffi-bindings/')), false)
 })
 
 test('native owners retain and retry source/room failures despite an SDK detached flag', async () => {

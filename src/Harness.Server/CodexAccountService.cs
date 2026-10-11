@@ -9,7 +9,8 @@ internal sealed record CodexAccountStatus(
     string? PlanType,
     bool? UsesCodexManagedCredentials,
     bool RequiresOpenaiAuth,
-    string? RuntimeIdentity = null);
+    string? RuntimeIdentity = null,
+    long? AuthenticationGeneration = null);
 
 internal static class CodexAccountAuthentication
 {
@@ -110,7 +111,8 @@ internal enum CodexLoginCompletionState
     Succeeded,
     Failed,
     Unavailable,
-    Expired
+    Expired,
+    Cancelled
 }
 
 internal sealed record CodexLoginCompletion(
@@ -130,6 +132,9 @@ internal interface ICodexAccountService
         string loginId,
         TimeSpan wait,
         CancellationToken cancellationToken = default);
+    Task<CodexLoginCompletion> CancelLoginAsync(
+        string loginId,
+        CancellationToken cancellationToken = default);
 }
 
 internal sealed class CodexLoginCapacityException : Exception
@@ -143,7 +148,9 @@ internal sealed class CodexLoginNotFoundException : Exception;
 internal sealed class CodexAccountService(
     CodexAppServerConnectionHost connectionHost,
     CodexSettings settings,
-    TimeProvider timeProvider) : ICodexAccountService, IAsyncDisposable
+    TimeProvider timeProvider,
+    ICodexAuthenticationScopeStore authenticationScope,
+    TimeSpan? loginCancelTimeout = null) : ICodexAccountService, IAsyncDisposable
 {
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web)
     {
@@ -153,6 +160,9 @@ internal sealed class CodexAccountService(
     private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
     private static readonly TimeSpan LoginSessionLifetime = TimeSpan.FromMinutes(15);
+    // Production uses the existing native request deadline. The optional
+    // constructor override supports isolated diagnostic failure fixtures.
+    private readonly TimeSpan _loginCancelTimeout = PositiveCancelTimeout(loginCancelTimeout);
     private const int MaxActiveLoginSessions = 1;
     private const int MaxRetainedLoginSessions = 32;
     private const int MaxExpiredLoginIds = 64;
@@ -167,8 +177,8 @@ internal sealed class CodexAccountService(
     private const int MaxModelDescriptionLength = 16_384;
     private const int MaxModelCollectionCount = 256;
     private readonly ConcurrentDictionary<string, LoginSession> _loginSessions = new(StringComparer.Ordinal);
-    private readonly ConcurrentDictionary<string, byte> _expiredLoginIds = new(StringComparer.Ordinal);
-    private readonly ConcurrentQueue<string> _expiredLoginIdOrder = new();
+    private readonly ConcurrentDictionary<string, CodexLoginCompletion> _retiredLoginIds = new(StringComparer.Ordinal);
+    private readonly ConcurrentQueue<string> _retiredLoginIdOrder = new();
     private readonly SemaphoreSlim _activeLoginSlots = new(MaxActiveLoginSessions, MaxActiveLoginSessions);
     private readonly SemaphoreSlim _retainedLoginSlots = new(MaxRetainedLoginSessions, MaxRetainedLoginSessions);
     private readonly object _loginAdmissionGate = new();
@@ -181,6 +191,7 @@ internal sealed class CodexAccountService(
     public async Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        await using var use = await authenticationScope.AcquireInspectionAsync(cancellationToken);
         await using var lease = await connectionHost.AcquireAsync(
             settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
         try
@@ -190,7 +201,7 @@ internal sealed class CodexAccountService(
             var authenticated = status.IsAuthenticated();
             lease.SetAuthenticationState(authenticated);
             if (!authenticated) lease.Invalidate();
-            return status;
+            return status with { AuthenticationGeneration = use.KnownGeneration };
         }
         catch
         {
@@ -213,26 +224,39 @@ internal sealed class CodexAccountService(
         CodexAppServerConnectionLease? lease = null;
         CodexAppServerNotificationCollector? notifications = null;
         OwnedCancellationSignal? lifetime = null;
+        string? publishedLoginId = null;
+        string? nativeLoginId = null;
+        CodexAuthenticationAttempt? scopeAttempt = null;
+        var loginRequestMayBeAccepted = false;
+        var authenticationPreparationCompleted = false;
         try
         {
+            scopeAttempt = await authenticationScope.BeginLoginAsync(cancellationToken);
             lease = await connectionHost.AcquireAsync(
-                settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
+                settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken,
+                forAuthentication: true, credentialRetirementTimeout: _loginCancelTimeout);
+            authenticationPreparationCompleted = true;
             var connection = lease.Connection;
             notifications = connection.CollectProtocolNotifications();
+            connection.ProtectCredentialWriter();
+            loginRequestMayBeAccepted = true;
             var response = await connection.RequestAsync<CodexAppServerProtocol.ChatgptDeviceCodeLoginResponse>(
                 CodexAppServerProtocol.AccountLoginStartMethod,
                 new CodexAppServerProtocol.ChatgptDeviceCodeLoginParams(),
                 cancellationToken: cancellationToken);
-            ValidateDeviceCodeLogin(response);
+            if (response.LoginId is not null && IsCanonicalNativeLoginId(response.LoginId))
+                nativeLoginId = response.LoginId;
+            var validatedLoginId = ValidateDeviceCodeLogin(response);
 
             var expiresAt = timeProvider.GetUtcNow() + LoginSessionLifetime;
             lifetime = new OwnedCancellationSignal();
             var session = new LoginSession(
-                response.LoginId,
+                validatedLoginId,
                 expiresAt,
                 lease,
                 notifications,
-                lifetime);
+                lifetime,
+                scopeAttempt);
             string publicLoginId;
             lock (_loginAdmissionGate)
             {
@@ -248,15 +272,71 @@ internal sealed class CodexAccountService(
                 lifetime = null;
                 lease = null;
                 notifications = null;
+                publishedLoginId = publicLoginId;
+            }
+            // A start that loses its caller after publication still owns native
+            // cancellation. Never release its slot while its login writer lives.
+            if (cancellationToken.IsCancellationRequested)
+            {
+                await CancelLoginAsync(publicLoginId, CancellationToken.None);
+                cancellationToken.ThrowIfCancellationRequested();
             }
             return new(publicLoginId, response.VerificationUrl, response.UserCode, expiresAt);
         }
-        catch
+        catch (Exception primaryFailure)
         {
+            if (publishedLoginId is not null) throw;
+            Exception? cleanupFailure = null;
+            // Pinned login/start rejects with invalid_request/internal_error
+            // before it installs the native writer. ParseError produces code 0
+            // for malformed envelopes, which is deliberately not a rejection.
+            var writerSettled = !loginRequestMayBeAccepted
+                || primaryFailure is CodexAppServerRemoteException { Code: -32600 or -32603 }
+                || lease is not null && HasExitedBeforeDisposal(lease.Connection);
+            if (!writerSettled && nativeLoginId is not null && lease is not null && notifications is not null)
+            {
+                try
+                {
+                    var succeeded = await SettleUnpublishedLoginAsync(lease.Connection, nativeLoginId, notifications);
+                    if (scopeAttempt is not null)
+                    {
+                        await authenticationScope.CompleteLoginAsync(scopeAttempt,
+                            succeeded ? CodexAuthenticationOutcome.Succeeded : CodexAuthenticationOutcome.Unresolved);
+                        scopeAttempt = null;
+                    }
+                    writerSettled = true;
+                }
+                catch (Exception failure) { cleanupFailure = failure; }
+            }
+            if (!writerSettled && !IsDisposing())
+                RecordLoginLifecycleFailure(cleanupFailure is null
+                    ? primaryFailure
+                    : new AggregateException(primaryFailure, cleanupFailure));
+            if (scopeAttempt is not null)
+            {
+                var unchanged = !loginRequestMayBeAccepted && authenticationPreparationCompleted
+                    || primaryFailure is CodexAppServerRemoteException { Code: -32600 or -32603 };
+                try
+                {
+                    await authenticationScope.CompleteLoginAsync(scopeAttempt,
+                        unchanged ? CodexAuthenticationOutcome.Unchanged : CodexAuthenticationOutcome.Unresolved);
+                    if (unchanged) lease?.Connection.ReleaseCredentialWriterProtection();
+                }
+                catch (Exception failure)
+                {
+                    cleanupFailure = CombineFailures(cleanupFailure, failure);
+                    RecordLoginLifecycleFailure(failure);
+                }
+            }
             try
             {
                 lifetime?.Dispose();
                 notifications?.Dispose();
+            }
+            catch (Exception failure)
+            {
+                cleanupFailure = CombineFailures(cleanupFailure, failure);
+                RecordLoginLifecycleFailure(failure);
             }
             finally
             {
@@ -264,16 +344,55 @@ internal sealed class CodexAccountService(
                 {
                     if (lease is not null)
                     {
-                        lease.Invalidate();
+                        if (primaryFailure is not CodexLoginCapacityException) lease.Invalidate();
                         await lease.DisposeAsync();
                     }
+                }
+                catch (Exception failure)
+                {
+                    cleanupFailure = CombineFailures(cleanupFailure, failure);
+                    RecordLoginLifecycleFailure(failure);
                 }
                 finally
                 {
                     ReleaseLoginAdmission(releaseRetainedSlot: true);
                 }
             }
+            if (cleanupFailure is not null)
+                throw new CodexAppServerProtocolException("Codex login start and owned cleanup failed.",
+                    new AggregateException(primaryFailure, cleanupFailure));
             throw;
+        }
+    }
+
+    private async Task<bool> SettleUnpublishedLoginAsync(
+        CodexAppServerConnection connection,
+        string nativeLoginId,
+        CodexAppServerNotificationCollector notifications)
+    {
+        var response = await connection.RequestAsync<CodexAppServerProtocol.CancelLoginResponse>(
+            CodexAppServerProtocol.AccountLoginCancelMethod,
+            new CodexAppServerProtocol.CancelLoginParams(nativeLoginId), timeout: _loginCancelTimeout);
+        ValidateCancelResponse(response);
+        using var timeout = new CancellationTokenSource(_loginCancelTimeout);
+        while (true)
+        {
+            var notification = (await notifications.ReadAsync(timeout.Token)).Value;
+            if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountLoginCompletedMethod, StringComparison.Ordinal))
+                continue;
+            var completion = DeserializeCompletion(notification.Params);
+            if (!string.Equals(completion.LoginId, nativeLoginId, StringComparison.Ordinal)) continue;
+            if (completion.Success)
+            {
+                await WaitForManagedAccountUpdateAsync(notifications, timeout.Token);
+                var account = await CodexAccountAuthentication.ReadAsync(connection, timeout.Token);
+                if (!account.IsAuthenticated())
+                    throw new CodexAppServerProtocolException("Codex login succeeded without a verified reloaded account.");
+                connection.ReleaseCredentialWriterProtection();
+            }
+            else
+                await connection.RetireCredentialWriterAsync().WaitAsync(_loginCancelTimeout);
+            return completion.Success;
         }
     }
 
@@ -288,8 +407,7 @@ internal sealed class CodexAccountService(
         ArgumentOutOfRangeException.ThrowIfLessThan(wait, TimeSpan.Zero);
         if (!_loginSessions.TryGetValue(loginId, out var session))
         {
-            if (_expiredLoginIds.ContainsKey(loginId))
-                return new(CodexLoginCompletionState.Expired, timeProvider.GetUtcNow());
+            if (_retiredLoginIds.TryGetValue(loginId, out var retired)) return retired;
             throw new CodexLoginNotFoundException();
         }
 
@@ -308,6 +426,71 @@ internal sealed class CodexAccountService(
         }
     }
 
+    public async Task<CodexLoginCompletion> CancelLoginAsync(
+        string loginId,
+        CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        Task<CodexLoginCompletion> cancellation;
+        lock (_loginAdmissionGate)
+        {
+            ThrowIfDisposed();
+            if (string.IsNullOrWhiteSpace(loginId) || loginId.Length > MaxLoginIdLength)
+                throw new CodexLoginNotFoundException();
+            if (!_loginSessions.TryGetValue(loginId, out var session))
+            {
+                if (_retiredLoginIds.TryGetValue(loginId, out var retired)) return retired;
+                throw new CodexLoginNotFoundException();
+            }
+            session.RetainCompletionOnRetirement = true;
+            cancellation = session.CancelTask ??= CancelLoginCoreAsync(session);
+        }
+        // HTTP cancellation only stops this wait. The published owned task
+        // finishes native cancellation, admission settlement and retirement.
+        return await cancellation.WaitAsync(cancellationToken);
+    }
+
+    private async Task<CodexLoginCompletion> CancelLoginCoreAsync(LoginSession session)
+    {
+        await Task.Yield();
+        try
+        {
+            if (!session.Completion.Task.IsCompleted)
+            {
+                Volatile.Write(ref session.CancelRequested, 1);
+                var response = await session.Connection.RequestAsync<CodexAppServerProtocol.CancelLoginResponse>(
+                    CodexAppServerProtocol.AccountLoginCancelMethod,
+                    new CodexAppServerProtocol.CancelLoginParams(session.ProtocolLoginId),
+                    timeout: _loginCancelTimeout);
+                ValidateCancelResponse(response);
+                // The native acknowledgment only signals its token. Wait for
+                // our owned completion after graceful exit and fresh account
+                // inspection; the native false notification does not join IO.
+                await session.Completion.Task.WaitAsync(_loginCancelTimeout);
+            }
+        }
+        catch (Exception exception)
+        {
+            // Bounded connection disposal can leave physical cleanup pending.
+            // Poison admission first: no replacement may race that old writer.
+            if (!HasExitedBeforeDisposal(session.Connection) && !IsDisposing())
+                RecordLoginLifecycleFailure(exception);
+            Volatile.Write(ref session.CancelUnavailable, 1);
+            session.Lease.Invalidate();
+            try { await session.Connection.DisposeAsync(); }
+            catch (Exception cleanupFailure) { RecordLoginLifecycleFailure(cleanupFailure); }
+        }
+        finally
+        {
+            try { session.Lifetime.Cancel(); }
+            catch (Exception exception) { RecordLoginLifecycleFailure(exception); }
+        }
+        await session.ObserverTask!;
+        return Volatile.Read(ref session.CancelUnavailable) != 0
+            ? new(CodexLoginCompletionState.Unavailable, session.ExpiresAt)
+            : await session.Completion.Task;
+    }
+
     public async Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
         string? cursor = null,
         uint? limit = null,
@@ -315,6 +498,7 @@ internal sealed class CodexAccountService(
         CancellationToken cancellationToken = default)
     {
         ThrowIfDisposed();
+        await using var use = await authenticationScope.AcquireInspectionAsync(cancellationToken);
         if (cursor?.Length > MaxCursorLength) throw new ArgumentOutOfRangeException(nameof(cursor));
         if (limit is 0 or > 1_000) throw new ArgumentOutOfRangeException(nameof(limit));
         await using var lease = await connectionHost.AcquireAsync(
@@ -371,7 +555,11 @@ internal sealed class CodexAccountService(
             try
             {
                 await Task.WhenAll(sessions
-                    .Select(session => session.ObserverTask ?? Task.CompletedTask));
+                    .SelectMany(session => new[]
+                    {
+                        session.ObserverTask ?? Task.CompletedTask,
+                        session.CancelTask ?? Task.CompletedTask
+                    }));
             }
             finally
             {
@@ -398,8 +586,18 @@ internal sealed class CodexAccountService(
                 await Task.Delay(remaining, timeProvider, session.Token);
         }
         catch (OperationCanceledException) when (session.Token.IsCancellationRequested) { return; }
-        // This remains automatic even when nobody polls or reads notifications.
-        // The observer joins this task before retiring the signal or session.
+        // Expiry owns supported native cancellation even without a browser.
+        // Publish but do not await: the observer joins this expiry task, while
+        // cancellation separately joins the observer after native settlement.
+        lock (_loginAdmissionGate)
+        {
+            if (!_disposed && !session.Completion.Task.IsCompleted)
+            {
+                Volatile.Write(ref session.ExpiryRequested, 1);
+                session.CancelTask ??= CancelLoginCoreAsync(session);
+                return;
+            }
+        }
         session.Lifetime.Cancel();
     }
 
@@ -407,6 +605,8 @@ internal sealed class CodexAccountService(
     {
         await Task.Yield();
         CodexLoginCompletionState completionState;
+        var writerSettled = false;
+        Exception? observationFailure = null;
         try
         {
             while (true)
@@ -419,22 +619,66 @@ internal sealed class CodexAccountService(
                 if (!string.Equals(completed.LoginId, session.ProtocolLoginId, StringComparison.Ordinal)) continue;
                 if (!completed.Success)
                 {
-                    completionState = CodexLoginCompletionState.Failed;
+                    completionState = Volatile.Read(ref session.ExpiryRequested) != 0
+                        ? CodexLoginCompletionState.Expired
+                        : Volatile.Read(ref session.CancelRequested) != 0
+                            ? CodexLoginCompletionState.Cancelled
+                            : CodexLoginCompletionState.Failed;
+                    // A cancelled native future can detach spawn_blocking
+                    // credential persistence. Only graceful process exit joins
+                    // that writer; cached account metadata cannot prove rollback.
+                    await session.Connection.RetireCredentialWriterAsync().WaitAsync(_loginCancelTimeout);
+                    writerSettled = true;
+                    session.ScopeCompletionAttempted = true;
+                    await authenticationScope.CompleteLoginAsync(session.ScopeAttempt, CodexAuthenticationOutcome.Unresolved);
+                    session.ScopeSettled = true;
+                    // The old native cache can survive a cancelled persistence
+                    // future. Inspect the newly initialized process after exit;
+                    // this is account presence, not proof of rollback or scope.
+                    _ = await ReadAccountAsync(session.Token);
                     break;
                 }
+                // Native 0.162.1 reloads before successful completion and then
+                // publishes account/updated. Join that following observation
+                // before publishing our reconciled account and generation.
+                await WaitForManagedAccountUpdateAsync(session.Notifications, session.Token);
                 var account = await CodexAccountAuthentication.ReadAsync(
                     session.Connection, session.Token);
-                completionState = account.IsAuthenticated()
-                    ? CodexLoginCompletionState.Succeeded
-                    : CodexLoginCompletionState.Failed;
+                if (!account.IsAuthenticated())
+                    throw new CodexAppServerProtocolException("Codex login succeeded without a verified reloaded account.");
+                writerSettled = true;
+                session.Connection.ReleaseCredentialWriterProtection();
+                session.ScopeCompletionAttempted = true;
+                await authenticationScope.CompleteLoginAsync(session.ScopeAttempt, CodexAuthenticationOutcome.Succeeded);
+                session.ScopeSettled = true;
+                completionState = CodexLoginCompletionState.Succeeded;
                 break;
             }
         }
         catch (OperationCanceledException) when (session.Token.IsCancellationRequested)
         {
-            completionState = CodexLoginCompletionState.Expired;
+            completionState = CodexLoginCompletionState.Unavailable;
         }
-        catch (Exception) { completionState = CodexLoginCompletionState.Unavailable; }
+        catch (Exception failure)
+        {
+            observationFailure = failure;
+            completionState = CodexLoginCompletionState.Unavailable;
+        }
+        if (!writerSettled && !HasExitedBeforeDisposal(session.Connection) && !IsDisposing())
+            RecordLoginLifecycleFailure(observationFailure ?? new CodexAppServerProtocolException(
+                "Codex login observation ended without native writer settlement."));
+        if (!session.ScopeSettled && !session.ScopeCompletionAttempted)
+        {
+            try
+            {
+                await authenticationScope.CompleteLoginAsync(session.ScopeAttempt, CodexAuthenticationOutcome.Unresolved);
+            }
+            catch (Exception failure)
+            {
+                RecordLoginLifecycleFailure(failure);
+                completionState = CodexLoginCompletionState.Unavailable;
+            }
+        }
         Exception? cleanupFailure = null;
         try
         {
@@ -461,6 +705,7 @@ internal sealed class CodexAccountService(
         }
         finally
         {
+            if (cleanupFailure is not null) RecordLoginLifecycleFailure(cleanupFailure);
             ReleaseLoginAdmission(releaseRetainedSlot: false);
         }
         session.Completion.TrySetResult(new(completionState, session.ExpiresAt));
@@ -474,7 +719,10 @@ internal sealed class CodexAccountService(
         {
             if (_loginSessions.TryRemove(new KeyValuePair<string, LoginSession>(publicLoginId, session)))
             {
-                RememberExpiredLoginId(publicLoginId);
+                RememberRetiredLoginId(publicLoginId, session.RetainCompletionOnRetirement
+                    || completionState == CodexLoginCompletionState.Unavailable
+                    ? new(completionState, session.ExpiresAt)
+                    : new(CodexLoginCompletionState.Expired, session.ExpiresAt));
                 _retainedLoginSlots.Release();
             }
         }
@@ -484,20 +732,62 @@ internal sealed class CodexAccountService(
         if (cleanupFailure is not null) RecordLoginLifecycleFailure(cleanupFailure);
     }
 
+    private static async Task WaitForManagedAccountUpdateAsync(
+        CodexAppServerNotificationCollector notifications, CancellationToken cancellationToken)
+    {
+        while (true)
+        {
+            var notification = (await notifications.ReadAsync(cancellationToken)).Value;
+            if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountUpdatedMethod, StringComparison.Ordinal))
+                continue;
+            if (notification.Params.ValueKind != JsonValueKind.Object
+                || !notification.Params.TryGetProperty("authMode", out var mode)
+                || mode.ValueKind != JsonValueKind.String
+                || !string.Equals(mode.GetString(), "chatgpt", StringComparison.Ordinal))
+                throw new CodexAppServerProtocolException("Codex managed login returned an invalid account update.");
+            return;
+        }
+    }
+
+    private static void ValidateCancelResponse(CodexAppServerProtocol.CancelLoginResponse response)
+    {
+        if (response.Status is not ("canceled" or "notFound"))
+            throw new CodexAppServerProtocolException("Codex app-server returned an invalid login cancellation response.");
+    }
+
+    private bool IsDisposing()
+    {
+        lock (_loginAdmissionGate) return _disposed;
+    }
+
+    private static bool HasExitedBeforeDisposal(CodexAppServerConnection connection)
+    {
+        try { return connection.HasExited; }
+        // A retired Process handle cannot prove physical process termination.
+        catch (Exception exception) when (exception is InvalidOperationException or System.ComponentModel.Win32Exception)
+        { return false; }
+    }
+
+    private static Exception CombineFailures(Exception? previous, Exception next) =>
+        previous is null ? next : new AggregateException(previous, next);
+
     private void RecordLoginLifecycleFailure(Exception failure)
     {
         lock (_loginAdmissionGate)
-            _loginLifecycleFailure ??= new CodexAppServerProtocolException(
-                "Codex device-code login lifecycle cleanup failed; the account service is unavailable.", failure);
+            _loginLifecycleFailure = new CodexAppServerProtocolException(
+                "Codex device-code login lifecycle cleanup failed; the account service is unavailable.",
+                _loginLifecycleFailure is null
+                    ? failure
+                    : new AggregateException(_loginLifecycleFailure.InnerException!, failure));
     }
 
-    private void RememberExpiredLoginId(string loginId)
+    private void RememberRetiredLoginId(string loginId, CodexLoginCompletion completion)
     {
-        _expiredLoginIds[loginId] = 0;
-        _expiredLoginIdOrder.Enqueue(loginId);
-        while (_expiredLoginIds.Count > MaxExpiredLoginIds
-               && _expiredLoginIdOrder.TryDequeue(out var oldest))
-            _expiredLoginIds.TryRemove(oldest, out _);
+        _retiredLoginIds[loginId] = completion;
+        _retiredLoginIdOrder.Enqueue(loginId);
+        while (_retiredLoginIds.Count > MaxExpiredLoginIds
+               && _retiredLoginIdOrder.TryDequeue(out var oldest))
+            _retiredLoginIds.TryRemove(oldest, out _);
     }
 
     // Both reservations become owned by a login admission together. In
@@ -540,13 +830,22 @@ internal sealed class CodexAccountService(
             .Replace('+', '-')
             .Replace('/', '_');
 
-    private static void ValidateDeviceCodeLogin(
+    private static TimeSpan PositiveCancelTimeout(TimeSpan? requested)
+    {
+        var timeout = requested ?? CodexAppServerClient.DefaultRequestTimeout;
+        ArgumentOutOfRangeException.ThrowIfLessThanOrEqual(timeout, TimeSpan.Zero);
+        return timeout;
+    }
+
+    private static string ValidateDeviceCodeLogin(
         CodexAppServerProtocol.ChatgptDeviceCodeLoginResponse response)
     {
+        var loginId = response.LoginId;
         if (!string.Equals(response.Type, "chatgptDeviceCode", StringComparison.Ordinal)
-            || string.IsNullOrWhiteSpace(response.LoginId)
-            || response.LoginId.Length > MaxLoginIdLength
-            || !TextBounds.IsPersistable(response.LoginId)
+            || string.IsNullOrWhiteSpace(loginId)
+            || loginId.Length > MaxLoginIdLength
+            || !TextBounds.IsPersistable(loginId)
+            || !IsCanonicalNativeLoginId(loginId)
             || string.IsNullOrWhiteSpace(response.VerificationUrl)
             || response.VerificationUrl.Length > MaxVerificationUrlLength
             || string.IsNullOrWhiteSpace(response.UserCode)
@@ -556,6 +855,7 @@ internal sealed class CodexAccountService(
             || verificationUri.Scheme != Uri.UriSchemeHttps
             || !string.IsNullOrEmpty(verificationUri.UserInfo))
             throw new CodexAppServerProtocolException("Codex app-server returned an invalid device-code login response.");
+        return loginId;
     }
 
     private static bool ModelIsInvalidOrExceedsBounds(CodexAppServerProtocol.Model model) =>
@@ -608,8 +908,7 @@ internal sealed class CodexAccountService(
             var result = value.Deserialize<CodexAppServerProtocol.AccountLoginCompletedNotification>(
                              JsonOptions)
                          ?? throw new JsonException("Notification was null.");
-            if (string.IsNullOrWhiteSpace(result.LoginId)
-                || result.LoginId.Length > MaxLoginIdLength
+            if (result.LoginId is not null && !IsCanonicalNativeLoginId(result.LoginId)
                 || result.Error?.Length > MaxCompletionFieldLength
                 || result.OnboardingEntrypoint?.Length > MaxCompletionFieldLength)
                 throw new JsonException("Completion notification exceeded its configured limits.");
@@ -621,6 +920,10 @@ internal sealed class CodexAccountService(
                 "Codex app-server returned an invalid account/login/completed notification.", exception);
         }
     }
+
+    private static bool IsCanonicalNativeLoginId(string value) =>
+        Guid.TryParseExact(value, "D", out var loginId)
+        && string.Equals(value, loginId.ToString("D"), StringComparison.Ordinal);
 
     private void ThrowIfDisposed()
     {
@@ -636,7 +939,8 @@ internal sealed class CodexAccountService(
         DateTimeOffset expiresAt,
         CodexAppServerConnectionLease lease,
         CodexAppServerNotificationCollector notifications,
-        OwnedCancellationSignal lifetime)
+        OwnedCancellationSignal lifetime,
+        CodexAuthenticationAttempt scopeAttempt)
     {
         internal string ProtocolLoginId { get; } = protocolLoginId;
         internal DateTimeOffset ExpiresAt { get; } = expiresAt;
@@ -645,9 +949,17 @@ internal sealed class CodexAccountService(
         internal CodexAppServerNotificationCollector Notifications { get; } = notifications;
         internal OwnedCancellationSignal Lifetime { get; } = lifetime;
         internal CancellationToken Token { get; } = lifetime.Token;
+        internal CodexAuthenticationAttempt ScopeAttempt { get; } = scopeAttempt;
         internal TaskCompletionSource<CodexLoginCompletion> Completion { get; } =
             new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal Task? ObserverTask { get; set; }
         internal Task? ExpiryTask { get; set; }
+        internal Task<CodexLoginCompletion>? CancelTask { get; set; }
+        internal bool RetainCompletionOnRetirement { get; set; }
+        internal bool ScopeSettled { get; set; }
+        internal bool ScopeCompletionAttempted { get; set; }
+        internal int CancelRequested;
+        internal int CancelUnavailable;
+        internal int ExpiryRequested;
     }
 }

@@ -189,10 +189,61 @@ test('a superseded pre-write registry read cannot remove providers after admissi
   const oldRead = h.loadProviders()
   const save = h.saveProvider(event)
   f.pending[0].resolve([])
-  await oldRead
+  assert.equal(await oldRead, false)
   assert.equal(f.state.providers.length, 2)
   f.pending[1].resolve(undefined)
   await flush(); await f.finishReads(); await save
+})
+
+test('provider registry publication reports successful current snapshots and preserves empty-list truth', async () => {
+  for (const loaded of [[provider(idA), { ...provider(idB), name: 'Current provider' }], []]) {
+    const f = fixture()
+    const work = f.render().loadProviders()
+    f.pending[0].resolve(loaded)
+    assert.equal(await work, true)
+    assert.deepEqual(f.state.providers, decodeProviders(loaded, plugins))
+    assert.equal(f.state.providersLoading, false)
+  }
+})
+
+test('failed or malformed registry reads report no publication and retain the previous snapshot', async () => {
+  for (const malformed of [false, true]) {
+    const f = fixture()
+    const before = f.state.providers
+    const work = f.render().loadProviders()
+    if (malformed) f.pending[0].resolve({ providers: [] })
+    else f.pending[0].reject(new Error('Controlled registry failure'))
+    assert.equal(await work, false)
+    assert.equal(f.state.providers, before)
+    assert.notEqual(f.state.providerError, null)
+    assert.equal(f.state.providersLoading, false)
+  }
+})
+
+test('aborted and superseded registry reads cannot claim a published snapshot', async () => {
+  const beforeStart = fixture()
+  const preAborted = new AbortController()
+  preAborted.abort()
+  assert.equal(await beforeStart.render().loadProviders(preAborted.signal), false)
+  assert.equal(beforeStart.pending.length, 0)
+
+  const interrupted = fixture()
+  const before = interrupted.state.providers
+  const controller = new AbortController()
+  const work = interrupted.render().loadProviders(controller.signal)
+  controller.abort()
+  interrupted.pending[0].resolve([])
+  assert.equal(await work, false)
+  assert.equal(interrupted.state.providers, before)
+
+  const ordered = fixture()
+  const actions = ordered.render()
+  const old = actions.loadProviders(), fresh = actions.loadProviders()
+  ordered.pending[1].resolve([provider(idA)])
+  assert.equal(await fresh, true)
+  ordered.pending[0].resolve([])
+  assert.equal(await old, false)
+  assert.equal(ordered.state.providers.length, 1)
 })
 
 test('rejected provider update leaves its form available and does not claim saved state', async () => {

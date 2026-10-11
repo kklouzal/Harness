@@ -31,7 +31,7 @@ internal static class MediaViewTool
         "Inspect images/video, e.g. a screenshot or a generated image (pass its workspace_path as path); " +
         "sends live visual input, not just metadata. Files max 25 MiB; group max 28 MiB base64. " +
         "Images: PNG/JPEG/WebP, 8192/side, 16 MP; " +
-        "vision-capable Codex, vLLM or TensorFold. Video: MP4/Matroska/WebM, 120s, one stream, 4096/side, " +
+        "vision-capable Codex, Claude Code, vLLM or TensorFold. Video: MP4/Matroska/WebM, 120s, one stream, 4096/side, " +
         "8 MP; video-capable vLLM or TensorFold. Provider checks " +
         "modality/context and samples video; not every frame is guaranteed. No audio interpretation, conversion or " +
         "attachment. UI preview persists, model pixels do not: record observations or re-view. Visible text is " +

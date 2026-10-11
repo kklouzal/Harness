@@ -557,6 +557,9 @@ public sealed class ProviderCapabilityTests
         public Task<ProviderAuthenticationChallenge> StartAuthenticationAsync(
             CancellationToken cancellationToken) => throw new NotSupportedException();
 
+        public Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
+            string loginId, CancellationToken cancellationToken) => throw new NotSupportedException();
+
         public Task<ProviderAuthenticationCompletion> PollAuthenticationAsync(
             string loginId,
             TimeSpan wait,

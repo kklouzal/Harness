@@ -234,13 +234,13 @@ public sealed class DeploymentConfigurationTests
         using var package = JsonDocument.Parse(packageJson);
         using var locked = JsonDocument.Parse(packageLock);
 
-        Assert.Equal("0.1.19", package.RootElement.GetProperty("dependencies")
+        Assert.Equal("0.1.22", package.RootElement.GetProperty("dependencies")
             .GetProperty("@playwright/cli").GetString());
-        Assert.Equal("0.1.19", locked.RootElement.GetProperty("packages")
+        Assert.Equal("0.1.22", locked.RootElement.GetProperty("packages")
             .GetProperty("node_modules/@playwright/cli").GetProperty("version").GetString());
-        Assert.Equal("1.63.0-alpha-2026-08-31", locked.RootElement.GetProperty("packages")
+        Assert.Equal("1.64.0-alpha-1790635538000", locked.RootElement.GetProperty("packages")
             .GetProperty("node_modules/playwright-core").GetProperty("version").GetString());
-        Assert.Contains("FROM node:24.20.0-bookworm-slim AS browser-tools", dockerfile,
+        Assert.Contains("FROM node:24.21.0-bookworm-slim AS browser-tools", dockerfile,
             StringComparison.Ordinal);
         Assert.Contains("npm ci --ignore-scripts --omit=dev", dockerfile,
             StringComparison.Ordinal);
@@ -268,7 +268,22 @@ public sealed class DeploymentConfigurationTests
             RepositoryRoot, "deploy/kubernetes/workspace-storage.yaml"));
         var resources = yaml.Split("---", StringSplitOptions.TrimEntries);
 
-        Assert.Equal(8, resources.Length);
+        Assert.Equal(10, resources.Length);
+        var expectedVolumes = new[]
+        {
+            "harness-workspaces", "harness-codex-home", "harness-channel-state",
+            "harness-web-search-state", "harness-claude-home"
+        };
+        var expectedResources = expectedVolumes.SelectMany(name => new[]
+        {
+            $"PersistentVolume:{name}", $"PersistentVolumeClaim:{name}"
+        }).Order(StringComparer.Ordinal).ToArray();
+        var actualResources = resources.Select(resource =>
+            Regex.Match(resource, @"(?m)^kind: (?<kind>PersistentVolume(?:Claim)?)$")
+                .Groups["kind"].Value + ":" +
+            Regex.Match(resource, @"(?m)^  name: (?<name>[a-z0-9-]+)$")
+                .Groups["name"].Value).Order(StringComparer.Ordinal).ToArray();
+        Assert.Equal(expectedResources, actualResources);
         var versions = resources.Select(resource => Regex.Match(
             resource, "app\\.kubernetes\\.io/version: \\\"(?<value>[0-9a-f]{7})\\\""));
         var commits = resources.Select(resource => Regex.Match(
@@ -320,7 +335,7 @@ public sealed class DeploymentConfigurationTests
         var package = File.ReadAllText(Path.Combine(
             RepositoryRoot, "src/Harness.CloakAdapter/package.json"));
 
-        Assert.Contains("FROM node:24.20.0-bookworm-slim AS cloak-adapter", dockerfile,
+        Assert.Contains("FROM node:24.21.0-bookworm-slim AS cloak-adapter", dockerfile,
             StringComparison.Ordinal);
         Assert.Contains("\"@cloak-software/bot-sdk\": \"0.5.0\"", package,
             StringComparison.Ordinal);

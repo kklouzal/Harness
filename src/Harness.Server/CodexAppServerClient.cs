@@ -30,18 +30,7 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
         var connection = new CodexAppServerConnection(processFactory.Start(options));
         try
         {
-            var response = await connection.RequestAsync<CodexAppServerProtocol.InitializeResponse>(
-                CodexAppServerProtocol.InitializeMethod,
-                new CodexAppServerProtocol.InitializeParams(clientInfo, capabilities),
-                initializeTimeout ?? DefaultRequestTimeout,
-                cancellationToken);
-            ValidateInitializeResponse(response);
-            await connection.NotifyAsync(
-                CodexAppServerProtocol.InitializedMethod,
-                parameters: null,
-                initializeTimeout ?? DefaultRequestTimeout,
-                cancellationToken);
-            connection.InitializeResponse = response;
+            await InitializeConnectionAsync(connection, clientInfo, initializeTimeout, cancellationToken, capabilities);
             return connection;
         }
         catch
@@ -49,6 +38,34 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
             await connection.DisposeAsync();
             throw;
         }
+    }
+
+    internal CodexAppServerConnection CreateProtectedConnection(CodexAppServerLaunchOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        return new CodexAppServerConnection(processFactory.Start(options), protectCredentialWriter: true);
+    }
+
+    internal static async Task InitializeConnectionAsync(
+        CodexAppServerConnection connection,
+        CodexAppServerProtocol.ClientInfo clientInfo,
+        TimeSpan? initializeTimeout,
+        CancellationToken cancellationToken,
+        CodexAppServerProtocol.InitializeCapabilities? capabilities)
+    {
+        ValidateClientInfo(clientInfo);
+        var response = await connection.RequestAsync<CodexAppServerProtocol.InitializeResponse>(
+            CodexAppServerProtocol.InitializeMethod,
+            new CodexAppServerProtocol.InitializeParams(clientInfo, capabilities),
+            initializeTimeout ?? DefaultRequestTimeout,
+            cancellationToken);
+        ValidateInitializeResponse(response);
+        await connection.NotifyAsync(
+            CodexAppServerProtocol.InitializedMethod,
+            parameters: null,
+            initializeTimeout ?? DefaultRequestTimeout,
+            cancellationToken);
+        connection.InitializeResponse = response;
     }
 
     private static void ValidateClientInfo(CodexAppServerProtocol.ClientInfo clientInfo)
@@ -133,13 +150,19 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private int _activeWriteCalls;
     private int _activeWriteIo;
     private Task? _cleanupTask;
+    private bool _credentialWriterProtected;
+    private bool _credentialPhysicalExitVerified;
+    private bool _credentialExitVerified;
+    private bool _processCleanupFailed;
+    private Task? _credentialRetirementTask;
     private readonly HashSet<CodexAppServerNotificationCollector> _notificationCollectors = [];
     private long _inboundSequence;
     private int _disposed;
 
-    internal CodexAppServerConnection(ICodexAppServerProcess process)
+    internal CodexAppServerConnection(ICodexAppServerProcess process, bool protectCredentialWriter = false)
     {
         _process = process;
+        _credentialWriterProtected = protectCredentialWriter;
         _lifetimeToken = _lifetime.Token;
         _observerTask = DispatchObserversAsync();
         _stdoutTask = ReadStdoutAsync();
@@ -152,6 +175,83 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal CodexAppServerProtocol.InitializeResponse? InitializeResponse { get; set; }
     internal bool HasExited => _process.HasExited;
     internal int DroppedObserverMessageCount => Volatile.Read(ref _droppedObserverMessageCount);
+
+    internal void ProtectCredentialWriter()
+    {
+        lock (_stateLock)
+        {
+            ThrowIfTerminalLocked();
+            _credentialWriterProtected = true;
+        }
+    }
+
+    internal void ReleaseCredentialWriterProtection()
+    {
+        lock (_stateLock) _credentialWriterProtected = false;
+    }
+
+    internal bool HasUnsettledCredentialWriter
+    {
+        get
+        {
+            lock (_stateLock)
+                return _credentialWriterProtected
+                    || _credentialRetirementTask is not null && !_credentialExitVerified;
+        }
+    }
+
+    internal bool HasUnsettledProcessOwnership => HasUnsettledCredentialWriter
+        || Volatile.Read(ref _processCleanupFailed);
+
+    internal Task RetireCredentialWriterAsync()
+    {
+        lock (_stateLock)
+        {
+            if (!_credentialWriterProtected && _credentialRetirementTask is null)
+                throw new InvalidOperationException("Codex credential writer protection is required for graceful retirement.");
+            return _credentialRetirementTask ??= RetireCredentialWriterCoreAsync();
+        }
+    }
+
+    private async Task RetireCredentialWriterCoreAsync()
+    {
+        await Task.Yield();
+        FailConnection(new CodexAppServerProtocolException("Codex credential-writer transport is retiring gracefully."));
+        // A partially accepted frame must finish before EOF. New writes fail
+        // against the terminal state, but output remains drained until real exit.
+        await _writeCallsDrained.Task;
+        await _writeIoDrained.Task;
+        Exception? inputFailure = null;
+        try { _process.CloseStandardInput(); }
+        catch (Exception exception)
+        {
+            inputFailure = exception;
+            RecordShutdownFailure(exception);
+        }
+        // Deliberately owned beyond any caller's bounded wait. Native Tokio
+        // runtime drop joins nonabortable persistence; an EOF event is not exit.
+        await _process.WaitForExitAsync(CancellationToken.None);
+        if (!_process.HasExited)
+            throw new CodexAppServerProtocolException("Codex graceful retirement did not establish physical process exit.");
+        // Physical exit permits resource reclamation after the output consumers
+        // finish. Only normal exit qualifies the native runtime's writer join.
+        lock (_stateLock) _credentialPhysicalExitVerified = true;
+        if (_process.ExitCode is not 0)
+            throw new CodexAppServerProtocolException("Codex credential retirement did not establish normal native runtime exit.");
+        lock (_stateLock)
+        {
+            _credentialExitVerified = true;
+            _credentialWriterProtected = false;
+        }
+        try { _lifetime.Cancel(); }
+        catch (Exception exception)
+        {
+            Volatile.Write(ref _processCleanupFailed, true);
+            RecordShutdownFailure(exception);
+        }
+        if (inputFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(inputFailure).Throw();
+    }
 
     internal async ValueTask<CodexAppServerRequest> ReadServerRequestAsync(
         CancellationToken cancellationToken = default) =>
@@ -488,6 +588,20 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             FailConnection(exception is CodexAppServerProtocolException
                 ? exception
                 : ConnectionFailure("Codex app-server stdout failed.", exception));
+            bool protectedWriter;
+            lock (_stateLock) protectedWriter = _credentialWriterProtected;
+            if (protectedWriter)
+            {
+                // A failed parser has no valid consumers, but unread output
+                // must not strand native shutdown behind a full process pipe.
+                var discard = new byte[4096];
+                try
+                {
+                    while (await _process.StandardOutput.ReadAsync(discard, _lifetimeToken) != 0) { }
+                }
+                catch (Exception drainFailure) when (drainFailure is IOException or ObjectDisposedException or OperationCanceledException)
+                { RecordShutdownFailure(drainFailure); }
+            }
         }
         finally
         {
@@ -748,6 +862,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private void FailConnection(Exception exception)
     {
         CodexAppServerNotificationCollector[] collectors;
+        bool protectWriter;
         lock (_stateLock)
         {
             if (_terminalFailure is not null) return;
@@ -757,19 +872,26 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             if (_activeWriteCalls == 0) _writeCallsDrained.TrySetResult();
             if (_activeWriteIo == 0) _writeIoDrained.TrySetResult();
             collectors = _notificationCollectors.ToArray();
+            protectWriter = _credentialWriterProtected;
         }
         // Cancellation invokes arbitrary process/stream callbacks. Keep both the
         // signal and owned process alive until they return, outside the state gate.
-        try { _lifetime.Cancel(); }
-        catch (Exception cancellationFailure) { RecordShutdownFailure(cancellationFailure); }
+        if (!protectWriter)
+        {
+            try { _lifetime.Cancel(); }
+            catch (Exception cancellationFailure) { RecordShutdownFailure(cancellationFailure); }
+        }
         try
         {
             _observerQueue.Writer.TryComplete(exception);
             _serverRequests.Writer.TryComplete(exception);
             foreach (var collector in collectors) collector.Complete(exception);
-            try { _process.Kill(); }
-            catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
-            catch (Exception killFailure) { RecordShutdownFailure(killFailure); }
+            if (!protectWriter)
+            {
+                try { _process.Kill(); }
+                catch (Exception killException) when (killException is InvalidOperationException or NotSupportedException) { }
+                catch (Exception killFailure) { RecordShutdownFailure(killFailure); }
+            }
         }
         finally { _cancellationCompleted.TrySetResult(); }
     }
@@ -789,38 +911,74 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         // Publish the coalesced task before callbacks can reenter the connection.
         await Task.Yield();
         FailConnection(new ObjectDisposedException(nameof(CodexAppServerConnection)));
-        try { _process.Kill(); } catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException) { }
+        Task? credentialRetirement;
+        lock (_stateLock)
+            credentialRetirement = _credentialWriterProtected
+                ? _credentialRetirementTask ??= RetireCredentialWriterCoreAsync()
+                : _credentialRetirementTask;
+        if (credentialRetirement is null)
+        {
+            try { _process.Kill(); }
+            catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException) { }
+        }
         var background = Task.WhenAll(_stdoutTask, _stderrTask, _exitTask, _observerTask);
         await ObserveBoundedAsync(Task.WhenAll(background, _writeCallsDrained.Task));
 
         Task cleanup;
         lock (_stateLock)
-            cleanup = _cleanupTask ??= CleanupAsync(background);
+            cleanup = _cleanupTask ??= CleanupAsync(background, credentialRetirement);
         await ObserveBoundedAsync(cleanup);
         if (_shutdownFailure is not null)
             System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(_shutdownFailure).Throw();
     }
 
-    private async Task CleanupAsync(Task background)
+    private async Task CleanupAsync(Task background, Task? credentialRetirement)
     {
         await Task.Yield();
         await _cancellationCompleted.Task;
         await _writeCallsDrained.Task;
         await _writeIoDrained.Task;
-        try { _process.StandardInput.Close(); }
+        if (credentialRetirement is not null)
+        {
+            try { await credentialRetirement; }
+            catch (Exception failure) { RecordShutdownFailure(failure); }
+            lock (_stateLock)
+            {
+                if (!_credentialPhysicalExitVerified)
+                    throw new CodexAppServerProtocolException("Codex credential writer is quarantined without proven exit.", _shutdownFailure);
+            }
+            // A nonzero exit keeps authentication quarantined, but its process
+            // handle need not remain alive after every stream consumer settles.
+        }
+        await ObserveAsync(background);
+        try { _process.CloseStandardInput(); }
         catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
         try
         {
             await _process.DisposeAsync();
         }
-        catch (Exception exception) { RecordShutdownFailure(exception); }
-        await ObserveAsync(background);
+        catch (Exception exception)
+        {
+            Volatile.Write(ref _processCleanupFailed, true);
+            RecordShutdownFailure(exception);
+        }
         _writeLock.Dispose();
         _lifetime.Dispose();
     }
 
-    private void RecordShutdownFailure(Exception failure) =>
-        Interlocked.CompareExchange(ref _shutdownFailure, failure, null);
+    private void RecordShutdownFailure(Exception failure)
+    {
+        Exception? observed;
+        Exception next;
+        do
+        {
+            observed = Volatile.Read(ref _shutdownFailure);
+            if (ReferenceEquals(observed, failure)
+                || observed is AggregateException aggregate && aggregate.Flatten().InnerExceptions.Any(error => ReferenceEquals(error, failure)))
+                return;
+            next = observed is null ? failure : new AggregateException(observed, failure);
+        } while (!ReferenceEquals(Interlocked.CompareExchange(ref _shutdownFailure, next, observed), observed));
+    }
 
     private void BeginWriteCall()
     {

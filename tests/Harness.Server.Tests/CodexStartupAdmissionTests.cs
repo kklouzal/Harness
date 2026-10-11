@@ -19,8 +19,8 @@ public sealed class CodexStartupAdmissionTests : IDisposable
     [Fact]
     public async Task AcceptsExactVersionAndExactEffectiveHomeWithoutRequiringLogin()
     {
-        var settings = new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.149.0");
-        var probe = new StubProbe(new(0, "codex-cli 0.149.0\n", string.Empty));
+        var settings = new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.162.1");
+        var probe = new StubProbe(new(0, "codex-cli 0.162.1\n", string.Empty));
         var admission = new CodexStartupAdmission(settings, probe, Configuration(_home));
 
         await admission.AdmitAsync();
@@ -32,9 +32,9 @@ public sealed class CodexStartupAdmissionTests : IDisposable
     public async Task MissingCodeModeHostFailsAdmissionAfterValidMainExecutable()
     {
         var executable = Path.Combine(_home, "codex");
-        await WriteExecutableAsync(executable, "#!/bin/sh\nprintf 'codex-cli 0.149.0\\n'\n");
+        await WriteExecutableAsync(executable, "#!/bin/sh\nprintf 'codex-cli 0.162.1\\n'\n");
         var admission = new CodexStartupAdmission(
-            new CodexSettings(executable, _home, "codex-cli 0.149.0"),
+            new CodexSettings(executable, _home, "codex-cli 0.162.1"),
             new CodexVersionProbe(), Configuration(_home));
 
         var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() => admission.AdmitAsync());
@@ -50,9 +50,9 @@ public sealed class CodexStartupAdmissionTests : IDisposable
         await WriteExecutableAsync(executable, "#!/bin/sh\nexit 0\n");
         var link = Path.Combine(_home, "codex-link");
         File.CreateSymbolicLink(link, executable);
-        var probe = new StubProbe(new(0, "codex-cli 0.149.0", string.Empty));
+        var probe = new StubProbe(new(0, "codex-cli 0.162.1", string.Empty));
         var admission = new CodexStartupAdmission(
-            new CodexSettings(link, _home, "codex-cli 0.149.0"), probe, Configuration(_home));
+            new CodexSettings(link, _home, "codex-cli 0.162.1"), probe, Configuration(_home));
 
         await admission.AdmitAsync();
 
@@ -65,8 +65,8 @@ public sealed class CodexStartupAdmissionTests : IDisposable
     public async Task RejectsUnusableCodeModeHost(int exitCode, string output)
     {
         var admission = new CodexStartupAdmission(
-            new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.149.0"),
-            new StubProbe(new(0, "codex-cli 0.149.0", string.Empty), new(exitCode, output, string.Empty)),
+            new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.162.1"),
+            new StubProbe(new(0, "codex-cli 0.162.1", string.Empty), new(exitCode, output, string.Empty)),
             Configuration(_home));
 
         var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() => admission.AdmitAsync());
@@ -76,11 +76,12 @@ public sealed class CodexStartupAdmissionTests : IDisposable
 
     [Theory]
     [InlineData("codex-cli 0.148.0")]
-    [InlineData("codex-cli 0.149.0 extra")]
+    [InlineData("codex-cli 0.149.0")]
+    [InlineData("codex-cli 0.162.1 extra")]
     [InlineData("")]
     public async Task RejectsAnyNonExactExecutableVersion(string version)
     {
-        var settings = new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.149.0");
+        var settings = new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.162.1");
         var admission = new CodexStartupAdmission(
             settings, new StubProbe(new(0, version, string.Empty)), Configuration(_home));
 
@@ -92,9 +93,9 @@ public sealed class CodexStartupAdmissionTests : IDisposable
     [Fact]
     public async Task RejectsEffectiveHomeThatDoesNotExactlyMatchConfiguredHome()
     {
-        var settings = new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.149.0");
+        var settings = new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.162.1");
         var admission = new CodexStartupAdmission(
-            settings, new StubProbe(new(0, "codex-cli 0.149.0", string.Empty)),
+            settings, new StubProbe(new(0, "codex-cli 0.162.1", string.Empty)),
             Configuration(_home + "-other"));
 
         var error = await Assert.ThrowsAsync<CodexStartupAdmissionException>(() => admission.AdmitAsync());
@@ -109,9 +110,9 @@ public sealed class CodexStartupAdmissionTests : IDisposable
         File.SetUnixFileMode(_home,
             UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
             | UnixFileMode.GroupRead);
-        var probe = new StubProbe(new(0, "codex-cli 0.149.0", string.Empty));
+        var probe = new StubProbe(new(0, "codex-cli 0.162.1", string.Empty));
         var admission = new CodexStartupAdmission(
-            new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.149.0"),
+            new CodexSettings("/usr/local/bin/codex", _home, "codex-cli 0.162.1"),
             probe,
             Configuration(_home));
 
@@ -125,7 +126,7 @@ public sealed class CodexStartupAdmissionTests : IDisposable
     public async Task VersionProbeCapturesExactDirectProcessOutput()
     {
         var executable = Path.Combine(_home, "codex-version-probe");
-        await File.WriteAllTextAsync(executable, "#!/bin/sh\nprintf 'codex-cli 0.149.0\\n'\nprintf 'bounded stderr' >&2\n");
+        await File.WriteAllTextAsync(executable, "#!/bin/sh\nprintf 'codex-cli 0.162.1\\n'\nprintf 'bounded stderr' >&2\n");
         if (OperatingSystem.IsLinux())
             File.SetUnixFileMode(executable,
                 UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
@@ -133,7 +134,7 @@ public sealed class CodexStartupAdmissionTests : IDisposable
         var result = await new CodexVersionProbe().ProbeAsync(executable, CancellationToken.None);
 
         Assert.Equal(0, result.ExitCode);
-        Assert.Equal("codex-cli 0.149.0\n", result.StandardOutput);
+        Assert.Equal("codex-cli 0.162.1\n", result.StandardOutput);
         Assert.Equal("bounded stderr", result.StandardError);
     }
 
@@ -156,7 +157,7 @@ public sealed class CodexStartupAdmissionTests : IDisposable
     [Fact]
     public void LaunchOptionsForceExactConfiguredHomeAndExecutable()
     {
-        var settings = new CodexSettings("/opt/codex", _home, "codex-cli 0.149.0");
+        var settings = new CodexSettings("/opt/codex", _home, "codex-cli 0.162.1");
 
         var options = settings.LaunchOptions("/work");
 

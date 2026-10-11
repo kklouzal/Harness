@@ -5,7 +5,7 @@ internal sealed record CodexSettings(string ExecutablePath, string HomePath, str
 {
     internal const string DefaultExecutablePath = "/usr/local/bin/codex";
     internal const string DefaultHomePath = "/var/lib/harness/codex";
-    internal const string DefaultRequiredVersion = "codex-cli 0.149.0";
+    internal const string DefaultRequiredVersion = "codex-cli 0.162.1";
 
     internal static CodexSettings FromConfiguration(IConfiguration configuration) =>
         new(
@@ -39,10 +39,28 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
     private ProbeOperation? _owned;
     private bool _disposed;
 
-    public async Task<CodexVersionProbeResult> ProbeAsync(
+    public CodexVersionProbe() { }
+
+    public Task<CodexVersionProbeResult> ProbeAsync(
         string executablePath,
         CancellationToken cancellationToken,
         string argument = "--version")
+    {
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = executablePath,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false
+        };
+        startInfo.ArgumentList.Add(argument);
+        startInfo.Environment.Clear();
+        startInfo.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin";
+        return ProbePreparedAsync(startInfo, cancellationToken);
+    }
+
+    internal async Task<CodexVersionProbeResult> ProbePreparedAsync(
+        ProcessStartInfo startInfo, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
         await _gate.WaitAsync(cancellationToken);
@@ -55,33 +73,12 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
                 if (recovered.Settled) _owned = null;
                 ThrowCleanupFailure(null, recovered);
             }
-            var startInfo = new ProcessStartInfo
-            {
-                FileName = executablePath,
-                RedirectStandardOutput = true,
-                RedirectStandardError = true,
-                UseShellExecute = false
-            };
-            startInfo.ArgumentList.Add(argument);
-            startInfo.Environment.Clear();
-            startInfo.Environment["PATH"] = "/usr/local/bin:/usr/bin:/bin";
-
             var process = new Process { StartInfo = startInfo };
-            try
-            {
-                if (!process.Start())
-                    throw new InvalidOperationException("Codex executable could not be started.");
-            }
-            catch (Exception exception) when (exception is System.ComponentModel.Win32Exception or InvalidOperationException)
-            {
-                process.Dispose();
-                throw new CodexStartupAdmissionException("Codex executable is missing or cannot be started.", exception);
-            }
-
-            var operation = new ProbeOperation(process, cancellationToken);
+            var operation = new ProbeOperation(process);
             _owned = operation;
             try
             {
+                operation.Start(cancellationToken);
                 // Observe either pipe failure immediately, before a writer can block on
                 // the pipe that is no longer being drained.
                 var pending = operation.Tasks.ToList();
@@ -157,30 +154,82 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
         private readonly Process _process;
         private readonly CancellationTokenSource _lifetime;
         private readonly object _cancellationGate = new();
-        private readonly CancellationTokenRegistration _parent;
-        private readonly ITimer _timer;
+        private CancellationTokenRegistration _parent;
+        private ITimer? _timer;
         private TaskCompletionSource? _cancellation;
         private Task? _cancellationObserver;
         private Task? _controlRetirement;
         private Task? _settlement;
         private Exception? _killFailure;
         private bool _released;
+        private bool _attempted;
+        private bool _associated;
+        private Task<string>? _stdout;
+        private Task<string>? _stderr;
+        private StreamReader? _stdoutReader;
+        private StreamReader? _stderrReader;
+        private StreamWriter? _stdinWriter;
 
-        internal ProbeOperation(Process process, CancellationToken caller)
+        internal ProbeOperation(Process process)
         {
             _process = process;
             _lifetime = new CancellationTokenSource();
+        }
+
+        internal void Start(CancellationToken caller)
+        {
+            caller.ThrowIfCancellationRequested();
+            try
+            {
+                _attempted = true;
+                if (!_process.Start()) throw new InvalidOperationException("Codex executable could not be started.");
+                TryAssociate();
+                if (!_associated) throw new InvalidOperationException("Codex startup has no qualified process association.");
+            }
+            catch (Exception primary)
+            {
+                TryAssociate();
+                if (_associated)
+                {
+                    try { InstallConsumers(); }
+                    catch (Exception cleanup) { primary = new AggregateException(primary, cleanup); }
+                }
+                throw new CodexStartupAdmissionException("Codex executable startup failed; attempted ownership is retained until settled.", primary);
+            }
+            InstallConsumers();
             _parent = caller.UnsafeRegister(static state => ((ProbeOperation)state!).RequestCancellation(), this);
             _timer = TimeProvider.System.CreateTimer(static state => ((ProbeOperation)state!).RequestCancellation(),
                 this, ProbeTimeout, Timeout.InfiniteTimeSpan);
-            StandardOutput = ReadBoundedAsync(process.StandardOutput, _lifetime.Token);
-            StandardError = ReadBoundedAsync(process.StandardError, _lifetime.Token);
-            Tasks = [StandardOutput, StandardError, process.WaitForExitAsync(_lifetime.Token)];
         }
 
-        internal Task<string> StandardOutput { get; }
-        internal Task<string> StandardError { get; }
-        internal Task[] Tasks { get; }
+        private void TryAssociate()
+        {
+            try { _ = _process.Id; _associated = true; }
+            catch (InvalidOperationException failure) when (failure is not ObjectDisposedException) { }
+        }
+
+        private void InstallConsumers()
+        {
+            var tasks = new List<Task>(3);
+            var failures = new List<Exception>();
+            try { _stdoutReader = _process.StandardOutput; _stdout = ReadBoundedAsync(_stdoutReader, _lifetime.Token); tasks.Add(_stdout); }
+            catch (Exception failure) { failures.Add(failure); }
+            try { _stderrReader = _process.StandardError; _stderr = ReadBoundedAsync(_stderrReader, _lifetime.Token); tasks.Add(_stderr); }
+            catch (Exception failure) { failures.Add(failure); }
+            if (_process.StartInfo.RedirectStandardInput)
+            {
+                try { _stdinWriter = _process.StandardInput; }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            try { tasks.Add(_process.WaitForExitAsync(_lifetime.Token)); }
+            catch (Exception failure) { failures.Add(failure); }
+            Tasks = tasks.ToArray();
+            if (failures.Count != 0) throw new AggregateException(failures);
+        }
+
+        internal Task<string> StandardOutput => _stdout ?? throw new InvalidOperationException("Codex stdout consumer was not initialized.");
+        internal Task<string> StandardError => _stderr ?? throw new InvalidOperationException("Codex stderr consumer was not initialized.");
+        internal Task[] Tasks { get; private set; } = [];
         internal Exception? Failure { get; set; }
 
         internal async Task<CleanupResult> StopAsync()
@@ -189,9 +238,13 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
             using var deadline = new CancellationTokenSource(CleanupTimeout);
             // Kill is attempted independently BEFORE invoking fallible arbitrary
             // cancellation callbacks. Cancellation cannot skip physical stop.
-            try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
-            catch (InvalidOperationException) when (_process.HasExited) { }
-            catch (Exception failure) { _killFailure ??= failure; }
+            if (_attempted && !_associated) TryAssociate();
+            if (_associated)
+            {
+                try { if (!_process.HasExited) _process.Kill(entireProcessTree: true); }
+                catch (InvalidOperationException) when (_process.HasExited) { }
+                catch (Exception failure) { _killFailure ??= failure; }
+            }
             if (_killFailure is not null) failures.Add(_killFailure);
             RequestCancellation();
             _settlement ??= SettleAfterControlRetirementAsync();
@@ -201,7 +254,7 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
                 && failure.CancellationToken == deadline.Token)
             { }
             catch (Exception failure) { observedSettlement = true; failures.Add(failure); }
-            if (!_process.HasExited)
+            if (_associated && !_process.HasExited)
             {
                 // This waiter is itself bounded and awaited; cancellation of
                 // it is not physical exit proof. The process owner is retained.
@@ -216,13 +269,13 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
                 try { await _settlement; }
                 catch (Exception failure) { failures.Add(failure); }
             }
-            var settled = _process.HasExited && _settlement.IsCompleted
+            var settled = (!_attempted || _associated && _process.HasExited) && _settlement.IsCompleted
                 && _controlRetirement is { IsCompletedSuccessfully: true }
                 && Tasks.All(task => task.IsCompleted);
             if (settled)
             {
                 try { ReleaseResources(); }
-                catch (Exception failure) { failures.Add(failure); }
+                catch (Exception failure) { failures.Add(failure); settled = false; }
             }
             return new(settled, failures);
         }
@@ -272,7 +325,7 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
         {
             Task timer;
             Task parent;
-            try { timer = _timer.DisposeAsync().AsTask(); }
+            try { timer = _timer?.DisposeAsync().AsTask() ?? Task.CompletedTask; }
             catch (Exception failure) { timer = Task.FromException(failure); }
             try { parent = _parent.DisposeAsync().AsTask(); }
             catch (Exception failure) { parent = Task.FromException(failure); }
@@ -311,12 +364,19 @@ internal sealed class CodexVersionProbe : ICodexVersionProbe, IAsyncDisposable
         private void ReleaseResources()
         {
             if (_released) return;
-            if (!Tasks.All(task => task.IsCompleted) || !_process.HasExited
+            if (!Tasks.All(task => task.IsCompleted) || _attempted && (!_associated || !_process.HasExited)
                 || _settlement is { IsCompleted: false })
                 throw new InvalidOperationException("Codex version probe resources are still owned by active work.");
+            var failures = new List<Exception>();
+            foreach (var stream in new IDisposable?[] { _stdinWriter, _stdoutReader, _stderrReader })
+            {
+                try { stream?.Dispose(); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            if (failures.Count != 0) throw new AggregateException(failures);
+            _process.Dispose();
+            _lifetime.Dispose();
             _released = true;
-            try { _lifetime.Dispose(); }
-            finally { _process.Dispose(); }
         }
     }
 

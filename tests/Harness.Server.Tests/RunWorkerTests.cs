@@ -464,6 +464,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(2, requests.Count);
             Assert.Null(requests[0].ContinuationId);
             Assert.Equal("thread-native-1", requests[1].ContinuationId);
+            Assert.All(requests, request => Assert.Equal("test-scope", request.ContinuationScope));
             Assert.Equal(HarnessMessageKind.Instruction, requests[0].Messages[0].Kind);
             Assert.Contains(
                 HarnessTranscript.CompactionAwarenessInstruction,

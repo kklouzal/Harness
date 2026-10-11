@@ -1691,6 +1691,7 @@ internal sealed class RunWorker(
                                 : HarnessProviderRequestLane.ForegroundConversation,
                             Steering: steering,
                             ContextCheckpointResume: resumeContextCheckpoint,
+                            ContinuationScope: continuationScope,
                             UsageUpdatedCallback: usage =>
                             {
                                 if (usage.ContextTokens is long occupied && usage.ContextMaximumTokens is long capacity)

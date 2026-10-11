@@ -11,7 +11,7 @@
   },
   "dependencies": {
     "@cloak-software/bot-sdk": "0.5.0",
-    "@livekit/rtc-ffi-bindings": "0.12.60",
-    "@livekit/rtc-node": "0.13.31"
+    "@livekit/rtc-ffi-bindings": "0.12.73",
+    "@livekit/rtc-node": "1.1.0"
   }
 }

@@ -62,13 +62,17 @@ services:
       CODEX_HOME: /var/lib/harness/codex
       Codex__ExecutablePath: /usr/local/bin/codex
       Codex__HomePath: /var/lib/harness/codex
-      Codex__RequiredVersion: codex-cli 0.149.0
+      Codex__RequiredVersion: codex-cli 0.162.1
+      ClaudeCode__ExecutablePath: /usr/local/bin/claude
+      ClaudeCode__HomePath: /var/lib/harness/claude
+      ClaudeCode__RequiredVersion: 2.1.296 (Claude Code)
       Channels__Cloak__StatePath: /var/lib/harness/channels/cloak
       Channels__Cloak__NodeExecutablePath: /usr/local/bin/node
       Channels__Cloak__BridgeScriptPath: /app/CloakAdapter/bridge.mjs
     volumes:
       - workspace-data:/var/lib/harness/workspaces
       - codex-data:/var/lib/harness/codex
+      - claude-data:/var/lib/harness/claude
       - channel-data:/var/lib/harness/channels
       - web-search-data:/var/lib/harness/web-search
       - exec-control:/run/harness-exec
@@ -198,6 +202,7 @@ volumes:
   postgres-data:
   workspace-data:
   codex-data:
+  claude-data:
   channel-data:
   web-search-data:
   exec-control:

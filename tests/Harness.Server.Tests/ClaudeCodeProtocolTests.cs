@@ -1,0 +1,193 @@
+using System.Text;
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ClaudeCodeProtocolTests
+{
+    [Fact]
+    public void NativeCatalogPreservesPerModelEffortsAndSuppressesSynthesizedCustomGuarantees()
+    {
+        var catalog = Catalog(new
+        {
+            value = "opus",
+            resolvedModel = "claude-opus-5-5",
+            displayName = "Opus",
+            description = "Native recognized model",
+            supportsEffort = true,
+            supportedEffortLevels = new[] { "low", "medium", "high", "xhigh", "max" }
+        }, new
+        {
+            value = "claude-opus-4-6",
+            resolvedModel = "claude-opus-4-6",
+            displayName = "Opus 4.6",
+            description = "Older native recognized model",
+            supportsEffort = true,
+            supportedEffortLevels = new[] { "low", "medium", "high", "max" }
+        }, new { value = "haiku-old", displayName = "Haiku", description = "Native no-effort model" }, new
+        {
+            value = "unknown",
+            displayName = "unknown",
+            description = "Custom model",
+            supportsEffort = true,
+            supportedEffortLevels = new[] { "low", "medium", "high", "xhigh", "max" }
+        });
+        Assert.Equal(5, catalog.Models[0].Efforts!.Count);
+        Assert.DoesNotContain("xhigh", catalog.Models[1].Efforts!);
+        Assert.Null(catalog.Models[2].Efforts);
+        Assert.Null(catalog.Models[3].Efforts);
+        Assert.False(catalog.Models[3].Qualified);
+        Assert.Equal(catalog.Models[0], ClaudeCodeProtocol.Selected(catalog, "claude-opus-5-5"));
+    }
+
+    [Theory]
+    [InlineData("{\"claude_code_version\":\"2.1.295\",\"models\":[{}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"high\",\"high\"]}]}")]
+    [InlineData("{\"claude_code_version\":\"2.1.296\",\"models\":[{\"value\":\"a\",\"displayName\":\"a\",\"description\":\"a\",\"supportsEffort\":true,\"supportedEffortLevels\":[\"off\"]}]}")]
+    public void MalformedNativeModelFactsFailClosed(string json) =>
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.Catalog(JsonSerializer.Deserialize<JsonElement>(json)));
+
+    [Theory]
+    [InlineData("data:image/png;base64,A=AA")]
+    [InlineData("data:image/png;base64,====")]
+    [InlineData("data:image/png;base64,AAA")]
+    [InlineData("data:image/png;base64,éééé")]
+    [InlineData("data:image/svg+xml;base64,AAAA")]
+    [InlineData("https://example.invalid/image.png")]
+    public void NativeImagesRejectInvalidBoundaryEncoding(string data) =>
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.Image(new(data)));
+
+    [Fact]
+    public void NativeImageProjectionPreservesBytesAndMimeWithoutMixingPixelsIntoText()
+    {
+        var value = JsonSerializer.SerializeToElement(ClaudeCodeProtocol.Image(new("data:image/png;base64,AQID")));
+        Assert.Equal("image", value.GetProperty("type").GetString());
+        Assert.Equal("image/png", value.GetProperty("mimeType").GetString());
+        Assert.Equal("AQID", value.GetProperty("data").GetString());
+    }
+
+    [Fact]
+    public void Utf8OutputAdmissionCountsEncodedBytesIncrementally()
+    {
+        var output = new StringBuilder();
+        var bytes = 0;
+        ClaudeCodeProtocol.Append(output, "é", ref bytes, 4);
+        ClaudeCodeProtocol.Append(output, "é", ref bytes, 4);
+        Assert.Equal(4, bytes);
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.Append(output, "x", ref bytes, 4));
+        Assert.Equal("éé", output.ToString());
+    }
+
+    [Fact]
+    public void NativeAuthenticationExitStatusMustMatchItsStructuredResult()
+    {
+        var value = JsonSerializer.SerializeToElement(new { loggedIn = false, authMethod = "none" });
+        Assert.False(ClaudeCodeProtocol.Authentication(value, 1).Authenticated);
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.Authentication(value, 0));
+    }
+
+    [Fact]
+    public void HarnessPromptUsageIncludesBothNativeCacheSubtotals()
+    {
+        var usage = ClaudeCodeProtocol.TurnUsage(JsonSerializer.SerializeToElement(new
+        { input_tokens = 160, cache_read_input_tokens = 40, cache_creation_input_tokens = 60, output_tokens = 24 }));
+        Assert.Equal(260, usage.PromptTokens);
+        Assert.Equal(40, usage.CachedPromptTokens);
+        Assert.Equal(60, usage.CacheWritePromptTokens);
+        Assert.Null(usage.ContextTokens);
+    }
+
+    [Fact]
+    public void NativeUsageOverflowFailsWithoutWrappingCounters() =>
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.TurnUsage(JsonSerializer.SerializeToElement(new
+        { input_tokens = long.MaxValue, cache_read_input_tokens = 1, cache_creation_input_tokens = 0, output_tokens = 0 })));
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("true")]
+    [InlineData("\"1\"")]
+    [InlineData("[]")]
+    [InlineData("{}")]
+    [InlineData("-1")]
+    [InlineData("1.5")]
+    public void MalformedNativeUsageCountersKeepTheirProtocolFailureClassification(string scalar) =>
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.TurnUsage(JsonSerializer.Deserialize<JsonElement>(
+            "{\"input_tokens\":" + scalar + ",\"output_tokens\":0,\"cache_read_input_tokens\":0,\"cache_creation_input_tokens\":0}")));
+
+    [Theory]
+    [InlineData("{\"jsonrpc\":\"1.0\",\"id\":1}")]
+    [InlineData("{\"jsonrpc\":\"2.0\"}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":null}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":{}}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":[]}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":1.01}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":1e-400}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":1e100}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":1.0}")]
+    [InlineData("{\"jsonrpc\":\"2.0\",\"id\":-1}")]
+    public void InvalidMcpRequestIdentityIsRejectedBeforeDispatch(string json) =>
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.McpRequestIdentity(JsonSerializer.Deserialize<JsonElement>(json), "tools/call"));
+
+    [Theory]
+    [InlineData("0")]
+    [InlineData("1")]
+    [InlineData("1000")]
+    [InlineData("\"native-id\"")]
+    public void ValidNativeMcpStringAndIntegerIdentitiesRemainSupported(string id) =>
+        Assert.NotNull(ClaudeCodeProtocol.McpRequestIdentity(JsonSerializer.Deserialize<JsonElement>("{\"jsonrpc\":\"2.0\",\"id\":" + id + "}"), "tools/call"));
+
+    [Fact]
+    public void McpNotificationsHaveNoNestedResponseIdentity()
+    {
+        Assert.Null(ClaudeCodeProtocol.McpRequestIdentity(JsonSerializer.Deserialize<JsonElement>("{\"jsonrpc\":\"2.0\"}"), "notifications/initialized"));
+        Assert.Throws<ProviderProtocolException>(() => ClaudeCodeProtocol.McpRequestIdentity(JsonSerializer.Deserialize<JsonElement>("{\"jsonrpc\":\"2.0\",\"id\":0}"), "notifications/initialized"));
+    }
+
+    [Fact]
+    public void UnsupportedNumericIdsCannotCollapseAcrossDoublePrecision()
+    {
+        static string Identity(string text) => ClaudeCodeProtocol.McpIdentity(JsonSerializer.Deserialize<JsonElement>(text));
+        Assert.Throws<ProviderProtocolException>(() => Identity("9007199254740992"));
+        Assert.Throws<ProviderProtocolException>(() => Identity("9007199254740993"));
+    }
+
+    [Fact]
+    public async Task CancellationRetirementPinsAnAlreadyRunningCallback()
+    {
+        var signal = new OwnedCancellationSignal();
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var count = 0;
+        using var registration = signal.Token.Register(() =>
+        {
+            Interlocked.Increment(ref count);
+            entered.SetResult();
+            release.Task.GetAwaiter().GetResult();
+        });
+        var cancellation = Task.Run(signal.Cancel);
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        signal.Dispose();
+        Assert.False(cancellation.IsCompleted);
+        release.SetResult();
+        await cancellation.WaitAsync(TimeSpan.FromSeconds(5));
+        await Task.Run(signal.Cancel);
+        Assert.Equal(1, count);
+    }
+
+    [Fact]
+    public async Task CancellationScheduledAfterRetirementIsAnExplicitNoOp()
+    {
+        var signal = new OwnedCancellationSignal();
+        var count = 0;
+        using var registration = signal.Token.Register(() => count++);
+        signal.Dispose();
+        await Task.Run(signal.Cancel);
+        Assert.Equal(0, count);
+    }
+
+    private static ClaudeCodeCatalog Catalog(params object[] models) => ClaudeCodeProtocol.Catalog(
+        JsonSerializer.SerializeToElement(new { claude_code_version = "2.1.296", models }));
+}

@@ -212,3 +212,58 @@ spec:
   storageClassName: ""
   volumeMode: Filesystem
   volumeName: harness-web-search-state
+
+# Native Claude account/session state is private to the server container.
+---
+apiVersion: v1
+kind: PersistentVolume
+metadata:
+  name: harness-claude-home
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: "8ebd4ad"
+  annotations:
+    harness.openclaw.dev/source-commit: 8ebd4ad124dd0667c648c35c360696bdf21848ad
+spec:
+  capacity:
+    storage: 1Gi
+  accessModes:
+    - ReadWriteOnce
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  volumeMode: Filesystem
+  hostPath:
+    path: /srv/harness/claude
+    type: DirectoryOrCreate
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+        - matchExpressions:
+            - key: kubernetes.io/hostname
+              operator: In
+              values:
+                - k8s-cp-01
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: harness-claude-home
+  namespace: harness
+  labels:
+    app.kubernetes.io/name: harness
+    app.kubernetes.io/component: server
+    app.kubernetes.io/part-of: harness
+    app.kubernetes.io/version: "8ebd4ad"
+  annotations:
+    harness.openclaw.dev/source-commit: 8ebd4ad124dd0667c648c35c360696bdf21848ad
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+  storageClassName: ""
+  volumeMode: Filesystem
+  volumeName: harness-claude-home

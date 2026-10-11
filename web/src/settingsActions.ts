@@ -37,7 +37,9 @@ export type SettingsDom = {
 }
 
 /** Shell-owned provider list state. A newer read or any admitted write advances
- * the generation, so an older list response can never replace newer state. */
+ * the generation, so an older list response can never replace newer state.
+ * The loader reports true only when a validated current snapshot was published;
+ * aborted, superseded and failed reads preserve their existing diagnostics. */
 export type ProviderListEnvironment = {
   providerPlugins: ProviderPluginDescriptor[]
   providerLoadGenerationRef: Ref<number>
@@ -56,21 +58,23 @@ export function createProviderListLoader(environment: ProviderListEnvironment) {
   async function loadProviders(
     signal?: AbortSignal,
     plugins: ProviderPluginDescriptor[] = providerPlugins,
-  ) {
-    if (signal?.aborted) return
+  ): Promise<boolean> {
+    if (signal?.aborted) return false
     const isCurrent = latestRequestGuard(providerLoadGenerationRef, signal)
     setProvidersLoading(true)
     setProviderError(null)
     try {
       const loaded = decodeProviders(await api<unknown>(
         '/api/providers', signal ? { signal } : undefined), plugins)
-      if (!isCurrent()) return
+      if (!isCurrent()) return false
       setProviders(loaded)
       setSelectedSettingsProviderId((current) => loaded.some((provider) => provider.id === current)
         ? current
         : null)
+      return true
     } catch (error) {
       if (isCurrent()) setProviderError(error instanceof Error ? error.message : 'Providers could not be loaded.')
+      return false
     } finally {
       if (isCurrent()) setProvidersLoading(false)
     }
@@ -124,7 +128,7 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setContextEstimate: (value: null) => void
   acknowledgeContextControlChange: () => void
   refreshRegistryProviderStatus: (providerId: string) => void
-  loadProviders: (signal?: AbortSignal) => Promise<void>
+  loadProviders: (signal?: AbortSignal) => Promise<boolean>
   api: typeof defaultApi
 }
 

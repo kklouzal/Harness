@@ -4,7 +4,7 @@
 
 Settings manages owner-scoped provider records. A plugin defines its configuration fields and capability interfaces; Core owns admission, durable transcripts, tools, execution, continuations and failure handling. A declared feature, a successful metadata probe and a usable model are different things. Health checks do not generate content merely to claim a capability.
 
-The shipped chat paths include llama.cpp, vLLM, TensorFold and native Codex. Installed descriptors also expose embeddings, speech and image-generation providers. Use the descriptor-driven Settings form rather than assuming every provider accepts the same endpoint, authentication or model fields.
+The shipped chat paths include llama.cpp, vLLM, TensorFold, native Codex and native Claude Code. Installed descriptors also expose embeddings, speech and image-generation providers. Use the descriptor-driven Settings form rather than assuming every provider accepts the same endpoint, authentication or model fields.
 
 A conversation selects a provider/model/thinking configuration. Admission snapshots that selection into the queued run, preserving historical attribution if the registry changes later. Missing/disabled selected providers reject new admission explicitly; a default change is not a silent reroute of existing conversations.
 
@@ -205,7 +205,34 @@ in-place edit of installed TensorFold dependencies.
 
 ## Native Codex
 
-The shipped image pins `codex-cli 0.149.0`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.
+The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.
+
+Provider settings offers sign-in even when Codex is already authenticated. The native
+device-code flow can replace expired access or choose another account without deleting
+credentials. Removing a configured provider does not sign out the shared runtime or
+remove its private persistent state. Managed sign-in and accepted native execution are
+mutually exclusive; ordinary conversations can still run concurrently.
+
+Codex can report cancelled login before a detached credential-persistence task ends.
+Harness protects that process from forced kill, closes its input gracefully, keeps output
+and process ownership alive, and waits for normal exit zero and settled IO before publishing Cancelled or
+Expired. A fresh process then reports actual account presence. Those states describe the
+settled interaction; they do not promise credential rollback. Cancellation can race with a
+native credential commit. Unknown retirement reports unavailable and quarantines the
+writer instead of admitting a replacement. Aborting a browser poll only stops that poll.
+The pinned 0.162.1 release also has a native 45-second stdio EOF watchdog. Its forced
+nonzero exit cannot prove credential persistence completed and follows that unavailable,
+unresolved-scope path; Harness does not disable or patch the vendor watchdog.
+
+An owned, durable pending marker precedes managed login. Verified success waits for the
+native account reload and commits a new authentication generation before reporting success.
+The generation distinguishes same-email replacement accounts and survives ordinary process
+or pod restart; scope version changes rebuild context from preserved canonical history.
+Proven pre-spawn rejection preserves the old generation. Possible partial native persistence
+keeps the managed continuation scope unresolved until a fresh verified sign-in, while actual
+account status and the model catalog remain readable. The metadata journal uses atomic
+publication, file flush and Linux directory sync; it does not make the vendor's non-atomic
+credential file safe against host loss. No native credential bytes are copied or restored.
 
 Native model defaults and selectable effort lists are independent. A visible text model can
 have no selectable efforts while its native policy defaults to `none`, or use a default
@@ -346,3 +373,73 @@ Native authentication status is associated with the exact app-server connection 
 account/login results and captured logout callbacks from a replaced process must not authenticate, deauthenticate,
 or retire the replacement process. Current-process logout still follows the existing retirement policy;
 process reuse and admission continue to use the server's authentication evidence.
+
+
+## Native Claude Code
+
+The server image pins the unmodified official Linux x64 Claude Code CLI to
+`2.1.296`. Harness invokes `-p` with bidirectional `stream-json`; `-d` is a debugging
+flag. The native CLI owns subscription authentication, token refresh and its private
+persistent account/session state. This provider does not extract subscription OAuth
+credentials for a generic Anthropic HTTP adapter.
+
+Choose **Claude Code** in Provider settings and connect or reconnect its account.
+Open the native HTTPS sign-in link, complete sign-in in your browser, and paste the
+complete authorization code into the temporary password field. Harness forwards it
+only to the owned native login process. The browser and server do not save it in
+provider configuration, application storage or logs. Removing a provider keeps the
+workspace's shared native account; all Claude Code provider configurations use that
+same account. Cancel waits for native termination, and uncertain cleanup prevents a
+replacement writer. Pending login expires after 15 minutes. The private state volume
+is mounted into the server and its initialization container, never the execution
+sidecar or web container.
+
+Cancellation ends the sign-in interaction; it does not promise credential rollback.
+The native CLI may publish credentials before a cancelled, expired or failed outcome.
+Harness refreshes the actual account after every settled outcome. If publication was
+possible without verified success, the account can still appear connected while its
+execution scope remains unresolved. Complete a new sign-in before resuming execution
+or an earlier continuation. Successful managed sign-in advances the scope even when
+the email is unchanged. Manual native authentication outside Harness requires service
+quiescence and restart; it bypasses managed admission and scope tracking.
+
+The provider uses the selected model's native catalog entry to advertise effort
+choices. Different models can expose different lists or no selectable effort;
+**Provider default** omits an explicit override. Unknown custom model metadata does
+not establish effort or image support. Catalog visibility does not prove the signed-in
+account has model entitlement. Native failures remain visible.
+
+Harness advertises only the selected Harness tool schemas through an SDK MCP server.
+Native builtin tools, local hooks/plugins/skills, automatic memory and project
+instruction discovery are disabled. Inputs are marked client-composed so native
+slash-command and file-mention expansion cannot reinterpret Harness messages. Tool
+calls preserve the native tool-use ID and execute through Harness's authorized
+callback, including supported image results. Native session UUIDs provide continuation;
+failed or cancelled turns cannot publish successful continuation. Native error results
+must pass both result subtype and `is_error` validation.
+
+Claude Code handles chat runs, including Harness subagent chat scheduled in the
+background. These scheduler lanes use the same native request interface; they do
+not imply separate vendor decoding or cache lanes. It does not advertise Harness's exact
+prompt token-counting, arbitrary text-completion, embeddings, required tool choice or
+private function submission interfaces. Native per-turn usage and context occupancy
+are distinct measurements; cumulative native session usage is not added twice or
+presented as exact prompt occupancy. Native CLI subscription eligibility, limits and
+billing follow the signed-in account's actual plan.
+
+Primary contracts: [CLI reference](https://code.claude.com/docs/en/cli-reference),
+[authentication](https://code.claude.com/docs/en/authentication),
+[native SDK hosting](https://code.claude.com/docs/en/agent-sdk/hosting), and
+[using the SDK with a Claude plan](https://support.claude.com/en/articles/15036540-use-the-claude-agent-sdk-with-your-claude-plan).
+
+
+## Sign in with ChatGPT investigation
+
+OpenAI's current open-source Sign in with ChatGPT route can authorize eligible
+Responses API requests against a ChatGPT plan. Codex is optional for that route.
+It has its own dynamic app registration, account/workspace grant, stable host ID,
+protected token ownership and refresh lifecycle. This release retains the existing
+native Codex sign-in contract. It does not reuse native credentials as a direct
+Responses bearer provider or claim Kubernetes hosting eligibility from the VM guide.
+See the [dated primary-source investigation](../review/subscription-provider-auth-20261011/openai-subscription-research.md)
+for preview limits and unresolved deployment qualification.

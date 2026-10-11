@@ -304,11 +304,18 @@ internal interface IProviderAuthenticationCapability
         CancellationToken cancellationToken);
 }
 
+internal enum ProviderAuthenticationFlowKind
+{
+    DeviceCode,
+    BrowserAuthorizationCode
+}
+
 internal sealed record ProviderAuthenticationChallenge(
     string LoginId,
     string VerificationUrl,
-    string UserCode,
-    DateTimeOffset ExpiresAt);
+    string? UserCode,
+    DateTimeOffset ExpiresAt,
+    ProviderAuthenticationFlowKind FlowKind = ProviderAuthenticationFlowKind.DeviceCode);
 
 internal enum ProviderAuthenticationCompletionState
 {
@@ -316,7 +323,8 @@ internal enum ProviderAuthenticationCompletionState
     Succeeded,
     Failed,
     Unavailable,
-    Expired
+    Expired,
+    Cancelled
 }
 
 internal sealed record ProviderAuthenticationCompletion(
@@ -333,6 +341,14 @@ internal interface IProviderInteractiveAuthenticationCapability
         string loginId,
         TimeSpan wait,
         CancellationToken cancellationToken);
+    Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
+        string loginId,
+        CancellationToken cancellationToken);
+    Task<ProviderAuthenticationCompletion> SubmitAuthenticationCodeAsync(
+        string loginId,
+        string authorizationCode,
+        CancellationToken cancellationToken) =>
+        throw new UnsupportedProviderCapabilityException("authentication", "Browser authorization code submission");
 }
 
 internal interface IProviderAuthenticationReconciler
@@ -381,6 +397,12 @@ internal sealed class ProviderAuthenticationCapacityException(Exception innerExc
     : Exception("Too many provider authentication sessions are active.", innerException);
 internal sealed class ProviderAuthenticationSessionNotFoundException(Exception innerException)
     : Exception("Provider authentication session was not found.", innerException);
+internal sealed class ProviderAuthenticationCodeRejectedException
+    : Exception
+{
+    internal ProviderAuthenticationCodeRejectedException()
+        : base("The provider authorization code was invalid.") { }
+}
 
 internal interface IProviderHealthCapability
 {

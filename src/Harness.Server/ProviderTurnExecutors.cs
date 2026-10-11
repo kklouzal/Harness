@@ -27,6 +27,7 @@ internal static class CodexFailureBoundary
 internal sealed class CodexProviderAdapter(
     ICodexAppServerRuntime runtime,
     CodexSettings settings,
+    ICodexAuthenticationScopeStore authenticationScope,
     ICodexAccountService? accountService = null) :
     IProviderTurnExecutor,
     IProviderPlugin,
@@ -159,7 +160,35 @@ internal sealed class CodexProviderAdapter(
                 CodexLoginCompletionState.Failed => ProviderAuthenticationCompletionState.Failed,
                 CodexLoginCompletionState.Unavailable => ProviderAuthenticationCompletionState.Unavailable,
                 CodexLoginCompletionState.Expired => ProviderAuthenticationCompletionState.Expired,
+                CodexLoginCompletionState.Cancelled => ProviderAuthenticationCompletionState.Cancelled,
                 _ => throw new InvalidOperationException("Unknown provider authentication state.")
+            }, completion.ExpiresAt);
+        }
+        catch (CodexLoginNotFoundException exception)
+        {
+            throw new ProviderAuthenticationSessionNotFoundException(exception);
+        }
+    }
+
+    public async Task<ProviderAuthenticationCompletion> CancelAuthenticationAsync(
+        string loginId,
+        CancellationToken cancellationToken)
+    {
+        if (accountService is null)
+            throw new InvalidOperationException("Codex account capability is unavailable.");
+        try
+        {
+            var completion = await CodexFailureBoundary.InvokeAsync(
+                () => accountService.CancelLoginAsync(loginId, cancellationToken),
+                "Codex authentication cancellation is unavailable.", cancellationToken);
+            return new(completion.State switch
+            {
+                CodexLoginCompletionState.Succeeded => ProviderAuthenticationCompletionState.Succeeded,
+                CodexLoginCompletionState.Failed => ProviderAuthenticationCompletionState.Failed,
+                CodexLoginCompletionState.Expired => ProviderAuthenticationCompletionState.Expired,
+                CodexLoginCompletionState.Cancelled => ProviderAuthenticationCompletionState.Cancelled,
+                CodexLoginCompletionState.Unavailable => ProviderAuthenticationCompletionState.Unavailable,
+                _ => throw new CodexAppServerProtocolException("Codex login cancellation did not reach a terminal state.")
             }, completion.ExpiresAt);
         }
         catch (CodexLoginNotFoundException exception)
@@ -183,6 +212,7 @@ internal sealed class CodexProviderAdapter(
         ProviderConfig provider,
         CancellationToken cancellationToken)
     {
+        await using var authenticationUse = await authenticationScope.AcquireUseAsync(cancellationToken);
         if (accountService is null)
             throw new ProviderUnavailableException(
                 "Codex native-continuation scope is unavailable.");
@@ -193,11 +223,14 @@ internal sealed class CodexProviderAdapter(
             "Codex native-continuation scope is unavailable.", cancellationToken);
         if (!account.IsAuthenticated())
             throw new ProviderUnavailableException("Codex authentication is required.");
-        // A persisted Codex thread retains its session ID across app-server restarts, and
-        // Codex uses that session ID as its Responses prompt-cache key.  Keep an identified
-        // account's scope stable across those restarts.  Authentication modes that expose no
-        // durable account identifier remain process-scoped so changing an opaque credential
-        // can never attach a previous account's native thread.
+        return BuildContinuationScope(account with { AuthenticationGeneration = authenticationUse.Generation });
+    }
+
+    private static string BuildContinuationScope(CodexAccountStatus account)
+    {
+        // Email alone cannot identify a workspace or a fresh sign-in. The owned
+        // durable generation separates successful managed replacements while
+        // preserving ordinary process restart; unresolved sign-ins admit no use.
         var email = string.IsNullOrWhiteSpace(account.Email)
             ? null
             : account.Email;
@@ -207,7 +240,8 @@ internal sealed class CodexProviderAdapter(
                 "Codex native-continuation scope is unavailable.");
         var identity = JsonSerializer.SerializeToUtf8Bytes(new
         {
-            ScopeVersion = 2,
+            ScopeVersion = 3,
+            account.AuthenticationGeneration,
             account.Type,
             Email = email,
             account.UsesCodexManagedCredentials,
@@ -336,6 +370,17 @@ internal sealed class CodexProviderAdapter(
         CancellationToken cancellationToken)
     {
         ValidateRequest(provider, request);
+        await using var authenticationUse = await authenticationScope.AcquireUseAsync(cancellationToken);
+        if (request.ContinuationScope is not null)
+        {
+            if (accountService is null)
+                throw new ProviderUnavailableException("Codex continuation authentication scope is unavailable.");
+            var account = await accountService.ReadAccountAsync(cancellationToken);
+            if (!account.IsAuthenticated()
+                || !string.Equals(request.ContinuationScope,
+                    BuildContinuationScope(account with { AuthenticationGeneration = authenticationUse.Generation }), StringComparison.Ordinal))
+                throw new ProviderUnavailableException("Codex authentication changed after continuation selection; retry with the current account.");
+        }
         var input = CodexMessageTranslator.Translate(
             request.Messages,
             resumedThread: request.ContinuationId is not null,

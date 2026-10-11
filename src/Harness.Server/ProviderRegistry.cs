@@ -7,6 +7,7 @@ internal static class ProviderTypes
     internal const string Vllm = "vllm";
     internal const string TensorFold = "tensorfold";
     internal const string Codex = "codex";
+    internal const string ClaudeCode = "claude-code";
     internal const string OpenAiSpeechToText = "openai-speech-to-text";
     internal const string OpenAiTextToSpeech = "openai-text-to-speech";
     internal const string Automatic1111 = "automatic1111";

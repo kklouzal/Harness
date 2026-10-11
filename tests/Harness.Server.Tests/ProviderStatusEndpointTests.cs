@@ -284,6 +284,10 @@ public sealed class ProviderStatusEndpointTests
 
     private sealed class StaticCodexAccountService(CodexAccountStatus status) : ICodexAccountService
     {
+        public Task<CodexLoginCompletion> CancelLoginAsync(
+            string loginId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             Task.FromResult(status);
 

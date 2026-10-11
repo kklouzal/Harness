@@ -8,7 +8,7 @@ Harness is a self-hosted agent runtime built with ASP.NET Core, PostgreSQL, and 
 
 | Area | Capabilities |
 |---|---|
-| Model execution | Provider plugins for llama.cpp, vLLM, TensorFold, and native Codex; independent provider defaults for background functions and media. |
+| Model execution | Provider plugins for llama.cpp, vLLM, TensorFold, native Codex, and native Claude Code; independent provider defaults for background functions and media. |
 | Durable work | Canonical transcripts, ordered tool results, cancellation, isolated scheduled occurrences, background jobs, timers, and bounded subagents. |
 | Workspace tools | Shell commands, interactive terminals, confined file operations, Playwright browser sessions, and persistent per-agent files. |
 | Intent and learning | Persistent hierarchical goals, explicit/factual memory, curated Wiki knowledge, and a shared **Skill Library** available to all your agents. |
@@ -61,7 +61,7 @@ Start at the [documentation index](docs/README.md). The main references are:
 
 ## Build and verify
 
-The backend targets **.NET 10**. Use **Node.js 24**, npm lockfiles, and the repository’s selected Microsoft Testing Platform runner. `global.json` selects the test runner; it does not pin a .NET SDK patch version. The execution-image toolchain is distinct from the host development toolchain.
+The backend targets **.NET 10 LTS**. Install the **10.0.401 SDK** selected by `global.json`, use **Node.js 24 LTS / npm 12.2.0** and exact npm lockfiles, and retain the selected Microsoft Testing Platform runner. The images use .NET 10.0.12 servicing releases and Node.js 24.21.0. The execution-image toolchain is distinct from the host development toolchain.
 
 ```bash
 dotnet restore Harness.slnx

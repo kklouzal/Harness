@@ -67,25 +67,16 @@ export const jsonRequest = (body: unknown, method = 'POST'): RequestInit => ({
 export function providerAuthenticationFailureMessage(
   providerName: string,
   error: unknown,
-  action: 'start' | 'poll',
 ): string {
   if (error instanceof ApiError) {
-    if (action === 'start' && error.status === 429) {
+    if (error.status === 429) {
       return `${providerName} sign-in is busy. Please try again shortly.`
-    }
-    if (action === 'poll' && error.status === 404) {
-      return `This ${providerName} sign-in session is no longer available. Start again.`
-    }
-    if (action === 'poll' && error.status === 410) {
-      return `This ${providerName} sign-in code expired. Start again.`
     }
     if (error.status === 503) {
       return `${providerName} authentication is temporarily unavailable. Please retry.`
     }
   }
-  return action === 'start'
-    ? `${providerName} sign-in could not be started. Please retry.`
-    : `${providerName} sign-in status could not be checked. Start again.`
+  return `${providerName} sign-in could not be started. Please retry.`
 }
 
 export function mergeOrdered<T extends { id: string; createdAt: string }>(

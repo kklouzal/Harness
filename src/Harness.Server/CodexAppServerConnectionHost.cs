@@ -25,6 +25,9 @@ internal sealed class CodexAppServerConnectionHost(
     private Task? _disposeTask;
     private readonly HashSet<Task> _pendingRevocations = [];
     private Exception? _lifecycleFailure;
+    // An uncertain graceful retirement retains its process and IO ownership.
+    // Host admission is poisoned, so this is bounded to one quarantined writer.
+    private CodexAppServerConnection? _quarantinedCredentialConnection;
     private bool _disposed;
 
     internal async Task<CodexAppServerConnectionLease> AcquireAsync(
@@ -32,7 +35,9 @@ internal sealed class CodexAppServerConnectionHost(
         CodexAppServerProtocol.ClientInfo clientInfo,
         TimeSpan? initializeTimeout = null,
         bool requireAuthentication = false,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        bool forAuthentication = false,
+        TimeSpan? credentialRetirementTimeout = null)
     {
         ArgumentNullException.ThrowIfNull(launchOptions);
         ArgumentNullException.ThrowIfNull(clientInfo);
@@ -53,6 +58,27 @@ internal sealed class CodexAppServerConnectionHost(
             // Recheck the owner state after taking the connection gate, before
             // any replacement startup or authentication IO.
             lock (_disposeGate) ThrowIfUnavailable();
+            if (forAuthentication && _connection is not null)
+            {
+                if (_activeLeases != 0) throw new CodexLoginCapacityException();
+                _connection.ProtectCredentialWriter();
+                try
+                {
+                    await _connection.RetireCredentialWriterAsync().WaitAsync(
+                        credentialRetirementTimeout ?? CodexAppServerClient.DefaultRequestTimeout);
+                    await CloseConnectionAsync();
+                }
+                catch (Exception failure)
+                {
+                    lock (_disposeGate)
+                    {
+                        _quarantinedCredentialConnection ??= _connection;
+                        _lifecycleFailure ??= new CodexAppServerProtocolException(
+                            "Codex prior credential writers could not be gracefully drained.", failure);
+                    }
+                    throw;
+                }
+            }
             if (_connection is not null
                 && (_connection.HasExited
                     || Volatile.Read(ref _authentication)?.IsRevoked == true
@@ -77,8 +103,31 @@ internal sealed class CodexAppServerConnectionHost(
             {
                 if (startupAdmission is not null)
                     await startupAdmission.AdmitAsync(linked.Token);
-                _connection = await client.ConnectAsync(
-                    launchOptions, clientInfo, initializeTimeout, linked.Token, Capabilities);
+                if (forAuthentication)
+                {
+                    // Publish process ownership before initialization can fail.
+                    // The connection gate excludes warmup/metadata replacement
+                    // across prior drain and this new protected initialization.
+                    _connection = client.CreateProtectedConnection(launchOptions);
+                    try
+                    {
+                        await CodexAppServerClient.InitializeConnectionAsync(
+                            _connection, clientInfo, initializeTimeout, linked.Token, Capabilities);
+                    }
+                    catch (Exception primary)
+                    {
+                        try { await CloseConnectionAsync(); }
+                        catch (Exception cleanup)
+                        {
+                            throw new CodexAppServerProtocolException("Codex protected startup and retirement failed.",
+                                new AggregateException(primary, cleanup));
+                        }
+                        throw;
+                    }
+                }
+                else
+                    _connection = await client.ConnectAsync(
+                        launchOptions, clientInfo, initializeTimeout, linked.Token, Capabilities);
                 _launchOptions = launchOptions;
                 _clientInfo = clientInfo;
                 var authentication = new ConnectionAuthentication(_connection);
@@ -319,7 +368,21 @@ internal sealed class CodexAppServerConnectionHost(
         _clientInfo = null;
         _activeLeases = 0;
         _retireRequested = false;
-        await connection.DisposeAsync();
+        try { await connection.DisposeAsync(); }
+        finally
+        {
+            if (connection.HasUnsettledProcessOwnership)
+            {
+                lock (_disposeGate)
+                {
+                    _quarantinedCredentialConnection ??= connection;
+                    _lifecycleFailure ??= new CodexAppServerProtocolException(
+                        "Codex credential writer retirement is uncertain; the shared host is unavailable.");
+                }
+            }
+        }
+        if (connection.HasUnsettledProcessOwnership)
+            throw new CodexAppServerProtocolException("Codex credential writer retirement is uncertain; the shared host is unavailable.");
     }
 
     // Single atomic value: readers never observe a known flag paired with a

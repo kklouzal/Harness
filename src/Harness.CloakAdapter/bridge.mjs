@@ -12,7 +12,7 @@ import {
   Op, VoiceMediaSession,
   assertCardMessage, encodeBotEmbed,
   channelTypeName, ffmpegResource, pcmFrameBytes,
-  parseFileRefs, parseMentions, probeVoiceRuntime, userMention,
+  parseFileRefs, parseMentions, userMention,
 } from '@cloak-software/bot-sdk'
 
 const MAX_LINE_BYTES = 8_388_608
@@ -1676,29 +1676,30 @@ function interruptVoicePlayback() {
 
 async function attachVoiceMedia(connection) {
   await detachVoiceMedia()
-  const runtime = await probeVoiceRuntime()
-  if (!runtime?.available) throw new Error(runtime?.error ?? 'Cloak voice runtime is unavailable.')
-  const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
   const owner = createVoiceResourceOwner()
   const bufferBudget = new PcmBufferBudget()
   voiceNativeOwner = owner
   let session
-  try { session = await VoiceMediaSession.attach({
-    engine: await loadHarnessVoiceEngine({ ownResource: owner.ownResource, bufferBudget,
-      onInputOwner: input => { voiceInputOwner = input } }),
-    url: connection.url,
-    token: connection.token,
-    botId: client.user.id,
-    serverId: connection.serverId,
-    voiceKey,
-    keys: client.voiceKeys,
-    deafened: connection.selfDeafened,
-    connectionReporter: client.voiceConnectionReporter(),
-    sampleRate: 48_000,
-    channels: 1,
-    receiveSampleRate: VOICE_RECEIVE_SAMPLE_RATE,
-    receiveChannels: VOICE_RECEIVE_CHANNELS,
-  }) } catch (reason) {
+  try {
+    const engine = await loadHarnessVoiceEngine({ ownResource: owner.ownResource, bufferBudget,
+      onInputOwner: input => { voiceInputOwner = input } })
+    const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
+    session = await VoiceMediaSession.attach({
+      engine,
+      url: connection.url,
+      token: connection.token,
+      botId: client.user.id,
+      serverId: connection.serverId,
+      voiceKey,
+      keys: client.voiceKeys,
+      deafened: connection.selfDeafened,
+      connectionReporter: client.voiceConnectionReporter(),
+      sampleRate: 48_000,
+      channels: 1,
+      receiveSampleRate: VOICE_RECEIVE_SAMPLE_RATE,
+      receiveChannels: VOICE_RECEIVE_CHANNELS,
+    })
+  } catch (reason) {
     try {
       await owner.cleanup()
       await voiceInputOwner?.cleanup()

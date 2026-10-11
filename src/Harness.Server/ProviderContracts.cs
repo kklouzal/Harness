@@ -64,6 +64,8 @@ internal static class ProviderTurnRequestContract
         if (!Enum.IsDefined(request.RequestLane))
             throw new ArgumentOutOfRangeException(nameof(request),
                 "Provider request lane is invalid.");
+        if (!ProviderResultContract.ValidOptionalText(request.ContinuationScope, 256))
+            throw new ArgumentException("Native continuation scope is invalid.", nameof(request));
     }
 }
 
@@ -171,7 +173,10 @@ internal static class ProviderResultContract
     {
         if (challenge is null
             || !ValidText(challenge.LoginId, MaxPresentationFieldLength)
-            || !ValidText(challenge.UserCode, MaxPresentationFieldLength)
+            || !Enum.IsDefined(challenge.FlowKind)
+            || (challenge.FlowKind == ProviderAuthenticationFlowKind.DeviceCode
+                ? !ValidText(challenge.UserCode, MaxPresentationFieldLength)
+                : challenge.UserCode is not null)
             || string.IsNullOrEmpty(challenge.VerificationUrl)
             || challenge.VerificationUrl.Length > MaxDetailLength
             || !Uri.TryCreate(challenge.VerificationUrl, UriKind.Absolute, out var verification)

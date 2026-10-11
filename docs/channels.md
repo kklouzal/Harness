@@ -25,7 +25,7 @@ No webhook/SDK implementation type leaks into generic inbox/outbox policy. Anoth
 
 ## Cloak setup and private state
 
-The checked-in bridge uses official Cloak SDK **0.5.0** and its pinned LiveKit dependencies. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
+The checked-in bridge uses official Cloak SDK **0.5.0** with the qualified injected LiveKit engine **rtc-node 1.1.0 / rtc-ffi-bindings 0.12.73**. That FFI version is the RTC package’s exact upstream dependency; independent newer FFI releases are not interchangeable. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
 
 Account state beneath `Channels:Cloak:StatePath` is isolated by owner/account UUID and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private; Harness writes its own files atomically. Back up identity and keys together, privately. Never mount that state in the execution sidecar or copy one account’s keys into another.
 

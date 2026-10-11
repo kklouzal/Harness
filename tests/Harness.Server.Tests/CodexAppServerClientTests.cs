@@ -31,7 +31,7 @@ public sealed partial class CodexAppServerClientTests
                 id = 1,
                 result = new
                 {
-                    userAgent = "codex-cli/0.149.0",
+                    userAgent = "codex-cli/0.162.1",
                     platformFamily = "unix",
                     platformOs = "linux",
                     codexHome = "/tmp/codex-home"
@@ -48,7 +48,7 @@ public sealed partial class CodexAppServerClientTests
             CodexAppServerLaunchOptions.Default, ClientInfo, TimeSpan.FromSeconds(5));
         await initialized.Task.WaitAsync(TimeSpan.FromSeconds(5));
 
-        Assert.Equal("codex-cli/0.149.0", connection.InitializeResponse!.UserAgent);
+        Assert.Equal("codex-cli/0.162.1", connection.InitializeResponse!.UserAgent);
         Assert.Equal("/tmp/codex-home", connection.InitializeResponse.CodexHome);
         Assert.Equal("codex", factory.Options!.FileName);
         Assert.Equal(["app-server", "--stdio"], factory.Options.Arguments);
@@ -553,7 +553,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "login-1",
+                loginId = "00000000-0000-4000-8000-000000000001",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -563,7 +563,7 @@ public sealed partial class CodexAppServerClientTests
         await using var service = CreateAccountService(factory);
         var result = await service.StartDeviceCodeLoginAsync();
 
-        Assert.NotEqual("login-1", result.LoginId);
+        Assert.NotEqual("00000000-0000-4000-8000-000000000001", result.LoginId);
         Assert.Equal(43, result.LoginId.Length);
         Assert.All(result.LoginId, character => Assert.True(
             char.IsAsciiLetterOrDigit(character) || character is '-' or '_'));
@@ -677,10 +677,11 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "login-1",
+                loginId = "00000000-0000-4000-8000-000000000001",
                 verificationUrl,
                 userCode
             });
+            await ReplyNativeLoginCancellationAsync(process, "00000000-0000-4000-8000-000000000001");
             await process.ServerLifetime;
         });
         await using var service = CreateAccountService(factory);
@@ -700,7 +701,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "login-1",
+                loginId = "00000000-0000-4000-8000-000000000001",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -728,7 +729,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "login-1",
+                loginId = "00000000-0000-4000-8000-000000000001",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -756,7 +757,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "login-1",
+                loginId = "00000000-0000-4000-8000-000000000001",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -765,7 +766,7 @@ public sealed partial class CodexAppServerClientTests
                 method = "account/login/completed",
                 @params = new
                 {
-                    loginId = "login-1",
+                    loginId = "00000000-0000-4000-8000-000000000001",
                     success = false,
                     error = new string('x', 4_097),
                     onboardingEntrypoint = (string?)null
@@ -773,14 +774,16 @@ public sealed partial class CodexAppServerClientTests
             });
             await process.ServerLifetime;
         });
-        await using var service = CreateAccountService(factory);
-        var started = await service.StartDeviceCodeLoginAsync();
-
-        var result = await service.PollLoginCompletionAsync(
-            started.LoginId, TimeSpan.FromSeconds(5));
-
-        Assert.Equal(CodexLoginCompletionState.Unavailable, result.State);
-        Assert.True(factory.Process!.Disposed);
+        var service = CreateAccountService(factory);
+        try
+        {
+            var started = await service.StartDeviceCodeLoginAsync();
+            var result = await service.PollLoginCompletionAsync(started.LoginId, TimeSpan.FromSeconds(5));
+            Assert.Equal(CodexLoginCompletionState.Unavailable, result.State);
+            Assert.True(factory.Process!.Disposed);
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.StartDeviceCodeLoginAsync());
+        }
+        finally { await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask()); }
     }
 
     [Fact]
@@ -803,10 +806,12 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = $"login-{ordinal}",
+                loginId = $"00000000-0000-4000-8000-{ordinal:000000000000}",
                 verificationUrl = ordinal == 1 ? "http://invalid.example.test" : "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
+            if (ordinal == 1)
+                await ReplyNativeLoginCancellationAsync(process, $"00000000-0000-4000-8000-{ordinal:000000000000}");
             await process.ServerLifetime;
         });
         await using var service = CreateAccountService(factory);
@@ -848,10 +853,11 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = $"login-{ordinal}",
+                loginId = $"00000000-0000-4000-8000-{ordinal:000000000000}",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
+            await ReplyNativeLoginCancellationAsync(process, $"00000000-0000-4000-8000-{ordinal:000000000000}");
             await process.ServerLifetime;
         });
         var service = CreateAccountService(factory);
@@ -889,10 +895,11 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = $"login-{ordinal}",
+                loginId = $"00000000-0000-4000-8000-{ordinal:000000000000}",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
+            await ReplyNativeLoginCancellationAsync(process, $"00000000-0000-4000-8000-{ordinal:000000000000}");
             await process.ServerLifetime;
         });
         var service = CreateAccountService(factory);
@@ -920,7 +927,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "protocol-login",
+                loginId = "00000000-0000-4000-8000-000000000002",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -935,6 +942,301 @@ public sealed partial class CodexAppServerClientTests
         await Assert.ThrowsAsync<CodexLoginCapacityException>(() =>
             service.StartDeviceCodeLoginAsync());
         Assert.Single(sessions.Select(session => session.LoginId).Distinct());
+    }
+
+    [Theory]
+    [InlineData("")]
+    [InlineData("not-a-native-uuid")]
+    [InlineData("00000000000040008000000000000001")]
+    [InlineData("{00000000-0000-4000-8000-000000000001}")]
+    [InlineData("AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA")]
+    public async Task InvalidNativeLoginIdsNeverBecomePublicSessionsOrAdmitReplacement(string nativeId)
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = nativeId,
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            await process.ServerLifetime;
+        });
+        var service = CreateAccountService(factory);
+        try
+        {
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.StartDeviceCodeLoginAsync());
+            Assert.Empty(PrivateField<System.Collections.IDictionary>(service, "_loginSessions"));
+            Assert.True(factory.Process!.Disposed);
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.StartDeviceCodeLoginAsync());
+        }
+        finally { await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask()); }
+    }
+
+    [Theory]
+    [InlineData(-32600)]
+    [InlineData(-32603)]
+    public async Task AuthoritativeNativeStartRejectionAllowsSafeNewAttempt(int rejectionCode)
+    {
+        var factory = new CountingFakeProcessFactory(async (ordinal, process) =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "codex-test",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
+            });
+            using var initialized = await process.ReadClientMessageAsync();
+            using var start = await process.ReadClientMessageAsync();
+            if (ordinal == 1)
+                await process.WriteServerMessageAsync(new
+                {
+                    id = start.RootElement.GetProperty("id").GetInt64(),
+                    error = new { code = rejectionCode, message = "device login rejected before spawn" }
+                });
+            else
+                await ReplyAsync(process, start, new
+                {
+                    type = "chatgptDeviceCode",
+                    loginId = "00000000-0000-4000-8000-000000000002",
+                    verificationUrl = "https://auth.example.test/device",
+                    userCode = "ABCD-EFGH"
+                });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var rejection = await Assert.ThrowsAsync<CodexAppServerRemoteException>(() => service.StartDeviceCodeLoginAsync());
+        Assert.Equal(rejectionCode, rejection.Code);
+        var next = await service.StartDeviceCodeLoginAsync();
+        Assert.Equal(43, next.LoginId.Length);
+        Assert.Equal(2, factory.StartCount);
+    }
+
+    [Fact]
+    public async Task MalformedNativeRejectionNeverActsAsProofOfUnstartedWriter()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await process.WriteServerMessageAsync(new
+            {
+                id = start.RootElement.GetProperty("id").GetInt64(),
+                error = new { code = -32600 }
+            });
+            await process.ServerLifetime;
+        });
+        var service = CreateAccountService(factory);
+        try
+        {
+            var malformed = await Assert.ThrowsAsync<CodexAppServerRemoteException>(() => service.StartDeviceCodeLoginAsync());
+            Assert.Equal(0, malformed.Code);
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.StartDeviceCodeLoginAsync());
+        }
+        finally { await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask()); }
+    }
+
+    [Fact]
+    public async Task LoginCancellationCoalescesJoinsNativeExitAndInspectsFreshAccount()
+    {
+        var cancelReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completeCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelCount = 0;
+        var starts = 0;
+        var inspectedEmail = "";
+        var factory = InitializedFactory(async process =>
+        {
+            var ordinal = Interlocked.Increment(ref starts);
+            if (ordinal % 2 != 0)
+            {
+                using var initialAccount = await process.ReadClientMessageAsync();
+                Assert.Equal("account/read", initialAccount.RootElement.GetProperty("method").GetString());
+                inspectedEmail = ordinal == 1 ? "existing@example.test" : "changed@example.test";
+                await ReplyAsync(process, initialAccount, new
+                {
+                    account = new { type = "chatgpt", email = inspectedEmail, planType = "plus" },
+                    requiresOpenaiAuth = true
+                });
+            }
+            else
+            {
+                var protocolId = $"00000000-0000-4000-8000-{ordinal / 2:000000000000}";
+                using var start = await process.ReadClientMessageAsync();
+                Assert.Equal("account/login/start", start.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, start, new
+                {
+                    type = "chatgptDeviceCode",
+                    loginId = protocolId,
+                    verificationUrl = "https://auth.example.test/device",
+                    userCode = "ABCD-EFGH"
+                });
+                using var cancel = await process.ReadClientMessageAsync();
+                Assert.Equal("account/login/cancel", cancel.RootElement.GetProperty("method").GetString());
+                Assert.Equal(protocolId, cancel.RootElement.GetProperty("params").GetProperty("loginId").GetString());
+                Interlocked.Increment(ref cancelCount);
+                await ReplyAsync(process, cancel, new { status = "canceled" });
+                if (ordinal == 2)
+                {
+                    cancelReceived.SetResult();
+                    await completeCancellation.Task;
+                }
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "account/login/completed",
+                    @params = new { loginId = protocolId, success = false, error = "Login was not completed" }
+                });
+            }
+            await process.ServerLifetime;
+        });
+        var scope = new TestCodexAuthenticationScopeStore();
+        await using var service = CreateAccountService(factory, authenticationScope: scope);
+        Assert.True((await service.ReadAccountAsync()).IsAuthenticated());
+        var originalProcess = factory.Process!;
+        var started = await service.StartDeviceCodeLoginAsync();
+        var cancellations = Enumerable.Range(0, 8).Select(_ => service.CancelLoginAsync(started.LoginId)).ToArray();
+        try
+        {
+            await cancelReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.All(cancellations, task => Assert.False(task.IsCompleted));
+            await Assert.ThrowsAsync<CodexLoginCapacityException>(() => service.StartDeviceCodeLoginAsync());
+        }
+        finally { completeCancellation.TrySetResult(); }
+        var results = await Task.WhenAll(cancellations).WaitAsync(TimeSpan.FromSeconds(5));
+        Assert.All(results, result => Assert.Equal(CodexLoginCompletionState.Cancelled, result.State));
+        Assert.Equal(1, cancelCount);
+        Assert.True(originalProcess.Disposed);
+        Assert.False(originalProcess.KillCalled);
+        Assert.NotSame(originalProcess, factory.Process);
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => scope.ReadGenerationAsync());
+        Assert.Equal("changed@example.test", inspectedEmail);
+        Assert.Equal(CodexLoginCompletionState.Cancelled, (await service.CancelLoginAsync(started.LoginId)).State);
+        var replacement = await service.StartDeviceCodeLoginAsync();
+        Assert.NotEqual(started.LoginId, replacement.LoginId);
+        Assert.Equal(CodexLoginCompletionState.Cancelled, (await service.CancelLoginAsync(replacement.LoginId)).State);
+        Assert.Equal(2, cancelCount);
+        Assert.Equal(5, starts);
+    }
+
+    [Fact]
+    public async Task CancellingHttpWaitDoesNotAbandonOwnedNativeLoginCancellation()
+    {
+        var cancelReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var finish = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var factory = InitializedFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = "00000000-0000-4000-8000-000000000001",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            using var cancel = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, cancel, new { status = "canceled" });
+            cancelReceived.SetResult();
+            await finish.Task;
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new { loginId = "00000000-0000-4000-8000-000000000001", success = false }
+            });
+            await process.ServerLifetime;
+        }, recoveredAccount: new(null, null, null, null, true));
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+        using var cancellation = new CancellationTokenSource();
+        var caller = service.CancelLoginAsync(started.LoginId, cancellation.Token);
+        try
+        {
+            await cancelReceived.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            cancellation.Cancel();
+            await Assert.ThrowsAnyAsync<OperationCanceledException>(() => caller);
+            Assert.False(factory.Process!.Disposed);
+        }
+        finally { finish.TrySetResult(); }
+        Assert.Equal(CodexLoginCompletionState.Cancelled,
+            (await service.CancelLoginAsync(started.LoginId).WaitAsync(TimeSpan.FromSeconds(5))).State);
+        Assert.True(factory.Process!.Disposed);
+    }
+
+    [Theory]
+    [InlineData("unknown", true)]
+    [InlineData("canceled", false)]
+    public async Task UncertainNativeCancellationContainsProcessAndBlocksReplacement(
+        string status, bool malformed)
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = "00000000-0000-4000-8000-000000000001",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            using var cancel = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, cancel, new { status });
+            await process.ServerLifetime;
+        });
+        var service = CreateAccountService(factory, loginCancelTimeout: TimeSpan.FromSeconds(1));
+        var started = await service.StartDeviceCodeLoginAsync();
+        var result = await service.CancelLoginAsync(started.LoginId).WaitAsync(TimeSpan.FromSeconds(15));
+        Assert.Equal(CodexLoginCompletionState.Unavailable, result.State);
+        Assert.False(factory.Process!.KillCalled);
+        Assert.True(factory.Process.Disposed);
+        var error = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.StartDeviceCodeLoginAsync());
+        Assert.Contains("lifecycle cleanup failed", error.Message, StringComparison.Ordinal);
+        IEnumerable<Exception> causes = error.InnerException is AggregateException aggregate
+            ? aggregate.Flatten().InnerExceptions
+            : [error.InnerException!];
+        Assert.Contains(causes, cause => cause.GetType() ==
+            (malformed ? typeof(CodexAppServerProtocolException) : typeof(TimeoutException)));
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask());
+    }
+
+    [Fact]
+    public async Task LoginSuccessWinningCancellationRaceRemainsSuccessful()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = "00000000-0000-4000-8000-000000000001",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            using var cancel = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, cancel, new { status = "notFound" });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new { loginId = "00000000-0000-4000-8000-000000000001", success = true }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/updated",
+                @params = new { authMode = "chatgpt", planType = "pro" }
+            });
+            using var account = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, account, new
+            {
+                account = new { type = "chatgpt", email = "new@example.test", planType = "pro" },
+                requiresOpenaiAuth = true
+            });
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+        Assert.Equal(CodexLoginCompletionState.Succeeded,
+            (await service.CancelLoginAsync(started.LoginId)).State);
+        Assert.False(factory.Process!.Disposed);
     }
 
     [Fact]
@@ -1039,7 +1341,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "login-1",
+                loginId = "00000000-0000-4000-8000-000000000001",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -1048,7 +1350,17 @@ public sealed partial class CodexAppServerClientTests
             await process.WriteServerMessageAsync(new
             {
                 method = "account/login/completed",
-                @params = new { loginId = "login-1", success = true, error = (string?)null, onboardingEntrypoint = "life_sciences" }
+                @params = new { loginId = (string?)null, success = true }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new { loginId = "00000000-0000-4000-8000-000000000001", success = true, error = (string?)null, onboardingEntrypoint = "life_sciences" }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/updated",
+                @params = new { authMode = "chatgpt", planType = "plus" }
             });
             using var account = await process.ReadClientMessageAsync();
             Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
@@ -1069,6 +1381,84 @@ public sealed partial class CodexAppServerClientTests
         Assert.Equal(CodexLoginCompletionState.Succeeded, result.State);
     }
 
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task SuccessfulLoginWaitsForNativeAccountReloadBeforeReadingNewIdentity(bool alreadyAuthenticated)
+    {
+        var completionSent = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseReload = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task<JsonDocument>? accountRead = null;
+        var observedEmail = "";
+        var factory = InitializedFactory(async process =>
+        {
+            using var start = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, start, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = "00000000-0000-4000-8000-000000000003",
+                verificationUrl = "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            // An old update must not qualify the subsequent successful login.
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/updated",
+                @params = new { authMode = "chatgpt", planType = "plus" }
+            });
+            await process.WriteServerMessageAsync(new
+            {
+                method = "account/login/completed",
+                @params = new { loginId = "00000000-0000-4000-8000-000000000003", success = true }
+            });
+            accountRead = process.ReadClientMessageAsync();
+            completionSent.SetResult();
+            await releaseReload.Task;
+            // Reading before this update would return the pre-reload identity.
+            if (accountRead.IsCompleted)
+            {
+                using var premature = await accountRead;
+                observedEmail = alreadyAuthenticated ? "old@example.test" : "";
+                await ReplyAsync(process, premature, new
+                {
+                    account = alreadyAuthenticated
+                        ? new { type = "chatgpt", email = "old@example.test", planType = "plus" }
+                        : null,
+                    requiresOpenaiAuth = true
+                });
+            }
+            else
+            {
+                await process.WriteServerMessageAsync(new
+                {
+                    method = "account/updated",
+                    @params = new { authMode = "chatgpt", planType = "pro" }
+                });
+                using var refreshed = await accountRead;
+                observedEmail = "new@example.test";
+                await ReplyAsync(process, refreshed, new
+                {
+                    account = new { type = "chatgpt", email = "new@example.test", planType = "pro" },
+                    requiresOpenaiAuth = true
+                });
+            }
+            await process.ServerLifetime;
+        });
+        await using var service = CreateAccountService(factory);
+        var started = await service.StartDeviceCodeLoginAsync();
+        try
+        {
+            await completionSent.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Equal(CodexLoginCompletionState.Pending,
+                (await service.PollLoginCompletionAsync(started.LoginId, TimeSpan.FromMilliseconds(100))).State);
+            Assert.False(accountRead!.IsCompleted);
+        }
+        finally { releaseReload.TrySetResult(); }
+        Assert.Equal(CodexLoginCompletionState.Succeeded,
+            (await service.PollLoginCompletionAsync(started.LoginId, TimeSpan.FromSeconds(5))).State);
+        Assert.Equal("new@example.test", observedEmail);
+    }
+
     [Fact]
     public async Task LoginExpiryCleanupIsJoinedOutsideAdmissionGateDuringDisposal()
     {
@@ -1079,7 +1469,7 @@ public sealed partial class CodexAppServerClientTests
             await ReplyAsync(process, request, new
             {
                 type = "chatgptDeviceCode",
-                loginId = "expiring-login",
+                loginId = "00000000-0000-4000-8000-000000000004",
                 verificationUrl = "https://auth.example.test/device",
                 userCode = "ABCD-EFGH"
             });
@@ -1087,10 +1477,10 @@ public sealed partial class CodexAppServerClientTests
             await process.WriteServerMessageAsync(new
             {
                 method = "account/login/completed",
-                @params = new { loginId = "expiring-login", success = false, error = "declined" }
+                @params = new { loginId = "00000000-0000-4000-8000-000000000004", success = false, error = "declined" }
             });
             await process.ServerLifetime;
-        });
+        }, recoveredAccount: new(null, null, null, null, true));
         using var clock = new ExpiringLoginTimeProvider();
         var service = CreateAccountService(factory, clock);
         var gate = typeof(CodexAccountService).GetField("_loginAdmissionGate",
@@ -1189,17 +1579,36 @@ public sealed partial class CodexAppServerClientTests
     }
 
     private static CodexAccountService CreateAccountService(
-        ICodexAppServerProcessFactory factory, TimeProvider? timeProvider = null)
+        ICodexAppServerProcessFactory factory, TimeProvider? timeProvider = null,
+        TimeSpan? loginCancelTimeout = null, ICodexAuthenticationScopeStore? authenticationScope = null)
     {
-        var client = new CodexAppServerClient(factory);
+        var client = new CodexAppServerClient(new AuthenticationFixtureProcessFactory(factory));
         return new(new CodexAppServerConnectionHost(client), new CodexSettings(
-                "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0"),
-            timeProvider ?? TimeProvider.System);
+                "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.162.1"),
+            timeProvider ?? TimeProvider.System,
+            authenticationScope ?? new TestCodexAuthenticationScopeStore(), loginCancelTimeout);
     }
 
-    private static FakeProcessFactory InitializedFactory(Func<FakeProcess, Task> afterInitialize) =>
-        new(async process =>
+    private static async Task ReplyNativeLoginCancellationAsync(FakeProcess process, string protocolLoginId)
+    {
+        using var cancel = await process.ReadClientMessageAsync();
+        Assert.Equal("account/login/cancel", cancel.RootElement.GetProperty("method").GetString());
+        Assert.Equal(protocolLoginId, cancel.RootElement.GetProperty("params").GetProperty("loginId").GetString());
+        await ReplyAsync(process, cancel, new { status = "canceled" });
+        await process.WriteServerMessageAsync(new
         {
+            method = "account/login/completed",
+            @params = new { loginId = protocolLoginId, success = false }
+        });
+    }
+
+    private static FakeProcessFactory InitializedFactory(
+        Func<FakeProcess, Task> afterInitialize, CodexAccountStatus? recoveredAccount = null)
+    {
+        var starts = 0;
+        return new(async process =>
+        {
+            if (Interlocked.Increment(ref starts) > 1) process.AutomaticAccountStatus = recoveredAccount;
             using var initialize = await process.ReadClientMessageAsync();
             await process.WriteServerMessageAsync(new
             {
@@ -1216,6 +1625,7 @@ public sealed partial class CodexAppServerClientTests
             Assert.Equal("initialized", initialized.RootElement.GetProperty("method").GetString());
             await afterInitialize(process);
         });
+    }
 
 
     [Fact]
@@ -1529,9 +1939,9 @@ public sealed partial class CodexAppServerClientTests
         var client = new CodexAppServerClient(factory);
         var host = new CodexAppServerConnectionHost(client);
         var settings = new CodexSettings(
-            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.149.0");
+            "/usr/local/bin/codex", "/var/lib/harness/codex", "codex-cli 0.162.1");
         await using var accountService = new CodexAccountService(
-            host, settings, TimeProvider.System);
+            host, settings, TimeProvider.System, new TestCodexAuthenticationScopeStore());
         var runtime = new CodexAppServerRuntime(host);
 
         var account = await accountService.ReadAccountAsync();
@@ -2945,6 +3355,7 @@ public sealed partial class CodexAppServerClientTests
             "features.browser_use_full_cdp_access",
             "features.computer_use",
             "features.default_mode_request_user_input",
+            "features.deferred_executor",
             "features.goals",
             "features.image_generation",
             "features.in_app_browser",
@@ -2954,6 +3365,7 @@ public sealed partial class CodexAppServerClientTests
             "features.remote_plugin",
             "features.shell_tool",
             "features.standalone_web_search",
+            "features.stable_environment_tools",
             "features.tool_suggest",
             "features.unified_exec",
             "features.view_image",
@@ -3133,6 +3545,60 @@ public sealed partial class CodexAppServerClientTests
         }
     }
 
+    private sealed class UnsettledFakeProcessFactory(ICodexAppServerProcessFactory inner) : ICodexAppServerProcessFactory
+    {
+        internal int StartCount { get; private set; }
+        internal UnsettledFakeProcess? Process { get; private set; }
+        public ICodexAppServerProcess Start(CodexAppServerLaunchOptions options)
+        {
+            StartCount++;
+            return Process = new UnsettledFakeProcess((FakeProcess)inner.Start(options));
+        }
+    }
+
+    private sealed class AuthenticationFixtureProcessFactory(ICodexAppServerProcessFactory inner) : ICodexAppServerProcessFactory
+    {
+        public ICodexAppServerProcess Start(CodexAppServerLaunchOptions options)
+        {
+            var process = inner.Start(options);
+            if (process is FakeProcess fake) fake.AuthenticationGracefulClosure = true;
+            else if (process is UnsettledFakeProcess unsettled) unsettled.EnableAuthenticationGracefulClosure();
+            return process;
+        }
+    }
+
+    // Independent process oracle: Kill is only a request, and native exit and
+    // disposal stay pending until the fixture explicitly releases this writer.
+    private sealed class UnsettledFakeProcess(FakeProcess inner) : ICodexAppServerProcess
+    {
+        private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public Stream StandardInput => inner.StandardInput;
+        public Stream StandardOutput => inner.StandardOutput;
+        public Stream StandardError => inner.StandardError;
+        private readonly TaskCompletionSource<int> _actualExit = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public bool HasExited => _actualExit.Task.IsCompleted;
+        public int? ExitCode => _actualExit.Task.IsCompletedSuccessfully ? _actualExit.Task.Result : null;
+        internal bool KillCalled { get; private set; }
+        internal bool Disposed => _disposed.Task.IsCompletedSuccessfully;
+        internal void EnableAuthenticationGracefulClosure() => inner.AuthenticationGracefulClosure = true;
+        public Task WaitForExitAsync(CancellationToken cancellationToken) => _actualExit.Task.WaitAsync(cancellationToken);
+        public void Kill() => KillCalled = true;
+        public async ValueTask DisposeAsync()
+        {
+            await _release.Task;
+            await inner.DisposeAsync();
+            _disposed.TrySetResult();
+        }
+        internal async Task ReleaseAsync()
+        {
+            inner.Kill();
+            _actualExit.TrySetResult(0);
+            _release.TrySetResult();
+            await _disposed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+    }
+
     private sealed class FakeProcessFactory(Func<FakeProcess, Task> server) : ICodexAppServerProcessFactory
     {
         internal CodexAppServerLaunchOptions? Options { get; private set; }
@@ -3155,6 +3621,9 @@ public sealed partial class CodexAppServerClientTests
         private readonly CancellationTokenSource _serverLifetime = new();
         private readonly StreamReader _clientReader;
         private readonly Task _serverTask;
+        internal CodexAccountStatus? AutomaticAccountStatus { get; set; }
+        internal int AccountReadCount { get; private set; }
+        internal bool AuthenticationGracefulClosure { get; set; }
 
         internal FakeProcess(Func<FakeProcess, Task> server)
         {
@@ -3172,7 +3641,19 @@ public sealed partial class CodexAppServerClientTests
         public int? ExitCode => _exit.Task.IsCompletedSuccessfully ? _exit.Task.Result : null;
         internal bool KillCalled { get; private set; }
         internal bool Disposed { get; private set; }
-        internal Task ServerLifetime => Task.Delay(Timeout.InfiniteTimeSpan, _serverLifetime.Token);
+        internal Task ServerLifetime => AuthenticationGracefulClosure
+            ? WaitForClientClosureAsync()
+            : Task.Delay(Timeout.InfiniteTimeSpan, _serverLifetime.Token);
+
+        private async Task WaitForClientClosureAsync()
+        {
+            while (await _clientReader.ReadLineAsync(_serverLifetime.Token) is { } line)
+            {
+                using var message = JsonDocument.Parse(line);
+                if (!await ReplyAutomaticDefaultAsync(message))
+                    throw new InvalidOperationException("Unexpected native request while the fixture awaited process closure.");
+            }
+        }
 
         internal async Task<JsonDocument> ReadClientMessageAsync()
         {
@@ -3183,6 +3664,24 @@ public sealed partial class CodexAppServerClientTests
                 var message = JsonDocument.Parse(line);
                 try
                 {
+                    if (message.RootElement.TryGetProperty("method", out var method)
+                        && method.GetString() == "account/read" && AutomaticAccountStatus is { } account)
+                    {
+                        AccountReadCount++;
+                        await ReplyAsync(this, message, new
+                        {
+                            account = account.Type is null ? null : new
+                            {
+                                type = account.Type,
+                                email = account.Email,
+                                planType = account.PlanType,
+                                usesCodexManagedCredentials = account.UsesCodexManagedCredentials
+                            },
+                            requiresOpenaiAuth = account.RequiresOpenaiAuth
+                        });
+                        message.Dispose();
+                        continue;
+                    }
                     if (!await ReplyAutomaticDefaultAsync(message)) return message;
                 }
                 catch
@@ -3254,8 +3753,18 @@ public sealed partial class CodexAppServerClientTests
 
         private async Task RunServerAsync(Func<FakeProcess, Task> server)
         {
-            try { await server(this); }
+            try
+            {
+                await server(this);
+                if (AuthenticationGracefulClosure) await ExitAsync(0);
+            }
             catch (OperationCanceledException) when (_serverLifetime.IsCancellationRequested) { }
+            catch (EndOfStreamException) when (AuthenticationGracefulClosure)
+            {
+                // Native stdio EOF is normal shutdown even when the script
+                // awaited the next RPC; no requested RPC result is fabricated.
+                await ExitAsync(0);
+            }
             catch (Exception exception)
             {
                 _exit.TrySetException(exception);

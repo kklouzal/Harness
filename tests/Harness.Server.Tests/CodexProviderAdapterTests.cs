@@ -149,7 +149,7 @@ public sealed class CodexProviderAdapterTests
             contextService, new ProviderStatusProbe(httpFactory), new OpenAiChatTransport(httpFactory),
             embeddingTransport);
         var codex = new CodexProviderAdapter(
-            new RecordingRuntime(), new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"));
+            new RecordingRuntime(), new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var catalog = new ProviderAdapterCatalog([llamaCpp, vllm, codex]);
 
         Assert.Same(llamaCpp, catalog.ResolvePlugin(ProviderTypes.LlamaCpp));
@@ -225,7 +225,7 @@ public sealed class CodexProviderAdapterTests
             ]
         };
         var adapter = new CodexProviderAdapter(new RecordingRuntime(),
-            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(), service);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
             ProviderTypes.Codex, null, selectedModel, TimeSpan.FromSeconds(5), true, 0);
 
@@ -252,7 +252,7 @@ public sealed class CodexProviderAdapterTests
         };
         var runtime = new RecordingRuntime();
         var adapter = new CodexProviderAdapter(runtime,
-            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(), service);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
             ProviderTypes.Codex, null, "no-text", TimeSpan.FromSeconds(5), true, 0);
 
@@ -274,7 +274,7 @@ public sealed class CodexProviderAdapterTests
             ]
         };
         var adapter = new CodexProviderAdapter(new RecordingRuntime(),
-            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(), service);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
             ProviderTypes.Codex, null, "shared", TimeSpan.FromSeconds(5), true, 0);
 
@@ -286,7 +286,7 @@ public sealed class CodexProviderAdapterTests
     public async Task NativeModelVisualSupportPreservesUnknownTransportAndCallerCancellation()
     {
         var adapter = new CodexProviderAdapter(new RecordingRuntime(),
-            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"));
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
             ProviderTypes.Codex, null, "not-declared", TimeSpan.FromSeconds(5), true, 0);
         var support = await adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken);
@@ -308,7 +308,7 @@ public sealed class CodexProviderAdapterTests
             ModelFailure = new TimeoutException("Synthetic model catalog deadline")
         };
         var adapter = new CodexProviderAdapter(new RecordingRuntime(),
-            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(), service);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
             ProviderTypes.Codex, null, "text-only", TimeSpan.FromSeconds(5), true, 0);
         await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
@@ -346,7 +346,7 @@ public sealed class CodexProviderAdapterTests
             Models = [model]
         };
         var adapter = new CodexProviderAdapter(new RecordingRuntime(),
-            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(), service);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
             ProviderTypes.Codex, null, "not-declared", TimeSpan.FromSeconds(5), true, 0);
 
@@ -366,7 +366,7 @@ public sealed class CodexProviderAdapterTests
         using var schemaDocument = JsonDocument.Parse("{\"type\":\"object\",\"required\":[\"q\"]}");
         var runtime = new RecordingRuntime(argumentsDocument.RootElement.Clone());
         var adapter = new CodexProviderAdapter(
-            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
@@ -464,7 +464,7 @@ public sealed class CodexProviderAdapterTests
         using var schema = JsonDocument.Parse("{\"type\":\"object\"}");
         var runtime = new RecordingRuntime(arguments.RootElement.Clone());
         var adapter = new CodexProviderAdapter(
-            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
@@ -494,7 +494,7 @@ public sealed class CodexProviderAdapterTests
         var runtime = new RecordingRuntime(
             usage: new HarnessTurnUsage(200, 12, 160, 20));
         var adapter = new CodexProviderAdapter(
-            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
@@ -520,7 +520,7 @@ public sealed class CodexProviderAdapterTests
         };
         var adapter = new CodexProviderAdapter(
             new RecordingRuntime(),
-            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"),
+            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(),
             accountService);
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Codex subscription", ProviderTypes.Codex,
@@ -570,7 +570,7 @@ public sealed class CodexProviderAdapterTests
         };
         var adapter = new CodexProviderAdapter(
             new RecordingRuntime(),
-            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"),
+            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore(),
             accountService);
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Codex API key", ProviderTypes.Codex,
@@ -593,7 +593,7 @@ public sealed class CodexProviderAdapterTests
     {
         var runtime = new RecordingRuntime();
         var adapter = new CodexProviderAdapter(
-            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+            runtime, new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
@@ -623,7 +623,7 @@ public sealed class CodexProviderAdapterTests
     {
         var runtime = new RecordingRuntime();
         var adapter = new CodexProviderAdapter(runtime,
-            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.149.0"));
+            new CodexSettings("/opt/codex", "/state/codex", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
             null, "gpt-codex", TimeSpan.FromSeconds(42), true, 0);
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(GeneratedImageSanitizerTests.CreatePng(false)));
@@ -636,6 +636,64 @@ public sealed class CodexProviderAdapterTests
         Assert.Collection(runtime.ToolResponse!.ContentItems,
             item => Assert.Equal("visual receipt", item.Text),
             item => { Assert.Equal("inputImage", item.Type); Assert.Equal(image.DataUrl, item.ImageUrl); });
+    }
+
+    [Fact]
+    public async Task SameEmailVerifiedReplacementChangesManagedContinuationScope()
+    {
+        var store = new TestCodexAuthenticationScopeStore();
+        var account = new MutableAccountService
+        { Status = new("chatgpt", "owner@example.test", "plus", true, true, "runtime") };
+        var runtime = new RecordingRuntime();
+        var adapter = new CodexProviderAdapter(runtime, new("/unused", "/unused", "codex-cli 0.162.1"), store, account);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
+            null, "test", TimeSpan.FromSeconds(42), true, 0);
+        var prior = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
+        var attempt = await store.BeginLoginAsync();
+        await store.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Succeeded);
+        account.Status = account.Status with { AuthenticationGeneration = 1 };
+        var current = await adapter.GetContinuationScopeAsync(provider, CancellationToken.None);
+        Assert.NotEqual(prior, current);
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.ExecuteTurnAsync(provider,
+            new([HarnessMessage.User("continue")], provider.Model, ContinuationId: "old-thread", ContinuationScope: prior),
+            CancellationToken.None));
+        Assert.Null(runtime.Execution);
+    }
+
+    [Fact]
+    public async Task AcceptedNativeExecutionHoldsSharedAuthenticationUseThroughCompletion()
+    {
+        var store = new TestCodexAuthenticationScopeStore();
+        var runtime = new HeldRuntime();
+        var adapter = new CodexProviderAdapter(runtime, new("/unused", "/unused", "codex-cli 0.162.1"), store);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,
+            null, "test", TimeSpan.FromSeconds(42), true, 0);
+        var run = adapter.ExecuteTurnAsync(provider, new([HarnessMessage.User("task")], provider.Model), CancellationToken.None);
+        try
+        {
+            await runtime.Entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<CodexLoginCapacityException>(() => store.BeginLoginAsync());
+        }
+        finally { runtime.Release.TrySetResult(); }
+        await run;
+        var attempt = await store.BeginLoginAsync();
+        await store.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unchanged);
+    }
+
+    private sealed class HeldRuntime : ICodexAppServerRuntime
+    {
+        internal TaskCompletionSource Entered { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource Release { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task<CodexAppServerResult> ExecuteAsync(CodexAppServerLaunchOptions launchOptions,
+            CodexAppServerProtocol.ClientInfo clientInfo, CodexAppServerExecution execution,
+            Func<CodexAppServerProtocol.DynamicToolCallParams, CancellationToken, Task<CodexAppServerProtocol.DynamicToolCallResponse>>? dynamicToolHandler = null,
+            TimeSpan? timeout = null, Func<string, ValueTask>? onContentDelta = null,
+            Func<string, ValueTask>? onReasoningDelta = null, CancellationToken cancellationToken = default)
+        {
+            Entered.TrySetResult();
+            await Release.Task.WaitAsync(cancellationToken);
+            return new("thread", "turn", "completed", "answer", "", []);
+        }
     }
 
     private sealed class RecordingRuntime(
@@ -698,6 +756,10 @@ public sealed class CodexProviderAdapterTests
         internal IReadOnlyList<CodexAppServerProtocol.Model>? Models { get; init; }
         internal Exception? ModelFailure { get; init; }
         internal List<bool?> IncludeHiddenRequests { get; } = [];
+
+        public Task<CodexLoginCompletion> CancelLoginAsync(
+            string loginId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
 
         public Task<CodexAccountStatus> ReadAccountAsync(
             CancellationToken cancellationToken = default) => Task.FromResult(Status);

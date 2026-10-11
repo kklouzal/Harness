@@ -1,4 +1,4 @@
-import { isRecord } from './jsonValues.ts'
+import { isRecord, isServerTrimmed } from './jsonValues.ts'
 export type ProviderAccount = {
   authenticated: boolean
   accountType: string | null
@@ -6,14 +6,16 @@ export type ProviderAccount = {
   planType: string | null
 }
 
+type ProviderAuthenticationFlow = { flowKind: 'deviceCode'; userCode: string }
+  | { flowKind: 'browserAuthorizationCode'; userCode: null }
+
 export type ProviderAuthenticationChallenge = {
   loginId: string
   verificationUrl: string
-  userCode: string
   expiresAt: string
   maxWaitSeconds: number
   pollIntervalSeconds: number
-}
+} & ProviderAuthenticationFlow
 
 type ProviderAuthenticationPoll = {
   status: 'pending' | 'succeeded' | 'failed'
@@ -21,11 +23,55 @@ type ProviderAuthenticationPoll = {
   error: string | null
 }
 
+export function decodeProviderAuthenticationCancellation(value: unknown): 'cancelled' | 'succeeded' | 'failed' {
+  if (!isRecord(value) || (value.status !== 'cancelled' && value.status !== 'succeeded' && value.status !== 'failed')) {
+    throw new Error('Provider authentication cancellation response was invalid.')
+  }
+  return value.status
+}
+
+export function decodeProviderAuthenticationExpiredCancellation(value: unknown): 'expired' {
+  if (decodeProviderAuthenticationRetired(value) !== 'expired') {
+    throw new Error('Provider authentication expiry response was invalid.')
+  }
+  return 'expired'
+}
+
+export function decodeProviderAuthenticationRetired(value: unknown): 'expired' | 'cancelled' {
+  if (!isRecord(value) || (value.status !== 'expired' && value.status !== 'cancelled')) {
+    throw new Error('Provider authentication retirement response was invalid.')
+  }
+  isoTimestamp(value.expiresAt, 'login expiry')
+  return value.status
+}
+
+export const maxProviderAuthorizationCodeLength = 4_096
+
+export function validateProviderAuthorizationCode(value: string): string | null {
+  if (value.length === 0) return 'Enter the full authorization code.'
+  if (value.length > maxProviderAuthorizationCodeLength) return `Authorization codes must be at most ${maxProviderAuthorizationCodeLength.toLocaleString('en-US')} characters.`
+  if (!isServerTrimmed(value) || /[\u0000-\u001f\u007f-\u009f]/.test(value)) {
+    return 'Paste the authorization code as one line without surrounding whitespace or control characters.'
+  }
+  if (/[\uD800-\uDFFF]/u.test(value)) return 'The authorization code contains invalid text. Paste the full code from the provider again.'
+  return null
+}
+
 
 // Plugin-neutral server bounds (ProviderResultContract): presentation fields, login IDs and
 // user codes up to 1,024 UTF-16 units; verification URLs up to 4,096.
 const maxPresentationFieldLength = 1_024
 const maxVerificationUrlLength = 4_096
+const dateTimeOffsetWirePattern = /^([0-9]{4})-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):([0-5][0-9]):([0-5][0-9])(?:\.([0-9]{1,7}))?(Z|([+-])([0-9]{2}):([0-9]{2}))$/
+const gregorianMonthDays = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31] as const
+
+// DateTimeOffset preserves up to seven fractional digits. ECMAScript's
+// standardized Date format uses milliseconds; normalize only the duration /
+// presentation copy, retaining the original validated timestamp in the DTO.
+function timestampForMilliseconds(timestamp: string): string {
+  return timestamp.replace(/\.([0-9]{1,7})(Z|[+-][0-9]{2}:[0-9]{2})$/, (_match, fraction: string, zone: string) =>
+    `.${fraction.padEnd(3, '0').slice(0, 3)}${zone}`)
+}
 
 function boundedString(value: unknown, label: string, maximum: number): string {
   if (typeof value !== 'string' || value.length === 0 || value.length > maximum) {
@@ -48,9 +94,22 @@ function boundedInteger(value: unknown, label: string, minimum: number, maximum:
 
 function isoTimestamp(value: unknown, label: string): string {
   const timestamp = boundedString(value, label, 100)
-  const milliseconds = Date.parse(timestamp)
-  if (!Number.isFinite(milliseconds)) throw new Error(`Provider ${label} response was invalid.`)
-  return new Date(milliseconds).toISOString()
+  const parts = dateTimeOffsetWirePattern.exec(timestamp)
+  if (!parts || parts[0] !== timestamp) throw new Error(`Provider ${label} response was invalid.`)
+  const year = Number(parts[1]), month = Number(parts[2]), day = Number(parts[3])
+  const leapYear = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+  const monthDays = month === 2 && leapYear ? 29 : gregorianMonthDays[month - 1]!
+  const offsetHours = parts[8] === 'Z' ? 0 : Number(parts[10])
+  const offsetMinutes = parts[8] === 'Z' ? 0 : Number(parts[11])
+  if (year === 0 || day > monthDays || offsetHours > 14 || offsetMinutes > 59 || (offsetHours === 14 && offsetMinutes !== 0)) {
+    throw new Error(`Provider ${label} response was invalid.`)
+  }
+  const milliseconds = Date.parse(timestampForMilliseconds(timestamp))
+  const utcYear = new Date(milliseconds).getUTCFullYear()
+  // DateTimeOffset constrains the local date and its UTC instant to years
+  // 0001..9999, including offset crossings at either endpoint.
+  if (!Number.isFinite(milliseconds) || utcYear < 1 || utcYear > 9999) throw new Error(`Provider ${label} response was invalid.`)
+  return timestamp
 }
 
 export function decodeProviderAccount(value: unknown): ProviderAccount {
@@ -67,6 +126,15 @@ export function decodeProviderAccount(value: unknown): ProviderAccount {
 
 export function decodeProviderAuthenticationChallenge(value: unknown): ProviderAuthenticationChallenge {
   if (!isRecord(value)) throw new Error('Provider authentication challenge response was invalid.')
+  const flowKind = value.flowKind
+  if (flowKind !== 'deviceCode' && flowKind !== 'browserAuthorizationCode') {
+    throw new Error('Provider authentication flow response was invalid.')
+  }
+  const flow: ProviderAuthenticationFlow | null = flowKind === 'deviceCode'
+    ? { flowKind, userCode: boundedString(value.userCode, 'user code', maxPresentationFieldLength) }
+    : value.userCode === null ? { flowKind, userCode: null }
+      : null
+  if (!flow) throw new Error('Provider authentication user code response was invalid.')
   const verificationUrl = boundedString(value.verificationUrl, 'verification URL', maxVerificationUrlLength)
   let parsedUrl: URL
   try {
@@ -80,7 +148,7 @@ export function decodeProviderAuthenticationChallenge(value: unknown): ProviderA
   return {
     loginId: boundedString(value.loginId, 'login session', maxPresentationFieldLength),
     verificationUrl: parsedUrl.href,
-    userCode: boundedString(value.userCode, 'user code', maxPresentationFieldLength),
+    ...flow,
     expiresAt: isoTimestamp(value.expiresAt, 'login expiry'),
     maxWaitSeconds: boundedInteger(value.maxWaitSeconds, 'maximum poll wait', 0, 25),
     pollIntervalSeconds: boundedInteger(value.pollIntervalSeconds, 'poll interval', 1, 60),
@@ -111,13 +179,13 @@ export function providerAccountDetails(account: ProviderAccount): Array<{ label:
 }
 
 export function formatProviderAuthenticationExpiry(expiresAt: string): string {
-  const date = new Date(expiresAt)
+  const date = new Date(Date.parse(timestampForMilliseconds(expiresAt)))
   if (!Number.isFinite(date.getTime())) return 'Unknown expiry'
   return `${date.toISOString().slice(0, 16).replace('T', ' ')} UTC`
 }
 
 export function providerAuthenticationIsExpired(expiresAt: string, nowMilliseconds: number): boolean {
-  const expiry = Date.parse(expiresAt)
+  const expiry = Date.parse(timestampForMilliseconds(expiresAt))
   return !Number.isFinite(expiry) || expiry <= nowMilliseconds
 }
 

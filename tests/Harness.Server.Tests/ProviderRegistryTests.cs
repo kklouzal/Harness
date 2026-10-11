@@ -2033,6 +2033,10 @@ public sealed class ProviderRegistryTests
              new CodexAppServerProtocol.ReasoningEffortOption("high", "High")],
             "high", inputModalities ?? ["text"], false, null, [], [], null, id == "codex-a");
 
+        public Task<CodexLoginCompletion> CancelLoginAsync(
+            string loginId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>

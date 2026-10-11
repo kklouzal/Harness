@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 
-const RTC_VERSION = '0.13.31'
-const FFI_VERSION = '0.12.60'
+const RTC_VERSION = '1.1.0'
+const FFI_VERSION = '0.12.73'
 
 // Upstream's pinned setKey omits its required key argument. Use Cloak's engine
 // injection seam, never modify vendor files/prototypes. roomHandle is a known
@@ -256,10 +256,12 @@ export async function loadHarnessVoiceEngine(options = {}) {
   ])
   if (JSON.parse(rtcPackage).version !== RTC_VERSION
       || JSON.parse(ffiPackage).version !== FFI_VERSION)
-    throw new Error('Cloak voice compatibility requires rtc-node 0.13.31 and rtc-ffi-bindings 0.12.60.')
+    throw new Error('Cloak voice compatibility requires rtc-node 1.1.0 and rtc-ffi-bindings 0.12.73.')
   const [rtc, ffi, sourceModule] = await Promise.all([
     import('@livekit/rtc-node'), import('@livekit/rtc-ffi-bindings'),
-    import(new URL('./audio_stream.js', rtcUrl).href),
+    // The ESM entry re-exports index.cjs. Its source must use the same CJS
+    // FfiClient singleton as Room, never a separately initialized native engine.
+    import(new URL('./audio_stream.cjs', rtcUrl).href),
   ])
   const inputOwner = options.bufferBudget ? createVoiceInputOwner(sourceModule.AudioStreamSource, options.bufferBudget) : null
   options.onInputOwner?.(inputOwner)

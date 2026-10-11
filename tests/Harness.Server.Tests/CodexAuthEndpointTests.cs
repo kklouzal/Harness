@@ -109,7 +109,7 @@ public sealed class CodexAuthEndpointTests
 
         Assert.Equal(HttpStatusCode.Created, response.StatusCode);
         Assert.Equal(
-            ["expiresAt", "loginId", "maxWaitSeconds", "pollIntervalSeconds", "userCode", "verificationUrl"],
+            ["expiresAt", "flowKind", "loginId", "maxWaitSeconds", "pollIntervalSeconds", "userCode", "verificationUrl"],
             body.RootElement.EnumerateObject().Select(property => property.Name).Order());
         Assert.Equal("opaque-login-id", body.RootElement.GetProperty("loginId").GetString());
         Assert.Equal("https", new Uri(body.RootElement.GetProperty("verificationUrl").GetString()!).Scheme);
@@ -146,7 +146,8 @@ public sealed class CodexAuthEndpointTests
     [InlineData("Pending", HttpStatusCode.OK, "pending")]
     [InlineData("Succeeded", HttpStatusCode.OK, "succeeded")]
     [InlineData("Failed", HttpStatusCode.OK, "failed")]
-    [InlineData("Expired", HttpStatusCode.Gone, null)]
+    [InlineData("Expired", HttpStatusCode.Gone, "expired")]
+    [InlineData("Cancelled", HttpStatusCode.Gone, "cancelled")]
     [InlineData("Unavailable", HttpStatusCode.ServiceUnavailable, null)]
     public async Task Poll_MapsCompletionStatesWithoutProtocolDetails(
         string stateName,
@@ -304,6 +305,75 @@ public sealed class CodexAuthEndpointTests
         await cancellationObserved.Task.WaitAsync(TimeSpan.FromSeconds(5));
     }
 
+    [Theory]
+    [InlineData("Cancelled", HttpStatusCode.OK, "cancelled")]
+    [InlineData("Succeeded", HttpStatusCode.OK, "succeeded")]
+    [InlineData("Failed", HttpStatusCode.OK, "failed")]
+    [InlineData("Expired", HttpStatusCode.Gone, "expired")]
+    [InlineData("Unavailable", HttpStatusCode.ServiceUnavailable, null)]
+    public async Task Cancel_ReturnsOnlyTerminalSanitizedState(
+        string stateName, HttpStatusCode expectedStatus, string? expectedState)
+    {
+        var state = Enum.Parse<CodexLoginCompletionState>(stateName);
+        var service = new StubAccountService
+        {
+            ReadAccount = _ => Task.FromResult(new CodexAccountStatus(
+                "chatgpt", "owner@example.test", "plus", true, false)),
+            CancelLogin = (loginId, _) =>
+            {
+                Assert.Equal("opaque-login-id", loginId);
+                return Task.FromResult(new CodexLoginCompletion(state, ExpiresAt));
+            }
+        };
+        await using var factory = new CodexAuthFactory(service);
+        using var client = factory.CreateClient();
+        using var response = await client.DeleteAsync(
+            "/api/provider-plugins/codex/authentication/login/opaque-login-id");
+        var text = await response.Content.ReadAsStringAsync();
+        using var body = JsonDocument.Parse(text);
+        Assert.Equal(expectedStatus, response.StatusCode);
+        if (expectedState is not null)
+            Assert.Equal(expectedState, body.RootElement.GetProperty("status").GetString());
+        Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        Assert.DoesNotContain("credential", text, StringComparison.OrdinalIgnoreCase);
+    }
+
+    [Fact]
+    public async Task Cancel_UnknownUnsupportedAndWhitespaceSessionsAreNotFound()
+    {
+        await using var factory = new CodexAuthFactory(new StubAccountService
+        {
+            CancelLogin = (_, _) => throw new CodexLoginNotFoundException()
+        });
+        using var client = factory.CreateClient();
+        foreach (var path in new[]
+        {
+            "/api/provider-plugins/codex/authentication/login/unknown",
+            "/api/provider-plugins/codex/authentication/login/%C2%A0",
+            "/api/provider-plugins/not-installed/authentication/login/unknown"
+        })
+        {
+            using var response = await client.DeleteAsync(path);
+            Assert.Equal(HttpStatusCode.NotFound, response.StatusCode);
+            Assert.Equal("no-store", response.Headers.CacheControl?.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task Cancel_ProtocolFailureDoesNotDiscloseNativeDetails()
+    {
+        await using var factory = new CodexAuthFactory(new StubAccountService
+        {
+            CancelLogin = (_, _) => throw new CodexAppServerProtocolException(
+                "sensitive raw protocol /var/lib/harness/codex")
+        });
+        using var client = factory.CreateClient();
+        using var response = await client.DeleteAsync(
+            "/api/provider-plugins/codex/authentication/login/opaque-login-id");
+        Assert.Equal(HttpStatusCode.ServiceUnavailable, response.StatusCode);
+        Assert.DoesNotContain("sensitive", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
     private sealed class CodexAuthFactory(
         ICodexAccountService accountService,
         ICodexProviderReconciler? providerReconciler = null,
@@ -375,10 +445,16 @@ public sealed class CodexAuthEndpointTests
                 "opaque-login-id", "https://auth.example.test/device", "ABCD-EFGH", ExpiresAt));
         internal Func<string, TimeSpan, CancellationToken, Task<CodexLoginCompletion>> PollLogin { get; init; } =
             (_, _, _) => Task.FromResult(new CodexLoginCompletion(CodexLoginCompletionState.Pending, ExpiresAt));
+        internal Func<string, CancellationToken, Task<CodexLoginCompletion>> CancelLogin { get; init; } =
+            (_, _) => Task.FromResult(new CodexLoginCompletion(CodexLoginCompletionState.Cancelled, ExpiresAt));
         internal TimeSpan? ObservedWait { get; private set; }
 
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             ReadAccount(cancellationToken);
+
+        public Task<CodexLoginCompletion> CancelLoginAsync(
+            string loginId, CancellationToken cancellationToken = default) =>
+            CancelLogin(loginId, cancellationToken);
 
         public Task<CodexAppServerProtocol.ModelListResponse> ListModelsAsync(
             string? cursor = null,

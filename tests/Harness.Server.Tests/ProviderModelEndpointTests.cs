@@ -453,6 +453,10 @@ public sealed class ProviderModelEndpointTests
             return ListModels(cursor, limit, includeHidden, cancellationToken);
         }
 
+        public Task<CodexLoginCompletion> CancelLoginAsync(
+            string loginId, CancellationToken cancellationToken = default) =>
+            throw new NotSupportedException();
+
         public Task<CodexAccountStatus> ReadAccountAsync(CancellationToken cancellationToken = default) =>
             throw new NotSupportedException();
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(CancellationToken cancellationToken = default) =>

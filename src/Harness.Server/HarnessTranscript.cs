@@ -236,7 +236,11 @@ internal sealed record HarnessTurnRequest(
     Func<bool, ValueTask>? ToolCompositionCallback = null,
     Action<HarnessTurnUsage>? UsageUpdatedCallback = null,
     GoalGuidanceTransport? GoalGuidance = null,
-    HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.ForegroundConversation);
+    HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.ForegroundConversation,
+    // Captured before choosing native continuation. A provider must validate
+    // this account/configuration scope under its execution admission before
+    // resuming an existing native session across an authentication change.
+    string? ContinuationScope = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,
