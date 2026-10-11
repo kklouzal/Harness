@@ -51,9 +51,8 @@ with TemporaryDirectory() as temporary:
     capabilities, fingerprint, provenance = bridge.capability_metadata(app)
     assert capabilities["reasoning_efforts"] == ["low", "medium", "xhigh"]
     assert capabilities["default_reasoning_effort"] == "low"
-    assert capabilities["thinking_control"] == {
-        "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
-    }
+    assert "thinking_control" not in capabilities
+    assert "default_thinking" not in capabilities
     assert capabilities["vision"] is False and capabilities["video"] is False
     assert fingerprint == hashlib.sha256(source.encode("utf-8")).hexdigest()
     assert provenance["template_identity"] == "equivalent_active_compilation"
@@ -75,9 +74,42 @@ with TemporaryDirectory() as temporary:
     assert bridge.capability_metadata(app)[1] is None
     assert bridge.capability_metadata(app)[2]["tokenizer_sha256"] == provenance["tokenizer_sha256"]
 
+    # Run actual pinned native preparation on synthetic counterexample shapes.
+    # The native server forwards enable_thinking for all of them; that forwarding
+    # alone establishes neither an off switch nor the consumed keyword.
+    counterexamples = []
+    for shape, candidate in (
+        ("empty-efforts", "{% for message in messages %}{{ message.content }}{% endfor %}assistant:"),
+        ("gpt-oss-always-thinking-shape", (
+            "{% if reasoning_effort is defined and reasoning_effort not in ['low', 'medium', 'high'] %}"
+            "{{ raise_exception('unsupported effort') }}{% endif %}assistant:<think>")),
+        ("deepseek-thinking-keyword-shape", "assistant:{% if thinking | default(true) %}<think>{% endif %}"),
+    ):
+        (directory / "chat_template.jinja").write_text(candidate)
+        candidate_app = App(SimpleNamespace(eos=[], generate=forbid_generation), directory, "fixture-model",
+                            default_thinking=True, context_window=128, thinking_budget=0)
+        candidate_caps, candidate_hash, _ = bridge.capability_metadata(candidate_app)
+        assert "thinking_control" not in candidate_caps
+        assert "default_thinking" not in candidate_caps
+        assert candidate_hash == hashlib.sha256(candidate.encode("utf-8")).hexdigest()
+        prompts = []
+        for enabled in (False, True):
+            request = {"model": candidate_app.served, "messages": [{"role": "user", "content": "hello"}],
+                       "chat_template_kwargs": {"enable_thinking": enabled}, "max_tokens": 1}
+            prepared = candidate_app.prepare(deepcopy(request), True)
+            counted = bridge.count_request(candidate_app, {**deepcopy(request), "return_tokens": True},
+                                           RequestError, candidate_caps, chat_template_sha256=candidate_hash)
+            assert counted["tokens"] == prepared.prompt
+            assert "thinking_control" not in counted["capabilities"]
+            prompts.append(prepared.prompt)
+        assert prompts[0] == prompts[1], "counterexample unexpectedly consumed enable_thinking"
+        counterexamples.append({"shape": shape, "capabilities": candidate_caps,
+                                "enable_thinking_changes_prompt": False})
+
 print(json.dumps({"native_metadata_cpu_probe": "passed", "tensorfold_version": tensorfold.__version__,
                   "native_app_source_sha256": hashlib.sha256(Path(inspect.getsourcefile(App)).read_bytes()).hexdigest(),
                   "native_template_source_sha256": hashlib.sha256(
                       Path(inspect.getsourcefile(type(app.template))).read_bytes()).hexdigest(),
                   "capabilities": capabilities, "chat_template_sha256": fingerprint,
-                  "provenance": provenance, "results": results, "gpu_generation": False}))
+                  "provenance": provenance, "results": results, "counterexamples": counterexamples,
+                  "gpu_generation": False}))

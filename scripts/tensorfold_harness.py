@@ -131,9 +131,9 @@ def count_request(app: Any, body: Any, request_error: type[Exception],
 def capability_metadata(app: Any) -> tuple[dict[str, Any], str | None, dict[str, Any]]:
     """Resolve native facts once, before any counting request is admitted.
 
-The pinned App reads the template's canonical efforts and always passes its
-enable_thinking switch through chat_template_kwargs. Replay semantics are not
-exposed by that App and therefore remain absent rather than guessed from text.
+The pinned App exposes the template's canonical efforts. Forwarding a thinking
+keyword does not prove the active template consumes it or supports both values.
+Thinking controls/defaults and replay semantics therefore remain absent.
 """
     capabilities: dict[str, Any] = {
         "structured_output": importlib.util.find_spec("xgrammar") is not None
@@ -145,11 +145,6 @@ exposed by that App and therefore remain absent rather than guessed from text.
     levels = getattr(template, "efforts", None)
     if isinstance(levels, frozenset) and all(isinstance(level, str) for level in levels):
         capabilities["reasoning_efforts"] = sorted(level for level in levels if level != "none")
-        capabilities["thinking_control"] = {
-            "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
-        }
-        if type(getattr(app, "default_thinking", None)) is bool:
-            capabilities["default_thinking"] = app.default_thinking
         default_effort = getattr(app, "reasoning_effort", None)
         if default_effort is not None:
             from tensorfold.server.request_options import heard_effort

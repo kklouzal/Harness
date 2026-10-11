@@ -69,11 +69,12 @@ curl --fail http://192.168.1.50:8888/v1/tokenize \
 The counting reply must include `harness_tokenizer_version: 1`, the exact model
 identity, a positive runtime `context_length`, and a nonnegative integer `count`.
 Its `capabilities` also reports the initialized native template's canonical
-`reasoning_efforts` and `thinking_control` (`enable_thinking`, boolean on/off,
-inside `chat_template_kwargs`). Canonical efforts exclude protocol aliases and
+`reasoning_efforts`. Canonical efforts exclude protocol aliases and
 `none`; a configured server effort is reported only when it resolves to a
 canonical value. Replay fields and reasoning-preservation promises remain absent
-when the native App does not expose authoritative facts.
+when the native App does not expose authoritative facts. Thinking controls and
+default-thinking promises are also absent: forwarding a keyword to Jinja does
+not prove that the active template consumes it or supports turning thinking off.
 
 The optional `chat_template_sha256` hashes the effective UTF-8 template source,
 preferring `chat_template.jinja` over `tokenizer_config.json` as the native loader

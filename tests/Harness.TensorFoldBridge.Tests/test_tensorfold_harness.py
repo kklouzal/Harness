@@ -167,7 +167,7 @@ class CapabilityMetadataTests(unittest.TestCase):
         app.template.template = environment.from_string(source)
         return app
 
-    def test_reports_canonical_efforts_controls_and_explicit_defaults_only(self):
+    def test_reports_canonical_efforts_and_explicit_effort_defaults_only(self):
         app = FakeApp()
         app.template.efforts = frozenset({"xhigh", "none", "low", "medium"})
         app.reasoning_effort = "high"
@@ -182,10 +182,8 @@ class CapabilityMetadataTests(unittest.TestCase):
         self.assertEqual(calls, [(None, "high", app.template.efforts)])
         self.assertEqual(capabilities["reasoning_efforts"], ["low", "medium", "xhigh"])
         self.assertEqual(capabilities["default_reasoning_effort"], "xhigh")
-        self.assertEqual(capabilities["thinking_control"], {
-            "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
-        })
-        self.assertTrue(capabilities["default_thinking"])
+        self.assertNotIn("thinking_control", capabilities)
+        self.assertNotIn("default_thinking", capabilities)
         self.assertIsNone(fingerprint)
         for field in ("reasoning_replay_field", "preserve_reasoning", "reasoning_with_tools"):
             self.assertNotIn(field, capabilities)
@@ -197,11 +195,30 @@ class CapabilityMetadataTests(unittest.TestCase):
         capabilities, _, _ = bridge.capability_metadata(app)
         self.assertNotIn("reasoning_efforts", capabilities)
         self.assertNotIn("thinking_control", capabilities)
+        self.assertNotIn("default_thinking", capabilities)
         self.assertNotIn("default_reasoning_effort", capabilities)
         app.template.efforts = frozenset()
         capabilities, _, _ = bridge.capability_metadata(app)
         self.assertEqual(capabilities["reasoning_efforts"], [])
         self.assertNotIn("default_reasoning_effort", capabilities)
+        self.assertNotIn("thinking_control", capabilities)
+        self.assertNotIn("default_thinking", capabilities)
+
+    def test_always_thinking_and_alternative_keyword_shapes_do_not_advertise_a_toggle(self):
+        # These are synthetic counterexamples to keyword-forwarding inference,
+        # not model weights or a promise about every publisher template.
+        for shape, source, levels in (
+            ("gpt-oss-always-thinking-shape", "assistant:<think>{{ reasoning_effort }}", {"low", "medium", "high"}),
+            ("deepseek-thinking-keyword-shape", "assistant:{% if thinking %}<think>{% endif %}", set()),
+        ):
+            with self.subTest(shape=shape):
+                app = self.template_app(source)
+                app.template.efforts = frozenset(levels)
+                capabilities, fingerprint, _ = bridge.capability_metadata(app)
+                self.assertIsNotNone(fingerprint)
+                self.assertEqual(capabilities["reasoning_efforts"], sorted(levels))
+                self.assertNotIn("thinking_control", capabilities)
+                self.assertNotIn("default_thinking", capabilities)
 
     def test_effective_template_file_takes_precedence_and_exact_source_is_hashed(self):
         source = "  café {{ messages }}\n"
@@ -337,10 +354,7 @@ class HttpTests(unittest.TestCase):
         self.assertEqual(result["count"], 20)
         self.assertEqual(result["capabilities"], {
             "structured_output": False, "vision": True, "video": False,
-            "reasoning_efforts": ["low", "medium", "xhigh"], "default_thinking": True,
-            "thinking_control": {
-                "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
-            },
+            "reasoning_efforts": ["low", "medium", "xhigh"],
         })
         self.assertEqual(result["provenance"]["server_version"], "0.6.1")
         self.assertEqual(result["chat_template_sha256"], hashlib.sha256(

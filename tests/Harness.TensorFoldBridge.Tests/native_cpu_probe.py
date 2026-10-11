@@ -51,9 +51,8 @@ app = App(SimpleNamespace(vision=CpuVision(), eos=[processor.tokenizer.eos_token
           vision_max_images=50)
 capabilities, template_sha256, provenance = capability_metadata(app)
 assert capabilities["reasoning_efforts"] == sorted(app.template.efforts)
-assert capabilities["thinking_control"] == {
-    "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
-}
+assert "thinking_control" not in capabilities
+assert "default_thinking" not in capabilities
 assert template_sha256 is not None, "active native template fingerprint could not be verified"
 assert provenance["template_identity"] == "equivalent_active_compilation"
 assert provenance["tokenizer_identity"] == "runtime_serialization"
