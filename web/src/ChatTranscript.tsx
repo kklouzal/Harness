@@ -1,17 +1,21 @@
-import { memo, useMemo } from 'react'
+import { memo, useEffect, useMemo, useState } from 'react'
 import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecution } from './appTypes.ts'
+import { utf8ByteLength, type ContentLoader } from './contentLoader.ts'
+import type { ToolOutput } from './toolOutput.ts'
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { hasTerminalRunError } from './transcript.ts'
-import { renderTranscript, type TranscriptRow } from './transcriptView.ts'
+import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import {
   AttachmentInlineMedia,
   ConversationCompactionBubble,
+  LoadedContentStatus,
   ToolGroupBubble,
   UserQuestionCard,
   attachmentKindLabel,
   compactByteCount,
+  useLoadedContent,
 } from './AppPrimitives.tsx'
 
 export type ChatTranscriptRow = TranscriptRow<Message, ToolExecution, ReasoningMessage, Run, ConversationCompaction>
@@ -26,6 +30,10 @@ type ChatTranscriptProps = {
   deferredQuestionIds: ReadonlySet<string>
   presentedQuestionIds: ReadonlySet<string>
   expandReasoningBlocks: boolean
+  /** Reads reasoning text when a row without it opens; stable for the conversation's lifetime. */
+  reasoningContent: ContentLoader<string> | null
+  /** Reads tool output when a row listed without it opens; stable for the conversation's lifetime. */
+  toolOutput: ContentLoader<ToolOutput> | null
   answerQuestion: (executionId: string, content: string) => boolean
   dismissQuestion: (executionId: string) => void
 }
@@ -37,9 +45,15 @@ type ChatTranscriptProps = {
  */
 export const ChatTranscript = memo(function ChatTranscript({
   rows, runs, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
-  presentedQuestionIds, expandReasoningBlocks, answerQuestion, dismissQuestion,
+  presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
+  // Every prop except `rows` is a renderer input: row elements are reused only while all
+  // of them are unchanged, so moving the history window re-renders only rows it adds.
+  const elements = useMemo((): TranscriptElementCache => new Map(), [
+    runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
+    presentedQuestionIds, expandReasoningBlocks, reasoningContent, toolOutput, answerQuestion, dismissQuestion,
+  ])
   return renderTranscript(
     rows,
     (message) => {
@@ -63,12 +77,21 @@ export const ChatTranscript = memo(function ChatTranscript({
         activeQuestionId={activeQuestionId}
         deferredQuestionIds={deferredQuestionIds}
         onQuestionAnswer={answerQuestion}
+        outputLoader={toolOutput}
         presentedQuestionIds={presentedQuestionIds}
         queuedQuestionIds={queuedQuestionIds}
         tools={tools}
       />
     ),
-    (reasoning) => <TranscriptReasoning content={reasoning.content} expand={expandReasoningBlocks} />,
+    (reasoning) => (
+      <TranscriptReasoning
+        content={reasoning.content}
+        contentBytes={reasoning.contentBytes}
+        expand={expandReasoningBlocks}
+        id={reasoning.id}
+        loader={reasoningContent}
+      />
+    ),
     // Historical failures are not live alerts; the current run's failure is
     // announced once by the run-status line above the transcript.
     (run) => (
@@ -90,6 +113,7 @@ export const ChatTranscript = memo(function ChatTranscript({
     (compaction) => (
       <ConversationCompactionBubble compaction={compaction} boundary />
     ),
+    elements,
   )
 })
 
@@ -132,13 +156,34 @@ const TranscriptMessage = memo(function TranscriptMessage({ message, usage }: { 
   )
 }, (previous, next) => previous.usage === next.usage && renderedMessageEqual(previous.message, next.message))
 
-/** Toggling expansion re-renders only reasoning rows, never message markdown. */
-const TranscriptReasoning = memo(function TranscriptReasoning({ content, expand }: { content: string; expand: boolean }) {
+/**
+ * One durable reasoning row. Text that arrived with the row renders directly; otherwise it
+ * is read through the conversation's loader only once the row is open (by the user or by
+ * "Expand Reasoning Blocks"), so collapsed history holds sizes, not text. Toggling
+ * expansion re-renders only reasoning rows, never message markdown.
+ */
+const TranscriptReasoning = memo(function TranscriptReasoning({ id, content, contentBytes, expand, loader }: {
+  id: string
+  content: string | undefined
+  contentBytes: number | undefined
+  expand: boolean
+  loader: ContentLoader<string> | null
+}) {
+  const [userOpen, setUserOpen] = useState(false)
+  const open = expand || userOpen
+  const wanted = open && content === undefined ? id : null
+  const state = useLoadedContent(loader, wanted)
+  useEffect(() => {
+    if (wanted !== null) loader?.request(wanted)
+  }, [loader, wanted])
+  const text = content ?? (state?.status === 'loaded' ? state.value : undefined)
+  const loading = wanted !== null && (state === undefined || state.status === 'loading')
   return (
-    <article className="reasoning-bubble">
-      <details open={expand ? true : undefined}>
-        <summary>Reasoning</summary>
-        <MessageBody content={content} kind="plain" />
+    <article className="reasoning-bubble" aria-busy={loading || undefined}>
+      <details open={expand ? true : undefined} onToggle={(event) => setUserOpen(event.currentTarget.open)}>
+        <summary>Reasoning <span>{compactByteCount(contentBytes ?? utf8ByteLength(content ?? ''))}</span></summary>
+        {open && (text !== undefined ? <MessageBody content={text} kind="plain" />
+          : <LoadedContentStatus noun="reasoning" retry={() => loader?.retry(id)} state={state} />)}
       </details>
     </article>
   )

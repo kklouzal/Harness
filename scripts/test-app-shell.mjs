@@ -43,6 +43,25 @@ const runs = {
   [alpha]: [run(uuid(300), alpha, 'failed', 2, 'Historical provider timeout'), run(uuid(301), alpha, 'succeeded', 7)],
   [empty]: [], [beta]: [],
 }
+// Reasoning is listed by size (includeContent=false) and its text read on demand by ID.
+const reasoningRow = (n, s, content) => ({ id: uuid(n), conversationId: alpha, runId: uuid(301), runSequence: n - 600,
+  content, createdAt: stamp(s) })
+const reasoning = {
+  [alpha]: [reasoningRow(600, 6, 'Plan the verification steps.'), reasoningRow(601, 6, 'Compare caf\u00e9 \u2192 r\u00e9sum\u00e9 \u{1F600}'),
+    reasoningRow(602, 6, 'Retracted row'), reasoningRow(603, 6, 'Read after a retry.')],
+}
+const absentReasoning = new Set([uuid(602)])
+const toolRow = (n, s, fields) => ({ id: uuid(n), ownerUserId: 'fixture-user', agentId: agentA, conversationId: alpha, runId: uuid(301),
+  sequence: n - 699, runSequence: n - 690, providerCallId: `call-${n}`, providerTurnId: `turn-${n}`, providerToolName: 'exec', command: 'ls',
+  stderr: '', error: null, requestedAt: stamp(s), startedAt: stamp(s), completedAt: stamp(s), question: null, ...fields })
+const tools = {
+  [alpha]: [toolRow(700, 7, { status: 'succeeded', exitCode: 0, stdout: 'README.md\n' + 'wide output '.repeat(40) }),
+    toolRow(701, 8, { status: 'failed', exitCode: 2, stdout: '', stderr: 'ls: cannot access missing: No such file' })],
+}
+// The server's includeOutput=false rule: succeeded rows completed over 120 s ago carry sizes only.
+const listedTool = (tool) => tool.status === 'succeeded' && Date.now() - Date.parse(tool.completedAt) > 120_000
+  ? (({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) }))(tool)
+  : tool
 const maintenance = {
   curation: { readyExplicit: 0, readyDream: 0, delayed: 0, processing: 0, failed: 2, oldestReadyAt: null, nextRetryAt: null,
     state: 'idle', completed: 1, applied: 1, alreadyRepresented: 0, notRetained: 0, headLastError: null,
@@ -120,8 +139,10 @@ try {
   storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null } = {}) {
     const context = await browser.newContext({ viewport, locale: 'en-US' })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
-    const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0 }
+    const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
+      reasoningFails: false, failed: [] }
     page.on('pageerror', (error) => state.errors.push(error.message))
+    page.on('requestfailed', (request) => state.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
     if (clock) await page.clock.install()
     await page.addInitScript(pageSetup)
     if (storage) await page.addInitScript((entries) => { for (const [key, value] of entries) sessionStorage.setItem(key, value) }, storage)
@@ -139,7 +160,22 @@ try {
         if (tail === 'messages') return json(messages[id] ?? [])
         if (tail === 'runs') return json(runs[id] ?? [])
         if (tail === 'compactions') return json([])
-        if (['reasoning-messages', 'tool-executions', 'exec-jobs', 'attachments'].includes(tail) && request.method() === 'GET') return json([])
+        if (tail === 'reasoning-messages') return json(url.searchParams.get('includeContent') === 'false'
+          ? (reasoning[id] ?? []).map(({ content, ...row }) => ({ ...row, contentBytes: Buffer.byteLength(content) }))
+          : reasoning[id] ?? [])
+        if (tail === 'reasoning-messages/content') {
+          if (state.reasoningFails) return json({ error: 'Controlled reasoning failure' }, 503)
+          const ids = new Set(url.searchParams.get('ids').split(','))
+          // The page may abort a held read (conversation switch); fulfilling it then fails harmlessly.
+          return json((reasoning[id] ?? []).filter((row) => ids.has(row.id) && !absentReasoning.has(row.id))
+            .map(({ id, content }) => ({ id, content }))).catch(() => {})
+        }
+        if (tail === 'tool-executions') return json((tools[id] ?? []).map(url.searchParams.get('includeOutput') === 'false' ? listedTool : (tool) => tool))
+        if (tail === 'tool-executions/output') {
+          const ids = new Set(url.searchParams.get('ids').split(','))
+          return json((tools[id] ?? []).filter((tool) => ids.has(tool.id)).map(({ id, stdout, stderr }) => ({ id, stdout, stderr })))
+        }
+        if (['exec-jobs', 'attachments'].includes(tail) && request.method() === 'GET') return json([])
         if (tail === 'attachments') return json({ id: uuid(500), fileName: 'pasted.txt', mediaType: 'text/plain', kind: 'file',
           previewable: false, byteLength: 5, sha256: 'a'.repeat(64), workspacePath: '/workspace/pasted.txt', createdAt: stamp(9) })
         if (tail === 'execution-scopes') return json({ selectionRequired: false, scopes: [] })
@@ -237,6 +273,118 @@ try {
       assert.equal(await page.locator('.run-failure[role]').count(), 0)
     })
 
+    await check('older succeeded tool output is listed by size; failed groups open with their output', async () => {
+      assert.deepEqual(requested(/tool-executions/).map((request) => request.path + request.search),
+        [`/api/conversations/${alpha}/tool-executions?includeOutput=false`])
+      assert.equal(await page.evaluate((alpha) => window.__sources.filter((source) => source.url.includes(alpha))
+        .every((source) => source.url.endsWith('/events?includeOutput=false')), alpha), true)
+      const failed = page.locator('[data-transcript-history] .tool-group-error')
+      assert.equal(await failed.locator('details').first().evaluate((element) => element.open), true)
+      await failed.getByText('ls: cannot access missing: No such file').waitFor()
+      const succeeded = page.locator('[data-transcript-history] .tool-group:not(.tool-group-error)')
+      assert.equal(await succeeded.locator('details').first().evaluate((element) => element.open), false)
+      assert.equal(await succeeded.locator('pre').count(), 0)
+    })
+
+    await check('opening a succeeded tool reads its output once and re-renders only that tool', async () => {
+      const group = page.locator('[data-transcript-history] .tool-group:not(.tool-group-error)')
+      await group.locator('summary').first().click()
+      await page.waitForFunction(() => document.querySelector('[data-transcript-history] .tool-group:not(.tool-group-error) .tool-bubble'))
+      const renders = await counts()
+      await group.locator('.tool-bubble summary').click()
+      await group.locator('pre', { hasText: 'README.md' }).waitFor()
+      const rendered = delta(renders, await counts())
+      // Unrelated owner state (context estimate, timers) may render ChatWorkspace; the transcript must not.
+      for (const name of ['ChatTranscript', 'TranscriptMessage', 'TranscriptReasoning', 'Markdown'])
+        assert.equal(rendered[name] ?? 0, 0, `${name} rendered when one tool output loaded: ${JSON.stringify(rendered)}`)
+      await group.locator('.tool-bubble summary').click()
+      await group.locator('.tool-bubble summary').click()
+      await group.locator('pre', { hasText: 'README.md' }).waitFor()
+      assert.deepEqual(requested(/tool-executions\/output/).map((request) => request.search), [`?ids=${uuid(700)}`])
+      await group.locator('summary').first().click()
+      // The toggle event and its render are queued tasks: let them finish inside this check.
+      for (let i = 0; i < 2; i++) await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve))))
+    })
+
+    await check('reasoning history lists sizes only and reads no text until a row opens', async () => {
+      assert.deepEqual(requested(/reasoning-messages/).map((request) => request.path + request.search),
+        [`/api/conversations/${alpha}/reasoning-messages?includeContent=false`])
+      const rows = page.locator('[data-transcript-history] .reasoning-bubble')
+      assert.deepEqual(await rows.locator('summary').allTextContents(),
+        ['Reasoning 28 B', 'Reasoning 31 B', 'Reasoning 13 B', 'Reasoning 19 B'])
+      assert.equal(await rows.locator('details[open]').count(), 0)
+      assert.equal(await rows.locator('.plain-message-body').count(), 0)
+    })
+
+    await check('opening a reasoning row reads its text once and re-renders only that row', async () => {
+      const row = page.locator('[data-transcript-history] .reasoning-bubble').nth(0)
+      const renders = await counts()
+      await row.locator('summary').click()
+      await row.locator('.plain-message-body').filter({ hasText: 'Plan the verification steps.' }).waitFor()
+      const rendered = delta(renders, await counts())
+      for (const name of ['ChatTranscript', 'ToolGroupBubble', 'TranscriptMessage', 'Markdown'])
+        assert.equal(rendered[name] ?? 0, 0, `${name} rendered when one reasoning row loaded: ${JSON.stringify(rendered)}`)
+      assert.equal(await row.getAttribute('aria-busy'), null)
+      await row.locator('summary').focus()
+      await page.keyboard.press('Enter')
+      await page.waitForFunction(() => !document.querySelector('[data-transcript-history] .reasoning-bubble details').open)
+      await page.keyboard.press('Enter')
+      await row.locator('.plain-message-body').waitFor()
+      assert.deepEqual(requested(/reasoning-messages\/content/).map((request) => request.search), [`?ids=${uuid(600)}`])
+    })
+
+    await check('a failed reasoning read offers a retry that loads the text', async () => {
+      const row = page.locator('[data-transcript-history] .reasoning-bubble').nth(3)
+      state.reasoningFails = true
+      await row.locator('summary').click()
+      await row.getByText('Could not load this reasoning (Controlled reasoning failure).').waitFor()
+      state.reasoningFails = false
+      await row.getByRole('button', { name: 'Retry loading reasoning' }).click()
+      await row.locator('.plain-message-body').filter({ hasText: 'Read after a retry.' }).waitFor()
+      assert.deepEqual(requested(/reasoning-messages\/content/).slice(1).map((request) => request.search), [`?ids=${uuid(603)}`, `?ids=${uuid(603)}`])
+    })
+
+    await check('Expand Reasoning Blocks reads the unread visible rows in one batch; absent rows say so', async () => {
+      const rows = page.locator('[data-transcript-history] .reasoning-bubble')
+      const before = requested(/reasoning-messages\/content/).length
+      const renders = await counts()
+      await page.getByRole('checkbox', { name: 'Expand Reasoning Blocks' }).check()
+      await rows.nth(1).locator('.plain-message-body').filter({ hasText: 'Compare caf\u00e9 \u2192 r\u00e9sum\u00e9 \u{1F600}' }).waitFor()
+      await rows.nth(2).getByText('This reasoning is no longer available.').waitFor()
+      const reads = requested(/reasoning-messages\/content/).slice(before)
+      assert.equal(reads.length, 1)
+      assert.deepEqual(new URLSearchParams(reads[0].search).get('ids').split(',').sort(), [uuid(601), uuid(602)])
+      assert.equal(await rows.locator('details[open]').count(), 4)
+      // Only reasoning rows render: tool groups and messages are memoized on unchanged props.
+      const rendered = delta(renders, await counts())
+      for (const name of ['ToolGroupBubble', 'ToolBubble', 'TranscriptMessage', 'Markdown', 'ConversationRail'])
+        assert.equal(rendered[name] ?? 0, 0, `${name} rendered on reasoning expansion: ${JSON.stringify(rendered)}`)
+      assert.ok(rendered.TranscriptReasoning >= 4, JSON.stringify(rendered))
+      await page.getByRole('checkbox', { name: 'Expand Reasoning Blocks' }).uncheck()
+      await page.waitForFunction(() => document.querySelectorAll('[data-transcript-history] .reasoning-bubble details[open]').length === 0)
+    })
+
+    await check('switching conversations aborts a pending reasoning read', async () => {
+      // A new conversation lifecycle starts with an empty cache.
+      await page.getByRole('button', { name: 'Empty conversation' }).click()
+      await page.getByText('No messages yet.').waitFor()
+      await page.getByRole('button', { name: 'Alpha conversation' }).click()
+      await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+      const release = gate(/reasoning-messages\/content$/)
+      const before = requested(/reasoning-messages\/content/).length
+      await page.locator('[data-transcript-history] .reasoning-bubble summary').nth(1).click()
+      await page.locator('[data-transcript-history] .reasoning-bubble[aria-busy="true"]').getByText('Loading reasoning\u2026').waitFor()
+      assert.equal(requested(/reasoning-messages\/content/).length, before + 1)
+      await page.getByRole('button', { name: 'Empty conversation' }).click()
+      await page.getByText('No messages yet.').waitFor()
+      release()
+      await page.waitForTimeout(200)
+      assert.deepEqual(state.failed.filter((failure) => failure.path.endsWith('/reasoning-messages/content')),
+        [{ path: `/api/conversations/${alpha}/reasoning-messages/content`, error: 'net::ERR_ABORTED' }])
+      await page.getByRole('button', { name: 'Alpha conversation' }).click()
+      await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    })
+
     await check('conversation selection controls expose their full values on hover', async () => {
       assert.equal(await page.locator('#conversation-provider').getAttribute('title'), 'Fixture provider')
       assert.equal(await page.locator('#conversation-model').getAttribute('title'), 'fixture-model')
@@ -271,6 +419,7 @@ try {
 
     await check('a conversation switch reads execution scopes once; empty history disables context actions', async () => {
       const before = requested(/execution-scopes/).length
+      const alphaBefore = requested(new RegExp(`${alpha}/execution-scopes`)).length
       await page.getByRole('button', { name: 'Empty conversation' }).click()
       await page.getByText('No messages yet.').waitFor()
       await page.waitForTimeout(300)
@@ -280,7 +429,7 @@ try {
       await page.getByRole('button', { name: 'Alpha conversation' }).click()
       await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
       await page.waitForTimeout(300)
-      assert.equal(requested(new RegExp(`${alpha}/execution-scopes`)).length, 2) // initial load + return
+      assert.equal(requested(new RegExp(`${alpha}/execution-scopes`)).length, alphaBefore + 1) // the return
       assert.equal(await page.getByRole('button', { name: 'Compact' }).isDisabled(), false)
     })
 
@@ -448,6 +597,20 @@ try {
     const { context, page, state, requested } = await open()
     await page.goto(origin)
     await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('live snapshot reasoning text is shown without a read and survives a later listing', async () => {
+      const live = { ...reasoning[alpha][1], content: 'Live snapshot reasoning text.' }
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { reasoningMessages: [live] }) })
+      const row = page.locator('[data-transcript-history] .reasoning-bubble').nth(1)
+      await row.locator('summary').filter({ hasText: 'Reasoning 29 B' }).waitFor()
+      await row.locator('summary').click()
+      await row.locator('.plain-message-body').filter({ hasText: 'Live snapshot reasoning text.' }).waitFor()
+      // A later snapshot without that row (older than its 50-row bound) keeps the known text.
+      await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha) })
+      await page.waitForTimeout(100)
+      assert.equal(await row.locator('.plain-message-body').textContent(), 'Live snapshot reasoning text.')
+      assert.equal(requested(/reasoning-messages\/content/).length, 0)
+    })
+
     await check('goal history requests the snapshot scope without a run selector', async () => {
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
       await page.locator('.goal-ledger-inspector > summary').click()

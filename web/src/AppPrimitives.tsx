@@ -1,4 +1,4 @@
-import { Fragment, type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, memo, type FormEvent, type ReactNode, useCallback, useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -12,10 +12,43 @@ import { ToolMediaPreview } from './toolMediaPreview.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { KeyboardScrollable } from './messageBody.ts'
+import type { ContentLoader, ContentState } from './contentLoader.ts'
+import type { ToolOutput } from './toolOutput.ts'
+
+const noSubscription = () => () => {}
+
+/** A content loader's state for `id` while it is wanted (id non-null); undefined otherwise.
+ * Only the subscribing row re-renders when that ID's state changes. */
+export function useLoadedContent<T>(loader: ContentLoader<T> | null | undefined, id: string | null): ContentState<T> | undefined {
+  const subscribe = useCallback(
+    (listener: () => void) => loader && id !== null ? loader.subscribe(id, listener) : noSubscription(),
+    [loader, id],
+  )
+  return useSyncExternalStore(subscribe, () => loader && id !== null ? loader.get(id) : undefined)
+}
+
+/** Status line inside an opened row whose content is read on demand. */
+export function LoadedContentStatus({ state, noun, retry }: {
+  state: ContentState<unknown> | undefined
+  noun: string
+  retry: () => void
+}) {
+  if (state?.status === 'missing') return <p className="content-status">This {noun} is no longer available.</p>
+  if (state?.status === 'failed') return (
+    <p className="content-status">
+      Could not load this {noun} ({state.error}).{' '}
+      <button aria-label={`Retry loading ${noun}`} className="secondary-button" onClick={retry} type="button">Retry</button>
+    </p>
+  )
+  return <p className="content-status">Loading {noun}…</p>
+}
+
+// One formatter per module: constructing Intl.NumberFormat per call dominated
+// boundary rendering when many compaction rows are mounted.
+const compactTokenFormat = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
 
 function compactTokenCount(value: number): string {
-  return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
-    .format(value)
+  return compactTokenFormat.format(value)
 }
 
 export function compactByteCount(bytes: number): string {
@@ -25,21 +58,21 @@ export function compactByteCount(bytes: number): string {
   return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
 }
 
+/** Token records measure the model context window. Byte records measure Harness's own
+ * transcript transport bound, not the window, so they say so instead of borrowing its form. */
 function compactionUsage(
   usage: number | null,
   maximum: number | null,
   unit: ConversationCompaction['contextUsageUnit'],
 ): string {
   if (usage === null) return 'usage unavailable'
-  const formatted = unit === 'tokens'
+  const percentage = maximum === null ? '' : ` (${(usage / maximum * 100).toFixed(1)}%)`
+  if (unit === 'tokens') return maximum === null
     ? `${compactTokenCount(usage)} tokens`
-    : `${compactByteCount(usage)} transcript data`
-  if (maximum === null) return formatted
-  const percentage = usage / maximum * 100
-  const formattedMaximum = unit === 'tokens'
-    ? `${compactTokenCount(maximum)} tokens`
-    : compactByteCount(maximum)
-  return `${formatted} / ${formattedMaximum} (${percentage.toFixed(1)}%)`
+    : `${compactTokenCount(usage)} tokens / ${compactTokenCount(maximum)} tokens${percentage}`
+  return maximum === null
+    ? `${compactByteCount(usage)} of transcript data`
+    : `${compactByteCount(usage)} of the ${compactByteCount(maximum)} transcript limit${percentage}`
 }
 
 function compactionDuration(compaction: ConversationCompaction): string | null {
@@ -411,7 +444,11 @@ export function WorkspaceSurfaceHeader({
   )
 }
 
-function ToolBubble({ tool, groupOpen }: { tool: ToolExecution; groupOpen: boolean }) {
+function ToolBubble({ tool, groupOpen, outputLoader }: {
+  tool: ToolExecution
+  groupOpen: boolean
+  outputLoader: ContentLoader<ToolOutput> | null | undefined
+}) {
   const presentation = toolBubblePresentation(tool)
   const stdoutLabel = tool.providerToolName === 'exec_interactive' ? 'terminal output' : 'stdout'
   const [open, setOpen] = useState(
@@ -426,14 +463,28 @@ function ToolBubble({ tool, groupOpen }: { tool: ToolExecution; groupOpen: boole
     previousStatus.current = tool.status
   }, [tool.status])
 
+  // A succeeded row listed without output reads it once visible; empty output needs no read.
+  const pending = tool.stdout === undefined && tool.stdoutBytes + tool.stderrBytes > 0
+  const wanted = pending && groupOpen && open ? tool.id : null
+  const loaded = useLoadedContent(outputLoader, wanted)
+  useEffect(() => {
+    if (wanted !== null) outputLoader?.request(wanted)
+  }, [outputLoader, wanted])
+  const output = tool.stdout !== undefined ? { stdout: tool.stdout, stderr: tool.stderr }
+    : loaded?.status === 'loaded' ? loaded.value : null
+
   return (
-    <article className="tool-bubble" aria-label={presentation.ariaLabel}>
+    <article className="tool-bubble" aria-label={presentation.ariaLabel} aria-busy={wanted !== null && output === null
+      && (loaded === undefined || loaded.status === 'loading') || undefined}>
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
         {groupOpen && open && <ToolMediaPreview key={tool.id} tool={tool} expanded={true} />}
-        {tool.stdout && <KeyboardScrollable as="pre" contentKey={tool.stdout.length} label={stdoutLabel}><strong>{stdoutLabel}</strong>{'\n'}{tool.stdout}</KeyboardScrollable>}
-        {tool.stderr && <KeyboardScrollable as="pre" contentKey={tool.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{tool.stderr}</KeyboardScrollable>}
+        {output?.stdout && <KeyboardScrollable as="pre" contentKey={output.stdout.length} label={stdoutLabel}><strong>{stdoutLabel}</strong>{'\n'}{output.stdout}</KeyboardScrollable>}
+        {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
+        {wanted !== null && output === null && (
+          <LoadedContentStatus noun="output" retry={() => outputLoader?.retry(tool.id)} state={loaded} />
+        )}
         {tool.error && <p className="tool-error">{tool.error}</p>}
       </details>
     </article>
@@ -550,13 +601,16 @@ export function UserQuestionCard({
   )
 }
 
-export function ToolGroupBubble({
+/** Memoized: revealing older history re-renders the transcript window, whose existing
+ * groups keep the same tools array and question state, so they skip re-rendering. */
+export const ToolGroupBubble = memo(function ToolGroupBubble({
   tools,
   presentedQuestionIds = new Set<string>(),
   activeQuestionId = null,
   queuedQuestionIds = new Set<string>(),
   deferredQuestionIds = new Set<string>(),
   onQuestionAnswer,
+  outputLoader,
 }: {
   tools: ToolExecution[]
   presentedQuestionIds?: ReadonlySet<string>
@@ -564,6 +618,8 @@ export function ToolGroupBubble({
   queuedQuestionIds?: ReadonlySet<string>
   deferredQuestionIds?: ReadonlySet<string>
   onQuestionAnswer?: (executionId: string, content: string) => boolean
+  /** Reads output of rows listed without it; stable for the conversation's lifetime. */
+  outputLoader?: ContentLoader<ToolOutput> | null
 }) {
   const questions = tools.filter((tool): tool is ToolExecution & {
     question: NonNullable<ToolExecution['question']>
@@ -598,7 +654,7 @@ export function ToolGroupBubble({
           <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
             <summary>{presentation.summary}</summary>
             <div className="tool-group-children">
-              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} />)}
+              {regularTools.map((tool) => <ToolBubble key={tool.id} tool={tool} groupOpen={open} outputLoader={outputLoader} />)}
             </div>
           </details>
         </article>
@@ -615,7 +671,7 @@ export function ToolGroupBubble({
       ))}
     </Fragment>
   )
-}
+})
 
 export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
   const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`

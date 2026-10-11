@@ -1028,6 +1028,11 @@ test('REST history reads use the same row contracts as the live snapshot', async
   const messages = [{ ...state.messages[0], attachments: [attachment] }]
   assert.equal(decodeConversationMessages(messages, 'conversation-a'), messages)
   assert.deepEqual(decodeConversationReasoning([reasoning], 'conversation-a'), [reasoning])
+  // includeContent=false rows carry the UTF-8 size instead of the text (1..1 MiB).
+  const { content: _content, ...metadata } = reasoning
+  const listed = { ...metadata, contentBytes: 9 }
+  assert.deepEqual(decodeConversationReasoning([listed, { ...listed, id: 'reasoning-b', contentBytes: 1_048_576 }], 'conversation-a'),
+    [listed, { ...listed, id: 'reasoning-b', contentBytes: 1_048_576 }])
   assert.deepEqual(decodeConversationRuns(state.runs, 'conversation-a'), state.runs)
   assert.deepEqual(decodeConversationToolExecutions(state.toolExecutions, 'conversation-a'), state.toolExecutions)
   assert.deepEqual(decodeStagedAttachments([attachment]), [attachment])
@@ -1036,6 +1041,12 @@ test('REST history reads use the same row contracts as the live snapshot', async
     [() => decodeConversationMessages([{ ...messages[0], content: null }], 'conversation-a'), 'messages'],
     [() => decodeConversationMessages(messages, 'conversation-b'), 'messages'],
     [() => decodeConversationReasoning([{ ...reasoning, content: '' }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationReasoning([{ ...reasoning, contentBytes: 9 }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationReasoning([{ ...listed, contentBytes: 0 }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationReasoning([{ ...listed, contentBytes: 1_048_577 }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationReasoning([{ ...listed, contentBytes: 1.5 }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationReasoning([{ ...listed, contentBytes: null }], 'conversation-a'), 'reasoning'],
+    [() => decodeConversationReasoning([{ ...listed, contentBytes: undefined }], 'conversation-a'), 'reasoning'],
     [() => decodeConversationRuns([{ ...state.runs[0], totalTokens: 13 }], 'conversation-a'), 'runs'],
     [() => decodeConversationToolExecutions([{ ...state.toolExecutions[0], status: 'done' }], 'conversation-a'), 'tool executions'],
     [() => decodeStagedAttachments([{ ...attachment, sha256: 'not-a-digest' }]), 'attachments'],
@@ -1056,4 +1067,26 @@ test('an accepted turn decodes its message and run separately and names the malf
     { message: null, run, problem: 'Turn accepted, but the returned message is invalid; awaiting refreshed conversation state.' })
   assert.equal(decodeAcceptedTurn(null, 'conversation-a').problem,
     'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.')
+})
+
+test('tool rows decode with inline output or, for succeeded rows only, with output sizes', async () => {
+  const { decodeConversationToolExecutions } = await import('./appState.ts')
+  const state = representativeConversationState()
+  const { stdout: _stdout, stderr: _stderr, ...base } = { ...state.toolExecutions[0], status: 'succeeded', exitCode: 0 } as Record<string, unknown>
+  const listed = { ...base, stdoutBytes: 12, stderrBytes: 0 }
+  assert.deepEqual(decodeConversationToolExecutions([listed], 'conversation-a'), [listed])
+  assert.deepEqual(decodeConversationToolExecutions([{ ...listed, stdoutBytes: 65_536 }], 'conversation-a'), [{ ...listed, stdoutBytes: 65_536 }])
+  for (const row of [
+    { ...listed, status: 'failed', exitCode: 1 }, // every other status keeps output inline
+    { ...listed, stdoutBytes: -1 }, { ...listed, stdoutBytes: 65_537 }, { ...listed, stderrBytes: 1.5 },
+    { ...listed, stderrBytes: undefined }, { ...listed, stdout: 'both shapes' }, { ...base },
+  ]) assert.throws(() => decodeConversationToolExecutions([row], 'conversation-a'), /tool executions returned an invalid response/, JSON.stringify(row))
+})
+
+test('a snapshot row listed without output keeps the output already known for that row', () => {
+  const known = { id: 'tool-a', requestedAt: '2026-09-05T12:00:00Z', status: 'succeeded' as const, stdout: 'done', stderr: '' }
+  const listed = { id: 'tool-a', requestedAt: '2026-09-05T12:00:00Z', status: 'succeeded' as const, stdoutBytes: 4, stderrBytes: 0 }
+  assert.deepEqual(reconcileToolExecutions([known], [listed]).map((tool) => [tool.stdout, tool.stdoutBytes]), [['done', undefined]])
+  // Different sizes mean different output: the listed row stands and its output is read again.
+  assert.deepEqual(reconcileToolExecutions([known], [{ ...listed, stdoutBytes: 0 }]), [{ ...listed, stdoutBytes: 0 }])
 })

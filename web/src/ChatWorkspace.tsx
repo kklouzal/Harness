@@ -15,6 +15,9 @@ import {
   type PartialAssistant,
 } from './assistantDelta.ts'
 import { useChatHistory } from './useChatHistory.ts'
+import { createContentLoader, type ContentLoader } from './contentLoader.ts'
+import { decodeReasoningContentRow, mergeReasoningMessages, reasoningContentPath } from './reasoningContent.ts'
+import { decodeToolOutputRow, toolOutputPath, type ToolOutput } from './toolOutput.ts'
 import { CompactionSnapshotProtocolError, compareCompactions, loadSuccessfulCompaction, loadRecentCompactions, mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
 import { decodeExecJobsScheduling } from './execJobScheduling.ts'
 import { createExecJobActions } from './execJobActions.ts'
@@ -216,6 +219,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     controller: AbortController
   } | null>(null)
   const [reasoningMessages, setReasoningMessages] = useState<ReasoningMessage[]>([])
+  // Reasoning text and older succeeded tool output are read on demand, per loaded
+  // conversation lifecycle (see the load effect).
+  const [reasoningContent, setReasoningContent] = useState<ContentLoader<string> | null>(null)
+  const [toolOutput, setToolOutput] = useState<ContentLoader<ToolOutput> | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
   const [compactions, setCompactionState] = useState<ConversationCompaction[]>([])
@@ -675,6 +682,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     execJobDetailRequestRef.current = null
     setPartialAssistant(null)
     setPartialReasoning(null)
+    setReasoningContent(null)
+    setToolOutput(null)
     if (!selectedConversationId || !conversationLoadEnabled) return
 
     const conversationId = selectedConversationId
@@ -683,6 +692,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       conversationLifecycleRef.current === lifecycle &&
       selectedConversationIdRef.current === conversationId
     const controller = new AbortController()
+    // Disposed with this lifecycle: a switch, reload or unmount aborts their reads.
+    const reasoningContentLoader = createContentLoader({
+      read: (ids, signal) => api<unknown>(reasoningContentPath(conversationId, ids), { signal }),
+      decodeRow: decodeReasoningContentRow,
+    })
+    const toolOutputLoader = createContentLoader({
+      read: (ids, signal) => api<unknown>(toolOutputPath(conversationId, ids), { signal }),
+      decodeRow: decodeToolOutputRow,
+    })
+    setReasoningContent(reasoningContentLoader)
+    setToolOutput(toolOutputLoader)
     let stopEvents = () => {}
     let receivedSnapshot = false
     let loadState = initialConversationLoad<ConversationState>()
@@ -696,7 +716,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const nextCompactions = reconcileCompactionSnapshot(merge ? compactionsRef.current : [], snapshot.compactions)
       setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
       setReasoningMessages((current) => merge
-        ? mergeOrdered(current, snapshot.reasoningMessages)
+        ? mergeReasoningMessages(current, snapshot.reasoningMessages)
         : snapshot.reasoningMessages)
       setRuns((current) => merge ? reconcileRuns(current, snapshot.runs) : snapshot.runs)
       setToolExecutions((current) => merge
@@ -846,7 +866,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
 
     const openEvents = () => { stopEvents = openReconnectingEventSource(
-      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events`),
+      // Older succeeded tool rows arrive with output sizes; their output is read on demand.
+      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
         events.addEventListener('assistant-delta', (event) =>
@@ -883,14 +904,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
             signal: controller.signal,
           }).then((value) => decodeConversationMessages(value, conversationId)),
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages`, {
+          // Sizes only: text is read when a row opens (reasoningContent.ts).
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages?includeContent=false`, {
             signal: controller.signal,
           }).then((value) => decodeConversationReasoning(value, conversationId)),
           // Metrics first: an invalid telemetry DTO keeps its specific error.
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
             signal: controller.signal,
           }).then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
-          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions`, {
+          api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions?includeOutput=false`, {
             signal: controller.signal,
           }).then((value) => decodeConversationToolExecutions(value, conversationId)),
           api<unknown>(execJobsPath(conversationId), {
@@ -956,6 +978,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       window.clearTimeout(setupFailureTimer)
       if (invalidSnapshotRetry !== null) window.clearTimeout(invalidSnapshotRetry)
       controller.abort()
+      reasoningContentLoader.dispose()
+      toolOutputLoader.dispose()
       stopEvents()
       if (conversationLifecycleRef.current === lifecycle) conversationLifecycleRef.current += 1
     }
@@ -2102,8 +2126,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               presentedQuestionIds={presentedQuestionIds}
               questionByTerminalMessageId={questionByTerminalMessageId}
               queuedQuestionIds={queuedQuestionIds}
+              reasoningContent={reasoningContent}
               rows={chatHistory.rows}
               runs={runs}
+              toolOutput={toolOutput}
             />
             <ChatLiveTail
               completedCompactionForActiveRun={completedCompactionForActiveRun}

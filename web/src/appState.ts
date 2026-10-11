@@ -16,6 +16,7 @@ import type {
 import { isProviderMetrics } from './providerTelemetry.ts'
 import { isExecJobBase, isExecJobScheduling } from './execJobScheduling.ts'
 import { isMaintenanceFailures } from './maintenanceFailures.ts'
+import { MAX_TOOL_OUTPUT_BYTES, withKnownToolOutput } from './toolOutput.ts'
 
 export type SteerRunResponse = { disposition: 'steered' | 'restart' }
 
@@ -108,7 +109,9 @@ export const toolBubblePresentation = (tool: {
 export const isTerminalToolStatus = (status: string): boolean =>
   status !== 'pending' && status !== 'running'
 
-export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'id' | 'requestedAt' | 'status'>>(
+export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'id' | 'requestedAt' | 'status'> & {
+  stdout?: string | undefined; stderr?: string | undefined; stdoutBytes?: number | undefined; stderrBytes?: number | undefined
+}>(
   current: T[], updates: T[],
 ): T[] {
   const merged = new Map(current.map((tool) => [tool.id, tool]))
@@ -117,7 +120,8 @@ export function reconcileToolExecutions<T extends Pick<SnapshotToolExecution, 'i
     const existing = merged.get(update.id)
     // Buffered snapshots can predate REST completion. A tool execution never
     // moves backwards; equal phases still accept refreshed output/metadata.
-    if (!existing || phase(update) >= phase(existing)) merged.set(update.id, update)
+    // An update listed without output keeps the output already known for it.
+    if (!existing || phase(update) >= phase(existing)) merged.set(update.id, withKnownToolOutput(existing, update))
   }
   return sortByTimestampThenId(merged.values(), (tool) => tool.requestedAt, (tool) => tool.id)
 }
@@ -589,12 +593,23 @@ const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRe
     (typeof run.cacheWritePromptTokens === 'number' && run.cacheWritePromptTokens >= 0 &&
      typeof run.promptTokens === 'number' && run.cacheWritePromptTokens <= run.promptTokens))
 
+// Stored reasoning is 1..1 MiB of UTF-8 (reasoning_messages_content_check).
+const MAX_REASONING_BYTES = 1_048_576
+
+/** Exactly one of `content` (snapshot/full rows) or `contentBytes` (content-less list rows). */
 const isReasoningMessage = (message: unknown, conversationId: string): message is SnapshotReasoningMessage =>
   isRecord(message) &&
   isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
   typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
-  message.runSequence >= 0 && typeof message.content === 'string' &&
-  message.content.length > 0 && typeof message.createdAt === 'string'
+  message.runSequence >= 0 && typeof message.createdAt === 'string' &&
+  (message.contentBytes === undefined
+    ? typeof message.content === 'string' && message.content.length > 0
+    : message.content === undefined && typeof message.contentBytes === 'number' &&
+      Number.isSafeInteger(message.contentBytes) && message.contentBytes >= 1 &&
+      message.contentBytes <= MAX_REASONING_BYTES)
+
+const isToolOutputBytes = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) &&
+  value >= 0 && value <= MAX_TOOL_OUTPUT_BYTES
 
 // Row shape only; run ownership/linkage needs the runs of the same snapshot.
 const isToolExecution = (tool: unknown, conversationId: string): tool is SnapshotToolExecution =>
@@ -608,7 +623,11 @@ const isToolExecution = (tool: unknown, conversationId: string): tool is Snapsho
   (tool.providerToolName === null || isId(tool.providerToolName)) &&
   isNullableString(tool.command) &&
   typeof tool.status === 'string' && toolStatuses.has(tool.status) &&
-  typeof tool.stdout === 'string' && typeof tool.stderr === 'string' &&
+  (tool.stdoutBytes === undefined && tool.stderrBytes === undefined
+    ? typeof tool.stdout === 'string' && typeof tool.stderr === 'string'
+    // Only succeeded rows are listed without output (ToolOutputColumns on the server).
+    : tool.stdout === undefined && tool.stderr === undefined && tool.status === 'succeeded' &&
+      isToolOutputBytes(tool.stdoutBytes) && isToolOutputBytes(tool.stderrBytes)) &&
   isNullableString(tool.error) && isNullableInteger(tool.exitCode) &&
   isTimestamp(tool.requestedAt) && isNullableTimestamp(tool.startedAt) &&
   isNullableTimestamp(tool.completedAt) &&

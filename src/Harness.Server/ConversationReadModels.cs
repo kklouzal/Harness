@@ -1,4 +1,5 @@
 using System.Data.Common;
+using System.Text.Json.Serialization;
 
 // REST and the SSE snapshot expose the same fields. Keep the concrete row
 // decoders here so additions cannot silently diverge between the two routes.
@@ -23,6 +24,18 @@ internal sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Gu
         reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
         reader.GetString(4), reader.GetDateTime(5));
 }
+
+// The reasoning list without its content (REST `includeContent=false`): the same ordered rows,
+// with the content's UTF-8 octet count in place of the text. Content is read on demand by ID.
+internal sealed record ReasoningMessageMetadataResponse(
+    Guid Id, Guid ConversationId, Guid RunId, int RunSequence, int ContentBytes, DateTime CreatedAt)
+{
+    internal static ReasoningMessageMetadataResponse Read(DbDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
+        reader.GetInt32(4), reader.GetDateTime(5));
+}
+
+internal sealed record ReasoningContentResponse(Guid Id, string Content);
 
 internal sealed record RunResponse(
     Guid Id,
@@ -67,6 +80,8 @@ internal sealed record RunResponse(
         reader.IsDBNull(offset + 18) ? null : reader.GetString(offset + 18));
 }
 
+// A row carries either its output (stdout, stderr) or, when a reader omits it
+// (ToolOutputColumns), the output's UTF-8 sizes (stdoutBytes, stderrBytes).
 internal sealed record ToolExecutionResponse(
     Guid Id,
     Guid OwnerUserId,
@@ -80,20 +95,27 @@ internal sealed record ToolExecutionResponse(
     string? ProviderToolName,
     string? Command,
     string Status,
-    string Stdout,
-    string Stderr,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Stdout,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Stderr,
     string? Error,
     int? ExitCode,
     DateTime RequestedAt,
     DateTime? StartedAt,
     DateTime? CompletedAt,
-    UserQuestion? Question)
+    UserQuestion? Question,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StdoutBytes = null,
+    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] int? StderrBytes = null)
 {
+    /// <summary>Columns 0-19 as selected by the tool readers; with omitted output, columns 13-14
+    /// are NULL (stdout/stderr are NOT NULL in storage) and 20-21 hold their octet lengths.</summary>
     internal static ToolExecutionResponse Read(DbDataReader reader)
     {
         var executionId = reader.GetGuid(0);
         var providerToolName = reader.IsDBNull(9) ? null : reader.GetString(9);
         var status = reader.GetString(12);
+        var outputOmitted = reader.IsDBNull(13);
+        if (outputOmitted != reader.IsDBNull(14))
+            throw new InvalidOperationException("Tool output columns must be omitted together.");
         return new(
             executionId,
             reader.GetGuid(1),
@@ -107,8 +129,8 @@ internal sealed record ToolExecutionResponse(
             providerToolName,
             reader.IsDBNull(11) ? null : reader.GetString(11),
             status,
-            reader.GetString(13),
-            reader.GetString(14),
+            outputOmitted ? null : reader.GetString(13),
+            outputOmitted ? null : reader.GetString(14),
             reader.IsDBNull(15) ? null : reader.GetString(15),
             reader.IsDBNull(16) ? null : reader.GetInt32(16),
             reader.GetDateTime(17),
@@ -118,9 +140,41 @@ internal sealed record ToolExecutionResponse(
                 executionId,
                 providerToolName,
                 status,
-                reader.IsDBNull(10) ? null : reader.GetString(10)));
+                reader.IsDBNull(10) ? null : reader.GetString(10)),
+            outputOmitted ? reader.GetInt32(20) : null,
+            outputOmitted ? reader.GetInt32(21) : null);
     }
 }
+
+/// <summary>
+/// Output columns for tool readers that may omit output (REST and SSE <c>includeOutput=false</c>).
+/// Only succeeded rows that completed more than <see cref="InlineWindowSeconds"/> ago omit it:
+/// every other status keeps output inline so groups that open by default (errors, work in
+/// progress, recent completions within the browser's 30-second window plus clock skew) need no
+/// read. A succeeded row's output is written once, by the running-to-succeeded transition
+/// (RunWorker, SkillLookupDelivery and ConversationWakes all require status = 'running'); only
+/// the startup migration bounding legacy oversized output rewrites it later. Output omitted
+/// here and read later by ID (ToolOutputResponse) is therefore that row's output, and the
+/// browser can keep it for the conversation's lifetime like any other loaded row.
+/// </summary>
+internal static class ToolOutputColumns
+{
+    internal const int InlineWindowSeconds = 120;
+
+    private static string Omitted(string alias) =>
+        $"({alias}.status = 'succeeded' AND {alias}.completed_at < statement_timestamp() - interval '{InlineWindowSeconds} seconds')";
+
+    /// <summary>Columns 13-14 (stdout, stderr).</summary>
+    internal static string Output(string alias, bool include) => include
+        ? $"{alias}.stdout, {alias}.stderr"
+        : $"CASE WHEN {Omitted(alias)} THEN NULL ELSE {alias}.stdout END, CASE WHEN {Omitted(alias)} THEN NULL ELSE {alias}.stderr END";
+
+    /// <summary>Columns 20-21 (UTF-8 sizes of stdout, stderr; octet_length reads the stored length).</summary>
+    internal static string Sizes(string alias, bool include) =>
+        include ? "" : $", octet_length({alias}.stdout), octet_length({alias}.stderr)";
+}
+
+internal sealed record ToolOutputResponse(Guid Id, string Stdout, string Stderr);
 
 internal sealed record ConversationCompactionResponse(
     Guid Id, Guid ConversationId, Guid? ParentCompactionId, Guid? TriggerRunId,

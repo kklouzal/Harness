@@ -205,14 +205,17 @@ export type Message = {
   completionTokens?: number | null
 }
 
+/** One durable reasoning row. Live snapshots (and servers without content-less listing)
+ * carry its text; the REST list read with `includeContent=false` carries only the UTF-8
+ * octet count, and the text is read on demand (reasoningContent.ts). Rows are insert-only,
+ * so known text never changes. */
 export type ReasoningMessage = {
   id: string
   conversationId: string
   runId: string
   runSequence: number
-  content: string
   createdAt: string
-}
+} & ({ content: string; contentBytes?: undefined } | { content?: undefined; contentBytes: number })
 
 export type Run = {
   id: string
@@ -274,15 +277,18 @@ export type ToolExecution = {
   providerToolName: string | null
   command: string | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
-  stdout: string
-  stderr: string
   error: string | null
   exitCode: number | null
   requestedAt: string
   startedAt: string | null
   completedAt: string | null
   question: UserQuestion | null
-}
+} & (
+  /** Output inline: live snapshots, every non-succeeded row, and recent completions. */
+  | { stdout: string; stderr: string; stdoutBytes?: undefined; stderrBytes?: undefined }
+  /** A succeeded row listed with `includeOutput=false`: UTF-8 sizes; output is read on demand (toolOutput.ts). */
+  | { stdout?: undefined; stderr?: undefined; stdoutBytes: number; stderrBytes: number }
+)
 
 export type ExecJobStatus =
   | 'queued'
