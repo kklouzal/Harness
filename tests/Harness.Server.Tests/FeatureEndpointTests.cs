@@ -1,6 +1,7 @@
 using System.Net;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
+using System.Text.Json;
 using Microsoft.Extensions.DependencyInjection;
 using Npgsql;
 using Xunit;
@@ -575,6 +576,184 @@ public sealed class FeatureEndpointTests
             Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ListReasoningMessages_MetadataModeOmitsContentAndReportsUtf8Bytes()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"reasoning-meta-owner-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"reasoning-meta-other-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            // ASCII, two-, three- and four-byte UTF-8 sequences: UTF-16 length differs from octets.
+            const string multiByte = "e\u0301 caf\u00e9 \u2192 \U0001F600";
+            var (earlier, later) = (Guid.NewGuid(), Guid.NewGuid());
+            await InsertReasoning(connectionString, owner.Id, conversation.Id,
+                (later, 3, multiByte, "2026-01-01 00:00:03+00"), (earlier, 1, "earlier", "2026-01-01 00:00:01+00"));
+
+            using var metadataResponse = await client.GetAsync(
+                $"/api/conversations/{conversation.Id}/reasoning-messages?includeContent=false");
+            Assert.Equal(HttpStatusCode.OK, metadataResponse.StatusCode);
+            using var metadata = JsonDocument.Parse(await metadataResponse.Content.ReadAsStringAsync());
+            var rows = metadata.RootElement.EnumerateArray().ToArray();
+            Assert.Equal([earlier, later], rows.Select(row => row.GetProperty("id").GetGuid()));
+            Assert.Equal([1, 3], rows.Select(row => row.GetProperty("runSequence").GetInt32()));
+            Assert.Equal([7, System.Text.Encoding.UTF8.GetByteCount(multiByte)],
+                rows.Select(row => row.GetProperty("contentBytes").GetInt32()));
+            Assert.Equal(18, rows[1].GetProperty("contentBytes").GetInt32()); // 12 UTF-16 code units
+            Assert.All(rows, row =>
+            {
+                Assert.False(row.TryGetProperty("content", out _));
+                Assert.Equal(conversation.Id, row.GetProperty("conversationId").GetGuid());
+                Assert.Equal(
+                    ["id", "conversationId", "runId", "runSequence", "contentBytes", "createdAt"],
+                    row.EnumerateObject().Select(property => property.Name));
+            });
+
+            // The default stays the deployed contract: full rows with content.
+            foreach (var query in new[] { "", "?includeContent=true" })
+            {
+                var full = await client.GetFromJsonAsync<ReasoningMessageResponse[]>(
+                    $"/api/conversations/{conversation.Id}/reasoning-messages{query}");
+                Assert.Equal(["earlier", multiByte], full!.Select(message => message.Content));
+                Assert.Equal([earlier, later], full!.Select(message => message.Id));
+            }
+
+            foreach (var invalid in new[] { "yes", "", "TRUE", "1", "true&includeContent=false" })
+            {
+                using var rejected = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/reasoning-messages?includeContent={invalid}");
+                Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+                using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+                Assert.Equal("includeContent must be true or false.", error.RootElement.GetProperty("error").GetString());
+            }
+
+            using var hidden = await otherClient.GetAsync(
+                $"/api/conversations/{conversation.Id}/reasoning-messages?includeContent=false");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            using var missing = await client.GetAsync(
+                $"/api/conversations/{Guid.NewGuid()}/reasoning-messages?includeContent=false");
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ReasoningContent_ReturnsOnlyOwnedRowsOfTheConversationWithinBounds()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"reasoning-content-owner-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"reasoning-content-other-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var sibling = await PostgresTestSupport.CreateConversation(client);
+            var foreign = await PostgresTestSupport.CreateConversation(otherClient);
+            var (first, second, siblingRow, foreignRow) = (Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid(), Guid.NewGuid());
+            await InsertReasoning(connectionString, owner.Id, conversation.Id,
+                (second, 2, "second \u2192 thought", "2026-01-01 00:00:02+00"), (first, 1, "first thought", "2026-01-01 00:00:01+00"));
+            await InsertReasoning(connectionString, owner.Id, sibling.Id, (siblingRow, 1, "sibling thought", "2026-01-01 00:00:01+00"));
+            await InsertReasoning(connectionString, other.Id, foreign.Id, (foreignRow, 1, "foreign thought", "2026-01-01 00:00:01+00"));
+            var path = $"/api/conversations/{conversation.Id}/reasoning-messages/content";
+
+            async Task<(Guid Id, string Content)[]> Read(HttpClient reader, string query)
+            {
+                using var response = await reader.GetAsync(path + query);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.True(response.Headers.CacheControl?.Private);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                return body.RootElement.EnumerateArray().Select(row =>
+                {
+                    Assert.Equal(["id", "content"], row.EnumerateObject().Select(property => property.Name));
+                    return (row.GetProperty("id").GetGuid(), row.GetProperty("content").GetString()!);
+                }).ToArray();
+            }
+
+            // Ordered by (created_at, id); duplicates collapse; uppercase hex is the same UUID.
+            Assert.Equal([(first, "first thought"), (second, "second \u2192 thought")],
+                await Read(client, $"?ids={second},{first},{second.ToString().ToUpperInvariant()}"));
+            // Rows of another conversation (same owner), another owner, or no row at all are absent.
+            Assert.Equal([(first, "first thought")],
+                await Read(client, $"?ids={siblingRow},{foreignRow},{Guid.NewGuid()},{first}"));
+            Assert.Empty(await Read(client, $"?ids={siblingRow}"));
+            // Exactly 32 distinct IDs (and more entries that collapse to 32) are accepted.
+            var filler = Enumerable.Range(0, 31).Select(_ => Guid.NewGuid()).ToArray();
+            Assert.Equal([(first, "first thought")], await Read(client, $"?ids={string.Join(',', filler.Append(first))}"));
+            Assert.Equal([(first, "first thought")],
+                await Read(client, $"?ids={string.Join(',', filler.Append(first).Append(first).Append(filler[0]))}"));
+
+            var invalid = new[]
+            {
+                "", "?ids=", $"?ids={first},", $"?ids=,{first}", $"?ids={first},,{second}", "?ids=not-a-uuid",
+                $"?ids={first:N}", $"?ids={first:B}", $"?ids=%20{first}", $"?ids={first}%20",
+                $"?ids={string.Join(',', filler.Append(first).Append(second))}",
+            };
+            foreach (var query in invalid)
+            {
+                using var rejected = await client.GetAsync(path + query);
+                Assert.True(HttpStatusCode.BadRequest == rejected.StatusCode, $"{query}: {rejected.StatusCode}");
+                using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+                Assert.Equal("ids must list 1 to 32 reasoning message UUIDs separated by commas.",
+                    error.RootElement.GetProperty("error").GetString());
+            }
+
+            using var hidden = await otherClient.GetAsync($"{path}?ids={first}");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            using var missing = await client.GetAsync(
+                $"/api/conversations/{Guid.NewGuid()}/reasoning-messages/content?ids={first}");
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    private static async Task InsertReasoning(
+        string connectionString, Guid ownerId, Guid conversationId,
+        params (Guid Id, int RunSequence, string Content, string CreatedAt)[] rows)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        var runId = Guid.NewGuid();
+        await using (var run = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status)
+            VALUES (@run_id, @owner_user_id, @conversation_id, 'succeeded');
+            """, connection))
+        {
+            run.Parameters.AddWithValue("run_id", runId);
+            run.Parameters.AddWithValue("owner_user_id", ownerId);
+            run.Parameters.AddWithValue("conversation_id", conversationId);
+            await run.ExecuteNonQueryAsync();
+        }
+        foreach (var row in rows)
+        {
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO reasoning_messages (
+                    id, owner_user_id, conversation_id, run_id, run_sequence, content, created_at)
+                VALUES (@id, @owner_user_id, @conversation_id, @run_id, @run_sequence, @content, @created_at::timestamptz);
+                """, connection);
+            command.Parameters.AddWithValue("id", row.Id);
+            command.Parameters.AddWithValue("owner_user_id", ownerId);
+            command.Parameters.AddWithValue("conversation_id", conversationId);
+            command.Parameters.AddWithValue("run_id", runId);
+            command.Parameters.AddWithValue("run_sequence", row.RunSequence);
+            command.Parameters.AddWithValue("content", row.Content);
+            command.Parameters.AddWithValue("created_at", row.CreatedAt);
+            await command.ExecuteNonQueryAsync();
+        }
     }
 
     [PostgreSqlFact]

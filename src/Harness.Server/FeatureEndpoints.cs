@@ -25,6 +25,7 @@ internal static class FeatureEndpoints
         app.MapDelete("/api/conversations/{conversationId:guid}", DeleteConversationAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/messages", ListMessagesAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages", ListReasoningMessagesAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/reasoning-messages/content", ListReasoningContentAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/compactions", ListCompactionsAsync);
         app.MapConversationMaintenanceFailures();
         app.MapPost("/api/conversations/{conversationId:guid}/compactions", CompactOrdinaryConversationAsync);
@@ -1265,24 +1266,41 @@ internal static class FeatureEndpoints
         }));
     }
 
+    private const int MaxReasoningContentIds = 32;
+
+    /// <summary>
+    /// The conversation's reasoning rows in (created_at, id) order. <c>includeContent</c> is
+    /// <c>true</c> (the default) or <c>false</c>; without content each row carries
+    /// <c>contentBytes</c>, the UTF-8 octet count of its text, read from the stored value's
+    /// length (<c>octet_length</c> in the UTF-8 database, the measure the schema bound uses)
+    /// without reading the text itself. Rows are insert-only, so a row's content never changes.
+    /// </summary>
     private static async Task<IResult> ListReasoningMessagesAsync(
         Guid conversationId,
+        string? includeContent,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        bool withContent;
+        switch (includeContent)
+        {
+            case null or "true": withContent = true; break;
+            case "false": withContent = false; break;
+            default: return Invalid("includeContent must be true or false.");
+        }
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
             );
 
-            SELECT id, conversation_id, run_id, run_sequence, content, created_at
+            SELECT id, conversation_id, run_id, run_sequence,
+                   {(withContent ? "content" : "octet_length(content)")}, created_at
             FROM reasoning_messages
             WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
             ORDER BY created_at, id;
             """;
-        var messages = new List<ReasoningMessageResponse>();
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
@@ -1292,9 +1310,78 @@ internal static class FeatureEndpoints
         await reader.ReadAsync(cancellationToken);
         if (!reader.GetBoolean(0)) return Results.NotFound();
         await reader.NextResultAsync(cancellationToken);
+        if (withContent)
+        {
+            var messages = new List<ReasoningMessageResponse>();
+            while (await reader.ReadAsync(cancellationToken))
+                messages.Add(ReasoningMessageResponse.Read(reader));
+            return Results.Ok(messages);
+        }
+        var metadata = new List<ReasoningMessageMetadataResponse>();
         while (await reader.ReadAsync(cancellationToken))
-            messages.Add(ReasoningMessageResponse.Read(reader));
-        return Results.Ok(messages);
+            metadata.Add(ReasoningMessageMetadataResponse.Read(reader));
+        return Results.Ok(metadata);
+    }
+
+    /// <summary>
+    /// Content of up to <see cref="MaxReasoningContentIds"/> reasoning rows of one owned
+    /// conversation, as <c>[{ id, content }]</c> in (created_at, id) order. <c>ids</c> is a
+    /// comma-separated list of 1..32 distinct hyphenated UUIDs (duplicates collapse). IDs that
+    /// name no row of this conversation and owner are absent from the result, never an error.
+    /// </summary>
+    private static async Task<IResult> ListReasoningContentAsync(
+        Guid conversationId,
+        string? ids,
+        HttpResponse response,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        response.Headers.CacheControl = "private, no-store";
+        if (!TryParseReasoningContentIds(ids, out var requested))
+            return Invalid($"ids must list 1 to {MaxReasoningContentIds} reasoning message UUIDs separated by commas.");
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT id, content
+            FROM reasoning_messages
+            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+              AND id = ANY(@ids)
+            ORDER BY created_at, id;
+            """;
+        var contents = new List<ReasoningContentResponse>(requested.Length);
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("ids", requested);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            contents.Add(new ReasoningContentResponse(reader.GetGuid(0), reader.GetString(1)));
+        return Results.Ok(contents);
+    }
+
+    private static bool TryParseReasoningContentIds(string? value, out Guid[] ids)
+    {
+        ids = [];
+        if (string.IsNullOrEmpty(value)) return false;
+        var distinct = new HashSet<Guid>();
+        foreach (var range in value.AsSpan().Split(','))
+        {
+            // Exactly the 36-character hyphenated form: Guid parsing would also trim whitespace.
+            var part = value.AsSpan(range);
+            if (part.Length != 36 || !Guid.TryParseExact(part, "D", out var id)) return false;
+            if (distinct.Add(id) && distinct.Count > MaxReasoningContentIds) return false;
+        }
+        ids = [.. distinct];
+        return true;
     }
 
     private static async Task<IResult> ListCompactionsAsync(

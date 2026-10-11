@@ -24,6 +24,18 @@ internal sealed record ReasoningMessageResponse(Guid Id, Guid ConversationId, Gu
         reader.GetString(4), reader.GetDateTime(5));
 }
 
+// The reasoning list without its content (REST `includeContent=false`): the same ordered rows,
+// with the content's UTF-8 octet count in place of the text. Content is read on demand by ID.
+internal sealed record ReasoningMessageMetadataResponse(
+    Guid Id, Guid ConversationId, Guid RunId, int RunSequence, int ContentBytes, DateTime CreatedAt)
+{
+    internal static ReasoningMessageMetadataResponse Read(DbDataReader reader) => new(
+        reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2), reader.GetInt32(3),
+        reader.GetInt32(4), reader.GetDateTime(5));
+}
+
+internal sealed record ReasoningContentResponse(Guid Id, string Content);
+
 internal sealed record RunResponse(
     Guid Id,
     Guid OwnerUserId,
