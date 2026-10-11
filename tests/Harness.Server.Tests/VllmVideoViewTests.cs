@@ -58,7 +58,12 @@ public sealed class VllmVideoViewTests
         budget.Reserve(new HarnessImageInput(data));
         budget.Reserve(new HarnessVideoInput(data));
         Assert.Throws<IOException>(() => budget.Reserve(new HarnessVideoInput("A")));
-        var bytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest("video-model", Messages(new("data:video/mp4;base64," + data), includeImage: false), true, 64);
-        Assert.InRange(bytes.Length, HarnessProviderLimits.MaxProviderRequestBytes + 1, HarnessProviderLimits.MaxVisualRequestBytes);
+        // Media within the encoded allowance plus multi-MiB transcript text exceeds
+        // the text request bound; the request uses the visual envelope instead.
+        var video = new string('A', HarnessProviderLimits.MaxVisualInputBytes - 1024);
+        var messages = Messages(new("data:video/mp4;base64," + video), includeImage: false);
+        messages[0] = HarnessMessage.User(new string('t', 5 * 1024 * 1024));
+        var bytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest("video-model", messages, true, 64);
+        Assert.InRange(bytes.Length, HarnessProviderLimits.MaxConversationRequestBytes + 1, HarnessProviderLimits.MaxVisualRequestBytes);
     }
 }

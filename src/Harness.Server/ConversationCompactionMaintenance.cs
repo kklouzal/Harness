@@ -215,7 +215,11 @@ internal sealed class ConversationCompactionMaintenance(
             }
             else
             {
-                contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
+                // Byte analysis keeps the transport bound it was measured against;
+                // native continuation keeps its labeled storage-pressure maximum.
+                contextMaximum = byteAnalysis
+                    ? checked((int)boundaryMeasurement!.MaximumUsage)
+                    : HarnessProviderLimits.MaxNativeContextContentBytes;
                 currentUsage = HarnessTranscript.MeasureUtf8(canonicalBefore);
             }
             if (!manual && !ShouldAutomaticallyMaintain(currentUsage, contextMaximum,
@@ -419,7 +423,7 @@ internal sealed class ConversationCompactionMaintenance(
                 foreach (var message in withReceipt)
                 {
                     if (message.Content is not null
-                        && !HarnessTranscript.TryAddContextContentBytes(ref aggregateContentBytes, message.Content))
+                        && !HarnessTranscript.TryAddContextContentBytes(ref aggregateContentBytes, message.Content, contextMaximum))
                     {
                         fitsAggregateContent = false;
                         break;
@@ -645,6 +649,7 @@ internal sealed class ConversationCompactionMaintenance(
     // but admit a bounded concatenation so old history can be reduced after a
     // completed iteration crosses the aggregate request limit. This transcript
     // never goes directly to a provider; summary admission bounds every chunk.
+    // Its bound keeps the serialized-request ratio: four times the text bound.
     private static List<HarnessMessage> CreateMaintenanceTranscript(
         IReadOnlyList<HarnessMessage> prefix,
         IReadOnlyList<ConversationHistoryGroup> groups,
@@ -656,7 +661,7 @@ internal sealed class ConversationCompactionMaintenance(
         var anchors = new HashSet<Guid>();
         void RequireBounded()
         {
-            if (bytes > HarnessProviderLimits.MaxProviderRequestBytes)
+            if (bytes > HarnessProviderLimits.MaxConversationRequestBytes)
                 throw new ProviderContextUnavailableException(
                     "Conversation maintenance analysis exceeded its bounded transcript limit.");
         }
@@ -697,7 +702,7 @@ internal sealed class ConversationCompactionMaintenance(
         var transcript = HarnessTranscript.CreateConversation(
             systemPrompt, compaction, messages, tools);
         var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
-        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxAggregateContextContentBytes)
+        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return projected;
     }
@@ -714,7 +719,7 @@ internal sealed class ConversationCompactionMaintenance(
         var transcript = HarnessTranscript.CreateConversation(
             systemPrompt, archiveContent, recentContent, messages, tools);
         var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
-        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxAggregateContextContentBytes)
+        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return projected;
     }

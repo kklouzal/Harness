@@ -10,6 +10,7 @@
 | Cumulative usage | Work billed/reported across responses; not current occupied context. |
 | Cache reads/writes | Provider-reported reuse/activity; cached input still occupies context. |
 | Native byte pressure | Explicitly labeled UTF-8 projected-history pressure when no exact tokenizer is available. It is not a token estimate. |
+| Transport byte pressure | Explicitly labeled UTF-8 size of a deferred request against the conversation text bound. It is a transmission safety net, not a token estimate; exact token usage governs automatic maintenance. |
 
 The UI does not clamp an oversized stored-history percentage to hide overflow. It distinguishes raw remaining capacity from configured completion headroom. Its token metrics and local elapsed timer are not fabricated prefill/generation measurements. Invalid or unavailable measurements remain explicitly unavailable.
 
@@ -90,7 +91,9 @@ Summaries are lossy. These tools do not add an unlimited original-history reader
 
 ## Transport bounds and diagnostics
 
-The ordinary aggregate context-text limit is 1 MiB; its scope excludes framing/tool-argument structures accounted by their own checks. Whole-context measurement has its larger bounded response budget so maintenance can select a smaller admissible prefix. Summary admission and final generation enforce their separate limits. Over-capacity protected input fails explicitly rather than being silently cut.
+A deferred provider's conversation transcript is limited to **8 MiB** of aggregate UTF-8 text; its serialized chat and exact prompt-measurement requests to **32 MiB**; and a visual request to 60 MiB, which adds the unchanged 28 MiB encoded-media allowance. These limits are sized for the largest supported window, 1,048,576 tokens. The text limit can bind before that window only above 8 bytes per token. Measured Qwen-family transcripts used about 2–4.3 bytes per token, and no single sampled file exceeded 6.6. Native continuation keeps its 1 MiB transcript limit, matching its single history-injection message. Private/auxiliary inputs (summary chunks, goal observation, memory curation, run steering) keep their 1 MiB text and 4 MiB request limits. The text scope excludes framing/tool-argument structures accounted by their own checks.
+
+The byte limit is a transport safety net, not the compaction policy. With exact token metrics, automatic maintenance compares measured tokens with the provider window, using the trigger percentage and response headroom. Before counting, a `utf8_bytes` measurement against the 8 MiB limit applies the same percentage, so history is reduced before it can no longer be sent. A compaction started this way is measured and recorded in UTF-8 bytes against that 8 MiB maximum. Native storage pressure keeps its 1 MiB maximum. Whole-context measurement accepts larger responses (32 MiB) so maintenance can choose a smaller admissible prefix. A multi-MiB prefix is summarized in fragments that each fit the summarizer's own 1 MiB source and token limits. Summary admission and final generation enforce their separate limits. Protected input that exceeds capacity fails explicitly rather than being silently cut. Prefill of a near-full 1,048,576-token request, or of the fragments summarizing it, is correspondingly slow.
 
 Actual errors remain bounded and content-safe. Snapshot changes, token-count failures and invalid structured responses are separate diagnostics. A successful metadata endpoint is not proof of exact-count support, and a stored deployment log is not an execution of this source’s tests.
 

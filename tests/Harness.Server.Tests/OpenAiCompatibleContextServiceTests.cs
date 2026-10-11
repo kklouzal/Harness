@@ -87,20 +87,23 @@ public sealed class OpenAiCompatibleContextServiceTests
     public async Task VisualCountingAllowsLargerPayloadAndUsesProviderRejectionWithoutGeneration()
     {
         var reject = false;
-        var image = new HarnessImageInput("data:image/png;base64," + new string('A', 5 * 1024 * 1024));
+        var image = new HarnessImageInput("data:image/png;base64," + new string('A', HarnessProviderLimits.MaxVisualInputBytes - 1024));
+        // Transcript text plus encoded media exceeds the text request bound.
+        var messages = VllmImageViewTests.Messages(image);
+        messages[0] = HarnessMessage.User(new string('t', 5 * 1024 * 1024));
         var handler = new RecordingHandler(async (request, _) =>
         {
             if (request.RequestUri!.AbsolutePath == "/prefix/version")
                 return Json("{\"version\":\"0.27.1\"}");
             Assert.Equal("/prefix/tokenize", request.RequestUri.AbsolutePath);
-            Assert.True((await request.Content!.ReadAsByteArrayAsync()).Length > HarnessProviderLimits.MaxProviderRequestBytes);
+            Assert.True((await request.Content!.ReadAsByteArrayAsync()).Length > HarnessProviderLimits.MaxConversationRequestBytes);
             return reject ? new HttpResponseMessage(HttpStatusCode.BadRequest) : Json("{\"count\":2048}");
         });
         var service = CreateService(handler);
-        Assert.Equal(2048, await service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(image), "auto", CancellationToken.None));
+        Assert.Equal(2048, await service.CountVllmPromptTokensAsync(Provider(), messages, "auto", CancellationToken.None));
         reject = true;
         var error = await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
-            service.CountVllmPromptTokensAsync(Provider(), VllmImageViewTests.Messages(image), "auto", CancellationToken.None));
+            service.CountVllmPromptTokensAsync(Provider(), messages, "auto", CancellationToken.None));
         Assert.Contains("HTTP 400", error.Message);
         Assert.Contains("no generation request", error.Message);
     }

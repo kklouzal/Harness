@@ -73,12 +73,38 @@ internal static class HarnessProviderLimits
     internal const int MaxEmbeddingInputTokens = 1_048_576;
     internal const int MaxAssistantContentBytes = 1_048_576;
     internal const int MaxReasoningContentBytes = 1_048_576;
+    // Aggregate UTF-8 text of bounded auxiliary model inputs: summarizer sources,
+    // goal observation/state, memory curation and run steering. The main
+    // conversation transcript has its own bounds below.
     internal const int MaxAggregateContextContentBytes = 1_048_576;
+    // Main-conversation transcript text sent to a deferred (exact-token) provider.
+    // Token usage, not this transport bound, must govern compaction: against the
+    // largest supported window (1,048,576 tokens) it binds first only above
+    // 8 UTF-8 bytes per token. Measured Qwen-family ratios were about 2.0 for a
+    // production agent history, 4.3 for mixed code/docs/logs and at most 6.6 for
+    // any single sampled file.
+    internal const int MaxConversationContextContentBytes = 8_388_608;
+    // Native-continuation (Codex) transcript text. Its history is injected in one
+    // 1 MiB app-server message, and without a tokenizer its maintenance uses this
+    // as the explicitly labeled UTF-8 storage-pressure maximum.
+    internal const int MaxNativeContextContentBytes = 1_048_576;
     internal const int MaxProviderResponseBytes = 1_048_576;
+    // Serialized private/auxiliary requests (plain completions and their prompt
+    // measurement), embeddings and speech, whose text stays within the auxiliary bound.
     internal const int MaxProviderRequestBytes = 4_194_304;
-    // Binary visual input has its own transport allowance; text budgets stay unchanged.
-    internal const int MaxVisualRequestBytes = 33_554_432;
+    // Serialized main-conversation chat and exact prompt-measurement requests:
+    // four times the conversation text bound. Default System.Text.Json escaping
+    // measured 1.06-1.25x for code, docs, logs and JSON, 1.62x for emoji and 2.0x
+    // for CJK text; the tool catalogue adds about 27 KB.
+    internal const int MaxConversationRequestBytes = 33_554_432;
+    // Encoded visual input has its own transport allowance beside the text request.
+    internal const int MaxVisualInputBytes = 29_360_128;
+    internal const int MaxVisualRequestBytes = MaxConversationRequestBytes + MaxVisualInputBytes;
     internal const int MaxProviderStreamBytes = 67_108_864;
+
+    internal static int ConversationContextContentBytes(bool nativeContinuation) => nativeContinuation
+        ? MaxNativeContextContentBytes
+        : MaxConversationContextContentBytes;
 }
 
 internal sealed record HarnessToolDefinition(
@@ -479,13 +505,14 @@ internal static class HarnessTranscript
         string instruction,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
-        string? candidateUserMessage = null)
+        string? candidateUserMessage = null,
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
     {
         ArgumentNullException.ThrowIfNull(durableMessages);
         ArgumentNullException.ThrowIfNull(durableTools);
 
         var aggregateContentBytes = 0;
-        AddContextContentBytes(ref aggregateContentBytes, instruction);
+        AddContextContentBytes(ref aggregateContentBytes, instruction, maximumContentBytes);
         var result = new List<HarnessMessage> { HarnessMessage.Instruction(instruction) };
         ValidateDurableIdentity(durableMessages, durableTools);
         var linkedAssistantIds = durableTools
@@ -588,7 +615,7 @@ internal static class HarnessTranscript
         {
             if (entry.Message is { } message)
             {
-                AddContextContentBytes(ref aggregateContentBytes, message.Content);
+                AddContextContentBytes(ref aggregateContentBytes, message.Content, maximumContentBytes);
                 result.Add(HarnessMessage.FromStoredText(message.Role, message.Content).WithSource(message.Id));
                 continue;
             }
@@ -599,7 +626,7 @@ internal static class HarnessTranscript
                 ? durableMessages.Single(message => message.Id == assistantId.Value).Content
                 : null;
             if (assistantContent is not null)
-                AddContextContentBytes(ref aggregateContentBytes, assistantContent);
+                AddContextContentBytes(ref aggregateContentBytes, assistantContent, maximumContentBytes);
             var replays = tools.Select(tool => ToolCallReplay.Create(
                 tool.ReplayCall(tool.IsSummary ? SummaryDerivedArguments() : tool.ArgumentsJson))).ToArray();
             var assistantMessage = HarnessMessage.Assistant(assistantContent,
@@ -611,14 +638,14 @@ internal static class HarnessTranscript
                 var resultContent = replays[toolIndex].ResultContent(tool.IsSummary
                     ? SummaryResultContent(tool.ResultContent)
                     : tool.ResultContent);
-                AddContextContentBytes(ref aggregateContentBytes, resultContent);
+                AddContextContentBytes(ref aggregateContentBytes, resultContent, maximumContentBytes);
                 result.Add(HarnessMessage.ToolResult(tool.CallId, resultContent).WithSource(tool.Id));
             }
         }
 
         if (candidateUserMessage is not null)
         {
-            AddContextContentBytes(ref aggregateContentBytes, candidateUserMessage);
+            AddContextContentBytes(ref aggregateContentBytes, candidateUserMessage, maximumContentBytes);
             result.Add(HarnessMessage.User(candidateUserMessage));
         }
 
@@ -643,10 +670,11 @@ internal static class HarnessTranscript
         ConversationCompactionReceipt? receipt,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
-        string? candidateUserMessage = null)
+        string? candidateUserMessage = null,
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
     {
         var result = Create(
-            instruction, durableMessages, durableTools, candidateUserMessage);
+            instruction, durableMessages, durableTools, candidateUserMessage, maximumContentBytes);
         var aggregateContentBytes = result.Sum(message =>
             message.Content is null ? 0 : Encoding.UTF8.GetByteCount(message.Content));
         var hasArchive = !string.IsNullOrWhiteSpace(archiveSummary);
@@ -662,14 +690,14 @@ internal static class HarnessTranscript
         {
             var archiveContent = ArchivedConversationSummaryPrefix + archiveSummary;
             if (!hasRecent) archiveContent += receiptContent;
-            AddContextContentBytes(ref aggregateContentBytes, archiveContent);
+            AddContextContentBytes(ref aggregateContentBytes, archiveContent, maximumContentBytes);
             result.Insert(insertAt++, HarnessMessage.User(archiveContent));
         }
         if (hasRecent)
         {
             var recentContent = RecentConversationSummaryPrefix + recentSummary;
             recentContent += receiptContent;
-            AddContextContentBytes(ref aggregateContentBytes, recentContent);
+            AddContextContentBytes(ref aggregateContentBytes, recentContent, maximumContentBytes);
             result.Insert(insertAt, HarnessMessage.User(recentContent));
         }
         Validate(result);
@@ -695,14 +723,16 @@ internal static class HarnessTranscript
         ActiveConversationCompaction? compaction,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
-        string? candidateUserMessage = null) => CreateCompacted(
+        string? candidateUserMessage = null,
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes) => CreateCompacted(
             WithCompactionAwareness(instruction),
             compaction?.ArchiveContent,
             compaction?.RecentContent,
             compaction?.Receipt,
             durableMessages,
             durableTools,
-            candidateUserMessage);
+            candidateUserMessage,
+            maximumContentBytes);
 
     private static string FormatCompactionReceipt(ConversationCompactionReceipt receipt)
     {
@@ -808,19 +838,24 @@ internal static class HarnessTranscript
         return (int)total;
     }
 
-    internal static void AddContextContentBytes(ref int aggregateBytes, string content)
+    // The maximum is the selected provider transport's conversation text bound:
+    // MaxConversationContextContentBytes for deferred chat providers,
+    // MaxNativeContextContentBytes for native continuation.
+    internal static void AddContextContentBytes(ref int aggregateBytes, string content,
+        int maximumBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
     {
-        if (!TryAddContextContentBytes(ref aggregateBytes, content))
+        if (!TryAddContextContentBytes(ref aggregateBytes, content, maximumBytes))
         {
             throw new InvalidOperationException(
-                "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.");
+                $"Provider context exceeded the {maximumBytes / 1_048_576} MiB aggregate UTF-8 content limit.");
         }
     }
 
-    internal static bool TryAddContextContentBytes(ref int aggregateBytes, string content)
+    internal static bool TryAddContextContentBytes(ref int aggregateBytes, string content,
+        int maximumBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
     {
         var contentBytes = Encoding.UTF8.GetByteCount(content);
-        if (contentBytes > HarnessProviderLimits.MaxAggregateContextContentBytes - aggregateBytes)
+        if (contentBytes > maximumBytes - aggregateBytes)
             return false;
         aggregateBytes += contentBytes;
         return true;

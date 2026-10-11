@@ -51,7 +51,7 @@ public sealed class VllmImageViewTests
         const string prefix = "data:image/png;base64,";
         // A file ceiling is not wire admission. Select the largest canonical
         // Base64 body fitting half the independent encoded group allowance.
-        var encodedPerImage = (HarnessProviderLimits.MaxVisualRequestBytes - HarnessProviderLimits.MaxProviderRequestBytes) / 2;
+        var encodedPerImage = HarnessProviderLimits.MaxVisualInputBytes / 2;
         var rawBytes = (encodedPerImage - prefix.Length) / 4 * 3;
         Assert.InRange(rawBytes, 1, MediaViewTool.MaxBytes);
         var image = new HarnessImageInput(prefix + Convert.ToBase64String(
@@ -74,12 +74,23 @@ public sealed class VllmImageViewTests
         Assert.Equal(25 * 1024 * 1024, MediaViewTool.MaxBytes);
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
             Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray()));
-        Assert.True(image.DataUrl.Length > HarnessProviderLimits.MaxVisualRequestBytes);
+        Assert.True(image.DataUrl.Length > HarnessProviderLimits.MaxVisualInputBytes);
         Assert.Throws<IOException>(() => new MediaViewBudget().Reserve(image));
+        // The visual wire limit is the conversation request bound plus the
+        // unchanged encoded allowance, so one ceiling-sized file fits the wire
+        // and is rejected by the group budget above; two cannot bypass the wire.
+        List<HarnessMessage> twoImages =
+        [
+            HarnessMessage.User("Inspect both images."),
+            HarnessMessage.Assistant(null, [new("first", "media_view", "{\"path\":\"a.png\"}"), new("second", "media_view", "{\"path\":\"b.png\"}")]),
+            HarnessMessage.ToolResult("first", "visual receipt", image),
+            HarnessMessage.ToolResult("second", "visual receipt", image)
+        ];
+        Assert.True(2L * image.DataUrl.Length > HarnessProviderLimits.MaxVisualRequestBytes);
         Assert.Throws<InvalidOperationException>(() =>
-            OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64));
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", twoImages, true, 64));
         Assert.Throws<InvalidOperationException>(() =>
-            OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("qwen", Messages(image), "auto"));
+            OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("qwen", twoImages, "auto"));
     }
 
     [Theory]

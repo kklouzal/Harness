@@ -110,13 +110,13 @@ public sealed class MaintenancePromptMeasurementTests
     public async Task ArchivalWeightsNeverMaterializeOversizedWholeHistory()
     {
         var source = new[] { HarnessMessage.User("real") }
-            .Concat(Enumerable.Range(0, 64).Select(_ => HarnessMessage.Assistant(new string('x', 20_000)))).ToArray();
+            .Concat(Enumerable.Range(0, 64).Select(_ => HarnessMessage.Assistant(new string('x', 140_000)))).ToArray();
         var submitted = 0;
         Task<int> Count(IReadOnlyList<HarnessMessage> window)
         {
             HarnessTranscript.Validate(window);
             var bytes = HarnessTranscript.MeasureUtf8(window);
-            Assert.True(bytes < HarnessProviderLimits.MaxAggregateContextContentBytes);
+            Assert.True(bytes < HarnessProviderLimits.MaxConversationContextContentBytes);
             submitted++;
             return Task.FromResult(bytes);
         }
@@ -125,7 +125,7 @@ public sealed class MaintenancePromptMeasurementTests
             _ = await measurement.WeightAsync([HarnessMessage.Instruction(""), message]);
         Assert.Equal(source.Length + 1, submitted);
         Assert.True(source.Sum(message => Encoding.UTF8.GetByteCount(message.Content!))
-            > HarnessProviderLimits.MaxAggregateContextContentBytes);
+            > HarnessProviderLimits.MaxConversationContextContentBytes);
     }
 
     [Fact]

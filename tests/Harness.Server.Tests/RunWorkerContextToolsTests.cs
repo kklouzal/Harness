@@ -653,12 +653,19 @@ public sealed class RunWorkerContextToolsTests
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
+    // The first batch stays below the transport safety net (70% of the 8 MiB
+    // conversation text bound); the second completed batch crosses the bound.
+    private const int FirstTransportBatch = 90;
+    private const int CrossingTransportBatch = 55;
+    private const int TransportIterationBytes = 60_000;
+
     [PostgreSqlFact]
     public async Task FailedSummaryOfOverLimitBatchRejectsLocallyWithoutTokenizationOrReplay()
     {
         await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
         var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
-            requireHint: false, failSummary: true, countDivisor: 10, rejectOverAggregate: true);
+            requireHint: false, failSummary: true, countDivisor: 10, rejectOverAggregate: true,
+            contextMaximum: LargestSupportedWindow);
         using var broadcaster = new AssistantDeltaBroadcaster();
         var turns = 0;
         var executor = new Executor(fixture.Claim.ProviderType, request =>
@@ -668,24 +675,28 @@ public sealed class RunWorkerContextToolsTests
             if (turns == 2)
             {
                 var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
-                Assert.Equal(20, results.Length);
-                Assert.Equal(Enumerable.Range(1, 20).Select(iteration => $"pressure-{iteration}"),
+                Assert.Equal(FirstTransportBatch, results.Length);
+                Assert.Equal(Enumerable.Range(1, FirstTransportBatch).Select(iteration => $"pressure-{iteration}"),
                     results.Select(message => message.ToolCallId));
+                Assert.InRange(HarnessTranscript.MeasureUtf8(request.Messages), FormerTransportBound,
+                    HarnessProviderLimits.MaxConversationContextContentBytes * 7L / 10);
             }
-            return Task.FromResult(Tools(Enumerable.Range((turns - 1) * 20 + 1, 20)
-                .SelectMany(iteration => LargeToolIteration(iteration).ToolCalls).ToArray()));
+            return Task.FromResult(turns == 1
+                ? Batch(1, FirstTransportBatch, TransportIterationBytes)
+                : Batch(FirstTransportBatch + 1, CrossingTransportBatch, TransportIterationBytes));
         });
 
         var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.ExecuteAsync(
             executor, metrics, fixture.Maintenance(metrics, broadcaster)));
 
+        const int total = FirstTransportBatch + CrossingTransportBatch;
         Assert.Contains("context", failure.Message, StringComparison.OrdinalIgnoreCase);
         Assert.Equal(2, turns);
         Assert.Equal(1, metrics.CompletionCalls);
         Assert.Equal(0, await fixture.SuccessfulCompactionCountAsync());
-        Assert.Equal(40, await fixture.ToolCountAsync());
-        Assert.Equal(40, await fixture.VerbatimSuccessfulPressureToolCountAsync());
-        Assert.Equal(new string('x', 40), await File.ReadAllTextAsync(Path.Combine(
+        Assert.Equal(total, await fixture.ToolCountAsync());
+        Assert.Equal(total, await fixture.VerbatimSuccessfulPressureToolCountAsync());
+        Assert.Equal(new string('x', total), await File.ReadAllTextAsync(Path.Combine(
             fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
     }
 
@@ -694,75 +705,169 @@ public sealed class RunWorkerContextToolsTests
     {
         await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
         var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
-            requireHint: false, countDivisor: 10, rejectOverAggregate: true);
+            requireHint: false, countDivisor: 10, rejectOverAggregate: true,
+            contextMaximum: LargestSupportedWindow);
         using var broadcaster = new AssistantDeltaBroadcaster();
         var turns = 0;
         var executor = new Executor(fixture.Claim.ProviderType, request =>
         {
             turns++;
             Assert.InRange(turns, 1, 3);
-            Assert.True(HarnessTranscript.MeasureUtf8(request.Messages) < HarnessProviderLimits.MaxAggregateContextContentBytes);
+            Assert.True(HarnessTranscript.MeasureUtf8(request.Messages) < HarnessProviderLimits.MaxConversationContextContentBytes);
             Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
             if (turns <= 2)
             {
                 Assert.Equal(0, metrics.CompletionCalls);
-                return Task.FromResult(Tools(Enumerable.Range((turns - 1) * 20 + 1, 20)
-                    .SelectMany(iteration => LargeToolIteration(iteration).ToolCalls).ToArray()));
+                return Task.FromResult(turns == 1
+                    ? Batch(1, FirstTransportBatch, TransportIterationBytes)
+                    : Batch(FirstTransportBatch + 1, CrossingTransportBatch, TransportIterationBytes));
             }
             Assert.True(metrics.CompletionCalls > 0);
             Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
             var results = request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult).ToArray();
-            Assert.Equal(20, results.Length);
-            Assert.Equal(Enumerable.Range(21, 20).Select(iteration => $"pressure-{iteration}"),
+            Assert.Equal(CrossingTransportBatch, results.Length);
+            Assert.Equal(Enumerable.Range(FirstTransportBatch + 1, CrossingTransportBatch).Select(iteration => $"pressure-{iteration}"),
                 results.Select(message => message.ToolCallId));
             return Task.FromResult(Done());
         });
 
         await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
 
+        const int total = FirstTransportBatch + CrossingTransportBatch;
         Assert.Equal(3, turns);
         Assert.Equal(1, await fixture.SuccessfulCompactionCountAsync());
-        Assert.Equal(40, await fixture.ToolCountAsync());
-        Assert.Equal(new string('x', 40), await File.ReadAllTextAsync(Path.Combine(
+        var record = await fixture.LatestCompactionMeasurementAsync();
+        Assert.Equal("utf8_bytes", record.Unit);
+        Assert.Equal(HarnessProviderLimits.MaxConversationContextContentBytes, record.Maximum);
+        Assert.True(record.Before > HarnessProviderLimits.MaxConversationContextContentBytes);
+        Assert.Equal(total, await fixture.ToolCountAsync());
+        Assert.Equal(new string('x', total), await File.ReadAllTextAsync(Path.Combine(
             fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
+    // Ten bytes per token exceeds the 8 bytes/token at which the 8 MiB text bound
+    // can bind before a 1,048,576-token window's token trigger. The byte safety net
+    // must still fire, but only near its own bound and in its own unit.
     [PostgreSqlFact]
     public async Task TransportPressureCompactsEvenWhenExactTokenUsageRemainsBelowThreshold()
     {
         await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
         var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
-            requireHint: false, countDivisor: 10);
+            requireHint: false, countDivisor: 10, contextMaximum: LargestSupportedWindow);
         using var broadcaster = new AssistantDeltaBroadcaster();
+        const int batch = 20;
+        var byteTrigger = HarnessProviderLimits.MaxConversationContextContentBytes * 7L / 10;
         var turns = 0;
         var executor = new Executor(fixture.Claim.ProviderType, request =>
         {
             turns++;
-            Assert.InRange(turns, 1, 27);
-            Assert.True(Metrics.Count(request.Messages) / 10 < 84_000,
+            Assert.InRange(turns, 1, 6);
+            Assert.True(Metrics.Count(request.Messages) / 10 < LargestSupportedWindow * 7L / 10,
                 "This fixture must remain below the token compaction threshold.");
-            Assert.True(HarnessTranscript.MeasureUtf8(request.Messages) < HarnessProviderLimits.MaxAggregateContextContentBytes);
+            Assert.True(HarnessTranscript.MeasureUtf8(request.Messages) < byteTrigger);
             Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
             if (turns > 1)
                 Assert.Contains(request.Messages, message => message.Kind == HarnessMessageKind.ToolResult
-                    && message.ToolCallId == $"pressure-{turns - 1}");
-            if (turns == 27)
+                    && message.ToolCallId == $"pressure-{(turns - 1) * batch}");
+            if (turns < 6)
             {
-                Assert.True(metrics.CompletionCalls > 0);
-                Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
-                return Task.FromResult(Done());
+                // Multi-MiB transcripts below 70% of the text bound are not compacted.
+                Assert.Equal(0, metrics.CompletionCalls);
+                return Task.FromResult(Batch((turns - 1) * batch + 1, batch, TransportIterationBytes));
             }
-            return Task.FromResult(LargeToolIteration(turns));
+            Assert.True(metrics.CompletionCalls > 0);
+            Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+            return Task.FromResult(Done());
         });
 
         await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
 
-        Assert.Equal(27, turns);
-        Assert.True(await fixture.SuccessfulCompactionCountAsync() > 0);
-        Assert.Equal(26, await fixture.ToolCountAsync());
-        Assert.Equal(new string('x', 26), await File.ReadAllTextAsync(Path.Combine(
+        Assert.Equal(6, turns);
+        Assert.Equal(1, await fixture.SuccessfulCompactionCountAsync());
+        var record = await fixture.LatestCompactionMeasurementAsync();
+        Assert.Equal("utf8_bytes", record.Unit);
+        Assert.Equal(HarnessProviderLimits.MaxConversationContextContentBytes, record.Maximum);
+        Assert.InRange(record.Before, byteTrigger, HarnessProviderLimits.MaxConversationContextContentBytes);
+        Assert.Equal(5 * batch, await fixture.ToolCountAsync());
+        Assert.Equal(new string('x', 5 * batch), await File.ReadAllTextAsync(Path.Combine(
             fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    // Exact token usage of a 1,048,576-token window governs automatic maintenance,
+    // even when the transcript is several times the former 1 MiB transport bound.
+    [PostgreSqlFact]
+    public async Task ExactTokenUsageBelowTheTriggerDoesNotCompactAMultiMebibyteTranscript()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
+            requireHint: false, countDivisor: 4, contextMaximum: LargestSupportedWindow);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        const int batch = 20;
+        var turns = 0;
+        var largestRequest = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.InRange(turns, 1, 3);
+            largestRequest = Math.Max(largestRequest, HarnessTranscript.MeasureUtf8(request.Messages));
+            Assert.True(Metrics.Count(request.Messages) / 4 < LargestSupportedWindow / 2,
+                "This fixture must remain near 40-50% token usage.");
+            Assert.DoesNotContain(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+            return Task.FromResult(turns < 3 ? Batch((turns - 1) * batch + 1, batch, 50_000) : Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(3, turns);
+        Assert.True(largestRequest > 2 * FormerTransportBound - 200_000,
+            $"The admitted request held {largestRequest} UTF-8 bytes.");
+        Assert.Equal(0, metrics.CompletionCalls);
+        Assert.Equal(0, await fixture.SuccessfulCompactionCountAsync());
+        Assert.Equal(2 * batch, await fixture.ToolCountAsync());
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
+    public async Task ExactTokenTriggerCompactsAMultiMebibyteTranscriptInTokens()
+    {
+        await using var fixture = await Fixture.CreateAsync(noPriorHistory: true);
+        var metrics = new Metrics(fixture.Claim.ProviderType, compactable: true,
+            requireHint: false, countDivisor: 4, contextMaximum: LargestSupportedWindow);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        const int batch = 20;
+        var turns = 0;
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            turns++;
+            Assert.InRange(turns, 1, 4);
+            Assert.Contains(request.Messages, message => message.Content == "Act on the requirement.");
+            if (turns < 4)
+            {
+                Assert.Equal(0, metrics.CompletionCalls);
+                return Task.FromResult(Batch((turns - 1) * batch + 1, batch, 50_000));
+            }
+            // The two oldest batches were summarized; the newest iteration is protected.
+            Assert.True(metrics.CompletionCalls > 0);
+            Assert.Contains(request.Messages, message => message.Content?.Contains(Metrics.Summary, StringComparison.Ordinal) == true);
+            Assert.Equal(Enumerable.Range(2 * batch + 1, batch).Select(iteration => $"pressure-{iteration}"),
+                request.Messages.Where(message => message.Kind == HarnessMessageKind.ToolResult)
+                    .Select(message => message.ToolCallId));
+            Assert.True(Metrics.Count(request.Messages) / 4 < LargestSupportedWindow * 7L / 10 / 2);
+            return Task.FromResult(Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, fixture.Maintenance(metrics, broadcaster));
+
+        Assert.Equal(4, turns);
+        Assert.Equal(1, await fixture.SuccessfulCompactionCountAsync());
+        var record = await fixture.LatestCompactionMeasurementAsync();
+        Assert.Equal("tokens", record.Unit);
+        Assert.Equal(LargestSupportedWindow, record.Maximum);
+        Assert.True(record.Before >= LargestSupportedWindow * 7L / 10, $"Compaction began at {record.Before} tokens.");
+        Assert.True(record.After < record.Before / 2);
+        Assert.Equal(3 * batch, await fixture.ToolCountAsync());
         Assert.Equal("succeeded", await fixture.RunStatusAsync());
     }
 
@@ -885,11 +990,18 @@ public sealed class RunWorkerContextToolsTests
             fixture.Workspaces.EnsureAgentWorkspace(fixture.AgentId), "pressure-effects")));
     }
 
-    private static HarnessTurnResult LargeToolIteration(int iteration) => Tools(new HarnessToolCall(
+    private const int LargestSupportedWindow = 1_048_576;
+    // The fixed byte bound that previously triggered compaction regardless of tokens.
+    private const int FormerTransportBound = 1_048_576;
+
+    private static HarnessTurnResult LargeToolIteration(int iteration, int bytes = 30_000) => Tools(new HarnessToolCall(
         $"pressure-{iteration}", ExecTool.Name, JsonSerializer.Serialize(new
         {
-            command = $"printf x >> pressure-effects; printf 'ITERATION_{iteration} '; head -c 30000 /dev/zero | tr '\\0' x"
+            command = $"printf x >> pressure-effects; printf 'ITERATION_{iteration} '; head -c {bytes} /dev/zero | tr '\\0' x"
         })));
+
+    private static HarnessTurnResult Batch(int first, int count, int bytes) => Tools(Enumerable.Range(first, count)
+        .SelectMany(iteration => LargeToolIteration(iteration, bytes).ToolCalls).ToArray());
 
     private static HarnessTurnResult Tools(params HarnessToolCall[] calls) =>
         new(null, null, null, null, calls, new(null, null, null), HarnessFinishReason.ToolCalls);
@@ -913,7 +1025,7 @@ public sealed class RunWorkerContextToolsTests
 
     private sealed class Metrics(string type, bool compactable = false, bool increasingCounts = false,
         bool requireHint = true, bool failSummary = false, int countDivisor = 1,
-        bool rejectOverAggregate = false)
+        bool rejectOverAggregate = false, int? contextMaximum = null)
         : IProviderPlugin, IProviderPromptMetricsCapability, IProviderTextCompletionCapability,
           IProviderRuntimeSystemMessageCapability
     {
@@ -924,7 +1036,8 @@ public sealed class RunWorkerContextToolsTests
         public ProviderPluginDescriptor Descriptor { get; } = new(type, "Context test metrics",
             ProviderCapabilities.PromptMetrics | ProviderCapabilities.TextCompletion, []);
         public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
-            Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available, compactable ? 120_000 : 10_000), new(ProviderCompatibilityState.Compatible, null)));
+            Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available,
+                contextMaximum ?? (compactable ? 120_000 : 10_000)), new(ProviderCompatibilityState.Compatible, null)));
         public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
             GetMetadataAsync(provider, cancellationToken);
         public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
@@ -933,7 +1046,7 @@ public sealed class RunWorkerContextToolsTests
             LastCountedMessages = messages;
             HarnessTranscript.Validate(messages);
             if (rejectOverAggregate)
-                Assert.True(HarnessTranscript.MeasureUtf8(messages) <= HarnessProviderLimits.MaxAggregateContextContentBytes,
+                Assert.True(HarnessTranscript.MeasureUtf8(messages) <= HarnessProviderLimits.MaxConversationContextContentBytes,
                     "Over-limit context must be compacted before any tokenizer request.");
             CountCalls++;
             // Every group's marginal size is zero, deliberately leaving no safe
@@ -1102,6 +1215,22 @@ public sealed class RunWorkerContextToolsTests
 
         internal async Task<int> SuccessfulCompactionCountAsync() => Convert.ToInt32(await ScalarAsync(
             "SELECT count(*) FROM conversation_compactions WHERE trigger_run_id=@run AND status='succeeded'"));
+
+        internal async Task<(string Unit, long Before, long After, long Maximum)> LatestCompactionMeasurementAsync()
+        {
+            await using var connection = new NpgsqlConnection(ConnectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT context_usage_unit, context_tokens_before, context_tokens_after, context_maximum_tokens
+                FROM conversation_compactions WHERE trigger_run_id=@run AND status='succeeded'
+                ORDER BY created_at DESC LIMIT 1
+                """, connection);
+            command.Parameters.AddWithValue("run", Claim.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            return (reader.GetString(0), Convert.ToInt64(reader.GetValue(1)), Convert.ToInt64(reader.GetValue(2)),
+                Convert.ToInt64(reader.GetValue(3)));
+        }
 
         internal async Task<string?> LatestCompactionCutoffKindAsync() => (string?)(await ScalarAsync(
             "SELECT cutoff_kind FROM conversation_compactions WHERE trigger_run_id=@run AND status='succeeded' ORDER BY created_at DESC LIMIT 1"));

@@ -8,7 +8,9 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
     internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     // Visual tool data has a separate encoded-frame allowance. The attachment
     // file ceiling does not imply every raw file fits its Base64/frame envelope.
-    internal const int MaxImageMessageBytes = HarnessProviderLimits.MaxVisualRequestBytes;
+    // A frame carries one tool response, never the conversation transcript.
+    internal const int MaxImageMessageBytes =
+        HarnessProviderLimits.MaxProviderRequestBytes + HarnessProviderLimits.MaxVisualInputBytes;
     internal const int MaxMessageBytes = 1_048_576;
     internal const int MaxStderrBytes = 8_192;
     internal const int MaxErrorLength = 1_000;

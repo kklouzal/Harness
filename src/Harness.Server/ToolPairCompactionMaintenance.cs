@@ -133,7 +133,7 @@ internal sealed class ToolPairCompactionMaintenance(
                     pairWeights[tool.Id] = pairBytes;
                     toolTokens[tool.Id] = (callBytes, Math.Max(0, pairBytes - callBytes));
                 }
-                contextMaximum = HarnessProviderLimits.MaxAggregateContextContentBytes;
+                contextMaximum = HarnessProviderLimits.MaxNativeContextContentBytes;
                 protectedSuffix = ConversationCompactionPlanner.EffectiveProtectedSuffix(
                     (int)Math.Min(int.MaxValue, (long)settings.ProtectedSuffixTokens * 4),
                     contextMaximum);

@@ -219,7 +219,7 @@ public sealed class MediaViewToolTests
     public void CodexWirePayloadUsesImageItemNotTextAndFitsFrameBound()
     {
         const string prefix = "data:image/png;base64,";
-        var encodedAllowance = HarnessProviderLimits.MaxVisualRequestBytes - HarnessProviderLimits.MaxProviderRequestBytes;
+        var encodedAllowance = HarnessProviderLimits.MaxVisualInputBytes;
         var rawBytes = (encodedAllowance - prefix.Length) / 4 * 3;
         Assert.InRange(rawBytes, 1, MediaViewTool.MaxBytes);
         var bytes = Enumerable.Repeat((byte)251, rawBytes).ToArray();

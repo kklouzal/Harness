@@ -16,7 +16,7 @@ internal sealed class MediaViewBudget
     {
         // Reserve the existing text envelope rather than imposing an invented
         // model image count. Provider multimodal tokenization owns model admission.
-        const int maximumCharacters = HarnessProviderLimits.MaxVisualRequestBytes - HarnessProviderLimits.MaxProviderRequestBytes;
+        const int maximumCharacters = HarnessProviderLimits.MaxVisualInputBytes;
         if (dataUrl.Length > maximumCharacters - _characters)
             throw new IOException("Harness visual-request transport safety budget exceeded (28 MiB encoded visual data plus text allowance). This is not a model limit; view media in separate steps.");
         _characters += dataUrl.Length;

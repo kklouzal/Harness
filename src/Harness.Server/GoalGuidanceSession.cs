@@ -146,7 +146,7 @@ internal sealed class GoalGuidanceSession
         }
         if ((long)HarnessTranscript.MeasureUtf8(output)
             + 2L * output.Count(message => message.Kind is HarnessMessageKind.GoalGuidance or HarnessMessageKind.SkillGuidance)
-            > HarnessProviderLimits.MaxAggregateContextContentBytes)
+            > HarnessProviderLimits.ConversationContextContentBytes(state.Native))
         {
             candidate = null;
             output.RemoveAll(m => m.PendingGoalGuidance);

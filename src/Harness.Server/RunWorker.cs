@@ -41,9 +41,7 @@ internal sealed class RunWorker(
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
-    internal const int MaxAggregateContextContentBytes = HarnessProviderLimits.MaxAggregateContextContentBytes;
     internal const int MaxProviderResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
-    internal const int MaxProviderRequestBytes = HarnessProviderLimits.MaxProviderRequestBytes;
     internal const int MaxProviderStreamBytes = HarnessProviderLimits.MaxProviderStreamBytes;
     internal const int ProviderStreamBytesPerCompletionToken = 512;
     private const int MaxErrorLength = 1_000;
@@ -546,7 +544,8 @@ internal sealed class RunWorker(
                 provider,
                 cancellationToken);
         }
-        var context = await LoadContextAsync(connectionString, claim, cancellationToken);
+        var context = await LoadContextAsync(connectionString, claim, cancellationToken,
+            maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0));
         if ((ledgerRefresh?.ProjectionGeneration ?? 0) != initialProjectionGeneration)
         {
             goalLedgerProjection = null;
@@ -1223,7 +1222,7 @@ internal sealed class RunWorker(
             supportsNativeContinuation && continuationId is not null,
             goalLedgerObserver,
             logger, claim, cancellationToken);
-        DropOptionalSkillsForTransport(messages);
+        DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation));
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
         {
@@ -1784,7 +1783,7 @@ internal sealed class RunWorker(
                 messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
                     goalLedgerObserver,
                     logger, claim, cancellationToken);
-                DropOptionalSkillsForTransport(messages);
+                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation));
                 if (!supportsNativeContinuation)
                 {
                     var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
@@ -2342,7 +2341,7 @@ internal sealed class RunWorker(
                     // Completed active iterations can become candidates during this
                     // run. Refresh only when status is requested; never recount tokens.
                     session.Context = await LoadContextAsync(context.ConnectionString, context.Claim, cancellationToken,
-                        completedGroupsOnly: true);
+                        completedGroupsOnly: true, maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
                     content = ContextTools.SerializeStatus(service.Create(context.Claim.Id,
                         session.Context.Compaction, session.Context.DurableMessages,
                         session.Context.DurableTools, session.Measurement, session.NativeContinuation,
@@ -3640,15 +3639,16 @@ internal sealed class RunWorker(
         }
     }
 
-    internal static void DropOptionalSkillsForTransport(List<HarnessMessage> messages)
+    internal static void DropOptionalSkillsForTransport(List<HarnessMessage> messages,
+        int maximumBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
     {
         // Provider projection may join either guidance type with two bytes.
         long ProjectedBytes() => (long)HarnessTranscript.MeasureUtf8(messages)
             + 2L * messages.Count(message => message.Kind is HarnessMessageKind.SkillGuidance or HarnessMessageKind.GoalGuidance);
-        while (ProjectedBytes() > HarnessProviderLimits.MaxAggregateContextContentBytes
+        while (ProjectedBytes() > maximumBytes
             && messages.Any(message => message.OptionalSkill))
             messages.RemoveAt(messages.FindLastIndex(message => message.OptionalSkill));
-        while (ProjectedBytes() > HarnessProviderLimits.MaxAggregateContextContentBytes
+        while (ProjectedBytes() > maximumBytes
             && messages.Any(message => message.PendingGoalGuidance))
             messages.RemoveAt(messages.FindLastIndex(message => message.PendingGoalGuidance));
     }
@@ -3658,7 +3658,7 @@ internal sealed class RunWorker(
     {
         var result = GoalGuidance.WithSnapshot(messages, goals, systemRole);
         DropOptionalSkillsForTransport(result);
-        if (HarnessTranscript.MeasureUtf8(result) > HarnessProviderLimits.MaxAggregateContextContentBytes)
+        if (HarnessTranscript.MeasureUtf8(result) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return result;
     }
@@ -3693,9 +3693,11 @@ internal sealed class RunWorker(
     {
         DropOptionalSkillsForTransport(messages);
         var pressureMessages = messages.Where(message => !message.OptionalSkill && !message.PendingGoalGuidance).ToList();
+        // Transport safety net only: the conversation text bound is sized so the
+        // exact token trigger below binds first at realistic bytes per token.
         if (maintainContext is not null
             && await maintainContext(pressureMessages, new ContextRequestMeasurement(0, default,
-                HarnessTranscript.MeasureUtf8(pressureMessages), HarnessProviderLimits.MaxAggregateContextContentBytes,
+                HarnessTranscript.MeasureUtf8(pressureMessages), HarnessProviderLimits.MaxConversationContextContentBytes,
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted;
         EnsureContextContentBudget(messages);
@@ -3827,7 +3829,7 @@ internal sealed class RunWorker(
     {
         if (maintainContext is not null
             && await maintainContext(messages, new ContextRequestMeasurement(0, default,
-                HarnessTranscript.MeasureUtf8(messages), HarnessProviderLimits.MaxAggregateContextContentBytes,
+                HarnessTranscript.MeasureUtf8(messages), HarnessProviderLimits.MaxConversationContextContentBytes,
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted.MaxCompletionTokens;
         EnsureContextContentBudget(messages);
@@ -4005,11 +4007,14 @@ internal sealed class RunWorker(
         }
     }
 
+    // maximumContentBytes is the selected provider transport's conversation text
+    // bound; native continuation keeps its 1 MiB history-injection bound.
     private static async Task<RunContext> LoadContextAsync(
         string connectionString,
         RunClaim claim,
         CancellationToken cancellationToken,
-        bool completedGroupsOnly = false)
+        bool completedGroupsOnly = false,
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
     {
         const string sql = $"""
             SELECT a.id, a.system_prompt, scope.provider_continuation_id,
@@ -4117,7 +4122,7 @@ internal sealed class RunWorker(
             agentId,
             HarnessTranscript.CreateConversation(
                 systemPrompt, compaction,
-                projected.Messages, projected.Tools),
+                projected.Messages, projected.Tools, maximumContentBytes: maximumContentBytes),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
                 .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content).WithSource(message.Id))
@@ -5296,7 +5301,8 @@ internal sealed class RunWorker(
         // Reuse a no-op until another completed iteration changes the candidates.
         if (outcome.Status is "not_needed" or "no_eligible_history")
             session.PreviousNoOp = outcome with { Reason = outcome.Reason + " Already evaluated at this checkpoint; continue work before retrying." };
-        session.Context = await LoadContextAsync(connectionString, claim, cancellationToken);
+        session.Context = await LoadContextAsync(connectionString, claim, cancellationToken,
+            maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
         session.ResetMeasurement();
         broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
         return session.Context;

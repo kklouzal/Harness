@@ -68,7 +68,7 @@ public sealed class ToolCallReplayTests
         using var result = JsonDocument.Parse(content);
         Assert.Equal(raw, result.RootElement.GetProperty("harnessReplay").GetProperty("receivedArguments").GetString());
         Assert.True(Encoding.UTF8.GetByteCount(content) > raw.Length);
-        var aggregate = HarnessProviderLimits.MaxAggregateContextContentBytes - raw.Length;
+        var aggregate = HarnessProviderLimits.MaxConversationContextContentBytes - raw.Length;
         Assert.Throws<InvalidOperationException>(() => HarnessTranscript.AddContextContentBytes(ref aggregate, content));
     }
 
