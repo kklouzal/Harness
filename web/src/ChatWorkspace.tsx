@@ -722,6 +722,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let historyReadInFlight = false
     let historyReadRequested = false
     let loadedRest = false
+    let firstHistoryRead = true
     let liveConnected = false
     const requestHistoryReconciliation = () => {
       if (!isCurrentLifecycle()) return
@@ -739,19 +740,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setLoadingMessages(false)
       setChannelError('conversation', reason.message, { conversationId })
     }
-    const applySnapshot = (snapshot: ConversationState, merge: boolean, membershipAuthoritative = true) => {
+    const applySnapshot = (snapshot: ConversationState, membershipAuthoritative = true) => {
       // Validate receipt transitions before committing any fields from this
       // snapshot. A conflicting terminal result is a protocol failure, not a
       // React updater exception after partially applying the foreign response.
       const compactionsComplete = snapshot.coverage?.compactionsComplete ?? snapshot.compactions.filter(row => row.active).length < 50
-      const checkedCompactions = reconcileCompactionSnapshot(merge ? compactionsRef.current : [], snapshot.compactions,
+      const checkedCompactions = reconcileCompactionSnapshot(compactionsRef.current, snapshot.compactions,
         membershipAuthoritative && compactionsComplete)
       const nextCompactions = membershipAuthoritative ? checkedCompactions : compactionsRef.current
       const membershipNeedsRead = membershipAuthoritative && snapshotNeedsHistoryReconciliation(conversationRowsRef.current, snapshot)
-      setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
-      setReasoningMessages((current) => merge ? mergeReasoningMessages(current, snapshot.reasoningMessages) : snapshot.reasoningMessages)
-      setRuns((current) => merge ? reconcileRuns(current, snapshot.runs) : snapshot.runs)
-      setToolExecutions((current) => merge ? reconcileToolExecutions(current, snapshot.toolExecutions) : snapshot.toolExecutions)
+      setMessages((current) => mergeOrdered(current, snapshot.messages))
+      setReasoningMessages((current) => mergeReasoningMessages(current, snapshot.reasoningMessages))
+      setRuns((current) => reconcileRuns(current, snapshot.runs))
+      setToolExecutions((current) => reconcileToolExecutions(current, snapshot.toolExecutions))
       if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
@@ -763,7 +764,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         run.id === current.runId && (run.status === 'queued' || run.status === 'running'))
         ? current
         : null)
-      setExecJobs((current) => merge ? reconcileExecJobs(current, snapshot.execJobs) : snapshot.execJobs)
+      setExecJobs((current) => reconcileExecJobs(current, snapshot.execJobs))
       setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
       setSettledConversationId(conversationId)
@@ -831,7 +832,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       loadState = transition.state
       window.clearTimeout(setupFailureTimer)
       try {
-        if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+        if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply)
       } catch (reason) {
         if (!(reason instanceof CompactionSnapshotProtocolError)) throw reason
         stopForProtocolFailure(reason)
@@ -964,8 +965,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     const loadInitialState = async () => {
       if (historyReadInFlight || !isCurrentLifecycle()) return
       historyReadInFlight = true
-      const atStart = loadedRest ? conversationRowsRef.current
-        : { messages: [], reasoningMessages: [], runs: [], toolExecutions: [] }
+      const isBootstrap = firstHistoryRead
+      const atStart = isBootstrap
+        ? { messages: [], reasoningMessages: [], runs: [], toolExecutions: [] }
+        : conversationRowsRef.current
+      firstHistoryRead = false
       const messageVersions = new Map(atStart.messages.map(row => [row.id, row]))
       const reasoningVersions = new Map(atStart.reasoningMessages.map(row => [row.id, row]))
       const runVersions = new Map(atStart.runs.map(row => [row.id, row]))
@@ -974,8 +978,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const readController = readCancellation.controller
       const readSignal = readController.signal
       let readTasks: Promise<unknown>[] = []
-      loadState = loadedRest ? { initialRestPending: false, pendingSnapshot: null, restFailed: false }
-        : initialConversationLoad<ConversationState>()
+      loadState = isBootstrap ? initialConversationLoad<ConversationState>()
+        : { initialRestPending: false, pendingSnapshot: null, restFailed: false }
       try {
         const requests = [
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
@@ -1003,10 +1007,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         readTasks = [...requests]
         const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all(requests)
         if (isCurrentLifecycle()) {
-          const nextCompactions = loadedRest
-            ? mergeHistoricalCompactions(reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false), compactionsRef.current,
-              compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete)
-            : loadedCompactions.items
+          const nextCompactions = mergeHistoricalCompactions(
+            reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false), compactionsRef.current,
+            compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete)
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
           setMessages(current => reconcileReadMembership(mergeOrdered(current, loadedMessages), current, loadedMessages, messageVersions))
@@ -1030,7 +1033,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           ))
           setExecJobsConversationId(conversationId)
           loadedRest = true
-          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true, false)
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
           if (liveConnected && receivedSnapshot && invalidSnapshots === 0) reportedSetupFailure = false
           if (!reportedSetupFailure) setChannelError('conversation', null)
         }
@@ -1045,7 +1048,13 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           }
           const transition = transitionConversationLoad(loadState, { type: 'rest-failed' })
           loadState = transition.state
-          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, loadedRest)
+          try {
+            if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply)
+          } catch (snapshotError) {
+            if (!(snapshotError instanceof CompactionSnapshotProtocolError)) throw snapshotError
+            stopForProtocolFailure(snapshotError)
+            return
+          }
           const detail = reason instanceof Error ? reason.message : 'Could not load conversation.'
           setChannelError(
             'conversation',

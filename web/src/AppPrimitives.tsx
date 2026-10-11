@@ -479,14 +479,14 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
       <details open={open} onToggle={(event) => setOpen(event.currentTarget.open)}>
         <summary>{presentation.summary}</summary>
         {presentation.phaseNote && <p className="tool-phase-note">{presentation.phaseNote}</p>}
-        {groupOpen && open && <ToolMediaPreview key={tool.id} tool={tool} expanded={true} />}
+        {groupOpen && open && <ToolMediaPreview tool={tool} expanded={true} />}
         {output?.stdout && <KeyboardScrollable as="pre" contentKey={output.stdout.length} label={stdoutLabel}><strong>{stdoutLabel}</strong>{'\n'}{output.stdout}</KeyboardScrollable>}
         {output?.stderr && <KeyboardScrollable as="pre" contentKey={output.stderr.length} label="stderr"><strong>stderr</strong>{'\n'}{output.stderr}</KeyboardScrollable>}
         {wanted !== null && output === null && (
           <LoadedContentStatus noun="output" retry={() => outputLoader?.retry(tool.id)} state={loaded} />
         )}
         {tool.error && <p className="tool-error">{tool.error}</p>}
-        {groupOpen && open && <ToolCallDetails key={tool.id} id={tool.id} />}
+        {groupOpen && open && <ToolCallDetails id={tool.id} />}
       </details>
     </article>
   )
