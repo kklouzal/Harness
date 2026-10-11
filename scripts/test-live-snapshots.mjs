@@ -51,7 +51,10 @@ try {
   const owner = 'fixture-user', agentId = '11111111-1111-4111-8111-111111111111'
   const conversationId = '22222222-2222-4222-8222-222222222222', otherId = '33333333-3333-4333-8333-333333333333'
   const stamp = '2026-10-06T00:00:00Z'
-  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = []
+  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = [], fixtureExecJobs = []
+  let compactionAttemptsOverride = null
+  const compactionResponses = []
+  const execJobResponses = []
   let failRuns = false
   let messages = Array.from({ length: 8 }, (_, i) => ({ id: 'message-' + i, conversationId, runId: null,
     runSequence: null, role: 'user', content: 'Durable message ' + i, createdAt: new Date(Date.parse(stamp) + i * 1000).toISOString() }))
@@ -69,7 +72,7 @@ try {
   const coverage = complete => ({ messagesComplete: complete, reasoningComplete: true, runsComplete: true,
     toolsComplete: true, compactionsComplete: true, historyComplete: complete })
   const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,
-    reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), goalLedger: null,
+    reasoningMessages: [], toolExecutions: [], execJobs: fixtureExecJobs, interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), goalLedger: null,
     coverage: { ...coverage(complete), compactionsComplete: complete || fixtureCompactions.length <= 1 } })
   const emit = async (type, value) => {
     if (type === 'conversation-state') assert.equal(isConversationState(value, conversationId), true)
@@ -102,10 +105,22 @@ try {
         // The real semantic-boundary endpoint excludes failed attempts, including
         // when a contradictory attempt is the newest row in this fault fixture.
         const boundary = fixtureCompactions.slice(0, index).filter(row => row.status === 'succeeded').at(-1)
-        return route.fulfill({ json: boundary ? [boundary] : [] })
+        const rows = boundary ? [boundary] : []
+        compactionResponses.push({ query: url.search, ids: rows.map(row => row.id), archives: rows.map(row => row.archiveContent) })
+        return route.fulfill({ json: rows })
       }
-      return route.fulfill({ json: fixtureCompactions.slice(-1) })
+      const rows = compactionAttemptsOverride ?? fixtureCompactions.slice(-1)
+      compactionResponses.push({ query: url.search, ids: rows.map(row => row.id), archives: rows.map(row => row.archiveContent) })
+      return route.fulfill({ json: rows })
     }
+    if (pathname === `/api/conversations/${conversationId}/exec-jobs`) {
+      execJobResponses.push(fixtureExecJobs.map(job => ({ id: job.id, status: job.status, settlement: job.scheduling?.settlement })))
+      return route.fulfill({ json: fixtureExecJobs })
+    }
+    if (pathname === `/api/conversations/${conversationId}/exec-jobs/held-exec-job`) return route.fulfill({ json: {
+      ...fixtureExecJobs.find(job => job.id === 'held-exec-job'), stdoutTail: '', stderrTail: '',
+      stdoutTruncated: false, stderrTruncated: false, stdoutTailAvailable: true, stderrTailAvailable: true,
+    } })
     if (pathname === `/api/conversations/${conversationId}/turns`) {
       const content = route.request().postDataJSON().content
       const run = { id: 'accepted-local-run', ownerUserId: owner, conversationId, status: 'queued', createdAt: '2026-10-06T00:03:00Z',
@@ -381,6 +396,120 @@ try {
   assert.match(await fallbackRow.textContent(), /Fallback known summary/)
   assert.equal((await page.evaluate(() => window.__liveFixture.urls())).filter(url => url.includes('liveWindow=true')).length, 0)
   checks.push('First successful history repair rejects conflicting terminal receipts already known from bounded live state')
+
+  // Same terminal phase still carries mutable payload/privacy fields. A row
+  // outside the live window must refresh through REST without losing its slot;
+  // a later live observation must then defeat an older captured REST payload.
+  const prunableSummary = { ...fallbackSummary, id: 'prunable-summary', active: false,
+    cutoffSourceId: messages.at(-1).id, createdAt: '2026-10-06T00:04:01.500Z', completedAt: '2026-10-06T00:04:01.600Z',
+    archiveContent: 'Original archive before privacy pruning', recentContent: 'Original recent summary before pruning' }
+  messages.push({ ...messages.at(-1), id: 'newest-summary-input', content: 'Newest summary input', createdAt: '2026-10-06T00:04:02Z' })
+  const newerSummary = { ...fallbackSummary, id: 'newer-summary', parentCompactionId: prunableSummary.id,
+    cutoffSourceId: messages.at(-1).id, createdAt: '2026-10-06T00:04:02.500Z', completedAt: '2026-10-06T00:04:02.600Z' }
+  fixtureRuns = []; fixtureSessions = []; fixtureCompactions = [prunableSummary, newerSummary]
+  compactionAttemptsOverride = fixtureCompactions
+  await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
+  await page.locator('[data-transcript-key="compaction:newer-summary"]').waitFor()
+  await idle()
+  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  const prunableRow = page.locator('[data-transcript-key="compaction:prunable-summary"]')
+  await prunableRow.waitFor()
+  assert.match(await prunableRow.textContent(), /Original archive before privacy pruning/)
+  await emit('conversation-state', snapshot(false)) // This frame contains only newer-summary.
+  await idle()
+  const prunedSummary = { ...prunableSummary, archiveContent: '', recentContent: '' }
+  fixtureCompactions = [prunedSummary, newerSummary]; compactionAttemptsOverride = fixtureCompactions
+  await emit('conversation-history-invalidated', { conversationId })
+  await idle()
+  assert.doesNotMatch(await prunableRow.textContent(), /Original (archive|recent)/)
+  assert.equal(await prunableRow.count(), 1, 'the pruned historical boundary remains revealed')
+
+  const staleSummary = { ...prunableSummary, archiveContent: 'Stale payload from captured REST', recentContent: 'Stale recent payload' }
+  fixtureCompactions = [staleSummary, newerSummary]; compactionAttemptsOverride = fixtureCompactions
+  await page.evaluate(() => {
+    window.__staleCompactionObserved = false
+    window.__compactionWatcher = new MutationObserver(() => {
+      const row = document.querySelector('[data-transcript-key="compaction:prunable-summary"]')
+      if (row?.textContent?.includes('Stale payload from captured REST')) window.__staleCompactionObserved = true
+    })
+    window.__compactionWatcher.observe(document.body, { childList: true, characterData: true, subtree: true })
+  })
+  const beforeVersionResponses = compactionResponses.length
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null && compactionResponses.slice(beforeVersionResponses)
+    .some(response => response.archives.includes('Stale payload from captured REST')))
+  await emit('conversation-state', { ...snapshot(false), compactions: [prunedSummary, newerSummary],
+    coverage: { ...coverage(false), compactionsComplete: false } })
+  fixtureCompactions = [prunedSummary, newerSummary]; compactionAttemptsOverride = fixtureCompactions
+  await held.fulfill({ json: messages }); held = null
+  await idle()
+  assert.equal(await page.evaluate(() => {
+    window.__compactionWatcher.disconnect()
+    return window.__staleCompactionObserved
+  }), false, 'no commit may restore the payload predating the newer live observation')
+  assert.doesNotMatch(await prunableRow.textContent(), /Stale (payload|recent)/)
+  checks.push('Historical same-phase pruning refreshes through REST and newer live payload defeats a captured stale repair')
+
+  // All non-compaction collections are identical across this complete frame.
+  // Initial REST captured empty compaction feeds before a new receipt appeared;
+  // the missing new ID alone must trigger one canonical follow-up.
+  fixtureCompactions = []; compactionAttemptsOverride = null
+  const beforeBootstrapReads = reads, beforeCompactionResponses = compactionResponses.length
+  hold = true
+  await page.reload()
+  await eventually(() => held !== null && compactionResponses.length >= beforeCompactionResponses + 2)
+  assert.ok(compactionResponses.slice(beforeCompactionResponses).every(response => response.ids.length === 0))
+  const newBootstrapSummary = { ...newerSummary, id: 'new-bootstrap-summary', parentCompactionId: null,
+    archiveContent: 'New compaction after captured bootstrap REST', recentContent: 'New bootstrap recent summary',
+    createdAt: '2026-10-06T00:04:03Z', completedAt: '2026-10-06T00:04:04Z' }
+  fixtureCompactions = [newBootstrapSummary]
+  await emit('conversation-state', snapshot(true))
+  await held.fulfill({ json: messages }); held = null
+  await page.locator('[data-transcript-key="compaction:new-bootstrap-summary"]').waitFor()
+  await idle()
+  assert.equal(reads, beforeBootstrapReads + 2, 'the new explicit-complete compaction ID requires one follow-up')
+  assert.match(await page.locator('[data-transcript-key="compaction:new-bootstrap-summary"]').textContent(), /New compaction after captured bootstrap REST/)
+  checks.push('Buffered complete frame with only a new terminal compaction ID repairs an older empty initial REST view')
+
+  // Runtime receipts share their monotonic merge at both read boundaries. A
+  // captured running response cannot reclaim a terminal job's confirmed lease.
+  const capacity = { finiteRunning: 1, finiteLimit: 2, serviceRunning: 0, serviceLimit: 2,
+    serviceOutstanding: 0, queued: 0, queuedLimit: 64, ownerOutstanding: 1, ownerLimit: 16 }
+  const runningJob = { id: 'held-exec-job', command: 'sleep 1', status: 'running', createdAt: stamp, startedAt: stamp,
+    completedAt: null, exitCode: null, error: null, stdoutBytes: 0, stderrBytes: 0, stdoutPath: null, stderrPath: null,
+    scheduling: { lane: 'finite', state: 'dispatched', started: true, serviceReady: null,
+      readiness: 'application_check_required', waitingReason: null, leaseHeld: true, settlement: 'pending', capacity } }
+  fixtureExecJobs = [runningJob]
+  await emit('conversation-state', snapshot(true))
+  await page.getByRole('button', { name: /Runtime .*open inspector/ }).click()
+  await page.locator('.job-list .job-status').filter({ hasText: /^running$/ }).waitFor()
+  const beforeJobResponses = execJobResponses.length
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null && execJobResponses.slice(beforeJobResponses).some(rows => rows.some(job => job.status === 'running')))
+  const terminalJob = { ...runningJob, status: 'succeeded', completedAt: '2026-10-06T00:04:05Z', exitCode: 0,
+    scheduling: { ...runningJob.scheduling, state: 'terminal', readiness: 'terminal', leaseHeld: false, settlement: 'confirmed',
+      capacity: { ...capacity, finiteRunning: 0, ownerOutstanding: 0 } } }
+  fixtureExecJobs = [terminalJob]
+  await emit('conversation-state', snapshot(true))
+  await page.locator('.job-list .job-status').filter({ hasText: /^succeeded$/ }).waitFor()
+  await page.locator('.job-detail').getByText('confirmed', { exact: true }).waitFor()
+  await page.evaluate(() => {
+    window.__runningJobRestored = false
+    window.__jobWatcher = new MutationObserver(() => {
+      if (document.querySelector('.job-list .job-status')?.textContent === 'running') window.__runningJobRestored = true
+    })
+    window.__jobWatcher.observe(document.body, { childList: true, characterData: true, subtree: true })
+  })
+  await held.fulfill({ json: messages }); held = null
+  await idle()
+  assert.equal(await page.evaluate(() => { window.__jobWatcher.disconnect(); return window.__runningJobRestored }), false)
+  await page.locator('.job-list .job-status').filter({ hasText: /^succeeded$/ }).waitFor()
+  await page.locator('.job-detail').getByText('confirmed', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('button', { name: 'Confirm stopped processes', exact: true }).count(), 0)
+  assert.equal(await page.locator('.job-detail').getByRole('button', { name: 'Cancel', exact: true }).count(), 0)
+  checks.push('Captured running REST cannot reverse a live terminal job or reclaim its confirmed process lease')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ checks, reads, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {
