@@ -13,6 +13,7 @@ import type { Attachment, ConversationCompaction, ToolExecution } from './appTyp
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
+import { ToolCallDetails } from './ToolCallDetails.tsx'
 
 const noSubscription = () => () => {}
 
@@ -485,6 +486,7 @@ function ToolBubble({ tool, groupOpen, outputLoader }: {
           <LoadedContentStatus noun="output" retry={() => outputLoader?.retry(tool.id)} state={loaded} />
         )}
         {tool.error && <p className="tool-error">{tool.error}</p>}
+        {groupOpen && open && <ToolCallDetails key={tool.id} id={tool.id} />}
       </details>
     </article>
   )

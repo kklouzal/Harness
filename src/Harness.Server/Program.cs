@@ -443,6 +443,7 @@ app.MapPut("/api/settings", async (
 });
 
 app.MapHarnessFeatures();
+app.MapToolCallDetails();
 app.MapGoalLedger();
 app.MapSkills();
 app.MapWebSearch();
