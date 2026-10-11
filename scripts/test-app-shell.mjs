@@ -58,6 +58,16 @@ const tools = {
   [alpha]: [toolRow(700, 7, { status: 'succeeded', exitCode: 0, stdout: 'README.md\n' + 'wide output '.repeat(40) }),
     toolRow(701, 8, { status: 'failed', exitCode: 2, stdout: '', stderr: 'ls: cannot access missing: No such file' })],
 }
+const callDetails = {
+  [uuid(700)]: { id: uuid(700), providerToolName: 'exec', providerArgumentsJson: '{"command":"ls"}',
+    providerReceivedToolName: null, providerReceivedArgumentsJson: null, providerCorrectionNote: null,
+    rawPayloadRetiredAt: null },
+  [uuid(701)]: { id: uuid(701), providerToolName: 'exec',
+    providerArgumentsJson: '{"command":"printf café → 😀\\n","timeout_seconds":60}',
+    providerReceivedToolName: 'Exec',
+    providerReceivedArgumentsJson: ' { "command": "printf café → 😀\\n", "timeout_seconds": "60" } ',
+    providerCorrectionNote: 'Normalized the tool name and timeout argument.', rawPayloadRetiredAt: null },
+}
 // The server's includeOutput=false rule: succeeded rows completed over 120 s ago carry sizes only.
 const listedTool = (tool) => tool.status === 'succeeded' && Date.now() - Date.parse(tool.completedAt) > 120_000
   ? (({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) }))(tool)
@@ -140,7 +150,7 @@ try {
     const context = await browser.newContext({ viewport, locale: 'en-US' })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
-      reasoningFails: false, failed: [] }
+      reasoningFails: false, failed: [], callDetailsFails: false, callDetailsOverrides: new Map() }
     page.on('pageerror', (error) => state.errors.push(error.message))
     page.on('requestfailed', (request) => state.failed.push({ path: new URL(request.url()).pathname, error: request.failure()?.errorText }))
     if (clock) await page.clock.install()
@@ -150,10 +160,17 @@ try {
       const request = route.request(), url = new URL(request.url()), p = url.pathname
       if (url.origin !== origin) { state.errors.push('External request ' + url.origin); return route.abort() }
       state.requests.push({ method: request.method(), path: p, search: url.search })
+      const callMatch = /^\/api\/tool-executions\/([^/]+)\/call$/.exec(p)
+      const callResponse = callMatch ? state.callDetailsFails
+        ? { value: { error: 'Controlled call details failure' }, status: 503 }
+        : { value: state.callDetailsOverrides.get(callMatch[1]) ?? callDetails[callMatch[1]], status: 200 }
+        : null // Capture a held read's response before fixture state changes.
       for (const [pattern, gate] of state.hold) if (pattern.test(p)) await gate
       for (const pattern of state.abort) if (pattern.test(p)) return route.abort()
       if (!p.startsWith('/api/')) return route.continue()
       const json = (value, status = 200) => route.fulfill({ status, json: value })
+      if (callResponse) return json(callResponse.value, callResponse.status)
+        .catch(() => {}) // A closed row or a conversation switch can abort a held read.
       const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
       if (conversationMatch) {
         const [, id, tail] = conversationMatch
@@ -277,7 +294,10 @@ try {
       assert.deepEqual(requested(/tool-executions/).map((request) => request.path + request.search),
         [`/api/conversations/${alpha}/tool-executions?includeOutput=false`])
       assert.equal(await page.evaluate((alpha) => window.__sources.filter((source) => source.url.includes(alpha))
-        .every((source) => source.url.endsWith('/events?includeOutput=false')), alpha), true)
+        .every((source) => {
+          const url = new URL(source.url, window.location.origin)
+          return url.pathname.endsWith('/events') && url.searchParams.get('includeOutput') === 'false'
+        }), alpha), true)
       const failed = page.locator('[data-transcript-history] .tool-group-error')
       assert.equal(await failed.locator('details').first().evaluate((element) => element.open), true)
       await failed.getByText('ls: cannot access missing: No such file').waitFor()
@@ -291,14 +311,14 @@ try {
       await group.locator('summary').first().click()
       await page.waitForFunction(() => document.querySelector('[data-transcript-history] .tool-group:not(.tool-group-error) .tool-bubble'))
       const renders = await counts()
-      await group.locator('.tool-bubble summary').click()
+      await group.locator('.tool-bubble > details > summary').click()
       await group.locator('pre', { hasText: 'README.md' }).waitFor()
       const rendered = delta(renders, await counts())
       // Unrelated owner state (context estimate, timers) may render ChatWorkspace; the transcript must not.
       for (const name of ['ChatTranscript', 'TranscriptMessage', 'TranscriptReasoning', 'Markdown'])
         assert.equal(rendered[name] ?? 0, 0, `${name} rendered when one tool output loaded: ${JSON.stringify(rendered)}`)
-      await group.locator('.tool-bubble summary').click()
-      await group.locator('.tool-bubble summary').click()
+      await group.locator('.tool-bubble > details > summary').click()
+      await group.locator('.tool-bubble > details > summary').click()
       await group.locator('pre', { hasText: 'README.md' }).waitFor()
       assert.deepEqual(requested(/tool-executions\/output/).map((request) => request.search), [`?ids=${uuid(700)}`])
       await group.locator('summary').first().click()
@@ -708,6 +728,147 @@ try {
   }
 
   {
+    const { context, page, state, requested, gate } = await open()
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    const succeeded = page.locator('[data-transcript-history] .tool-group:not(.tool-group-error)')
+    const failed = page.locator('[data-transcript-history] .tool-group-error')
+    const succeededInspector = succeeded.getByText('Inspect tool call', { exact: true }).locator('..')
+    const failedInspector = failed.getByText('Inspect tool call', { exact: true }).locator('..')
+    const callPath = `/api/tool-executions/${uuid(700)}/call`
+    const read = (request) => new URL(request.url()).pathname === callPath
+    const revealSucceeded = async () => {
+      if (!await succeeded.locator('details').first().evaluate((element) => element.open))
+        await succeeded.locator('summary').first().click()
+      const detail = succeeded.locator('.tool-bubble > details')
+      if (!await detail.evaluate((element) => element.open)) await detail.locator(':scope > summary').click()
+      await succeededInspector.locator('summary').waitFor()
+    }
+
+    await check('tool call arguments are not prefetched, even for visible expanded tool output', async () => {
+      await failed.getByText('ls: cannot access missing: No such file').waitFor()
+      await revealSucceeded()
+      await succeeded.locator('pre', { hasText: 'README.md' }).waitFor()
+      assert.equal(await failedInspector.evaluate((element) => element.open), false)
+      assert.equal(await succeededInspector.evaluate((element) => element.open), false)
+      assert.deepEqual(requested(/^\/api\/tool-executions\/[^/]+\/call$/), [])
+    })
+
+    await check('tool call inspection retries a failed read and displays received and Harness text verbatim', async () => {
+      state.callDetailsFails = true
+      await failedInspector.locator('summary').click()
+      await failedInspector.getByRole('alert').getByText('Controlled call details failure', { exact: true }).waitFor()
+      state.callDetailsFails = false
+      await failedInspector.getByRole('button', { name: 'Retry call details' }).click()
+      await failedInspector.getByText(callDetails[uuid(701)].providerCorrectionNote, { exact: true }).waitFor()
+      assert.deepEqual(await failedInspector.locator('strong').allTextContents(), ['Received call: Exec', 'Harness call: exec'])
+      assert.deepEqual(await failedInspector.locator('pre').allTextContents(),
+        [callDetails[uuid(701)].providerReceivedArgumentsJson, callDetails[uuid(701)].providerArgumentsJson])
+      const reads = requested(new RegExp(`/tool-executions/${uuid(701)}/call$`))
+      assert.equal(reads.length, 2)
+      assert.ok(reads.every((entry) => entry.method === 'GET'))
+      await failedInspector.locator('summary').click()
+      await failedInspector.locator('summary').click()
+      await failedInspector.locator('pre').first().waitFor()
+      assert.equal(requested(new RegExp(`/tool-executions/${uuid(701)}/call$`)).length, 2, 'cached reopening must not read again')
+    })
+
+    await check('closing a pending tool call inspection aborts its read and discards the late response', async () => {
+      const stale = { ...callDetails[uuid(700)], providerArgumentsJson: 'Stale closed call response → 😀' }
+      state.callDetailsOverrides.set(uuid(700), stale)
+      const release = gate(new RegExp(`^${callPath}$`))
+      try {
+        const pending = page.waitForRequest(read)
+        await succeededInspector.locator('summary').click()
+        await pending
+        await succeededInspector.getByRole('status').filter({ hasText: 'Loading tool call details' }).waitFor()
+        const aborted = page.waitForEvent('requestfailed', { predicate: read })
+        await succeededInspector.locator('summary').click()
+        await aborted
+        state.callDetailsOverrides.set(uuid(700), callDetails[uuid(700)])
+        release()
+        await succeededInspector.locator('summary').click()
+        await succeededInspector.locator('pre').waitFor()
+        assert.deepEqual(await succeededInspector.locator('pre').allTextContents(), [callDetails[uuid(700)].providerArgumentsJson])
+        assert.equal(await succeededInspector.getByText(stale.providerArgumentsJson, { exact: true }).count(), 0)
+      } finally { release() }
+    })
+
+    await check('switching conversations aborts a pending tool call inspection without publishing stale data', async () => {
+      // Collapsing the outer tool retires its inspector and starts a fresh read lifecycle.
+      await succeeded.locator('.tool-bubble > details > summary').click()
+      await revealSucceeded()
+      const stale = { ...callDetails[uuid(700)], providerArgumentsJson: 'Stale switched call response → 😀' }
+      state.callDetailsOverrides.set(uuid(700), stale)
+      const release = gate(new RegExp(`^${callPath}$`))
+      try {
+        const pending = page.waitForRequest(read)
+        await succeededInspector.locator('summary').click()
+        await pending
+        const aborted = page.waitForEvent('requestfailed', { predicate: read })
+        await page.getByRole('button', { name: 'Empty conversation' }).click()
+        await page.getByText('No messages yet.').waitFor()
+        await aborted
+        state.callDetailsOverrides.set(uuid(700), callDetails[uuid(700)])
+        release()
+        await page.getByRole('button', { name: 'Alpha conversation' }).click()
+        await revealSucceeded()
+        await succeededInspector.locator('summary').click()
+        await succeededInspector.locator('pre').waitFor()
+        assert.deepEqual(await succeededInspector.locator('pre').allTextContents(), [callDetails[uuid(700)].providerArgumentsJson])
+        assert.equal(await page.getByText(stale.providerArgumentsJson, { exact: true }).count(), 0)
+        assert.equal(state.failed.filter((entry) => entry.path === callPath && entry.error === 'net::ERR_ABORTED').length, 2)
+      } finally { release() }
+    })
+
+    await check('a tool call response for another execution is rejected and can be retried', async () => {
+      await succeeded.locator('.tool-bubble > details > summary').click()
+      await revealSucceeded()
+      state.callDetailsOverrides.set(uuid(700), { ...callDetails[uuid(700)], id: uuid(701) })
+      await succeededInspector.locator('summary').click()
+      await succeededInspector.getByRole('alert').getByText('Tool call details returned an invalid response.', { exact: true }).waitFor()
+      assert.equal(await succeededInspector.locator('pre').count(), 0)
+      state.callDetailsOverrides.set(uuid(700), callDetails[uuid(700)])
+      await succeededInspector.getByRole('button', { name: 'Retry call details' }).click()
+      await succeededInspector.locator('pre').waitFor()
+      assert.deepEqual(await succeededInspector.locator('pre').allTextContents(), [callDetails[uuid(700)].providerArgumentsJson])
+    })
+
+    await check('a stalled tool call read reaches its browser deadline and permits an explicit retry', async () => {
+      await succeeded.locator('.tool-bubble > details > summary').click()
+      await revealSucceeded()
+      const before = requested(new RegExp(`/tool-executions/${uuid(700)}/call$`)).length
+      const release = gate(new RegExp(`^${callPath}$`))
+      try {
+        const aborted = page.waitForEvent('requestfailed', { predicate: read, timeout: 25_000 })
+        await succeededInspector.locator('summary').click()
+        await aborted // Uses Chromium's native AbortSignal.timeout, with the actual shipped 15 s deadline.
+        await succeededInspector.getByRole('alert').getByText(/timed out/i).waitFor()
+        release()
+        await succeededInspector.getByRole('button', { name: 'Retry call details' }).click()
+        await succeededInspector.locator('pre').waitFor()
+        assert.deepEqual(await succeededInspector.locator('pre').allTextContents(), [callDetails[uuid(700)].providerArgumentsJson])
+        assert.equal(requested(new RegExp(`/tool-executions/${uuid(700)}/call$`)).length, before + 2)
+      } finally { release() }
+    })
+
+    await check('retired tool call payloads are explicitly unavailable, with no substitute original arguments', async () => {
+      await succeeded.locator('.tool-bubble > details > summary').click()
+      await revealSucceeded()
+      state.callDetailsOverrides.set(uuid(700), { ...callDetails[uuid(700)], providerArgumentsJson: null,
+        providerReceivedToolName: 'Exec', providerReceivedArgumentsJson: null, providerCorrectionNote: null,
+        rawPayloadRetiredAt: '2026-10-11T12:34:56.123456Z' })
+      await succeededInspector.locator('summary').click()
+      await succeededInspector.getByText('The original call payload was retired by retention.', { exact: true }).waitFor()
+      await succeededInspector.getByText('Call arguments are unavailable.', { exact: true }).waitFor()
+      assert.equal(await succeededInspector.locator('pre').count(), 0)
+      assert.deepEqual(await succeededInspector.locator('strong').allTextContents(), ['Call: exec'])
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
     const deviceSignIn = { complete: false, polls: 0 }
     const { context, page, state } = await open({ deviceSignIn, plugins: [{ type: 'device', displayName: 'Device',
       capabilities: 0, capabilityNames: ['interactiveAuthentication'], supportedPurposes: ['chat'], configurationFields: [] }] })
@@ -824,6 +985,7 @@ try {
   for (const result of cleanup) if (result.status === 'rejected') failures.push({ name: 'cleanup', error: String(result.reason) })
 }
 const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/ChatWorkspace.tsx', 'web/vite.config.ts',
+  'web/src/AppPrimitives.tsx', 'web/src/ToolCallDetails.tsx', 'web/src/toolCallDetails.ts',
   'scripts/test-app-shell.mjs'].map(async (source) => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
 console.log(JSON.stringify({ checks, failures, node: process.version, chromium: browser?.version(), sources,
   scope: 'Production build (unminified for component names) with the repository vite.config.ts and isolated fixtures.' }, null, 2))
