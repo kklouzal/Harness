@@ -6,12 +6,11 @@ import {
   toolGroupPresentation,
   type LiveToolCallStart,
 } from './appState.ts'
-import { MessageBody } from './messageBody.ts'
+import { KeyboardScrollable, MessageBody } from './messageBody.ts'
 import { userQuestionAnswer } from './askUser.ts'
 import { ToolMediaPreview } from './toolMediaPreview.ts'
 import type { Attachment, ConversationCompaction, ToolExecution } from './appTypes.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
-import { KeyboardScrollable } from './messageBody.ts'
 import type { ContentLoader, ContentState } from './contentLoader.ts'
 import type { ToolOutput } from './toolOutput.ts'
 
