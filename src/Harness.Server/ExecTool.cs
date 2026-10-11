@@ -24,6 +24,7 @@ internal static class ExecTool
     private const string OutputRoot = ".harness/exec-output";
     private const int SigTerm = 15;
     private const int SigKill = 9;
+    private const int NoSuchProcessErrno = 3;
     private static readonly TimeSpan ProcessGroupShutdownGrace = TimeSpan.FromSeconds(2);
     private static readonly TimeSpan ReaderShutdownGrace = TimeSpan.FromSeconds(2);
 
@@ -730,10 +731,10 @@ internal static class ExecTool
         { }
     }
 
-    internal static List<int> GetLiveProcessGroupMembers(int processGroupId)
+    internal static List<int> GetLiveProcessGroupMembers(int processGroupId, string procRoot = "/proc")
     {
         var members = new List<int>();
-        foreach (var processDirectory in Directory.EnumerateDirectories("/proc"))
+        foreach (var processDirectory in Directory.EnumerateDirectories(procRoot))
         {
             if (!int.TryParse(Path.GetFileName(processDirectory), out var pid))
             {
@@ -750,9 +751,12 @@ internal static class ExecTool
                     members.Add(pid);
                 }
             }
-            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException)
+            catch (Exception exception) when (exception is FileNotFoundException or DirectoryNotFoundException
+                || OperatingSystem.IsLinux() && exception is IOException { HResult: NoSuchProcessErrno })
             {
-                // Processes can exit while /proc is being scanned.
+                // Linux procfs returns ESRCH if the task retires after open.
+                // .NET Unix IO preserves that native errno in IOException.HResult.
+                // Other IO failures and malformed records must still stop inspection.
             }
         }
 
