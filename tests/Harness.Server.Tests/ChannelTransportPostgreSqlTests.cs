@@ -301,6 +301,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     {
                         while (true)
                         {
+                            // Activity rows are cached for this transaction; refresh
+                            // the diagnostic view while retaining the acknowledgement lock.
+                            await using var refresh = new NpgsqlCommand("SELECT pg_stat_clear_snapshot()", acknowledgement, acknowledgementTransaction);
+                            await refresh.ExecuteNonQueryAsync(deadline.Token);
                             await using var blocked = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", acknowledgement, acknowledgementTransaction);
                             if (await blocked.ExecuteScalarAsync(deadline.Token) is true) break;
                             await Task.Delay(10, deadline.Token);
