@@ -150,6 +150,85 @@ internal sealed class CodexAppServerRuntime(
         };
     private static readonly IReadOnlyList<JsonElement> NoEnvironments = Array.Empty<JsonElement>();
 
+    private static async Task<string> ResolveDefaultReasoningEffortAsync(
+        CodexAppServerConnection connection, string? cwd, string selectedModel,
+        TimeSpan timeout, CancellationToken cancellationToken)
+    {
+        const int maxModels = 1_000;
+        const int maxPages = 32;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        deadline.CancelAfter(timeout);
+        try
+        {
+            var policy = await connection.RequestAsync<CodexAppServerProtocol.ConfigReadResponse>(
+                CodexAppServerProtocol.ConfigReadMethod,
+                new CodexAppServerProtocol.ConfigReadParams(cwd, IncludeLayers: false),
+                timeout, deadline.Token);
+            if (policy.Config is null)
+                throw new CodexAppServerProtocolException("Codex app-server returned invalid default reasoning policy.");
+            if (policy.Config.ModelReasoningEffort is { } configured)
+                return RequireBoundedId(configured, "configured reasoning effort", 100);
+
+            selectedModel = RequireBoundedId(selectedModel, "model", ProviderConfig.MaxModelLength);
+            var ids = new HashSet<string>(StringComparer.Ordinal);
+            var cursors = new HashSet<string>(StringComparer.Ordinal);
+            string? cursor = null;
+            string? modelDefault = null;
+            for (var page = 0; page < maxPages; page++)
+            {
+                var catalog = await connection.RequestAsync<CodexAppServerProtocol.ModelListResponse>(
+                    CodexAppServerProtocol.ModelListMethod,
+                    new CodexAppServerProtocol.ModelListParams(cursor, (uint)(maxModels - ids.Count), IncludeHidden: true),
+                    timeout, deadline.Token);
+                if (catalog.Data is null)
+                    throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
+                foreach (var model in catalog.Data)
+                {
+                    if (ids.Count >= maxModels || model is null
+                        || !ValidDefaultMetadataText(model.Id, ProviderConfig.MaxModelLength)
+                        || !ValidDefaultMetadataText(model.ModelName, ProviderConfig.MaxModelLength)
+                        || !ids.Add(model.Id)
+                        || !ValidDefaultMetadataText(model.DefaultReasoningEffort, 100)
+                        || model.SupportedReasoningEfforts is null
+                        || model.SupportedReasoningEfforts.Count > 32
+                        || model.SupportedReasoningEfforts.Any(option => option is null
+                            || !ValidDefaultMetadataText(option.ReasoningEffort, 100))
+                        || model.SupportedReasoningEfforts.Select(option => option.ReasoningEffort)
+                            .Distinct(StringComparer.Ordinal).Count() != model.SupportedReasoningEfforts.Count
+                        || !model.SupportedReasoningEfforts.Any(option => string.Equals(
+                            option.ReasoningEffort, model.DefaultReasoningEffort, StringComparison.Ordinal)))
+                        throw new CodexAppServerProtocolException(
+                            "Codex app-server returned invalid or duplicate model reasoning metadata.");
+                    if (string.Equals(model.Id, selectedModel, StringComparison.Ordinal)
+                        || string.Equals(model.ModelName, selectedModel, StringComparison.Ordinal))
+                    {
+                        if (modelDefault is not null)
+                            throw new CodexAppServerProtocolException(
+                                "Codex app-server returned ambiguous selected-model reasoning metadata.");
+                        modelDefault = model.DefaultReasoningEffort;
+                    }
+                }
+                if (catalog.NextCursor is null)
+                    return modelDefault ?? throw new UnsupportedProviderCapabilityException(
+                        ProviderTypes.Codex, "selected-model default reasoning effort");
+                if (ids.Count >= maxModels || !ValidDefaultMetadataText(catalog.NextCursor, 1_024)
+                    || !cursors.Add(catalog.NextCursor))
+                    throw new CodexAppServerProtocolException("Codex app-server returned invalid model pagination.");
+                cursor = catalog.NextCursor;
+            }
+            throw new CodexAppServerProtocolException("Codex app-server model catalog exceeded its page limit.");
+        }
+        catch (OperationCanceledException exception) when (
+            !cancellationToken.IsCancellationRequested && deadline.IsCancellationRequested)
+        {
+            throw new TimeoutException("Codex default reasoning discovery exceeded its configured timeout.", exception);
+        }
+    }
+
+    private static bool ValidDefaultMetadataText(string? text, int maximum) =>
+        !string.IsNullOrWhiteSpace(text) && text.Length <= maximum
+        && text == text.Trim() && TextBounds.IsPersistable(text);
+
     public async Task<CodexAppServerResult> ExecuteAsync(
         CodexAppServerLaunchOptions launchOptions,
         CodexAppServerProtocol.ClientInfo clientInfo,
@@ -202,8 +281,11 @@ internal sealed class CodexAppServerRuntime(
                 cancellationToken: cancellationToken);
             connection = lease.Connection;
 
-            threadId = execution.ThreadId is null
-                ? RequireId((await connection.RequestAsync<CodexAppServerProtocol.ThreadStartResponse>(
+            string nativeModel;
+            string nativeCwd;
+            if (execution.ThreadId is null)
+            {
+                var started = await connection.RequestAsync<CodexAppServerProtocol.ThreadStartResponse>(
                     CodexAppServerProtocol.ThreadStartMethod,
                     new CodexAppServerProtocol.ThreadStartParams(
                         Cwd: execution.Cwd,
@@ -213,16 +295,31 @@ internal sealed class CodexAppServerRuntime(
                         DeveloperInstructions: execution.DeveloperInstructions,
                         Config: IsolatedThreadConfig,
                         Environments: NoEnvironments,
-                        Ephemeral: false), executionTimeout, cancellationToken)).Thread?.Id, "thread")
-                : RequireMatchingId((await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
+                        Ephemeral: false), executionTimeout, cancellationToken);
+                threadId = RequireId(started.Thread?.Id, "thread");
+                nativeModel = RequireBoundedId(started.Model, "model", ProviderConfig.MaxModelLength);
+                nativeCwd = RequireNativeCwd(started.Cwd);
+            }
+            else
+            {
+                var resumed = await connection.RequestAsync<CodexAppServerProtocol.ThreadResumeResponse>(
                     CodexAppServerProtocol.ThreadResumeMethod,
                     new CodexAppServerProtocol.ThreadResumeParams(
                         ThreadId: RequireId(execution.ThreadId, "thread"),
                         Cwd: execution.Cwd,
                         Model: execution.Model,
                         ModelProvider: execution.ModelProvider,
-                        Config: IsolatedThreadConfig), executionTimeout, cancellationToken)).Thread?.Id,
-                    execution.ThreadId, "resumed thread");
+                        Config: IsolatedThreadConfig), executionTimeout, cancellationToken);
+                threadId = RequireMatchingId(resumed.Thread?.Id, execution.ThreadId, "resumed thread");
+                nativeModel = RequireBoundedId(resumed.Model, "model", ProviderConfig.MaxModelLength);
+                nativeCwd = RequireNativeCwd(resumed.Cwd);
+            }
+
+            // Native null effort keeps the previous thread override. Resolve
+            // current provider policy instead of sending an ambiguous omission.
+            var reasoningEffort = execution.ReasoningEffort
+                ?? await ResolveDefaultReasoningEffortAsync(connection,
+                    execution.Cwd ?? nativeCwd, execution.Model ?? nativeModel, executionTimeout, cancellationToken);
 
             if (execution.HistoryItems is { Count: > 0 } historyItems)
             {
@@ -238,7 +335,7 @@ internal sealed class CodexAppServerRuntime(
                 CodexAppServerProtocol.TurnStartMethod,
                 new CodexAppServerProtocol.TurnStartParams(
                     threadId, [CodexAppServerProtocol.TextUserInput.FromText(execution.UserText)],
-                    execution.Cwd, execution.Model, execution.ReasoningEffort,
+                    execution.Cwd, execution.Model, reasoningEffort,
                     Environments: NoEnvironments), executionTimeout, cancellationToken);
             var startedTurn = turnResponse.Turn
                 ?? throw new CodexAppServerProtocolException("Codex app-server turn/start omitted a turn.");
@@ -1325,6 +1422,14 @@ internal sealed class CodexAppServerRuntime(
             throw new CodexAppServerProtocolException(
                 $"Codex app-server {label} ID is missing or invalid.");
         return required;
+    }
+
+    private static string RequireNativeCwd(string? value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Length > FileTools.MaxPathLength
+            || !TextBounds.IsPersistable(value) || !Path.IsPathFullyQualified(value))
+            throw new CodexAppServerProtocolException("Codex app-server returned an invalid absolute working directory.");
+        return value;
     }
 
     private static async Task TryInterruptAsync(CodexAppServerConnection? connection, string? threadId, string? turnId)

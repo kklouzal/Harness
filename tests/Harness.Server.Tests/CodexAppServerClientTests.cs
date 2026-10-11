@@ -1506,6 +1506,7 @@ public sealed partial class CodexAppServerClientTests
                 account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
                 requiresOpenaiAuth = true
             });
+            process.AutomaticDefaults = true;
             using var thread = await process.ReadClientMessageAsync();
             Assert.Equal("thread/start", thread.RootElement.GetProperty("method").GetString());
             await ReplyAsync(process, thread, new { thread = new { id = "shared-thread" } });
@@ -2906,7 +2907,8 @@ public sealed partial class CodexAppServerClientTests
 
     private static FakeProcessFactory RuntimeFactory(
         Func<FakeProcess, Task> server,
-        Action<JsonElement>? inspectInitialize = null) =>
+        Action<JsonElement>? inspectInitialize = null,
+        bool automaticDefaults = true) =>
         new(async process =>
         {
             using var initialize = await process.ReadClientMessageAsync();
@@ -2927,6 +2929,7 @@ public sealed partial class CodexAppServerClientTests
                 account = new { type = "chatgpt", email = "operator@example.test", planType = "plus" },
                 requiresOpenaiAuth = true
             });
+            process.AutomaticDefaults = automaticDefaults;
             await server(process);
         });
 
@@ -2963,7 +2966,11 @@ public sealed partial class CodexAppServerClientTests
     }
 
     private static Task ReplyAsync(FakeProcess process, JsonDocument request, object result) =>
-        process.WriteServerMessageAsync(new { id = request.RootElement.GetProperty("id").GetInt64(), result });
+        process.WriteServerMessageAsync(new
+        {
+            id = request.RootElement.GetProperty("id").GetInt64(),
+            result = process.WithNativeThreadModel(request, result)
+        });
 
     private sealed record ValueResult(string Value);
 
@@ -3139,7 +3146,7 @@ public sealed partial class CodexAppServerClientTests
         }
     }
 
-    private sealed class FakeProcess : ICodexAppServerProcess
+    private sealed partial class FakeProcess : ICodexAppServerProcess
     {
         private readonly Pipe _clientInput = new();
         private readonly Pipe _serverOutput = new();
@@ -3169,9 +3176,22 @@ public sealed partial class CodexAppServerClientTests
 
         internal async Task<JsonDocument> ReadClientMessageAsync()
         {
-            var line = await _clientReader.ReadLineAsync(_serverLifetime.Token)
-                ?? throw new EndOfStreamException("Client stdin closed.");
-            return JsonDocument.Parse(line);
+            while (true)
+            {
+                var line = await _clientReader.ReadLineAsync(_serverLifetime.Token)
+                    ?? throw new EndOfStreamException("Client stdin closed.");
+                var message = JsonDocument.Parse(line);
+                try
+                {
+                    if (!await ReplyAutomaticDefaultAsync(message)) return message;
+                }
+                catch
+                {
+                    message.Dispose();
+                    throw;
+                }
+                message.Dispose();
+            }
         }
 
         internal async Task WriteServerMessageAsync(object message) =>

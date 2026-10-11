@@ -24,6 +24,7 @@ internal static class CodexAppServerProtocol
     internal const string AccountLoginStartMethod = "account/login/start";
     internal const string AccountLoginCompletedMethod = "account/login/completed";
     internal const string ModelListMethod = "model/list";
+    internal const string ConfigReadMethod = "config/read";
 
     internal sealed record ClientInfo(
         [property: JsonPropertyName("name")] string Name,
@@ -83,6 +84,18 @@ internal static class CodexAppServerProtocol
     internal sealed record ModelListResponse(
         [property: JsonPropertyName("data")] IReadOnlyList<Model> Data,
         [property: JsonPropertyName("nextCursor")] string? NextCursor);
+
+    internal sealed record ConfigReadParams(
+        [property: JsonPropertyName("cwd"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Cwd = null,
+        [property: JsonPropertyName("includeLayers")] bool IncludeLayers = false);
+
+    // Keep only the provider policy needed for default effort resolution. The
+    // pinned Config uses Option<ReasoningEffort>: missing and null both mean None.
+    internal sealed record ConfigReadResponse(
+        [property: JsonPropertyName("config"), JsonRequired] ReasoningConfig Config);
+
+    internal sealed record ReasoningConfig(
+        [property: JsonPropertyName("model_reasoning_effort")] string? ModelReasoningEffort = null);
 
     internal sealed record Model(
         [property: JsonPropertyName("id")] string Id,
@@ -147,8 +160,14 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("modelProvider"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ModelProvider = null,
         [property: JsonPropertyName("config"), JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] IReadOnlyDictionary<string, JsonElement>? Config = null);
 
-    internal sealed record ThreadStartResponse([property: JsonPropertyName("thread")] Thread Thread);
-    internal sealed record ThreadResumeResponse([property: JsonPropertyName("thread")] Thread Thread);
+    internal sealed record ThreadStartResponse(
+        [property: JsonPropertyName("thread")] Thread Thread,
+        [property: JsonPropertyName("model"), JsonRequired] string Model,
+        [property: JsonPropertyName("cwd"), JsonRequired] string Cwd);
+    internal sealed record ThreadResumeResponse(
+        [property: JsonPropertyName("thread")] Thread Thread,
+        [property: JsonPropertyName("model"), JsonRequired] string Model,
+        [property: JsonPropertyName("cwd"), JsonRequired] string Cwd);
     internal sealed record ThreadInjectItemsParams(
         [property: JsonPropertyName("threadId")] string ThreadId,
         [property: JsonPropertyName("items")] IReadOnlyList<JsonElement> Items);
