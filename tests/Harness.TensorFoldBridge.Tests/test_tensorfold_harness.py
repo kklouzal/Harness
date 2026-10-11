@@ -1,12 +1,14 @@
-"""Boundary and preparation-policy tests; no TensorFold dependency or GPU needed."""
+"""CPU boundary/preparation tests; fingerprint cases use Jinja2, without TensorFold or GPU."""
 from __future__ import annotations
 
 import http.client
+import hashlib
 import importlib.util
 import json
 from pathlib import Path
 import sys
 import threading
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -41,6 +43,9 @@ class FakeApp:
         self.tok = FakeTokenizer()
         self.vision = object()
         self.engine = SimpleNamespace(generate=self._must_not_generate)
+        self.template = SimpleNamespace(efforts=frozenset({"low", "medium", "xhigh"}))
+        self.default_thinking = True
+        self.reasoning_effort = None
         self.prepared_calls = 0
 
     @staticmethod
@@ -143,6 +148,130 @@ class PreparationTests(unittest.TestCase):
             pass
 
 
+class CapabilityMetadataTests(unittest.TestCase):
+    def setUp(self):
+        self.spec_patch = patch.object(bridge.importlib.util, "find_spec", return_value=None)
+        self.spec_patch.start()
+        self.addCleanup(self.spec_patch.stop)
+
+    def template_app(self, source, *, separate_file=True):
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        app = FakeApp()
+        app.model_dir = Path(temporary.name)
+        (app.model_dir / "tokenizer_config.json").write_text(json.dumps({"chat_template": source}))
+        if separate_file:
+            (app.model_dir / "chat_template.jinja").write_text(source)
+        environment = ImmutableSandboxedEnvironment(trim_blocks=True, lstrip_blocks=True)
+        app.template.template = environment.from_string(source)
+        return app
+
+    def test_reports_canonical_efforts_controls_and_explicit_defaults_only(self):
+        app = FakeApp()
+        app.template.efforts = frozenset({"xhigh", "none", "low", "medium"})
+        app.reasoning_effort = "high"
+        calls = []
+        def heard_effort(explicit, default, levels):
+            calls.append((explicit, default, levels))
+            return "xhigh"
+        with patch.dict(sys.modules, {
+            "tensorfold.server.request_options": SimpleNamespace(heard_effort=heard_effort),
+        }):
+            capabilities, fingerprint, provenance = bridge.capability_metadata(app)
+        self.assertEqual(calls, [(None, "high", app.template.efforts)])
+        self.assertEqual(capabilities["reasoning_efforts"], ["low", "medium", "xhigh"])
+        self.assertEqual(capabilities["default_reasoning_effort"], "xhigh")
+        self.assertEqual(capabilities["thinking_control"], {
+            "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
+        })
+        self.assertTrue(capabilities["default_thinking"])
+        self.assertIsNone(fingerprint)
+        for field in ("reasoning_replay_field", "preserve_reasoning", "reasoning_with_tools"):
+            self.assertNotIn(field, capabilities)
+        self.assertEqual(provenance["server_version"], "0.6.1")
+
+    def test_unknown_efforts_and_template_defaults_are_not_invented(self):
+        app = FakeApp()
+        del app.template.efforts
+        capabilities, _, _ = bridge.capability_metadata(app)
+        self.assertNotIn("reasoning_efforts", capabilities)
+        self.assertNotIn("thinking_control", capabilities)
+        self.assertNotIn("default_reasoning_effort", capabilities)
+        app.template.efforts = frozenset()
+        capabilities, _, _ = bridge.capability_metadata(app)
+        self.assertEqual(capabilities["reasoning_efforts"], [])
+        self.assertNotIn("default_reasoning_effort", capabilities)
+
+    def test_effective_template_file_takes_precedence_and_exact_source_is_hashed(self):
+        source = "  café {{ messages }}\n"
+        app = self.template_app(source)
+        (app.model_dir / "tokenizer_config.json").write_text(json.dumps({"chat_template": "different"}))
+        _, fingerprint, provenance = bridge.capability_metadata(app)
+        self.assertEqual(fingerprint, hashlib.sha256(source.encode("utf-8")).hexdigest())
+        self.assertEqual(provenance["template_source"], "chat_template.jinja")
+        self.assertEqual(provenance["template_identity"], "equivalent_active_compilation")
+
+    def test_config_template_is_hashed_when_no_separate_template_exists(self):
+        source = "{{ messages }} café"
+        app = self.template_app(source, separate_file=False)
+        _, fingerprint, provenance = bridge.capability_metadata(app)
+        self.assertEqual(fingerprint, hashlib.sha256(source.encode("utf-8")).hexdigest())
+        self.assertEqual(provenance["template_source"], "tokenizer_config.chat_template")
+
+    def test_changed_or_invalid_source_is_not_claimed_as_active(self):
+        for source in ("changed {{ messages }}", "{% if"):
+            app = self.template_app("active {{ messages }}")
+            (app.model_dir / "chat_template.jinja").write_text(source)
+            capabilities, fingerprint, provenance = bridge.capability_metadata(app)
+            self.assertIsNone(fingerprint)
+            self.assertNotIn("template_identity", provenance)
+            self.assertEqual(capabilities["reasoning_efforts"], ["low", "medium", "xhigh"])
+
+    def test_changed_block_is_rejected_even_when_root_code_is_unchanged(self):
+        active_source = "{% block result %}active{% endblock %}"
+        replacement = "{% block result %}changed{% endblock %}"
+        app = self.template_app(active_source)
+        candidate = app.template.template.environment.from_string(replacement)
+        self.assertEqual(candidate.root_render_func.__code__, app.template.template.root_render_func.__code__)
+        (app.model_dir / "chat_template.jinja").write_text(replacement)
+        self.assertIsNone(bridge.capability_metadata(app)[1])
+
+    def test_changed_generated_global_or_default_binding_is_not_equivalent(self):
+        app = self.template_app("{{ messages }}")
+        root = app.template.template.root_render_func
+        self.assertIn("str", root.__code__.co_names)
+        root.__globals__["str"] = lambda _value: "changed"
+        self.assertIsNone(bridge.capability_metadata(app)[1])
+        app = self.template_app("{{ messages }}")
+        root = app.template.template.root_render_func
+        root.__defaults__ = (*root.__defaults__[:-1], object())
+        self.assertIsNone(bridge.capability_metadata(app)[1])
+
+    def test_tokenizer_fingerprint_uses_loaded_serialization_not_mutable_file(self):
+        app = self.template_app("{{ messages }}")
+        app.tok.to_str = lambda: '{"loaded":"tokenizer"}'
+        (app.model_dir / "tokenizer.json").write_text('{"changed":"file"}')
+        _, _, provenance = bridge.capability_metadata(app)
+        self.assertEqual(provenance["tokenizer_sha256"], hashlib.sha256(
+            b'{"loaded":"tokenizer"}').hexdigest())
+        self.assertEqual(provenance["tokenizer_identity"], "runtime_serialization")
+
+    def test_loaded_code_provenance_distinguishes_implementations_and_omits_unknown_code(self):
+        app = FakeApp()
+        initial = bridge.capability_metadata(app)[2]
+        self.assertEqual(initial["code_identity"], "python_runtime_bytecode")
+        self.assertEqual(initial["python_version"], sys.version.split()[0])
+        for field in ("server_prepare_sha256", "server_check_fields_sha256", "engine_generate_sha256"):
+            self.assertRegex(initial[field], "^[0-9a-f]{64}$")
+        app.engine.generate = lambda *_args, constraint=None, **_kwargs: None
+        changed = bridge.capability_metadata(app)[2]
+        self.assertNotEqual(initial["engine_generate_sha256"], changed["engine_generate_sha256"])
+        self.assertEqual(initial["server_prepare_sha256"], changed["server_prepare_sha256"])
+        app.engine.generate = len
+        self.assertNotIn("engine_generate_sha256", bridge.capability_metadata(app)[2])
+
+
 class HttpTests(unittest.TestCase):
     def setUp(self):
         class NativeHandler(BaseHTTPRequestHandler):
@@ -173,6 +302,13 @@ class HttpTests(unittest.TestCase):
         self.module_patch = patch.dict(sys.modules, modules)
         self.module_patch.start()
         self.app = FakeApp()
+        from jinja2.sandbox import ImmutableSandboxedEnvironment
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.app.model_dir = Path(temporary.name)
+        self.template_source = "{{ messages }}"
+        (self.app.model_dir / "chat_template.jinja").write_text(self.template_source)
+        self.app.template.template = ImmutableSandboxedEnvironment().from_string(self.template_source)
         with patch.object(bridge.importlib.util, "find_spec", return_value=None):
             handler = bridge.make_handler_factory(lambda _app: NativeHandler)(self.app)
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), handler)
@@ -199,8 +335,26 @@ class HttpTests(unittest.TestCase):
         status, result = self.request("/v1/tokenize?probe=1", json.dumps(body()))
         self.assertEqual(status, 200)
         self.assertEqual(result["count"], 20)
-        self.assertEqual(result["capabilities"], {"structured_output": False, "vision": True, "video": False})
+        self.assertEqual(result["capabilities"], {
+            "structured_output": False, "vision": True, "video": False,
+            "reasoning_efforts": ["low", "medium", "xhigh"], "default_thinking": True,
+            "thinking_control": {
+                "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
+            },
+        })
+        self.assertEqual(result["provenance"]["server_version"], "0.6.1")
+        self.assertEqual(result["chat_template_sha256"], hashlib.sha256(
+            self.template_source.encode("utf-8")).hexdigest())
+        self.assertEqual(result["provenance"]["template_identity"], "equivalent_active_compilation")
         self.assertEqual(self.request("/v1/chat/completions", "{}"), (200, {"native": "/v1/chat/completions"}))
+
+    def test_metadata_retains_initialized_template_identity_after_file_changes(self):
+        (self.app.model_dir / "chat_template.jinja").write_text("changed {{ messages }}")
+        status, result = self.request("/v1/tokenize", json.dumps(body()))
+        self.assertEqual(status, 200)
+        self.assertEqual(result["chat_template_sha256"], hashlib.sha256(
+            self.template_source.encode("utf-8")).hexdigest())
+        self.assertEqual(result["capabilities"]["reasoning_efforts"], ["low", "medium", "xhigh"])
 
     def test_bad_body_limit_json_and_model_fail_without_counting(self):
         for payload in ("[]", "{", '{"model":"model","messages":[],"temperature":NaN}', json.dumps(body(model="other"))):

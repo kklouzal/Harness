@@ -49,6 +49,19 @@ def forbid_gpu(*args, constraint=None, **kwargs):
 app = App(SimpleNamespace(vision=CpuVision(), eos=[processor.tokenizer.eos_token_id], generate=forbid_gpu),
           model_dir, "Qwen3.8-Flash-Next", default_thinking=True, context_window=262144,
           vision_max_images=50)
+capabilities, template_sha256, provenance = capability_metadata(app)
+assert capabilities["reasoning_efforts"] == sorted(app.template.efforts)
+assert capabilities["thinking_control"] == {
+    "keyword": "enable_thinking", "on_value": True, "off_value": False, "top_level": False,
+}
+assert template_sha256 is not None, "active native template fingerprint could not be verified"
+assert provenance["template_identity"] == "equivalent_active_compilation"
+assert provenance["tokenizer_identity"] == "runtime_serialization"
+for unknown in ("reasoning_replay_field", "preserve_reasoning", "reasoning_with_tools"):
+    assert unknown not in capabilities, f"unproved {unknown} metadata was advertised"
+print(json.dumps({"native_capability_metadata": capabilities,
+                  "chat_template_sha256": template_sha256, "provenance": provenance,
+                  "gpu_generation": False}))
 
 tool = {"type": "function", "function": {"name": "harness_probe",
         "parameters": {"type": "object", "properties": {"value": {"type": "string"}}}}}
@@ -98,8 +111,11 @@ for index, request in enumerate(requests):
     # Independent inputs: neither native nor bridge preparation may warm or
     # normalize a shared nested message into the other's oracle.
     prepared = app.prepare(deepcopy(request), True)
-    counted = count_request(app, {**deepcopy(request), "return_tokens": True}, RequestError)
+    counted = count_request(app, {**deepcopy(request), "return_tokens": True}, RequestError,
+                            capabilities, chat_template_sha256=template_sha256, provenance=provenance)
     assert counted["tokens"] == prepared.prompt, f"case {index}: count/native prompt mismatch"
+    assert counted["chat_template_sha256"] == template_sha256
+    assert counted["capabilities"] == capabilities
     # Small context is intentional: native rejects; count remains exact, while
     # original app state and metadata are untouched by the count operation.
     small = App(app.engine, model_dir, app.served, default_thinking=True,

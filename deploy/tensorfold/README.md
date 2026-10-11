@@ -68,6 +68,43 @@ curl --fail http://192.168.1.50:8888/v1/tokenize \
 
 The counting reply must include `harness_tokenizer_version: 1`, the exact model
 identity, a positive runtime `context_length`, and a nonnegative integer `count`.
+Its `capabilities` also reports the initialized native template's canonical
+`reasoning_efforts` and `thinking_control` (`enable_thinking`, boolean on/off,
+inside `chat_template_kwargs`). Canonical efforts exclude protocol aliases and
+`none`; a configured server effort is reported only when it resolves to a
+canonical value. Replay fields and reasoning-preservation promises remain absent
+when the native App does not expose authoritative facts.
+
+The optional `chat_template_sha256` hashes the effective UTF-8 template source,
+preferring `chat_template.jinja` over `tokenizer_config.json` as the native loader
+does. The launcher verifies that this source compiles to the active Jinja root
+and block code with matching defaults and referenced execution bindings before
+reporting the hash. `provenance.template_identity` labels
+it `equivalent_active_compilation`: it does not claim original captured file
+bytes, since the native loader discards those bytes. Changed or unavailable
+source leaves the fingerprint absent. Tokenizer provenance instead hashes its
+loaded serialization, so later file changes cannot masquerade as loaded state.
+Loaded Python preparation/check/generation code has optional bytecode hashes,
+labeled `python_runtime_bytecode` with Python and marshal format versions.
+These distinguish installed implementations; they do not identify engine state
+or promise equivalent behavior across builds. Non-Python code remains unknown.
+Metadata is resolved once during handler setup; changing template/model state
+requires native reinitialization. No model generation is used for discovery.
+
+Run the local CPU boundary tests with Python and Jinja2:
+
+```bash
+python3 -m unittest discover -s tests/Harness.TensorFoldBridge.Tests -v
+```
+
+In an installed TensorFold 0.6.1 environment, the following CPU probe creates
+only an isolated tiny tokenizer/template fixture, forbids generation, and needs
+no real-model cache or weights:
+
+```bash
+python3 tests/Harness.TensorFoldBridge.Tests/native_metadata_probe.py scripts/tensorfold_harness.py
+```
+
 After applying the launch change, verify the provider's exact admission,
 streaming tools, private goal/skill functions, thinking controls, schema output,
 cache telemetry, and media against that deployed instance.
