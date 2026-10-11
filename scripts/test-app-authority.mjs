@@ -40,6 +40,14 @@ try {
       constructor(url) { super(); this.url = url; this.readyState = 1; sources.push(this); queueMicrotask(() => { this.onopen?.(new Event('open')); this.dispatchEvent(new Event('open')) }) }
       close() { this.readyState = 2 }
     }
+    window.__invalidateConversation = id => {
+      let delivered = 0
+      for (const source of sources) if (source.readyState === 1 && source.url.includes('/conversations/')) {
+        source.dispatchEvent(new MessageEvent('conversation-history-invalidated', { data: JSON.stringify({ conversationId: id }) }))
+        delivered++
+      }
+      return delivered
+    }
     window.__emitConversation = value => {
       let delivered = 0
       for (const source of sources)
@@ -104,7 +112,7 @@ try {
   const attachment = { id: '55555555-5555-4555-8555-555555555555', fileName: 'retirement-fixture.txt', kind: 'file',
     mediaType: 'text/plain', previewable: false, byteLength: 1, sha256: '0'.repeat(64),
     workspacePath: 'inbox/55555555-5555-4555-8555-555555555555/retirement-fixture.txt', createdAt: stamp }
-  let staged = []
+  let staged = [], holdStagingRead = false, heldStagingRead = null
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
     if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
@@ -181,6 +189,7 @@ try {
     }
     if (pathname === `/api/conversations/${conversationId}/attachments`) {
       if (request.method() === 'POST') { staged = [attachment]; return route.fulfill({ status: 201, json: attachment }) }
+      if (holdStagingRead) { holdStagingRead = false; heldStagingRead = route; return }
       return route.fulfill({ json: staged })
     }
     if (pathname === `/api/conversations/${conversationId}/attachments/${attachment.id}` && request.method() === 'DELETE') {
@@ -380,6 +389,67 @@ try {
   assert.equal(compactionRequests.length, 5)
   assert.equal(compactionRequests.filter(query => query.includes('history=true')).length, 1)
   checks.push('Initial failed tail uses two bounded reads; each explicit earlier boundary uses one lookup, old active outlier cannot skip middle success, empty lookup safely reveals raw transcript')
+  // A terminal buffered receipt may be newer than a held REST pending row.
+  // Promote lifecycle and content without inventing its independent activation.
+  const terminalBuffered = { ...compaction(130), active: true }
+  messages = [...messages, ...[130, 131].map(index => ({ ...messages.at(-1), id: 'boundary-message-' + index,
+    content: 'Buffered receipt boundary ' + index, createdAt: new Date(Date.UTC(2026, 9, 6, 0, 0, index)).toISOString() }))]
+  boundaries = []
+  attempts = [{ ...terminalBuffered, status: 'pending', active: false, archiveContent: null, recentContent: null,
+    outputUsage: null, contextUsageAfter: null, completedAt: null }]
+  liveCompactions = []
+  heldAttemptPage = null
+  holdAttemptPage = true
+  await page.goto(origin)
+  await assertEventually(() => Boolean(heldAttemptPage))
+  liveCompactions = [terminalBuffered]
+  await emit()
+  await heldAttemptPage.fulfill({ json: attempts }); heldAttemptPage = null
+  const promoted = page.locator(`[data-transcript-key="compaction:${terminalBuffered.id}"]`)
+  await promoted.waitFor()
+  await promoted.getByText('Context boundary (current status unavailable)', { exact: true }).waitFor()
+  await promoted.locator('summary').click()
+  await promoted.getByText('Bounded fixture archive 130', { exact: true }).waitFor()
+  assert.equal(await page.getByRole('article', { name: 'Context summarization in progress' }).count(), 0)
+  checks.push('Buffered terminal receipt advances a held pending REST row, preserving content and unknown activation')
+  // A background read must not discard upload ACKs or resurrect removal ACKs,
+  // including an attachment inserted and removed after that read began.
+  const staging = page.getByRole('list', { name: 'Files ready to send' })
+  const upload = () => page.locator('input[type="file"]').setInputFiles({ name: attachment.fileName,
+    mimeType: 'text/plain', buffer: Buffer.from('x') })
+  holdStagingRead = true
+  assert.ok(await page.evaluate(id => window.__invalidateConversation(id), conversationId) > 0)
+  await assertEventually(() => Boolean(heldStagingRead))
+  await upload()
+  await staging.getByText(attachment.fileName, { exact: true }).waitFor()
+  await heldStagingRead.fulfill({ json: [] }); heldStagingRead = null
+  await page.waitForTimeout(100)
+  await staging.getByText(attachment.fileName, { exact: true }).waitFor()
+  checks.push('A stale background staging read preserves a later upload acknowledgement')
+  retirementConfirmed = true
+  await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).click()
+  await staging.waitFor({ state: 'detached' })
+  holdStagingRead = true
+  assert.ok(await page.evaluate(id => window.__invalidateConversation(id), conversationId) > 0)
+  await assertEventually(() => Boolean(heldStagingRead))
+  await upload()
+  await staging.getByText(attachment.fileName, { exact: true }).waitFor()
+  const responseBetweenUploadAndRemoval = [...staged]
+  await page.getByRole('button', { name: 'Remove ' + attachment.fileName, exact: true }).click()
+  await staging.waitFor({ state: 'detached' })
+  await page.evaluate(() => {
+    window.__stagingResurrections = []
+    new MutationObserver(records => {
+      for (const record of records) for (const node of record.addedNodes)
+        if (node.nodeType === Node.ELEMENT_NODE && (node.matches?.('.staged-attachments') || node.querySelector?.('.staged-attachments')))
+          window.__stagingResurrections.push(node.textContent)
+    }).observe(document.body, { childList: true, subtree: true })
+  })
+  await heldStagingRead.fulfill({ json: responseBetweenUploadAndRemoval }); heldStagingRead = null
+  await page.waitForTimeout(150)
+  assert.equal(await staging.count(), 0)
+  assert.deepEqual(await page.evaluate(() => window.__stagingResurrections), [])
+  checks.push('A post-start upload followed by confirmed removal cannot be resurrected by an intervening REST snapshot')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ environment: { node: process.version, chromium: browser.version(), productionBuild: true, mockedHttp: true, abortIgnoringReadFixtures: true }, checks }, null, 2))
 } catch (error) { failures.push(error) }

@@ -215,7 +215,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const conversationSelectionRequestRef = useRef<ProviderSelectionRequestIdentity | null>(null)
   const conversationSelectionAbortRef = useRef<AbortController | null>(null)
   const [messages, setMessages] = useState<Message[]>([])
-  const [stagedAttachments, setStagedAttachments] = useState<Attachment[]>([])
+  const [stagedAttachments, setStagedAttachmentState] = useState<Attachment[]>([])
+  const stagedAttachmentsRef = useRef<Attachment[]>([])
+  // Staging mutations include removals of rows first inserted during a read.
+  // Array identity versions the whole small collection, including those absences.
+  const setStagedAttachments = (update: Attachment[] | ((current: Attachment[]) => Attachment[])) => {
+    const next = typeof update === 'function' ? update(stagedAttachmentsRef.current) : update
+    stagedAttachmentsRef.current = next
+    setStagedAttachmentState(next)
+  }
   const [uploadingAttachments, setUploadingAttachments] = useState(false)
   const [attachmentError, setAttachmentError] = useState<string | null>(null)
   const attachmentInputRef = useRef<HTMLInputElement>(null)
@@ -747,7 +755,21 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const compactionsComplete = snapshot.coverage?.compactionsComplete ?? snapshot.compactions.filter(row => row.active).length < 50
       const checkedCompactions = reconcileCompactionSnapshot(compactionsRef.current, snapshot.compactions,
         membershipAuthoritative && compactionsComplete)
-      const nextCompactions = membershipAuthoritative ? checkedCompactions : compactionsRef.current
+      // A buffered pre-read frame cannot restore older membership or payload.
+      // Lifecycle progress is monotonic, while activity is an independent pointer.
+      let nextCompactions = checkedCompactions
+      if (!membershipAuthoritative) {
+        const buffered = new Map(snapshot.compactions.map(row => [row.id, row]))
+        nextCompactions = compactionsRef.current.map(row => {
+          const incoming = buffered.get(row.id)
+          if (!incoming) return row
+          if (row.status !== 'pending' && incoming.status === 'pending')
+            return { ...row, activeKnown: false }
+          if (row.status === 'pending' && incoming.status !== 'pending')
+            return { ...incoming, active: row.active, activeKnown: false }
+          return row
+        })
+      }
       const membershipNeedsRead = membershipAuthoritative && snapshotNeedsHistoryReconciliation(conversationRowsRef.current, snapshot)
       setMessages((current) => mergeOrdered(current, snapshot.messages))
       setReasoningMessages((current) => mergeReasoningMessages(current, snapshot.reasoningMessages))
@@ -825,7 +847,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       if (!isCurrentLifecycle()) return
 
       receivedSnapshot = true
-      if (historyReadInFlight) historyReadRequested = true
+      if (historyReadInFlight && (!loadState.initialRestPending || snapshot.coverage?.historyComplete === false))
+        historyReadRequested = true
       latestSnapshot = snapshot
       invalidSnapshots = 0
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
@@ -974,6 +997,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       const reasoningVersions = new Map(atStart.reasoningMessages.map(row => [row.id, row]))
       const runVersions = new Map(atStart.runs.map(row => [row.id, row]))
       const toolVersions = new Map(atStart.toolExecutions.map(row => [row.id, row]))
+      const compactionVersions = new Map((isBootstrap ? [] : compactionsRef.current).map(row => [row.id, row]))
+      const stagedAtStart = stagedAttachmentsRef.current
       const readCancellation = createLinkedReadCancellation(controller.signal)
       const readController = readCancellation.controller
       const readSignal = readController.signal
@@ -1007,8 +1032,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         readTasks = [...requests]
         const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all(requests)
         if (isCurrentLifecycle()) {
-          const nextCompactions = mergeHistoricalCompactions(
-            reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false), compactionsRef.current,
+          const checkedCompactions = reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false)
+          const checkedById = new Map(checkedCompactions.map(row => [row.id, row]))
+          const retainedCompactions = compactionsRef.current.map(row => {
+            const incoming = checkedById.get(row.id)!
+            if (row.status === 'pending' && incoming.status !== 'pending')
+              return { ...incoming, active: row.active, activeKnown: false }
+            if (row.status === incoming.status && compactionVersions.get(row.id) === row)
+              return { ...incoming, active: row.active, activeKnown: row.activeKnown ?? true }
+            return row
+          })
+          const nextCompactions = mergeHistoricalCompactions(retainedCompactions, loadedCompactions.items,
             compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete)
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
@@ -1023,17 +1057,29 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
             setHasEarlierCompactions(loadedCompactions.boundary !== null)
           }
-          setExecJobs(loadedExecJobs)
+          setExecJobs(current => reconcileExecJobs(current, loadedExecJobs))
           const queuedAttachmentIds = new Set(
             (composerSessionRef.current.queues[conversationId] ?? [])
               .flatMap((turn) => turn.attachmentIds ?? []),
           )
-          setStagedAttachments(loadedAttachments.filter(
-            (attachment) => !queuedAttachmentIds.has(attachment.id),
-          ))
+          if (stagedAttachmentsRef.current === stagedAtStart) {
+            setStagedAttachments(loadedAttachments.filter(attachment => !queuedAttachmentIds.has(attachment.id)))
+          } else {
+            // A local upload/removal/queue ACK changed staging after this read
+            // began. Keep that receipt and coalesce a fresh canonical read.
+            historyReadRequested = true
+          }
           setExecJobsConversationId(conversationId)
           loadedRest = true
-          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
+          if (transition.snapshotToApply) {
+            if (snapshotNeedsHistoryReconciliation({ messages: loadedMessages, reasoningMessages: loadedReasoning,
+              runs: loadedRuns, toolExecutions: loadedTools }, transition.snapshotToApply)) historyReadRequested = true
+            if (transition.snapshotToApply.coverage?.compactionsComplete) {
+              const knownIds = new Set(nextCompactions.map(row => row.id))
+              if (transition.snapshotToApply.compactions.some(row => !knownIds.has(row.id))) historyReadRequested = true
+            }
+            applySnapshot(transition.snapshotToApply, false)
+          }
           if (liveConnected && receivedSnapshot && invalidSnapshots === 0) reportedSetupFailure = false
           if (!reportedSetupFailure) setChannelError('conversation', null)
         }
