@@ -339,6 +339,7 @@ type ValidConversationState = {
   compactions: SnapshotConversationCompaction[]
   goalLedger: SnapshotConversationGoalLedger | null
   maintenanceFailures?: import('./appTypes.ts').MaintenanceFailure[]
+  coverage?: import('./appTypes.ts').ConversationLiveCoverage
 }
 
 const runStatuses = new Set(['queued', 'running', 'succeeded', 'failed', 'cancelled'])
@@ -677,24 +678,10 @@ export function decodeAcceptedTurn(value: unknown, conversationId: string): {
   return { message, run, problem }
 }
 
-export function isConversationState(
-  value: unknown,
-  conversationId: string,
-): value is ValidConversationState {
-  if (!isRecord(value) || value.conversationId !== conversationId || !isId(value.agentId) ||
-      !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
-      !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
-      !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
-      !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
-      ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures))) return false
-
-  const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
-  const runsValid = value.runs.every((run) => isRun(run, conversationId))
-  const reasoningValid = value.reasoningMessages.every((message) => isReasoningMessage(message, conversationId))
-  const execJobsValid = value.execJobs.every((job) => isExecJobBase(job) &&
-    (!('scheduling' in job) || job.scheduling === null || isExecJobScheduling(job.scheduling, job.status, job.startedAt)))
-  const interactiveSessionsValid = value.interactiveSessions.every((session) =>
-    isRecord(session) && isId(session.sessionId) && session.agentId === value.agentId &&
+export function isConversationInteractiveSessions(sessions: unknown, agentId: string): sessions is SnapshotInteractiveSession[] {
+  if (!Array.isArray(sessions) || sessions.length > 32) return false
+  return sessions.every((session) =>
+    isRecord(session) && isId(session.sessionId) && session.agentId === agentId &&
     isId(session.runId) && typeof session.command === 'string' && hasServerText(session.command) &&
     typeof session.status === 'string' && interactiveSessionStatuses.has(session.status) &&
     isNullableInteger(session.exitCode) && typeof session.outputBytes === 'number' &&
@@ -705,6 +692,33 @@ export function isConversationState(
     session.columns >= 1 && session.columns <= 500 && isTimestamp(session.startedAt) &&
     isNullableTimestamp(session.completedAt) && isNullableString(session.error) &&
     (session.status !== 'running' || session.completedAt === null))
+}
+
+export function isConversationLiveCoverage(value: unknown): value is import('./appTypes.ts').ConversationLiveCoverage {
+  return isRecord(value) && typeof value.messagesComplete === 'boolean' &&
+    typeof value.reasoningComplete === 'boolean' && typeof value.runsComplete === 'boolean' &&
+    typeof value.toolsComplete === 'boolean' && typeof value.compactionsComplete === 'boolean' && typeof value.historyComplete === 'boolean' &&
+    value.historyComplete === (value.messagesComplete && value.reasoningComplete && value.runsComplete && value.toolsComplete && value.compactionsComplete)
+}
+
+export function isConversationState(
+  value: unknown,
+  conversationId: string,
+): value is ValidConversationState {
+  if (!isRecord(value) || value.conversationId !== conversationId || !isId(value.agentId) ||
+      !Array.isArray(value.messages) || !Array.isArray(value.runs) ||
+      !Array.isArray(value.reasoningMessages) || !Array.isArray(value.toolExecutions) ||
+      !Array.isArray(value.execJobs) || !Array.isArray(value.interactiveSessions) ||
+      !Array.isArray(value.compactions) || !isGoalLedger(value.goalLedger) ||
+      ('maintenanceFailures' in value && !isMaintenanceFailures(value.maintenanceFailures)) ||
+      ('coverage' in value && !isConversationLiveCoverage(value.coverage))) return false
+
+  const messagesValid = value.messages.every((message) => isMessage(message, conversationId))
+  const runsValid = value.runs.every((run) => isRun(run, conversationId))
+  const reasoningValid = value.reasoningMessages.every((message) => isReasoningMessage(message, conversationId))
+  const execJobsValid = value.execJobs.every((job) => isExecJobBase(job) &&
+    (!('scheduling' in job) || job.scheduling === null || isExecJobScheduling(job.scheduling, job.status, job.startedAt)))
+  const interactiveSessionsValid = isConversationInteractiveSessions(value.interactiveSessions, value.agentId)
   const compactionsValid = value.compactions.every((compaction) => isConversationCompaction(compaction, conversationId))
   if (!messagesValid || !reasoningValid || !runsValid || !execJobsValid ||
       !interactiveSessionsValid || !compactionsValid)
@@ -723,4 +737,57 @@ export function isConversationState(
   // reuses the previous listing, whose run may have finished since. Require the run to be
   // present, not still running: rejecting the snapshot would stop all live updates.
   return value.interactiveSessions.every((session) => runById.has(session.runId))
+}
+
+
+/** Filter a reconciled collection only when its incoming membership is authoritative.
+ * State reconciliation happens first so buffered rows cannot reverse terminal status. */
+export function retainCoveredMembership<T extends { id: string }>(reconciled: T[], updates: T[], complete: boolean,
+  acknowledged?: Pick<ReadonlySet<string>, 'has'>): T[] {
+  if (!complete) return reconciled
+  const ids = new Set(updates.map(row => row.id))
+  return reconciled.filter(row => ids.has(row.id) || acknowledged?.has(row.id) === true)
+}
+
+
+/** A full read attests only versions already known when it began. Immutable row
+ * replacements or insertions observed while it was pending retain their newer
+ * local receipt; later reads/snapshots reconcile their membership. */
+export function reconcileReadMembership<T extends { id: string }>(
+  reconciled: T[], current: T[], updates: T[], atStart: ReadonlyMap<string, T>,
+): T[] {
+  const currentIds = new Set(current.map(row => row.id))
+  const changed = new Map(current.filter(row => atStart.get(row.id) !== row).map(row => [row.id, row]))
+  return retainCoveredMembership(reconciled, updates, true, changed)
+    .filter(row => !atStart.has(row.id) || currentIds.has(row.id))
+    .map(row => {
+      const observed = changed.get(row.id)
+      if (!observed) return row
+      // A changed local version never suppresses a stronger lifecycle receipt
+      // already selected by the domain reconciler (queued/pending < running < terminal).
+      if ('status' in row && 'status' in observed && typeof row.status === 'string' && typeof observed.status === 'string') {
+        const phase = (status: string) => status === 'queued' || status === 'pending' ? 0 : status === 'running' ? 1 : 2
+        if (phase(row.status) > phase(observed.status)) return row
+      }
+      return observed
+    })
+}
+
+
+/** A bounded stream has no revision tying absent IDs to local acknowledgements.
+ * When a complete window would remove known rows, canonical reads establish that
+ * deletion; ordinary updates preserve union and monotonic lifecycle knowledge. */
+export function snapshotNeedsHistoryReconciliation(
+  current: Pick<ValidConversationState, 'messages' | 'reasoningMessages' | 'runs' | 'toolExecutions'>,
+  snapshot: ValidConversationState,
+): boolean {
+  const missing = (known: { id: string }[], incoming: { id: string }[]) => {
+    const ids = new Set(incoming.map(row => row.id))
+    return known.some(row => !ids.has(row.id))
+  }
+  return snapshot.coverage !== undefined && (
+    snapshot.coverage.messagesComplete && missing(current.messages, snapshot.messages) ||
+    snapshot.coverage.reasoningComplete && missing(current.reasoningMessages, snapshot.reasoningMessages) ||
+    snapshot.coverage.runsComplete && missing(current.runs, snapshot.runs) ||
+    snapshot.coverage.toolsComplete && missing(current.toolExecutions, snapshot.toolExecutions))
 }

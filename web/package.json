@@ -17,7 +17,8 @@
     "test:provider-telemetry": "node ../scripts/test-provider-telemetry.mjs",
     "test:styles": "node ../scripts/test-styles.mjs",
     "test:views": "node ../scripts/test-views.mjs",
-    "test:shell": "node ../scripts/test-app-shell.mjs"
+    "test:shell": "node ../scripts/test-app-shell.mjs",
+    "test:live-snapshots": "node ../scripts/test-live-snapshots.mjs"
   },
   "dependencies": {
     "@xterm/xterm": "6.0.0",

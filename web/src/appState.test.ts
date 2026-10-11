@@ -16,6 +16,9 @@ import {
   emptyErrors,
   initialConversationLoad,
   isConversationState,
+  isConversationLiveCoverage,
+  isConversationInteractiveSessions,
+  retainCoveredMembership,
   isToolCallStart,
   reconcileToolCallStarts,
   reconcileToolExecutions,
@@ -32,6 +35,7 @@ import {
   transitionConversationDeletion,
   transitionConversationLoad,
 } from './appState.ts'
+import { reconcileRuns } from './runStatus.ts'
 import { dispatchableHead, transitionQueuedTurn, type QueuedTurn } from './composerQueue.ts'
 
 test('only closed steering acknowledgements can choose a new-turn disposition', () => {
@@ -1089,4 +1093,41 @@ test('a snapshot row listed without output keeps the output already known for th
   assert.deepEqual(reconcileToolExecutions([known], [listed]).map((tool) => [tool.stdout, tool.stdoutBytes]), [['done', undefined]])
   // Different sizes mean different output: the listed row stands and its output is read again.
   assert.deepEqual(reconcileToolExecutions([known], [{ ...listed, stdoutBytes: 0 }]), [{ ...listed, stdoutBytes: 0 }])
+})
+
+
+test('live coverage proves completeness only when every declared collection is complete', () => {
+  const complete = { messagesComplete: true, reasoningComplete: true, runsComplete: true,
+    toolsComplete: true, compactionsComplete: true, historyComplete: true }
+  assert.equal(isConversationLiveCoverage(complete), true)
+  assert.equal(isConversationLiveCoverage({ ...complete, toolsComplete: false }), false)
+  assert.equal(isConversationLiveCoverage({ ...complete, toolsComplete: false, historyComplete: false }), true)
+  for (const bad of [null, {}, { ...complete, toolsComplete: 1 }, { ...complete, historyComplete: false }])
+    assert.equal(isConversationLiveCoverage(bad), false)
+})
+
+test('interactive-only live frames retain ownership and runtime capacity validation', () => {
+  assert.equal(isConversationInteractiveSessions([], 'agent'), true)
+  assert.equal(isConversationInteractiveSessions(null, 'agent'), false)
+  const session = { sessionId: 'session', agentId: 'agent', runId: 'run', command: 'bash', status: 'running',
+    exitCode: null, outputBytes: 5, rows: 24, columns: 80, startedAt: '2026-01-01T00:00:00Z', completedAt: null, error: null }
+  assert.equal(isConversationInteractiveSessions([session], 'agent'), true)
+  assert.equal(isConversationInteractiveSessions([session], 'other'), false)
+  assert.equal(isConversationInteractiveSessions(Array(33).fill(session), 'agent'), false)
+  assert.equal(isConversationInteractiveSessions([{ ...session, outputBytes: 1048577 }], 'agent'), false)
+})
+
+
+test('complete snapshot membership removes deleted rows after monotonic run/tool reconciliation', () => {
+  const currentRun = { id: 'run', status: 'succeeded', createdAt: '2026-01-01T00:00:00Z' }
+  const deletedRun = { ...currentRun, id: 'deleted-run' }
+  const bufferedRuns = [{ ...currentRun, status: 'running' }]
+  assert.deepEqual(retainCoveredMembership(reconcileRuns([currentRun, deletedRun], bufferedRuns), bufferedRuns, true), [currentRun])
+  const tool = { id: 'tool', requestedAt: '2026-01-01T00:00:00Z', status: 'succeeded', stdout: 'retained output', stderr: '' }
+  const deletedTool = { ...tool, id: 'deleted-tool' }
+  const bufferedTools = [{ ...tool, status: 'running', stdout: '', stderr: '' }]
+  assert.deepEqual(retainCoveredMembership(reconcileToolExecutions([tool, deletedTool], bufferedTools), bufferedTools, true), [tool])
+  // Buffered membership while a full REST read was running is not authoritative;
+  // preserve its newer REST-only IDs until the coalesced reconciliation completes.
+  assert.deepEqual(retainCoveredMembership(reconcileRuns([currentRun, deletedRun], bufferedRuns), bufferedRuns, false), [deletedRun, currentRun])
 })

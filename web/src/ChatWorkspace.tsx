@@ -2,6 +2,7 @@ import {
   memo,
   useEffect,
   useImperativeHandle,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -64,6 +65,7 @@ import {
 import { createdConversationNavigation } from './conversationCreation.ts'
 import { conciseTerminalRunStatus, reconcileRuns } from './runStatus.ts'
 import { openReconnectingEventSource } from './reconnectingEventSource.ts'
+import { createLinkedReadCancellation } from './readCancellation.ts'
 import type { PendingUserQuestion } from './notifications.ts'
 import { isProviderProgress, providerProgressLabel, type ProviderProgress } from './providerTelemetry.ts'
 import {
@@ -123,6 +125,9 @@ import {
   decodeSteerRunResponse,
   initialConversationLoad,
   isConversationState,
+  isConversationInteractiveSessions,
+  reconcileReadMembership,
+  snapshotNeedsHistoryReconciliation,
   isToolCallStart,
   reconcileToolCallStarts,
   reconcileToolExecutions,
@@ -225,6 +230,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [toolOutput, setToolOutput] = useState<ContentLoader<ToolOutput> | null>(null)
   const [runs, setRuns] = useState<Run[]>([])
   const [toolExecutions, setToolExecutions] = useState<ToolExecution[]>([])
+  const conversationRowsRef = useRef({ messages, reasoningMessages, runs, toolExecutions })
+  useLayoutEffect(() => { conversationRowsRef.current = { messages, reasoningMessages, runs, toolExecutions } },
+    [messages, reasoningMessages, runs, toolExecutions])
   const [compactions, setCompactionState] = useState<ConversationCompaction[]>([])
   const compactionsRef = useRef<ConversationCompaction[]>([])
   // Observed receipt authority advances synchronously before React publication,
@@ -307,7 +315,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const compactionPagingRef = useRef<{ conversationId: string; beforeId: string | null; coverage: 'unknown' | 'exhausted' } | null>(null)
   const [compactionAttemptPage, setCompactionAttemptPage] = useState<{ beforeId: string | null; hasMore: boolean } | null>(null)
   const [hasEarlierCompactions, setHasEarlierCompactions] = useState(false)
-  const compactionSnapshotRef = useRef<ConversationCompaction[] | null>(null)
+  const compactionSnapshotRef = useRef<{ items: ConversationCompaction[]; complete: boolean } | null>(null)
 
   const newConversationAgent = agents.find((agent) => agent.id === newConversationAgentId) ?? null
   const selectedConversation =
@@ -537,7 +545,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       compactionPagingRef.current = { conversationId: paging.conversationId,
         beforeId: boundary?.id ?? paging.beforeId, coverage: boundary ? 'unknown' : 'exhausted' }
       const snapshot = compactionSnapshotRef.current
-      setCompactions((current) => mergeHistoricalCompactions(current, boundary ? [boundary] : [], snapshot))
+      setCompactions((current) => mergeHistoricalCompactions(current, boundary ? [boundary] : [], snapshot?.items ?? null, snapshot?.complete))
       setHasEarlierCompactions(boundary !== null)
     },
     retainedQuestionRowKey,
@@ -688,8 +696,9 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
     const conversationId = selectedConversationId
     const lifecycle = ++conversationLifecycleRef.current
+    let fatalLiveFailure = false
     const isCurrentLifecycle = () =>
-      conversationLifecycleRef.current === lifecycle &&
+      !fatalLiveFailure && conversationLifecycleRef.current === lifecycle &&
       selectedConversationIdRef.current === conversationId
     const controller = new AbortController()
     // Disposed with this lifecycle: a switch, reload or unmount aborts their reads.
@@ -709,20 +718,41 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     let reportedSetupFailure = false
     let invalidSnapshots = 0
     let invalidSnapshotRetry: number | null = null
-    const applySnapshot = (snapshot: ConversationState, merge: boolean) => {
+    let latestSnapshot: ConversationState | null = null
+    let historyReadInFlight = false
+    let historyReadRequested = false
+    let loadedRest = false
+    let liveConnected = false
+    const requestHistoryReconciliation = () => {
+      if (!isCurrentLifecycle()) return
+      if (historyReadInFlight) { historyReadRequested = true; return }
+      void loadInitialState()
+    }
+    const stopForProtocolFailure = (reason: CompactionSnapshotProtocolError) => {
+      fatalLiveFailure = true
+      reportedSetupFailure = true
+      liveConnected = false
+      historyReadRequested = false
+      if (invalidSnapshotRetry !== null) { window.clearTimeout(invalidSnapshotRetry); invalidSnapshotRetry = null }
+      stopEvents()
+      controller.abort()
+      setLoadingMessages(false)
+      setChannelError('conversation', reason.message, { conversationId })
+    }
+    const applySnapshot = (snapshot: ConversationState, merge: boolean, membershipAuthoritative = true) => {
       // Validate receipt transitions before committing any fields from this
       // snapshot. A conflicting terminal result is a protocol failure, not a
       // React updater exception after partially applying the foreign response.
-      const nextCompactions = reconcileCompactionSnapshot(merge ? compactionsRef.current : [], snapshot.compactions)
+      const compactionsComplete = snapshot.coverage?.compactionsComplete ?? snapshot.compactions.filter(row => row.active).length < 50
+      const checkedCompactions = reconcileCompactionSnapshot(merge ? compactionsRef.current : [], snapshot.compactions,
+        membershipAuthoritative && compactionsComplete)
+      const nextCompactions = membershipAuthoritative ? checkedCompactions : compactionsRef.current
+      const membershipNeedsRead = membershipAuthoritative && snapshotNeedsHistoryReconciliation(conversationRowsRef.current, snapshot)
       setMessages((current) => merge ? mergeOrdered(current, snapshot.messages) : snapshot.messages)
-      setReasoningMessages((current) => merge
-        ? mergeReasoningMessages(current, snapshot.reasoningMessages)
-        : snapshot.reasoningMessages)
+      setReasoningMessages((current) => merge ? mergeReasoningMessages(current, snapshot.reasoningMessages) : snapshot.reasoningMessages)
       setRuns((current) => merge ? reconcileRuns(current, snapshot.runs) : snapshot.runs)
-      setToolExecutions((current) => merge
-        ? reconcileToolExecutions(current, snapshot.toolExecutions)
-        : snapshot.toolExecutions)
-      compactionSnapshotRef.current = snapshot.compactions
+      setToolExecutions((current) => merge ? reconcileToolExecutions(current, snapshot.toolExecutions) : snapshot.toolExecutions)
+      if (membershipAuthoritative) compactionSnapshotRef.current = { items: snapshot.compactions, complete: compactionsComplete }
       setCompactions(nextCompactions)
       setMaintenanceFailures(snapshot.maintenanceFailures ?? [])
       setGoalLedger(snapshot.goalLedger)
@@ -737,6 +767,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       setInteractiveSessions(snapshot.interactiveSessions)
       setExecJobsConversationId(conversationId)
       setSettledConversationId(conversationId)
+      if (membershipNeedsRead) requestHistoryReconciliation()
     }
     const setupFailureTimer = window.setTimeout(() => {
       if (!receivedSnapshot && isCurrentLifecycle()) {
@@ -752,6 +783,34 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setLoadingMessages(true)
     setChannelError('conversation', null)
 
+    const rejectLiveResponse = () => {
+      if (invalidSnapshotRetry !== null) { window.clearTimeout(invalidSnapshotRetry); invalidSnapshotRetry = null }
+      // Never apply it. Reconnect for a fresh snapshot with bounded backoff;
+      // repeated consecutive invalid snapshots stop live updates visibly.
+      window.clearTimeout(setupFailureTimer)
+      stopEvents()
+      if (!isCurrentLifecycle()) return
+      reportedSetupFailure = true
+      invalidSnapshots += 1
+      if (invalidSnapshots > INVALID_SNAPSHOT_RECONNECTS) {
+        setChannelError(
+          'conversation',
+          'Live updates returned invalid responses and were stopped. Reload the conversation to retry.',
+          { conversationId },
+        )
+        return
+      }
+      setChannelError(
+        'conversation',
+        `Live updates returned an invalid response; reconnecting (attempt ${invalidSnapshots} of ${INVALID_SNAPSHOT_RECONNECTS}).`,
+        { conversationId },
+      )
+      invalidSnapshotRetry = window.setTimeout(() => {
+        invalidSnapshotRetry = null
+        if (isCurrentLifecycle()) openEvents()
+      }, INVALID_SNAPSHOT_BACKOFF_MS * 2 ** (invalidSnapshots - 1))
+    }
+
     const consumeConversationState = (event: Event) => {
       let parsed: unknown
       try {
@@ -759,38 +818,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       } catch {
         parsed = null
       }
-      if (!isConversationState(parsed, conversationId)) {
-        // Never apply it. Reconnect for a fresh snapshot with bounded backoff;
-        // repeated consecutive invalid snapshots stop live updates visibly.
-        window.clearTimeout(setupFailureTimer)
-        stopEvents()
-        if (!isCurrentLifecycle()) return
-        reportedSetupFailure = true
-        invalidSnapshots += 1
-        if (invalidSnapshots > INVALID_SNAPSHOT_RECONNECTS) {
-          setChannelError(
-            'conversation',
-            'Live updates returned invalid responses and were stopped. Reload the conversation to retry.',
-            { conversationId },
-          )
-          return
-        }
-        setChannelError(
-          'conversation',
-          `Live updates returned an invalid response; reconnecting (attempt ${invalidSnapshots} of ${INVALID_SNAPSHOT_RECONNECTS}).`,
-          { conversationId },
-        )
-        invalidSnapshotRetry = window.setTimeout(() => {
-          invalidSnapshotRetry = null
-          if (isCurrentLifecycle()) openEvents()
-        }, INVALID_SNAPSHOT_BACKOFF_MS * 2 ** (invalidSnapshots - 1))
-        return
-      }
+      if (!isConversationState(parsed, conversationId)) { rejectLiveResponse(); return }
       const snapshot = parsed as ConversationState
 
       if (!isCurrentLifecycle()) return
 
       receivedSnapshot = true
+      if (historyReadInFlight) historyReadRequested = true
+      latestSnapshot = snapshot
       invalidSnapshots = 0
       const transition = transitionConversationLoad(loadState, { type: 'snapshot', snapshot })
       loadState = transition.state
@@ -799,9 +834,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
       } catch (reason) {
         if (!(reason instanceof CompactionSnapshotProtocolError)) throw reason
-        reportedSetupFailure = true
-        setChannelError('conversation', reason.message, { conversationId })
-        stopEvents()
+        stopForProtocolFailure(reason)
         return
       }
       if (!loadState.restFailed && reportedSetupFailure) {
@@ -867,9 +900,33 @@ export const ChatWorkspace = memo(function ChatWorkspace({
 
     const openEvents = () => { stopEvents = openReconnectingEventSource(
       // Older succeeded tool rows arrive with output sizes; their output is read on demand.
-      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false`),
+      () => new EventSource(`/api/conversations/${encodeURIComponent(conversationId)}/events?includeOutput=false&liveWindow=true`),
       (events) => {
         events.addEventListener('conversation-state', consumeConversationState)
+        events.addEventListener('conversation-history-invalidated', (event) => {
+          let value: unknown
+          try { value = JSON.parse((event as MessageEvent).data) } catch { value = null }
+          if (!isCurrentLifecycle()) return
+          if (typeof value !== 'object' || value === null || !('conversationId' in value) || value.conversationId !== conversationId) {
+            rejectLiveResponse(); return
+          }
+          requestHistoryReconciliation()
+        })
+        events.addEventListener('conversation-interactive-sessions', (event) => {
+          let value: unknown
+          try { value = JSON.parse((event as MessageEvent).data) } catch { value = null }
+          if (!isCurrentLifecycle()) return
+          if (latestSnapshot === null || typeof value !== 'object' || value === null ||
+              !('conversationId' in value) || value.conversationId !== conversationId ||
+              !('agentId' in value) || value.agentId !== latestSnapshot?.agentId ||
+              !('interactiveSessions' in value) ||
+              !isConversationInteractiveSessions(value.interactiveSessions, latestSnapshot.agentId)) { rejectLiveResponse(); return }
+          if (!value.interactiveSessions.every(session => latestSnapshot!.runs.some(run => run.id === session.runId))) { rejectLiveResponse(); return }
+          latestSnapshot = { ...latestSnapshot, interactiveSessions: value.interactiveSessions }
+          if (loadState.pendingSnapshot) loadState = { ...loadState,
+            pendingSnapshot: { ...loadState.pendingSnapshot, interactiveSessions: value.interactiveSessions } }
+          setInteractiveSessions(value.interactiveSessions)
+        })
         events.addEventListener('assistant-delta', (event) =>
           consumeDelta(event as MessageEvent, false))
         events.addEventListener('assistant-reset', (event) =>
@@ -878,13 +935,19 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         events.addEventListener('provider-progress', consumeProviderProgress)
       },
       () => {
+        liveConnected = true
         resetPartial()
+        // A reconnect may have missed any number of durable notifications, including
+        // mutations outside the newly visible suffix. Reload once, with coalescing.
+        if (receivedSnapshot)
+          requestHistoryReconciliation()
         if (isCurrentLifecycle()) {
           setToolCallStarts([])
           setProviderProgress(null)
         }
       },
       () => {
+        liveConnected = false
         resetPartial()
         if (isCurrentLifecycle() && !loadState.restFailed) {
           reportedSetupFailure = true
@@ -899,42 +962,64 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     openEvents()
 
     const loadInitialState = async () => {
+      if (historyReadInFlight || !isCurrentLifecycle()) return
+      historyReadInFlight = true
+      const atStart = loadedRest ? conversationRowsRef.current
+        : { messages: [], reasoningMessages: [], runs: [], toolExecutions: [] }
+      const messageVersions = new Map(atStart.messages.map(row => [row.id, row]))
+      const reasoningVersions = new Map(atStart.reasoningMessages.map(row => [row.id, row]))
+      const runVersions = new Map(atStart.runs.map(row => [row.id, row]))
+      const toolVersions = new Map(atStart.toolExecutions.map(row => [row.id, row]))
+      const readCancellation = createLinkedReadCancellation(controller.signal)
+      const readController = readCancellation.controller
+      const readSignal = readController.signal
+      let readTasks: Promise<unknown>[] = []
+      loadState = loadedRest ? { initialRestPending: false, pendingSnapshot: null, restFailed: false }
+        : initialConversationLoad<ConversationState>()
       try {
-        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all([
+        const requests = [
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/messages`, {
-            signal: controller.signal,
+            signal: readSignal,
           }).then((value) => decodeConversationMessages(value, conversationId)),
           // Sizes only: text is read when a row opens (reasoningContent.ts).
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/reasoning-messages?includeContent=false`, {
-            signal: controller.signal,
+            signal: readSignal,
           }).then((value) => decodeConversationReasoning(value, conversationId)),
           // Metrics first: an invalid telemetry DTO keeps its specific error.
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`, {
-            signal: controller.signal,
+            signal: readSignal,
           }).then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)),
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/tool-executions?includeOutput=false`, {
-            signal: controller.signal,
+            signal: readSignal,
           }).then((value) => decodeConversationToolExecutions(value, conversationId)),
           api<unknown>(execJobsPath(conversationId), {
-            signal: controller.signal,
+            signal: readSignal,
           }).then(decodeExecJobsScheduling),
-          loadRecentCompactions(conversationId, controller.signal),
+          loadRecentCompactions(conversationId, readSignal),
           api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/attachments`, {
-            signal: controller.signal,
+            signal: readSignal,
           }).then(decodeStagedAttachments),
-        ])
+        ] as const
+        readTasks = [...requests]
+        const [loadedMessages, loadedReasoning, loadedRuns, loadedTools, loadedExecJobs, loadedCompactions, loadedAttachments] = await Promise.all(requests)
         if (isCurrentLifecycle()) {
+          const nextCompactions = loadedRest
+            ? mergeHistoricalCompactions(reconcileCompactionSnapshot(compactionsRef.current, loadedCompactions.items, false), compactionsRef.current,
+              compactionSnapshotRef.current?.items ?? null, compactionSnapshotRef.current?.complete)
+            : loadedCompactions.items
           const transition = transitionConversationLoad(loadState, { type: 'rest-succeeded' })
           loadState = transition.state
-          setMessages(loadedMessages)
-          setReasoningMessages(loadedReasoning)
-          setRuns(loadedRuns)
-          setToolExecutions(loadedTools)
-          setCompactions(loadedCompactions.items)
-          compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,
-            coverage: loadedCompactions.boundary ? 'unknown' : 'exhausted' }
-          setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
-          setHasEarlierCompactions(loadedCompactions.boundary !== null)
+          setMessages(current => reconcileReadMembership(mergeOrdered(current, loadedMessages), current, loadedMessages, messageVersions))
+          setReasoningMessages(current => reconcileReadMembership(mergeReasoningMessages(current, loadedReasoning), current, loadedReasoning, reasoningVersions))
+          setRuns(current => reconcileReadMembership(reconcileRuns(current, loadedRuns), current, loadedRuns, runVersions))
+          setToolExecutions(current => reconcileReadMembership(reconcileToolExecutions(current, loadedTools), current, loadedTools, toolVersions))
+          setCompactions(nextCompactions)
+          if (!loadedRest) {
+            compactionPagingRef.current = { conversationId, beforeId: loadedCompactions.boundary?.id ?? null,
+              coverage: loadedCompactions.boundary ? 'unknown' : 'exhausted' }
+            setCompactionAttemptPage({ beforeId: loadedCompactions.attempts.beforeId, hasMore: loadedCompactions.attempts.hasMore })
+            setHasEarlierCompactions(loadedCompactions.boundary !== null)
+          }
           setExecJobs(loadedExecJobs)
           const queuedAttachmentIds = new Set(
             (composerSessionRef.current.queues[conversationId] ?? [])
@@ -944,20 +1029,23 @@ export const ChatWorkspace = memo(function ChatWorkspace({
             (attachment) => !queuedAttachmentIds.has(attachment.id),
           ))
           setExecJobsConversationId(conversationId)
-          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true)
+          loadedRest = true
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, true, false)
+          if (liveConnected && receivedSnapshot && invalidSnapshots === 0) reportedSetupFailure = false
           if (!reportedSetupFailure) setChannelError('conversation', null)
         }
       } catch (reason) {
+        // A failed batch owns and cancels its remaining reads. They settle before
+        // the one pending reconciliation may start, preventing hidden overlap.
+        readController.abort()
         if (!controller.signal.aborted && isCurrentLifecycle()) {
           if (reason instanceof CompactionSnapshotProtocolError) {
-            reportedSetupFailure = true
-            stopEvents()
-            setChannelError('conversation', reason.message, { conversationId })
+            stopForProtocolFailure(reason)
             return
           }
           const transition = transitionConversationLoad(loadState, { type: 'rest-failed' })
           loadState = transition.state
-          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, false)
+          if (transition.snapshotToApply) applySnapshot(transition.snapshotToApply, loadedRest)
           const detail = reason instanceof Error ? reason.message : 'Could not load conversation.'
           setChannelError(
             'conversation',
@@ -966,9 +1054,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           )
         }
       } finally {
+        readCancellation.dispose()
+        await Promise.allSettled(readTasks)
+        historyReadInFlight = false
         if (!controller.signal.aborted) {
           setLoadingMessages(false)
           if (isCurrentLifecycle()) setSettledConversationId(conversationId)
+          if (historyReadRequested && isCurrentLifecycle()) {
+            historyReadRequested = false
+            queueMicrotask(requestHistoryReconciliation)
+          }
         }
       }
     }

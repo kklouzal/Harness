@@ -138,6 +138,13 @@ public sealed partial class ConversationEventsTests
             Assert.Equal("failed err", outputless["old-failed"].GetProperty("stderr").GetString());
             Assert.False(outputless["old-failed"].TryGetProperty("stdoutBytes", out _));
 
+            var live = await FirstSnapshotTools("?includeOutput=false&liveWindow=true");
+            Assert.False(live["old-succeeded"].TryGetProperty("stdout", out _));
+            Assert.Equal("recent out", live["recent-succeeded"].GetProperty("stdout").GetString());
+            Assert.Equal("failed err", live["old-failed"].GetProperty("stderr").GetString());
+            var liveFull = await FirstSnapshotTools("?includeOutput=true&liveWindow=true");
+            Assert.Equal("old \u2192 out", liveFull["old-succeeded"].GetProperty("stdout").GetString());
+
             var full = await FirstSnapshotTools("");
             Assert.Equal("old \u2192 out", full["old-succeeded"].GetProperty("stdout").GetString());
             Assert.All(full.Values, row => Assert.False(row.TryGetProperty("stdoutBytes", out _)));

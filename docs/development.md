@@ -146,9 +146,12 @@ npm --prefix web run test:media
 npm --prefix web run test:skills
 npm --prefix web run test:wiki-search
 npm --prefix web run test:provider-telemetry
+npm --prefix web run test:live-snapshots
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
+
+`test:live-snapshots` builds the actual App with isolated HTTP/EventSource fixtures. It verifies old edits/deletions, coalesced physical read cancellation, healthy SSE during held history, complete-to-partial reconnect, accepted turns preceding stale frames, same-conversation Reload, revealed summary pages and terminal/malformed runtime metadata. It removes the newer `AbortSignal.any` API to exercise the declared browser-compatible cancellation path. It contacts no provider or production database.
 
 The retained `test:skills` command now tests the top-level Skill Library: lazy mounting, shared routes, origin display, explicit all-agent history enrollment, exact reviewed-revision activation, pagination, navigation cancellation, and cross-agent withdrawal messaging. It is not a test of live model quality or real database migration.
 

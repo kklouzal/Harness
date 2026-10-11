@@ -9,6 +9,10 @@ internal static class ConversationEvents
     internal const int MaxSnapshotBytes = 16 * 1024 * 1024;
     private const int MaxMessages = 50;
     private const int MaxRuns = 100;
+    private const int MaxTools = 100;
+    // UTF-8 input can expand sixfold under JSON escaping. The three content
+    // collections each cap raw transfer; serialization enforces the shared ceiling.
+    private const int MaxWindowContentBytes = MaxSnapshotBytes / 12;
     private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
 
     internal static async Task StreamAsync(
@@ -34,6 +38,15 @@ internal static class ConversationEvents
                 "includeOutput must be true or false.");
             return;
         }
+        var hasLiveWindow = context.Request.Query.TryGetValue("liveWindow", out var liveWindowValues);
+        var liveWindowValue = hasLiveWindow ? liveWindowValues.ToString() : "false";
+        if (hasLiveWindow && (liveWindowValues.Count != 1 || liveWindowValue is not ("true" or "false")))
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status400BadRequest,
+                "liveWindow must be true or false.");
+            return;
+        }
+        var liveWindow = liveWindowValue == "true";
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted,
             applicationLifetime.ApplicationStopping);
@@ -49,22 +62,40 @@ internal static class ConversationEvents
             return;
         }
 
-        var snapshot = await ReadSnapshotAsync(
+        var queryPlan = PrepareSnapshotQuery(includeToolOutput, liveWindow);
+        ConversationStateSnapshot? snapshot;
+        try
+        {
+            snapshot = await ReadSnapshotAsync(
             configuration.GetConnectionString("Postgres"),
             conversationId,
             currentIdentity.User.Id,
-            includeToolOutput,
+            queryPlan,
             execRuntime,
             schedulingPolicy,
             logger,
             cancellationToken);
+        }
+        catch (SnapshotTransportLimitException)
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
+                "Conversation live state exceeds the transport limit. Reload Harness to use bounded live updates.");
+            return;
+        }
         if (snapshot is null)
         {
             await ApiErrors.WriteAsync(context.Response, StatusCodes.Status404NotFound);
             return;
         }
 
-        var serialized = SerializeBounded(snapshot);
+        ReadOnlyMemory<byte> serialized;
+        try { (snapshot, serialized) = PrepareSnapshot(snapshot); }
+        catch (SnapshotTransportLimitException)
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status413PayloadTooLarge,
+                "Conversation live state exceeds the transport limit. Reload Harness to use bounded live updates.");
+            return;
+        }
         context.Response.StatusCode = StatusCodes.Status200OK;
         context.Response.ContentType = "text/event-stream";
         context.Response.Headers.CacheControl = "no-cache, no-store";
@@ -150,7 +181,7 @@ internal static class ConversationEvents
                         configuration.GetConnectionString("Postgres"),
                         conversationId,
                         currentIdentity.User.Id,
-                        includeToolOutput,
+                        queryPlan,
                         execRuntime,
                         schedulingPolicy,
                         logger,
@@ -158,13 +189,21 @@ internal static class ConversationEvents
                         snapshot.InteractiveSessions);
                     if (current is null) break;
 
-                    var currentSerialized = SerializeBounded(current);
-                    if (!currentSerialized.AsSpan().SequenceEqual(serialized))
+                    var prepared = PrepareSnapshot(current);
+                    current = prepared.Snapshot;
+                    var currentSerialized = prepared.Serialized;
+                    if (!currentSerialized.Span.SequenceEqual(serialized.Span))
                     {
                         await WriteStateEventAsync(
                             context.Response, currentSerialized, baselineIds.Next(), cancellationToken);
                         serialized = currentSerialized;
                     }
+                    // Publish the window first, then invalidate history: the canonical
+                    // reads start after this durable view rather than racing its delivery.
+                    // Partial windows cannot attest older simultaneous edits/deletions.
+                    if (current.Coverage is { HistoryComplete: false })
+                        await WriteEventAsync(context.Response, "conversation-history-invalidated",
+                            JsonSerializer.SerializeToUtf8Bytes(new { conversationId }, JsonOptions), cancellationToken);
                     snapshot = current;
                     continue;
                 }
@@ -214,15 +253,18 @@ internal static class ConversationEvents
                             InteractiveSessions = interactiveSessions,
                             InteractiveSessionsAvailable = true
                         };
-                        var refreshedSerialized = SerializeBounded(refreshed);
-                        if (!refreshedSerialized.AsSpan().SequenceEqual(serialized))
+                        if (!interactiveSessions.SequenceEqual(snapshot.InteractiveSessions))
                         {
-                            await WriteStateEventAsync(
-                                context.Response,
-                                refreshedSerialized,
-                                baselineIds.Next(),
-                                cancellationToken);
-                            serialized = refreshedSerialized;
+                            if (liveWindow)
+                                await WriteEventAsync(context.Response, "conversation-interactive-sessions",
+                                    SerializeBounded(new { conversationId, snapshot.AgentId, interactiveSessions }), cancellationToken);
+                            else
+                            {
+                                var refreshedSerialized = SerializeBounded(refreshed);
+                                await WriteStateEventAsync(context.Response, refreshedSerialized,
+                                    baselineIds.Next(), cancellationToken);
+                                serialized = refreshedSerialized;
+                            }
                         }
                         snapshot = refreshed;
                     }
@@ -247,21 +289,88 @@ internal static class ConversationEvents
         }
     }
 
-    private static byte[] SerializeBounded(ConversationStateSnapshot snapshot)
+    // Reflection-based .NET 10 stream serialization flushes between properties
+    // and elements. Staging is bounded by the largest schema-bounded property;
+    // the destination checks before growth. Whole-row shedding preserves text.
+    internal static ReadOnlyMemory<byte> SerializeBounded<T>(T value)
     {
-        var serialized = JsonSerializer.SerializeToUtf8Bytes(snapshot, JsonOptions);
-        if (serialized.Length > MaxSnapshotBytes)
-        {
-            throw new InvalidOperationException(
-                $"Conversation event snapshot exceeded the {MaxSnapshotBytes}-byte transport limit.");
-        }
+        using var stream = new BoundedSnapshotStream();
+        JsonSerializer.Serialize(stream, value, JsonOptions);
+        return stream.WrittenMemory;
+    }
 
-        return serialized;
+    private static (ConversationStateSnapshot Snapshot, ReadOnlyMemory<byte> Serialized) PrepareSnapshot(ConversationStateSnapshot snapshot)
+    {
+        while (true)
+        {
+            try { return (snapshot, SerializeBounded(snapshot)); }
+            catch (SnapshotTransportLimitException) when (snapshot.Coverage is not null)
+            {
+                // Remove complete rows and declare the resulting window partial.
+                // Retain the newest active summary and prioritize active tool receipts.
+                if (snapshot.Messages.Count > 0)
+                    snapshot = snapshot with
+                    {
+                        Messages = snapshot.Messages.TakeLast(snapshot.Messages.Count / 2).ToArray(),
+                        Coverage = snapshot.Coverage with { MessagesComplete = false }
+                    };
+                else if (snapshot.Compactions.Count > 1 || snapshot.Compactions.Any(row => !row.Active))
+                    snapshot = snapshot with
+                    {
+                        Compactions = snapshot.Compactions.TakeLast(Math.Max(
+                        snapshot.Compactions.Any(row => row.Active) ? 1 : 0, snapshot.Compactions.Count / 2))
+                        .Append(snapshot.Compactions.LastOrDefault(row => row.Active)).Where(row => row is not null)
+                        .DistinctBy(row => row!.Id).Select(row => row!).OrderBy(row => row.CreatedAt).ThenBy(row => row.Id).ToArray(),
+                        Coverage = snapshot.Coverage with { CompactionsComplete = false }
+                    };
+                else if (snapshot.ToolExecutions.Count > 0)
+                    snapshot = snapshot with
+                    {
+                        ToolExecutions = snapshot.ToolExecutions.Select((tool, index) => (tool, index))
+                        .OrderBy(item => snapshot.Runs.Any(run => run.Id == item.tool.RunId && run.Status is "queued" or "running"))
+                        .ThenBy(item => item.index).TakeLast(snapshot.ToolExecutions.Count / 2)
+                        .OrderBy(item => item.index).Select(item => item.tool).ToArray(),
+                        Coverage = snapshot.Coverage with { ToolsComplete = false }
+                    };
+                else
+                    throw;
+            }
+        }
+    }
+
+    internal sealed class SnapshotTransportLimitException() : Exception("Conversation snapshot exceeded its transport budget.");
+
+    private sealed class BoundedSnapshotStream : Stream
+    {
+        private readonly MemoryStream buffer = new();
+        public override bool CanRead => false;
+        public override bool CanSeek => false;
+        public override bool CanWrite => true;
+        public override long Length => buffer.Length;
+        public override long Position { get => buffer.Position; set => throw new NotSupportedException(); }
+        // The returned managed array remains owned by this snapshot after stream
+        // disposal; no pool return, mutation or asynchronous producer retains it.
+        internal ReadOnlyMemory<byte> WrittenMemory => buffer.ToArray();
+        public override void Write(ReadOnlySpan<byte> bytes)
+        {
+            if (bytes.Length > MaxSnapshotBytes - Length) throw new SnapshotTransportLimitException();
+            buffer.Write(bytes);
+        }
+        public override void Write(byte[] bytes, int offset, int count) => Write(bytes.AsSpan(offset, count));
+        public override void Flush() { }
+        public override int Read(byte[] bytes, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) buffer.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     private static async Task WriteStateEventAsync(
         HttpResponse response,
-        byte[] serialized,
+        ReadOnlyMemory<byte> serialized,
         string baselineId,
         CancellationToken cancellationToken)
     {
@@ -360,32 +469,29 @@ internal static class ConversationEvents
             throw new OperationCanceledException(cancellationToken);
     }
 
-    private static async Task<ConversationStateSnapshot?> ReadSnapshotAsync(
-        string? connectionString,
-        Guid conversationId,
-        Guid ownerUserId,
-        bool includeToolOutput,
-        IExecRuntime execRuntime,
-        ExecJobSchedulingPolicy schedulingPolicy,
-        ILogger logger,
-        CancellationToken cancellationToken,
-        IReadOnlyList<InteractiveSessionSummary>? interactiveFallback = null)
+    // Query policy is fixed by this connection's capability flags. Build once,
+    // while owner IDs, fallback runs, configuration and capacity remain live inputs.
+    private sealed record SnapshotQueryPlan(bool IncludeToolOutput, bool LiveWindow, string Sql, string? LegacySizeSql);
+
+    private static SnapshotQueryPlan PrepareSnapshotQuery(bool includeToolOutput, bool liveWindow)
     {
+        var messageWindowSql = $$"""
+            SELECT measured.* FROM (
+                SELECT candidate.*, count(*) OVER () AS window_count,
+                       sum(octet_length(content)::bigint) OVER () AS window_bytes,
+                       sum(octet_length(content)::bigint) OVER (ORDER BY created_at DESC, id DESC) AS input_bytes
+                FROM (SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens
+                    FROM messages WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
+                    ORDER BY created_at DESC, id DESC LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}}) candidate
+            ) measured
+            {{(liveWindow ? $"WHERE input_bytes <= {MaxWindowContentBytes}" : "")}}
+            """;
         var sql = $$"""
             SELECT agent_id FROM conversations
             WHERE id = @conversation_id AND owner_user_id = @owner_user_id;
 
-            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens
-            FROM (
-                SELECT m.id, m.conversation_id, m.run_id, m.run_sequence, m.role, m.content, m.created_at, m.completion_tokens
-                FROM messages m
-                WHERE m.conversation_id = @conversation_id
-                  AND EXISTS (
-                      SELECT 1 FROM conversations c
-                      WHERE c.id = m.conversation_id AND c.owner_user_id = @owner_user_id)
-                ORDER BY m.created_at DESC, m.id DESC
-                LIMIT 50
-            ) recent_messages
+            SELECT id, conversation_id, run_id, run_sequence, role, content, created_at, completion_tokens,
+                   window_count, window_bytes FROM ({{messageWindowSql}}) recent_messages
             ORDER BY created_at, id;
 
             SELECT attachment.message_id, attachment.id, attachment.original_file_name,
@@ -395,62 +501,75 @@ internal static class ConversationEvents
             FROM message_attachments attachment
             WHERE attachment.owner_user_id=@owner_user_id
               AND attachment.conversation_id=@conversation_id
-              AND attachment.message_id IN (
-                  SELECT id FROM messages
-                  WHERE conversation_id=@conversation_id
-                  ORDER BY created_at DESC, id DESC LIMIT 50)
+              AND attachment.message_id IN (SELECT id FROM ({{messageWindowSql}}) selected_messages)
             ORDER BY attachment.message_id, attachment.ordinal;
 
-            SELECT id, conversation_id, run_id, run_sequence, content, created_at
+            SELECT id, conversation_id, run_id, run_sequence, {{(liveWindow ? "octet_length(content)" : "content")}}, created_at
             FROM (
                 SELECT id, conversation_id, run_id, run_sequence, content, created_at
                 FROM reasoning_messages
                 WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
                 ORDER BY created_at DESC, id DESC
-                LIMIT 50
+                LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}}
             ) recent_reasoning
             ORDER BY created_at, id;
 
             SELECT id, owner_user_id, conversation_id, status,
                    created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
                    provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
-            FROM (
-                SELECT id, owner_user_id, conversation_id, status,
-                       created_at, started_at, completed_at, error, prompt_tokens, completion_tokens, total_tokens, cached_prompt_tokens, cache_write_prompt_tokens, provider_metrics,
-                       provider_id, provider_name, provider_model, provider_reasoning_effort, goal_ledger_error
-                FROM runs
-                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-                ORDER BY created_at DESC, id DESC
-                LIMIT 100
-            ) recent_runs
+            FROM runs
+            WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND (
+                id IN (SELECT id FROM runs WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
+                    ORDER BY created_at DESC,id DESC LIMIT {{(liveWindow ? MaxRuns + 1 : MaxRuns)}})
+                {{(liveWindow ? "OR status IN ('queued','running')" : "")}}
+                OR id=ANY(@fallback_runs))
             ORDER BY created_at, id;
 
             SELECT te.id, te.owner_user_id, te.agent_id, te.conversation_id, te.run_id,
                    te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
-                   te.provider_tool_name, te.provider_arguments_json,
+                   te.provider_tool_name, CASE WHEN te.provider_tool_name = 'ask_user' AND te.status = 'succeeded'
+                       THEN te.provider_arguments_json ELSE NULL END,
                    te.command, te.status,
-                   {{ToolOutputColumns.Output("te", includeToolOutput)}}, te.error, te.exit_code, te.requested_at, te.started_at,
+                   {{ToolOutputColumns.Output("te", includeToolOutput, transactionTime: true)}}, te.error, te.exit_code, te.requested_at, te.started_at,
                    te.completed_at{{ToolOutputColumns.Sizes("te", includeToolOutput)}}
+                   {{(liveWindow ? ", te.window_count, te.window_bytes" : "")}}
             FROM (
-                SELECT id, created_at
-                FROM runs
-                WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
-                ORDER BY created_at DESC, id DESC
-                LIMIT 100
-            ) recent_runs
-            CROSS JOIN LATERAL (
-                SELECT id, owner_user_id, agent_id, conversation_id, run_id,
-                       sequence, run_sequence, provider_call_id, provider_turn_id,
-                       provider_tool_name, provider_arguments_json,
-                       command, status, stdout, stderr,
-                       error, exit_code, requested_at, started_at, completed_at
-                FROM tool_executions
-                WHERE run_id = recent_runs.id
-                  AND owner_user_id = @owner_user_id
-                  AND conversation_id = @conversation_id
-                ORDER BY run_sequence, id
+              SELECT te.*, selected_tools.run_created_at, selected_tools.ordered_run_id,
+                     count(*) OVER () AS window_count,
+                     row_number() OVER (ORDER BY {{(liveWindow ? "selected_tools.active DESC," : "")}}
+                         selected_tools.run_created_at DESC,selected_tools.ordered_run_id DESC,te.run_sequence DESC,te.id DESC) AS window_rank,
+                     sum((COALESCE(octet_length(te.command),0)::bigint + COALESCE(octet_length(te.error),0)
+                         + CASE WHEN te.provider_tool_name='ask_user' AND te.status='succeeded' THEN COALESCE(octet_length(te.provider_arguments_json),0) ELSE 0 END
+                         + {{ToolOutputColumns.Bytes("te", includeToolOutput, transactionTime: true)}})) OVER () AS window_bytes,
+                     sum((COALESCE(octet_length(te.command),0)::bigint + COALESCE(octet_length(te.error),0)
+                         + CASE WHEN te.provider_tool_name='ask_user' AND te.status='succeeded' THEN COALESCE(octet_length(te.provider_arguments_json),0) ELSE 0 END
+                         + {{ToolOutputColumns.Bytes("te", includeToolOutput, transactionTime: true)}})) OVER (
+                            ORDER BY {{(liveWindow ? "selected_tools.active DESC," : "")}}
+                                     selected_tools.run_created_at DESC, selected_tools.ordered_run_id DESC, te.run_sequence DESC, te.id DESC) AS input_bytes
+              FROM (
+                SELECT candidate.id, candidate.run_sequence, recent_runs.created_at AS run_created_at,
+                       recent_runs.id AS ordered_run_id, recent_runs.status IN ('queued','running') AS active
+                FROM (
+                    SELECT * FROM (SELECT id, created_at, status FROM runs
+                        WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id
+                        ORDER BY created_at DESC,id DESC LIMIT {{(liveWindow ? MaxRuns + 1 : MaxRuns)}}) recent
+                    {{(liveWindow ? "UNION SELECT id,created_at,status FROM runs WHERE conversation_id=@conversation_id AND owner_user_id=@owner_user_id AND status IN ('queued','running')" : "")}}
+                ) recent_runs
+                CROSS JOIN LATERAL (
+                    SELECT id, run_sequence FROM tool_executions
+                    WHERE run_id = recent_runs.id AND owner_user_id = @owner_user_id
+                      AND conversation_id = @conversation_id
+                    ORDER BY run_sequence {{(liveWindow ? "DESC" : "ASC")}}, id {{(liveWindow ? "DESC" : "ASC")}}
+                    {{(liveWindow ? $"LIMIT {MaxTools + 1}" : "")}}
+                ) candidate
+                ORDER BY {{(liveWindow ? "(recent_runs.status IN ('queued','running')) DESC," : "")}}
+                         recent_runs.created_at DESC, recent_runs.id DESC, candidate.run_sequence DESC, candidate.id DESC
+                {{(liveWindow ? $"LIMIT {MaxTools + 1}" : "")}}
+            ) selected_tools
+              INNER JOIN tool_executions te ON te.id = selected_tools.id
             ) te
-            ORDER BY recent_runs.created_at, recent_runs.id, te.run_sequence, te.id;
+            {{(liveWindow ? $"WHERE te.input_bytes <= {MaxWindowContentBytes} AND te.window_rank <= {MaxTools}" : "")}}
+            ORDER BY te.run_created_at, te.ordered_run_id, te.run_sequence, te.id;
 
             SELECT id, command, status, created_at, started_at, completed_at, exit_code, error,
                    stdout_bytes, stderr_bytes, stdout_path, stderr_path, timeout_seconds, process_settled_at
@@ -469,8 +588,15 @@ internal static class ConversationEvents
                    cc.context_tokens_after, cc.context_maximum_tokens, cc.context_usage_unit,
                    cc.content, cc.recent_content, cc.error, cc.created_at, cc.completed_at,
                    cc.provider_name, cc.provider_model,
-                   EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=cc.id)
+                   EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=cc.id),
+                   cc.window_count, cc.window_bytes
             FROM (
+              SELECT selected.*, count(*) OVER () AS window_count,
+                     sum(COALESCE(octet_length(content),0)::bigint+COALESCE(octet_length(recent_content),0)) OVER () AS window_bytes,
+                     sum(COALESCE(octet_length(content),0)::bigint+COALESCE(octet_length(recent_content),0)) OVER (
+                        ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=selected.id) DESC,
+                                 selected.created_at DESC, selected.id DESC) AS input_bytes
+              FROM (
                 SELECT candidate.*
                 FROM conversation_compactions candidate
                 INNER JOIN conversations selected
@@ -480,10 +606,12 @@ internal static class ConversationEvents
                   AND candidate.owner_user_id = @owner_user_id
                 ORDER BY EXISTS (SELECT 1 FROM execution_scopes s WHERE s.active_compaction_id=candidate.id) DESC,
                          candidate.created_at DESC, candidate.id DESC
-                LIMIT 50
+                LIMIT {{(liveWindow ? MaxMessages + 1 : MaxMessages)}}
+              ) selected
             ) cc
             INNER JOIN conversations c
                 ON c.id = cc.conversation_id AND c.owner_user_id = @owner_user_id
+            {{(liveWindow ? $"WHERE cc.input_bytes <= {MaxWindowContentBytes}" : "")}}
             ORDER BY cc.created_at, cc.id;
 
             WITH latest AS (
@@ -522,8 +650,43 @@ internal static class ConversationEvents
             ) successful ON TRUE;
             """;
 
+        var legacySizeSql = liveWindow ? null : $"""
+                WITH selected_runs AS (SELECT id FROM runs WHERE owner_user_id=@owner_user_id
+                    AND conversation_id=@conversation_id ORDER BY created_at DESC,id DESC LIMIT {MaxRuns}),
+                bytes AS (
+                    SELECT octet_length(content)::bigint+74 AS size FROM (
+                        SELECT content FROM messages WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                        ORDER BY created_at DESC,id DESC LIMIT {MaxMessages}) m
+                    UNION ALL SELECT octet_length(content)::bigint+110 FROM (
+                        SELECT content FROM reasoning_messages WHERE owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+                        ORDER BY created_at DESC,id DESC LIMIT {MaxMessages}) reasoning
+                    UNION ALL SELECT 182::bigint+COALESCE(octet_length(command),0)+COALESCE(octet_length(error),0)
+                        + {ToolOutputColumns.Bytes("te", includeToolOutput, transactionTime: true)}
+                        FROM tool_executions te WHERE run_id IN (SELECT id FROM selected_runs)
+                            AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id)
+                SELECT COALESCE(sum(size),0) FROM bytes;
+                """;
+        return new SnapshotQueryPlan(includeToolOutput, liveWindow, sql, legacySizeSql);
+    }
+
+    private static async Task<ConversationStateSnapshot?> ReadSnapshotAsync(
+        string? connectionString,
+        Guid conversationId,
+        Guid ownerUserId,
+        SnapshotQueryPlan queryPlan,
+        IExecRuntime execRuntime,
+        ExecJobSchedulingPolicy schedulingPolicy,
+        ILogger logger,
+        CancellationToken cancellationToken,
+        IReadOnlyList<InteractiveSessionSummary>? interactiveFallback = null)
+    {
+        var liveWindow = queryPlan.LiveWindow;
+        var includeToolOutput = queryPlan.IncludeToolOutput;
+        var messagesComplete = true;
+        var toolsComplete = true;
+        var compactionsComplete = true;
         var messages = new List<MessageResponse>(MaxMessages);
-        var reasoningMessages = new List<ReasoningMessageResponse>(MaxMessages);
+        var reasoningMessages = new List<object>(MaxMessages);
         var runs = new List<RunResponse>(MaxRuns);
         var tools = new List<ToolExecutionResponse>();
         var execJobs = new List<ExecJobState>();
@@ -535,10 +698,21 @@ internal static class ConversationEvents
         await using var transaction = await connection.BeginTransactionAsync(
             IsolationLevel.RepeatableRead, cancellationToken);
         var capacity = await schedulingPolicy.ReadCapacityAsync(connection, transaction, ownerUserId, cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        if (!liveWindow)
+        {
+            // A lower bound, never an escaped-size upper bound: reject only legacy
+            // frames already impossible to admit, before transferring their bodies.
+            await using var preflight = new NpgsqlCommand(queryPlan.LegacySizeSql!, connection, transaction);
+            preflight.Parameters.AddWithValue("owner_user_id", ownerUserId);
+            preflight.Parameters.AddWithValue("conversation_id", conversationId);
+            if ((decimal)(await preflight.ExecuteScalarAsync(cancellationToken))! > MaxSnapshotBytes)
+                throw new SnapshotTransportLimitException();
+        }
+        await using var command = new NpgsqlCommand(queryPlan.Sql, connection, transaction);
         command.Parameters.Add("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid).Value = DBNull.Value;
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("fallback_runs", (interactiveFallback ?? []).Select(session => session.RunId).Distinct().ToArray());
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -550,6 +724,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             messages.Add(MessageResponse.Read(reader));
+            if (liveWindow) messagesComplete = reader.GetInt64(8) <= MaxMessages && reader.GetDecimal(9) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -562,7 +737,7 @@ internal static class ConversationEvents
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
-            reasoningMessages.Add(ReasoningMessageResponse.Read(reader));
+            reasoningMessages.Add(liveWindow ? ReasoningMessageMetadataResponse.Read(reader) : ReasoningMessageResponse.Read(reader));
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -575,6 +750,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             tools.Add(ToolExecutionResponse.Read(reader));
+            if (liveWindow) toolsComplete = reader.GetInt64(includeToolOutput ? 20 : 22) <= MaxTools && reader.GetDecimal(includeToolOutput ? 21 : 23) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -596,6 +772,7 @@ internal static class ConversationEvents
         while (await reader.ReadAsync(cancellationToken))
         {
             compactions.Add(ConversationCompactionResponse.Read(reader));
+            if (liveWindow) compactionsComplete = reader.GetInt64(22) <= MaxMessages && reader.GetDecimal(23) <= MaxWindowContentBytes;
         }
 
         await reader.NextResultAsync(cancellationToken);
@@ -632,11 +809,30 @@ internal static class ConversationEvents
         var interactiveSessions = listedInteractiveSessions
             ?? interactiveFallback
             ?? [];
+        var coverage = liveWindow ? new LiveCoverage(
+            MessagesComplete: messagesComplete && messages.Count <= MaxMessages,
+            ReasoningComplete: reasoningMessages.Count <= MaxMessages,
+            RunsComplete: runs.Count <= MaxRuns,
+            ToolsComplete: toolsComplete && tools.Count <= MaxTools && runs.Count <= MaxRuns,
+            CompactionsComplete: compactionsComplete && compactions.Count <= MaxMessages) : null;
+        if (liveWindow)
+        {
+            messages = messages.TakeLast(MaxMessages).ToList();
+            reasoningMessages = reasoningMessages.TakeLast(MaxMessages).ToList();
+            // Keep the extra probed run if a tool or interactive session references it.
+            var referencedRuns = tools.Select(tool => tool.RunId).Concat(interactiveSessions.Select(session => session.RunId)).ToHashSet();
+            runs = runs.Where((run, index) => index >= runs.Count - MaxRuns || run.Status is "queued" or "running" || referencedRuns.Contains(run.Id)).ToList();
+            tools = tools.TakeLast(MaxTools).ToList();
+            compactions = compactions.Where(row => row.Active)
+                .Concat(compactions.Where(row => !row.Active).TakeLast(MaxMessages - compactions.Count(row => row.Active)))
+                .OrderBy(row => row.CreatedAt).ThenBy(row => row.Id).ToList();
+        }
         return new ConversationStateSnapshot(
             conversationId, agentId, messages, reasoningMessages, runs, tools,
             execJobs, interactiveSessions, compactions, goalLedger,
             MaintenanceFailures: maintenanceFailures,
-            InteractiveSessionsAvailable: listedInteractiveSessions is not null);
+            InteractiveSessionsAvailable: listedInteractiveSessions is not null,
+            Coverage: coverage);
     }
 
     private static async Task<IReadOnlyList<InteractiveSessionSummary>?> TryListInteractiveSessionsAsync(
@@ -672,7 +868,7 @@ internal static class ConversationEvents
         Guid ConversationId,
         Guid AgentId,
         IReadOnlyList<MessageResponse> Messages,
-        IReadOnlyList<ReasoningMessageResponse> ReasoningMessages,
+        IReadOnlyList<object> ReasoningMessages,
         IReadOnlyList<RunResponse> Runs,
         IReadOnlyList<ToolExecutionResponse> ToolExecutions,
         IReadOnlyList<ExecJobState> ExecJobs,
@@ -681,7 +877,14 @@ internal static class ConversationEvents
         GoalLedgerState? GoalLedger,
         IReadOnlyList<ConversationMaintenanceFailureResponse> MaintenanceFailures,
         [property: System.Text.Json.Serialization.JsonIgnore]
-        bool InteractiveSessionsAvailable);
+        bool InteractiveSessionsAvailable,
+        [property: System.Text.Json.Serialization.JsonIgnore(Condition = System.Text.Json.Serialization.JsonIgnoreCondition.WhenWritingNull)]
+        LiveCoverage? Coverage);
+
+    private sealed record LiveCoverage(bool MessagesComplete, bool ReasoningComplete, bool RunsComplete, bool ToolsComplete, bool CompactionsComplete)
+    {
+        public bool HistoryComplete => MessagesComplete && ReasoningComplete && RunsComplete && ToolsComplete && CompactionsComplete;
+    }
 
     private sealed record GoalLedgerState(
         Guid UpdateId,
