@@ -99,7 +99,10 @@ try {
         const before = url.searchParams.get('beforeId')
         const index = before === null ? fixtureCompactions.length : fixtureCompactions.findIndex(row => row.id === before)
         assert.ok(index >= 0)
-        return route.fulfill({ json: index > 0 ? [fixtureCompactions[index - 1]] : [] })
+        // The real semantic-boundary endpoint excludes failed attempts, including
+        // when a contradictory attempt is the newest row in this fault fixture.
+        const boundary = fixtureCompactions.slice(0, index).filter(row => row.status === 'succeeded').at(-1)
+        return route.fulfill({ json: boundary ? [boundary] : [] })
       }
       return route.fulfill({ json: fixtureCompactions.slice(-1) })
     }
@@ -310,6 +313,74 @@ try {
   held = null
   assert.equal(await page.getByText('Stale navigation result', { exact: true }).count(), 0)
   checks.push('Conversation switch aborts pending history and rejects a late response')
+
+  // A lifecycle can have authoritative terminal receipts from bounded live state
+  // even when its full history has never succeeded. Further reads are repairs,
+  // rather than a reason to drop those receipts or buffer healthy live updates.
+  const fallbackSummary = { ...retainedSummary, id: 'fallback-summary', parentCompactionId: null,
+    cutoffSourceId: messages.at(-1).id, archiveContent: 'Fallback known summary', recentContent: 'Fallback recent summary',
+    createdAt: '2026-10-06T00:03:00.500Z', completedAt: '2026-10-06T00:03:00.600Z', active: true }
+  const fallbackRun = { ...fixtureRuns[0], id: 'fallback-run', status: 'succeeded', completedAt: '2026-10-06T00:04:00Z' }
+  fixtureCompactions = [fallbackSummary]; fixtureRuns = [fallbackRun]; fixtureSessions = []; fail = true
+  await page.getByRole('button', { name: 'Live fixture', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
+  await idle()
+  await emit('conversation-state', snapshot(false))
+  const fallbackRow = page.locator('[data-transcript-key="compaction:fallback-summary"]')
+  await fallbackRow.waitFor()
+  await idle()
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  messages.push({ ...messages.at(-1), id: 'fallback-while-held', runId: null, runSequence: null,
+    content: 'Healthy live row after failed bootstrap while repair waits', createdAt: '2026-10-06T00:04:01Z' })
+  const oldPending = { ...fallbackSummary, status: 'pending', archiveContent: null, recentContent: null,
+    outputUsage: null, contextUsageAfter: null, error: null, completedAt: null, active: false }
+  await emit('conversation-state', { ...snapshot(false), compactions: [oldPending],
+    runs: [{ ...fallbackRun, status: 'running', completedAt: null }] })
+  await page.getByText('Healthy live row after failed bootstrap while repair waits', { exact: true }).waitFor()
+  await held.fulfill({ status: 503, json: { error: 'Controlled repeated bootstrap history failure' } }); held = null
+  await idle()
+  // The live frame queued one follow-up; its current failure supersedes the
+  // held read's transient diagnosis while preserving the bounded receipt.
+  await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
+  assert.match(await fallbackRow.textContent(), /Fallback known summary/)
+  assert.equal(await page.getByRole('button', { name: 'Cancel run', exact: true }).count(), 0)
+  checks.push('Failed-bootstrap repair keeps live updates visible and preserves known terminal receipts after another failure')
+
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  const contradictorySummary = { ...fallbackSummary, status: 'failed', archiveContent: null, recentContent: null,
+    outputUsage: null, contextUsageAfter: null, error: 'Contradictory fallback receipt', active: false }
+  const fallbackFatalReads = reads
+  await emit('conversation-history-invalidated', { conversationId })
+  await emit('conversation-state', { ...snapshot(false), compactions: [contradictorySummary] })
+  await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
+  await held.fulfill({ status: 503, json: { error: 'Discarded failure after fatal receipt' } }).catch(() => {}); held = null
+  await idle()
+  assert.equal(reads, fallbackFatalReads)
+  assert.match(await fallbackRow.textContent(), /Fallback known summary/)
+  assert.equal((await page.evaluate(() => window.__liveFixture.urls())).filter(url => url.includes('liveWindow=true')).length, 0)
+  await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
+  checks.push('Conflicting live receipt after failed bootstrap stops and joins repair without replacing known bounded state')
+
+  // The first successful REST batch must validate the bounded live receipts
+  // established after an earlier failure, before publishing any returned fields.
+  fixtureCompactions = [fallbackSummary]
+  await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
+  await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
+  await idle()
+  await emit('conversation-state', snapshot(false))
+  await fallbackRow.waitFor()
+  await idle()
+  fixtureCompactions = [contradictorySummary]; fail = false
+  await emit('conversation-history-invalidated', { conversationId })
+  await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
+  await idle()
+  assert.match(await fallbackRow.textContent(), /Fallback known summary/)
+  assert.equal((await page.evaluate(() => window.__liveFixture.urls())).filter(url => url.includes('liveWindow=true')).length, 0)
+  checks.push('First successful history repair rejects conflicting terminal receipts already known from bounded live state')
   assert.deepEqual(errors, [])
   console.log(JSON.stringify({ checks, reads, browser: browser.version(), productionBuild: true }, null, 2))
 } catch (error) { failures.push(error) } finally {
