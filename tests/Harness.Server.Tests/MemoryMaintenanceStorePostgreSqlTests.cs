@@ -2730,7 +2730,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Guid.NewGuid(), ownerId, "Maintenance", providerType,
             new Uri("http://provider.invalid/"), "maintenance-model",
             TimeSpan.FromSeconds(30), true, 0,
-            EmbeddingDimensions: useEmbeddingProvider ? 2 : null, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            EmbeddingDimensions: useEmbeddingProvider ? 2 : null, ConfigurationJson: providerType == ProviderTypes.Vllm
+                ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
         var factory = new TestHttpClientFactory(new TestHandler(response));
         var context = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var adapters = new ProviderAdapterCatalog([

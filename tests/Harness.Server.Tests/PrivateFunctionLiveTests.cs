@@ -111,6 +111,51 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
         }
     }
 
+    [Theory]
+    [InlineData(null)]
+    [InlineData("")]
+    [InlineData(" \t ")]
+    public void RendererSetupWithoutDeclarationRemainsUnrun(string? renderer)
+    {
+        var (configuration, diagnostic) = RendererConfiguration(renderer);
+        Assert.Null(configuration);
+        Assert.Contains("HARNESS_TEST_FUNCTION_VLLM_RENDERER=hf", diagnostic);
+        Assert.Contains("only after verifying", diagnostic);
+    }
+
+    [Fact]
+    public void RendererSetupHonorsOnlyTheExplicitHfPreparationDeclaration()
+    {
+        var (configuration, diagnostic) = RendererConfiguration("hf");
+        Assert.Null(diagnostic);
+        using var document = JsonDocument.Parse(configuration!);
+        var property = Assert.Single(document.RootElement.EnumerateObject());
+        Assert.Equal("vllmRenderer", property.Name);
+        Assert.Equal("hf", property.Value.GetString());
+        Assert.True(ThinkingControlDiscovery.ValidateConfiguration(document.RootElement, out var error), error);
+    }
+
+    [Fact]
+    public void RendererSetupNativePreparationDoesNotAuthorizeForcedCounting()
+    {
+        var (configuration, diagnostic) = RendererConfiguration("kimi_k3");
+        Assert.Null(configuration);
+        Assert.Contains("exact counting is unavailable", diagnostic);
+        Assert.Contains("was not run", diagnostic);
+    }
+
+    [Theory]
+    [InlineData("HF")]
+    [InlineData(" hf ")]
+    [InlineData("auto")]
+    [InlineData("hf\0")]
+    public void RendererSetupInvalidDeclarationFailsSetup(string renderer)
+    {
+        var failure = Assert.Throws<ArgumentException>(() => RendererConfiguration(renderer));
+        Assert.Contains("HARNESS_TEST_FUNCTION_VLLM_RENDERER", failure.Message);
+        Assert.Contains("vllmRenderer", failure.Message);
+    }
+
     [Fact]
     public async Task ControlledBomOracleAcceptsOriginalAndRejectsLostEscape()
     {
@@ -200,12 +245,29 @@ public sealed class PrivateFunctionLiveTests(ITestOutputHelper output)
         var endpoint = Environment.GetEnvironmentVariable("HARNESS_TEST_FUNCTION_BASE_URL");
         var model = Environment.GetEnvironmentVariable("HARNESS_TEST_FUNCTION_MODEL");
         if (string.IsNullOrWhiteSpace(endpoint) || string.IsNullOrWhiteSpace(model))
-            Assert.Skip("Set HARNESS_TEST_FUNCTION_BASE_URL and HARNESS_TEST_FUNCTION_MODEL for bounded real inference.");
+            Assert.Skip("Set HARNESS_TEST_FUNCTION_BASE_URL, HARNESS_TEST_FUNCTION_MODEL, and the verified HARNESS_TEST_FUNCTION_VLLM_RENDERER for bounded real inference.");
+        var (configuration, diagnostic) = RendererConfiguration(
+            Environment.GetEnvironmentVariable("HARNESS_TEST_FUNCTION_VLLM_RENDERER"));
+        if (configuration is null) Assert.Skip(diagnostic!);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Private function evaluation",
-            ProviderTypes.Vllm, new Uri(endpoint!), model!, TimeSpan.FromSeconds(600), true, 0);
+            ProviderTypes.Vllm, new Uri(endpoint!), model!, TimeSpan.FromSeconds(600), true, 0,
+            ConfigurationJson: configuration!);
         var factory = new Factory();
         var adapter = new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory));
         return (provider, adapter);
+    }
+
+    private static (string? Configuration, string? Diagnostic) RendererConfiguration(string? renderer)
+    {
+        if (string.IsNullOrWhiteSpace(renderer))
+            return (null, "Set HARNESS_TEST_FUNCTION_VLLM_RENDERER=hf only after verifying the complete serving renderer/parser preparation contract.");
+        var configuration = JsonSerializer.Serialize(new { vllmRenderer = renderer });
+        using var document = JsonDocument.Parse(configuration);
+        if (!ThinkingControlDiscovery.ValidateConfiguration(document.RootElement, out var error))
+            throw new ArgumentException("Invalid HARNESS_TEST_FUNCTION_VLLM_RENDERER: " + error, nameof(renderer));
+        if (renderer == "kimi_k3")
+            return (null, "Native kimi_k3 forced private-function exact counting is unavailable; this live check was not run.");
+        return (configuration, null);
     }
 
     private static HarnessMessage[] SkillMessages(object value) =>

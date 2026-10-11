@@ -1232,7 +1232,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", ProviderTypes.Vllm,
-            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.QualifiedVllm());
         // Without the fixture, the supplied handler also owns metadata/tokenize.
         var factory = new HttpClientFactory(fixtureAnswersMeasurement
             ? new CuratorAdmissionHandler { InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests }

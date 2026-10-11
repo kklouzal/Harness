@@ -155,6 +155,17 @@ These use the project’s UI smoke harnesses; they do not install browsers autom
 
 The retained `test:skills` command now tests the top-level Skill Library: lazy mounting, shared routes, origin display, explicit all-agent history enrollment, exact reviewed-revision activation, pagination, navigation cancellation, and cross-agent withdrawal messaging. It is not a test of live model quality or real database migration.
 
+Bounded private-function provider checks in `PrivateFunctionLiveTests` require
+`HARNESS_TEST_FUNCTION_BASE_URL`, `HARNESS_TEST_FUNCTION_MODEL`, and the nonsecret
+`HARNESS_TEST_FUNCTION_VLLM_RENDERER` declaration. Set the renderer to `hf` only
+after verifying the complete active renderer/parser preparation contract: it must
+add no output-format or forced-choice prompt inputs for the selected provider's
+models. Missing or blank declaration reports an explicit unrun setup diagnostic;
+invalid values fail setup. `kimi_k3` reports that forced private-function exact
+counting is unavailable. These checks do not infer renderer support from model
+names or change serving configuration. Existing thinking-profile discovery and
+the bounded per-test inference deadlines still apply.
+
 The native Codex code-mode host check has its own script and prerequisites; read its header before execution. Passing generic HTTP tests does not establish that the pinned app-server protocol or authenticated deployment works.
 
 ## Local development

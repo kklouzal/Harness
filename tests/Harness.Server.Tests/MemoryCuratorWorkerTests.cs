@@ -62,7 +62,8 @@ public sealed class MemoryCuratorWorkerTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Curator", providerType,
             new Uri("http://curator.invalid/prefix/"), "curator-model",
-            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: providerType == ProviderTypes.Vllm
+                ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
 
         var content = await MemoryCuratorWorker.CompleteAsync(
             catalog, provider, "{\"editRequests\":[]}", CancellationToken.None);
@@ -325,7 +326,7 @@ public sealed class MemoryCuratorWorkerTests
             contextService, new ProviderStatusProbe(factory), transport, new OpenAiEmbeddingTransport(factory))]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Curator", ProviderTypes.Vllm,
             new Uri("http://curator.invalid/"), "curator-model", TimeSpan.FromSeconds(30), true, 0,
-            ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            ConfigurationJson: ThinkingTestConfiguration.QualifiedVllm());
 
         var exception = await Assert.ThrowsAnyAsync<Exception>(() => MemoryCuratorWorker.CompleteAsync(
             catalog, provider, "{\"editRequests\":[]}", CancellationToken.None));
