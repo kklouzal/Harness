@@ -28,21 +28,21 @@ export function compactByteCount(bytes: number): string {
   return `${(bytes / 1_073_741_824).toFixed(2)} GiB`
 }
 
+/** Token records measure the model context window. Byte records measure Harness's own
+ * transcript transport bound, not the window, so they say so instead of borrowing its form. */
 function compactionUsage(
   usage: number | null,
   maximum: number | null,
   unit: ConversationCompaction['contextUsageUnit'],
 ): string {
   if (usage === null) return 'usage unavailable'
-  const formatted = unit === 'tokens'
+  const percentage = maximum === null ? '' : ` (${(usage / maximum * 100).toFixed(1)}%)`
+  if (unit === 'tokens') return maximum === null
     ? `${compactTokenCount(usage)} tokens`
-    : `${compactByteCount(usage)} transcript data`
-  if (maximum === null) return formatted
-  const percentage = usage / maximum * 100
-  const formattedMaximum = unit === 'tokens'
-    ? `${compactTokenCount(maximum)} tokens`
-    : compactByteCount(maximum)
-  return `${formatted} / ${formattedMaximum} (${percentage.toFixed(1)}%)`
+    : `${compactTokenCount(usage)} tokens / ${compactTokenCount(maximum)} tokens${percentage}`
+  return maximum === null
+    ? `${compactByteCount(usage)} of transcript data`
+    : `${compactByteCount(usage)} of the ${compactByteCount(maximum)} transcript limit${percentage}`
 }
 
 function compactionDuration(compaction: ConversationCompaction): string | null {
