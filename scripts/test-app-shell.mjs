@@ -842,7 +842,7 @@ try {
       try {
         const aborted = page.waitForEvent('requestfailed', { predicate: read, timeout: 25_000 })
         await succeededInspector.locator('summary').click()
-        await aborted // Uses Chromium's native AbortSignal.timeout, with the actual shipped 15 s deadline.
+        await aborted // Uses the inspector's owned controller and shipped 15 s browser timer.
         await succeededInspector.getByRole('alert').getByText(/timed out/i).waitFor()
         release()
         await succeededInspector.getByRole('button', { name: 'Retry call details' }).click()
@@ -864,6 +864,44 @@ try {
       assert.equal(await succeededInspector.locator('pre').count(), 0)
       assert.deepEqual(await succeededInspector.locator('strong').allTextContents(), ['Call: exec'])
       assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    const { context, page, state, gate, requested } = await open({ clock: true })
+    await page.addInitScript(() => {
+      Object.defineProperty(AbortSignal, 'any', { configurable: true, value: undefined })
+      Object.defineProperty(AbortSignal, 'timeout', { configurable: true, value: undefined })
+    })
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+    await check('tool call inspection and deadline retry work without newer AbortSignal static methods', async () => {
+      assert.deepEqual(await page.evaluate(() => [typeof AbortSignal.any, typeof AbortSignal.timeout]), ['undefined', 'undefined'])
+      const inspector = page.locator('[data-transcript-history] .tool-group-error')
+        .getByText('Inspect tool call', { exact: true }).locator('..')
+      const callPath = `/api/tool-executions/${uuid(701)}/call`
+      const read = (request) => new URL(request.url()).pathname === callPath
+      const release = gate(new RegExp(`^${callPath}$`))
+      try {
+        const pending = page.waitForRequest(read)
+        await inspector.locator('summary').click()
+        await pending
+        await inspector.getByRole('status').filter({ hasText: 'Loading tool call details' }).waitFor()
+        const aborted = page.waitForEvent('requestfailed', { predicate: read })
+        await page.clock.runFor(15_001)
+        await aborted
+        await inspector.getByRole('alert').getByText(/timed out/i).waitFor()
+        release()
+        await inspector.getByRole('button', { name: 'Retry call details' }).click()
+        await inspector.locator('pre').first().waitFor()
+        assert.deepEqual(await inspector.locator('pre').allTextContents(),
+          [callDetails[uuid(701)].providerReceivedArgumentsJson, callDetails[uuid(701)].providerArgumentsJson])
+        await page.clock.runFor(15_001)
+        assert.equal(await inspector.getByRole('alert').count(), 0, 'completed reads clear their deadline')
+        assert.equal(requested(new RegExp(`^${callPath}$`)).length, 2)
+        assert.deepEqual(state.errors, [])
+      } finally { release() }
     })
     await context.close()
   }
