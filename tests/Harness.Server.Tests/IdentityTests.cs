@@ -214,13 +214,36 @@ public sealed class DatabaseInitializerTests
                 "UPDATE agents SET system_prompt = @prompt WHERE id = @id", upgradedConnection))
             {
                 promptUpdate.Parameters.AddWithValue("id", agentId);
-                var prompt = promptUpdate.Parameters.AddWithValue("prompt", new string('p', 32768));
+                var prompt = promptUpdate.Parameters.AddWithValue("prompt", new string('p', 49_152));
                 Assert.Equal(1, await promptUpdate.ExecuteNonQueryAsync());
-                prompt.Value = string.Concat(Enumerable.Repeat("😀", 8192));
+                prompt.Value = string.Concat(Enumerable.Repeat("😀", 12_288));
                 Assert.Equal(1, await promptUpdate.ExecuteNonQueryAsync());
                 prompt.Value = (string)prompt.Value + "a";
                 var error = await Assert.ThrowsAsync<PostgresException>(() => promptUpdate.ExecuteNonQueryAsync());
                 Assert.Equal(PostgresErrorCodes.CheckViolation, error.SqlState);
+                Assert.Equal("agents_system_prompt_bytes_check", error.ConstraintName);
+            }
+
+            // A database created by a release with the 32 KiB bound is widened in place at startup.
+            await using (var narrowed = new NpgsqlCommand("""
+                UPDATE agents SET system_prompt = 'short' WHERE id = @id;
+                ALTER TABLE agents DROP CONSTRAINT agents_system_prompt_bytes_check;
+                ALTER TABLE agents ADD CONSTRAINT agents_system_prompt_bytes_check CHECK (octet_length(system_prompt) <= 32768);
+                """, upgradedConnection))
+            {
+                narrowed.Parameters.AddWithValue("id", agentId);
+                await narrowed.ExecuteNonQueryAsync();
+            }
+            await DatabaseInitializer.InitializeAsync(
+                Configuration(schemaConnectionString, "upgrade-user", "Upgraded User"));
+            await using (var widened = new NpgsqlCommand(
+                "UPDATE agents SET system_prompt = @prompt WHERE id = @id", upgradedConnection))
+            {
+                widened.Parameters.AddWithValue("id", agentId);
+                var prompt = widened.Parameters.AddWithValue("prompt", new string('p', 49_152));
+                Assert.Equal(1, await widened.ExecuteNonQueryAsync());
+                prompt.Value = new string('p', 49_153);
+                var error = await Assert.ThrowsAsync<PostgresException>(() => widened.ExecuteNonQueryAsync());
                 Assert.Equal("agents_system_prompt_bytes_check", error.ConstraintName);
             }
 

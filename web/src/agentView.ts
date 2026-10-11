@@ -1,4 +1,4 @@
-export const AGENT_SYSTEM_PROMPT_MAX_BYTES = 32 * 1024
+export const AGENT_SYSTEM_PROMPT_MAX_BYTES = 48 * 1024
 
 export function agentSystemPromptBytes(prompt: string): number {
   return new TextEncoder().encode(prompt).length

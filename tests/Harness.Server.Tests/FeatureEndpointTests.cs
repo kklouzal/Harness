@@ -615,11 +615,11 @@ public sealed class FeatureEndpointTests
             Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
                 $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = (string?)null })).StatusCode);
             Assert.Equal(HttpStatusCode.BadRequest, (await client.PutAsJsonAsync(
-                $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = new string('p', 32_769) })).StatusCode);
+                $"/api/agents/{agent.Id}", new { name = "Valid", systemPrompt = new string('p', 49_153) })).StatusCode);
             await AssertNotFound(client.PutAsJsonAsync(
                 $"/api/agents/{Guid.NewGuid()}", new { name = "Missing", systemPrompt = "" }));
 
-            foreach (var prompt in new[] { new string('p', 32_768), string.Concat(Enumerable.Repeat("😀", 8192)) })
+            foreach (var prompt in new[] { new string('p', 49_152), string.Concat(Enumerable.Repeat("😀", 12_288)) })
             {
                 using var created = await client.PostAsJsonAsync(
                     "/api/agents", new { name = "Boundary", systemPrompt = prompt });
