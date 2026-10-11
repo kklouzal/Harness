@@ -778,6 +778,11 @@ internal sealed class CodexAppServerRuntime(
                     {
                         toolCall = Deserialize<CodexAppServerProtocol.DynamicToolCallParams>(request.Params, request.Method);
                         ValidateScope(toolCall.ThreadId, toolCall.TurnId, threadId, turnId);
+                        // Harness advertises root functions; the pinned native handler
+                        // preserves their null namespace through direct and code-mode calls.
+                        if (toolCall.Namespace is not null)
+                            throw new CodexAppServerProtocolException(
+                                "Codex app-server requested an unconfigured dynamic-tool namespace.");
                         RequireBoundedId(
                             toolCall.CallId, "tool call", HarnessProviderLimits.MaxToolCallIdLength);
                         RequireBoundedId(
