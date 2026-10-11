@@ -24,6 +24,16 @@ internal static class ConversationEvents
         ILoggerFactory loggerFactory)
     {
         var logger = loggerFactory.CreateLogger("ConversationEvents");
+        // includeOutput=false: older succeeded tool rows carry output sizes, not text (ToolOutputColumns).
+        if (!FeatureEndpoints.TryParseIncludeFlag(
+                context.Request.Query.TryGetValue("includeOutput", out var includeOutputValue)
+                    ? includeOutputValue.ToString() : null,
+                out var includeToolOutput))
+        {
+            await ApiErrors.WriteAsync(context.Response, StatusCodes.Status400BadRequest,
+                "includeOutput must be true or false.");
+            return;
+        }
         using var cancellation = CancellationTokenSource.CreateLinkedTokenSource(
             context.RequestAborted,
             applicationLifetime.ApplicationStopping);
@@ -43,6 +53,7 @@ internal static class ConversationEvents
             configuration.GetConnectionString("Postgres"),
             conversationId,
             currentIdentity.User.Id,
+            includeToolOutput,
             execRuntime,
             schedulingPolicy,
             logger,
@@ -139,6 +150,7 @@ internal static class ConversationEvents
                         configuration.GetConnectionString("Postgres"),
                         conversationId,
                         currentIdentity.User.Id,
+                        includeToolOutput,
                         execRuntime,
                         schedulingPolicy,
                         logger,
@@ -352,6 +364,7 @@ internal static class ConversationEvents
         string? connectionString,
         Guid conversationId,
         Guid ownerUserId,
+        bool includeToolOutput,
         IExecRuntime execRuntime,
         ExecJobSchedulingPolicy schedulingPolicy,
         ILogger logger,
@@ -416,7 +429,8 @@ internal static class ConversationEvents
                    te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
                    te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status,
-                   te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
+                   {{ToolOutputColumns.Output("te", includeToolOutput)}}, te.error, te.exit_code, te.requested_at, te.started_at,
+                   te.completed_at{{ToolOutputColumns.Sizes("te", includeToolOutput)}}
             FROM (
                 SELECT id, created_at
                 FROM runs

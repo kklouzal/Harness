@@ -51,12 +51,17 @@ const reasoning = {
     reasoningRow(602, 6, 'Retracted row'), reasoningRow(603, 6, 'Read after a retry.')],
 }
 const absentReasoning = new Set([uuid(602)])
+const toolRow = (n, s, fields) => ({ id: uuid(n), ownerUserId: 'fixture-user', agentId: agentA, conversationId: alpha, runId: uuid(301),
+  sequence: n - 699, runSequence: n - 690, providerCallId: `call-${n}`, providerTurnId: `turn-${n}`, providerToolName: 'exec', command: 'ls',
+  stderr: '', error: null, requestedAt: stamp(s), startedAt: stamp(s), completedAt: stamp(s), question: null, ...fields })
 const tools = {
-  [alpha]: [{ id: uuid(700), ownerUserId: 'fixture-user', agentId: agentA, conversationId: alpha, runId: uuid(301), sequence: 1,
-    runSequence: 10, providerCallId: 'call-1', providerTurnId: 'turn-1', providerToolName: 'exec', command: 'ls', status: 'succeeded',
-    stdout: 'README.md\n' + 'wide output '.repeat(40), stderr: '', error: null, exitCode: 0, requestedAt: stamp(7), startedAt: stamp(7),
-    completedAt: stamp(7), question: null }],
+  [alpha]: [toolRow(700, 7, { status: 'succeeded', exitCode: 0, stdout: 'README.md\n' + 'wide output '.repeat(40) }),
+    toolRow(701, 8, { status: 'failed', exitCode: 2, stdout: '', stderr: 'ls: cannot access missing: No such file' })],
 }
+// The server's includeOutput=false rule: succeeded rows completed over 120 s ago carry sizes only.
+const listedTool = (tool) => tool.status === 'succeeded' && Date.now() - Date.parse(tool.completedAt) > 120_000
+  ? (({ stdout, stderr, ...row }) => ({ ...row, stdoutBytes: Buffer.byteLength(stdout), stderrBytes: Buffer.byteLength(stderr) }))(tool)
+  : tool
 const maintenance = {
   curation: { readyExplicit: 0, readyDream: 0, delayed: 0, processing: 0, failed: 2, oldestReadyAt: null, nextRetryAt: null,
     state: 'idle', completed: 1, applied: 1, alreadyRepresented: 0, notRetained: 0, headLastError: null,
@@ -165,7 +170,11 @@ try {
           return json((reasoning[id] ?? []).filter((row) => ids.has(row.id) && !absentReasoning.has(row.id))
             .map(({ id, content }) => ({ id, content }))).catch(() => {})
         }
-        if (tail === 'tool-executions') return json(tools[id] ?? [])
+        if (tail === 'tool-executions') return json((tools[id] ?? []).map(url.searchParams.get('includeOutput') === 'false' ? listedTool : (tool) => tool))
+        if (tail === 'tool-executions/output') {
+          const ids = new Set(url.searchParams.get('ids').split(','))
+          return json((tools[id] ?? []).filter((tool) => ids.has(tool.id)).map(({ id, stdout, stderr }) => ({ id, stdout, stderr })))
+        }
         if (['exec-jobs', 'attachments'].includes(tail) && request.method() === 'GET') return json([])
         if (tail === 'attachments') return json({ id: uuid(500), fileName: 'pasted.txt', mediaType: 'text/plain', kind: 'file',
           previewable: false, byteLength: 5, sha256: 'a'.repeat(64), workspacePath: '/workspace/pasted.txt', createdAt: stamp(9) })
@@ -264,6 +273,39 @@ try {
       assert.equal(await page.locator('.run-failure[role]').count(), 0)
     })
 
+    await check('older succeeded tool output is listed by size; failed groups open with their output', async () => {
+      assert.deepEqual(requested(/tool-executions/).map((request) => request.path + request.search),
+        [`/api/conversations/${alpha}/tool-executions?includeOutput=false`])
+      assert.equal(await page.evaluate((alpha) => window.__sources.filter((source) => source.url.includes(alpha))
+        .every((source) => source.url.endsWith('/events?includeOutput=false')), alpha), true)
+      const failed = page.locator('[data-transcript-history] .tool-group-error')
+      assert.equal(await failed.locator('details').first().evaluate((element) => element.open), true)
+      await failed.getByText('ls: cannot access missing: No such file').waitFor()
+      const succeeded = page.locator('[data-transcript-history] .tool-group:not(.tool-group-error)')
+      assert.equal(await succeeded.locator('details').first().evaluate((element) => element.open), false)
+      assert.equal(await succeeded.locator('pre').count(), 0)
+    })
+
+    await check('opening a succeeded tool reads its output once and re-renders only that tool', async () => {
+      const group = page.locator('[data-transcript-history] .tool-group:not(.tool-group-error)')
+      await group.locator('summary').first().click()
+      await page.waitForFunction(() => document.querySelector('[data-transcript-history] .tool-group:not(.tool-group-error) .tool-bubble'))
+      const renders = await counts()
+      await group.locator('.tool-bubble summary').click()
+      await group.locator('pre', { hasText: 'README.md' }).waitFor()
+      const rendered = delta(renders, await counts())
+      // Unrelated owner state (context estimate, timers) may render ChatWorkspace; the transcript must not.
+      for (const name of ['ChatTranscript', 'TranscriptMessage', 'TranscriptReasoning', 'Markdown'])
+        assert.equal(rendered[name] ?? 0, 0, `${name} rendered when one tool output loaded: ${JSON.stringify(rendered)}`)
+      await group.locator('.tool-bubble summary').click()
+      await group.locator('.tool-bubble summary').click()
+      await group.locator('pre', { hasText: 'README.md' }).waitFor()
+      assert.deepEqual(requested(/tool-executions\/output/).map((request) => request.search), [`?ids=${uuid(700)}`])
+      await group.locator('summary').first().click()
+      // The toggle event and its render are queued tasks: let them finish inside this check.
+      for (let i = 0; i < 2; i++) await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(() => setTimeout(resolve))))
+    })
+
     await check('reasoning history lists sizes only and reads no text until a row opens', async () => {
       assert.deepEqual(requested(/reasoning-messages/).map((request) => request.path + request.search),
         [`/api/conversations/${alpha}/reasoning-messages?includeContent=false`])
@@ -280,7 +322,7 @@ try {
       await row.locator('summary').click()
       await row.locator('.plain-message-body').filter({ hasText: 'Plan the verification steps.' }).waitFor()
       const rendered = delta(renders, await counts())
-      for (const name of ['ChatTranscript', 'ChatWorkspace', 'ToolGroupBubble', 'TranscriptMessage', 'Markdown'])
+      for (const name of ['ChatTranscript', 'ToolGroupBubble', 'TranscriptMessage', 'Markdown'])
         assert.equal(rendered[name] ?? 0, 0, `${name} rendered when one reasoning row loaded: ${JSON.stringify(rendered)}`)
       assert.equal(await row.getAttribute('aria-busy'), null)
       await row.locator('summary').focus()

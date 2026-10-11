@@ -1,5 +1,6 @@
 import type { Agent, Conversation, ConversationCompaction, ConversationGoalLedger, Message, Run, RuntimeSettings, ToolExecution } from './appTypes.ts'
 import type { ProviderRecord } from './providerRegistry.ts'
+import { toolOutputBytes } from './toolOutput.ts'
 
 type SourceValue = string | number | boolean | null | readonly SourceValue[]
 export type ContextEstimateSource = readonly SourceValue[]
@@ -30,9 +31,13 @@ export function captureContextEstimateSource(input: {
     messages.map((message) => [message.id, message.runId, message.runSequence, message.role, message.content, message.createdAt,
       (message.attachments ?? []).map((attachment) => [attachment.id, attachment.fileName, attachment.kind, attachment.mediaType,
         attachment.byteLength, attachment.sha256, attachment.workspacePath])]),
-    tools.map((tool) => [tool.id, tool.runId, tool.runSequence, tool.providerCallId, tool.providerTurnId,
-      tool.providerToolName, tool.command, tool.status, tool.stdout, tool.stderr, tool.error, tool.exitCode,
-      tool.requestedAt, tool.completedAt]),
+    // Output by UTF-8 size: the same for a row listed with its output and without it.
+    tools.map((tool) => {
+      const { stdoutBytes, stderrBytes } = toolOutputBytes(tool)
+      return [tool.id, tool.runId, tool.runSequence, tool.providerCallId, tool.providerTurnId,
+        tool.providerToolName, tool.command, tool.status, stdoutBytes, stderrBytes, tool.error, tool.exitCode,
+        tool.requestedAt, tool.completedAt]
+    }),
     runs.map((run) => [run.id, run.status]),
     compactions.map((compaction) => [compaction.id, compaction.status, compaction.active, compaction.activeKnown ?? true,
       compaction.parentCompactionId, compaction.cutoffKind, compaction.cutoffSourceId,

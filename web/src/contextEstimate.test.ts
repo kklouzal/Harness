@@ -204,3 +204,21 @@ test('context estimate boundary preserves exact consistent counts and rejects co
     { ...valid, promptTokens: Number.MAX_SAFE_INTEGER + 1 },
     { ...valid, contextMaximum: 2_147_483_648, availableTokens: 2_147_483_528 }]) assert.throws(() => decodeContextEstimate(invalid))
 })
+
+test('a tool row listed without its output has the same witness as the row with it; changed output does not', () => {
+  const withOutput = sourceInput()
+  withOutput.tools[0] = { ...withOutput.tools[0]!, stdout: 'café → \u{1F600} out', stderr: 'warn' }
+  const { stdout: _stdout, stderr: _stderr, ...metadata } = withOutput.tools[0]!
+  const listed = sourceInput()
+  // The server's octet lengths for the same text ('caf\u00e9 ' 6, '\u2192 ' 4, '\u{1F600} ' 5, 'out' 3).
+  listed.tools[0] = { ...metadata, stdoutBytes: 18, stderrBytes: 4 }
+  assert.equal(contextEstimateSourcesEqual(captureContextEstimateSource(withOutput), captureContextEstimateSource(listed)), true)
+  for (const changed of [{ stdoutBytes: 0, stderrBytes: 4 }, { stdoutBytes: 18, stderrBytes: 0 }]) {
+    const other = sourceInput()
+    other.tools[0] = { ...metadata, ...changed }
+    assert.equal(contextEstimateSourcesEqual(captureContextEstimateSource(withOutput), captureContextEstimateSource(other)), false)
+  }
+  const blanked = sourceInput()
+  blanked.tools[0] = { ...withOutput.tools[0]!, stdout: '', stderr: '' }
+  assert.equal(contextEstimateSourcesEqual(captureContextEstimateSource(withOutput), captureContextEstimateSource(blanked)), false)
+})

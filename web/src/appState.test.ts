@@ -1068,3 +1068,25 @@ test('an accepted turn decodes its message and run separately and names the malf
   assert.equal(decodeAcceptedTurn(null, 'conversation-a').problem,
     'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.')
 })
+
+test('tool rows decode with inline output or, for succeeded rows only, with output sizes', async () => {
+  const { decodeConversationToolExecutions } = await import('./appState.ts')
+  const state = representativeConversationState()
+  const { stdout: _stdout, stderr: _stderr, ...base } = { ...state.toolExecutions[0], status: 'succeeded', exitCode: 0 } as Record<string, unknown>
+  const listed = { ...base, stdoutBytes: 12, stderrBytes: 0 }
+  assert.deepEqual(decodeConversationToolExecutions([listed], 'conversation-a'), [listed])
+  assert.deepEqual(decodeConversationToolExecutions([{ ...listed, stdoutBytes: 65_536 }], 'conversation-a'), [{ ...listed, stdoutBytes: 65_536 }])
+  for (const row of [
+    { ...listed, status: 'failed', exitCode: 1 }, // every other status keeps output inline
+    { ...listed, stdoutBytes: -1 }, { ...listed, stdoutBytes: 65_537 }, { ...listed, stderrBytes: 1.5 },
+    { ...listed, stderrBytes: undefined }, { ...listed, stdout: 'both shapes' }, { ...base },
+  ]) assert.throws(() => decodeConversationToolExecutions([row], 'conversation-a'), /tool executions returned an invalid response/, JSON.stringify(row))
+})
+
+test('a snapshot row listed without output keeps the output already known for that row', () => {
+  const known = { id: 'tool-a', requestedAt: '2026-09-05T12:00:00Z', status: 'succeeded' as const, stdout: 'done', stderr: '' }
+  const listed = { id: 'tool-a', requestedAt: '2026-09-05T12:00:00Z', status: 'succeeded' as const, stdoutBytes: 4, stderrBytes: 0 }
+  assert.deepEqual(reconcileToolExecutions([known], [listed]).map((tool) => [tool.stdout, tool.stdoutBytes]), [['done', undefined]])
+  // Different sizes mean different output: the listed row stands and its output is read again.
+  assert.deepEqual(reconcileToolExecutions([known], [{ ...listed, stdoutBytes: 0 }]), [{ ...listed, stdoutBytes: 0 }])
+})

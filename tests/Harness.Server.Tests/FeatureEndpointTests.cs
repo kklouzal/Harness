@@ -721,6 +721,194 @@ public sealed class FeatureEndpointTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
     }
 
+    [PostgreSqlFact]
+    public async Task ListToolExecutions_OutputlessModeOmitsOnlyOlderSucceededOutput()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"tool-output-owner-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"tool-output-other-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            const string multiByte = "e\u0301 caf\u00e9 \u2192 \U0001F600";
+            var tools = await InsertToolRows(connectionString, owner.Id, conversation,
+                new ToolRow("old-succeeded", "succeeded", multiByte, "warn \u2192", 600),
+                new ToolRow("old-empty", "succeeded", "", "", 600),
+                new ToolRow("recent-succeeded", "succeeded", "recent out", "", 5),
+                new ToolRow("old-failed", "failed", "failed out", "failed err", 600),
+                new ToolRow("old-malformed", "malformed_arguments", "", "bad arguments", 600),
+                new ToolRow("running", "running", "partial", "", null));
+            var path = $"/api/conversations/{conversation.Id}/tool-executions";
+
+            using var listed = JsonDocument.Parse(await client.GetStringAsync(path + "?includeOutput=false"));
+            var rows = listed.RootElement.EnumerateArray().ToDictionary(row => row.GetProperty("providerCallId").GetString()!);
+            Assert.Equal(tools.Length, rows.Count);
+            foreach (var name in new[] { "old-succeeded", "old-empty" })
+            {
+                Assert.False(rows[name].TryGetProperty("stdout", out _), name);
+                Assert.False(rows[name].TryGetProperty("stderr", out _), name);
+            }
+            Assert.Equal(18, rows["old-succeeded"].GetProperty("stdoutBytes").GetInt32()); // 12 UTF-16 code units
+            Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("warn \u2192"), rows["old-succeeded"].GetProperty("stderrBytes").GetInt32());
+            Assert.Equal(0, rows["old-empty"].GetProperty("stdoutBytes").GetInt32());
+            Assert.Equal(0, rows["old-empty"].GetProperty("stderrBytes").GetInt32());
+            // Every other status, and succeeded rows inside the inline window, keep output inline.
+            foreach (var row in tools.Where(row => row.Name is not ("old-succeeded" or "old-empty")))
+            {
+                Assert.Equal(row.Stdout, rows[row.Name].GetProperty("stdout").GetString());
+                Assert.Equal(row.Stderr, rows[row.Name].GetProperty("stderr").GetString());
+                Assert.False(rows[row.Name].TryGetProperty("stdoutBytes", out _), row.Name);
+            }
+
+            // The default stays the deployed contract: every row with its output, no sizes.
+            foreach (var query in new[] { "", "?includeOutput=true" })
+            {
+                using var full = JsonDocument.Parse(await client.GetStringAsync(path + query));
+                Assert.All(full.RootElement.EnumerateArray(), row =>
+                {
+                    var expected = tools.Single(tool => tool.Name == row.GetProperty("providerCallId").GetString());
+                    Assert.Equal(expected.Stdout, row.GetProperty("stdout").GetString());
+                    Assert.Equal(expected.Stderr, row.GetProperty("stderr").GetString());
+                    Assert.False(row.TryGetProperty("stdoutBytes", out _));
+                    Assert.False(row.TryGetProperty("stderrBytes", out _));
+                });
+            }
+
+            foreach (var invalid in new[] { "no", "", "False", "true&includeOutput=false" })
+            {
+                using var rejected = await client.GetAsync($"{path}?includeOutput={invalid}");
+                Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+                using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+                Assert.Equal("includeOutput must be true or false.", error.RootElement.GetProperty("error").GetString());
+            }
+            using var hidden = await otherClient.GetAsync(path + "?includeOutput=false");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    [PostgreSqlFact]
+    public async Task ToolOutput_ReturnsOnlyOwnedRowsOfTheConversationWithinBounds()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"tool-read-owner-{Guid.NewGuid():N}", "Owner"));
+        var other = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"tool-read-other-{Guid.NewGuid():N}", "Other"));
+        try
+        {
+            await using var ownerFactory = new DatabaseApplicationFactory(connectionString, owner);
+            await using var otherFactory = new DatabaseApplicationFactory(connectionString, other);
+            using var client = ownerFactory.CreateClient();
+            using var otherClient = otherFactory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var sibling = await PostgresTestSupport.CreateConversation(client);
+            var foreign = await PostgresTestSupport.CreateConversation(otherClient);
+            var own = await InsertToolRows(connectionString, owner.Id, conversation,
+                new ToolRow("first", "succeeded", "first \u2192 out", "first err", 600),
+                new ToolRow("second", "failed", "second out", "", 300));
+            var siblingRow = (await InsertToolRows(connectionString, owner.Id, sibling, new ToolRow("sibling", "succeeded", "x", "", 600)))[0];
+            var foreignRow = (await InsertToolRows(connectionString, other.Id, foreign, new ToolRow("foreign", "succeeded", "y", "", 600)))[0];
+            var path = $"/api/conversations/{conversation.Id}/tool-executions/output";
+
+            async Task<(Guid Id, string Stdout, string Stderr)[]> Read(string query)
+            {
+                using var response = await client.GetAsync(path + query);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                Assert.True(response.Headers.CacheControl?.Private);
+                Assert.True(response.Headers.CacheControl?.NoStore);
+                using var body = JsonDocument.Parse(await response.Content.ReadAsStringAsync());
+                return body.RootElement.EnumerateArray().Select(row =>
+                {
+                    Assert.Equal(["id", "stdout", "stderr"], row.EnumerateObject().Select(property => property.Name));
+                    return (row.GetProperty("id").GetGuid(), row.GetProperty("stdout").GetString()!, row.GetProperty("stderr").GetString()!);
+                }).ToArray();
+            }
+
+            Assert.Equal([(own[0].Id, own[0].Stdout, own[0].Stderr), (own[1].Id, own[1].Stdout, own[1].Stderr)],
+                await Read($"?ids={own[1].Id},{own[0].Id},{own[1].Id}"));
+            Assert.Equal([(own[0].Id, own[0].Stdout, own[0].Stderr)],
+                await Read($"?ids={siblingRow.Id},{foreignRow.Id},{Guid.NewGuid()},{own[0].Id}"));
+            var filler = Enumerable.Range(0, 31).Select(_ => Guid.NewGuid()).ToArray();
+            Assert.Single(await Read($"?ids={string.Join(',', filler.Append(own[0].Id))}"));
+            foreach (var query in new[] { "", "?ids=", $"?ids={own[0].Id},", "?ids=not-a-uuid", $"?ids={own[0].Id:N}",
+                         $"?ids={string.Join(',', filler.Append(own[0].Id).Append(own[1].Id))}" })
+            {
+                using var rejected = await client.GetAsync(path + query);
+                Assert.True(HttpStatusCode.BadRequest == rejected.StatusCode, $"{query}: {rejected.StatusCode}");
+                using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+                Assert.Equal("ids must list 1 to 32 tool execution UUIDs separated by commas.",
+                    error.RootElement.GetProperty("error").GetString());
+            }
+            using var hidden = await otherClient.GetAsync($"{path}?ids={own[0].Id}");
+            Assert.Equal(HttpStatusCode.NotFound, hidden.StatusCode);
+            using var missing = await client.GetAsync($"/api/conversations/{Guid.NewGuid()}/tool-executions/output?ids={own[0].Id}");
+            Assert.Equal(HttpStatusCode.NotFound, missing.StatusCode);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id, other.Id); }
+    }
+
+    internal sealed record ToolRow(string Name, string Status, string Stdout, string Stderr, int? CompletedSecondsAgo)
+    {
+        internal Guid Id { get; init; }
+    }
+
+    /// <summary>One run holding the rows, named by provider call ID; terminal rows completed the given seconds ago.</summary>
+    internal static async Task<ToolRow[]> InsertToolRows(
+        string connectionString, Guid ownerId, ConversationResponse conversation, params ToolRow[] rows)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync();
+        var runId = Guid.NewGuid();
+        await using (var run = new NpgsqlCommand("""
+            INSERT INTO runs (id, owner_user_id, conversation_id, status)
+            VALUES (@run_id, @owner_user_id, @conversation_id, 'succeeded');
+            """, connection))
+        {
+            run.Parameters.AddWithValue("run_id", runId);
+            run.Parameters.AddWithValue("owner_user_id", ownerId);
+            run.Parameters.AddWithValue("conversation_id", conversation.Id);
+            await run.ExecuteNonQueryAsync();
+        }
+        var inserted = new List<ToolRow>();
+        foreach (var (row, index) in rows.Select((row, index) => (row, index)))
+        {
+            var id = Guid.NewGuid();
+            await using var command = new NpgsqlCommand("""
+                INSERT INTO tool_executions (
+                    id, owner_user_id, agent_id, conversation_id, run_id, sequence, run_sequence, provider_call_id,
+                    command, status, stdout, stderr, error, exit_code, requested_at, started_at, completed_at)
+                VALUES (@id, @owner_user_id, @agent_id, @conversation_id, @run_id, @sequence, @sequence, @name,
+                    CASE WHEN @status = 'malformed_arguments' THEN NULL ELSE 'true' END, @status, @stdout, @stderr,
+                    CASE WHEN @status IN ('malformed_arguments', 'execution_failed') THEN 'fixture error' END,
+                    CASE @status WHEN 'succeeded' THEN 0 WHEN 'failed' THEN 1 END,
+                    clock_timestamp() - make_interval(secs => COALESCE(@ago, 0) + 60),
+                    clock_timestamp() - make_interval(secs => COALESCE(@ago, 0) + 60),
+                    CASE WHEN @ago IS NULL THEN NULL ELSE clock_timestamp() - make_interval(secs => @ago) END);
+                """, connection);
+            command.Parameters.AddWithValue("id", id);
+            command.Parameters.AddWithValue("owner_user_id", ownerId);
+            command.Parameters.AddWithValue("agent_id", conversation.AgentId);
+            command.Parameters.AddWithValue("conversation_id", conversation.Id);
+            command.Parameters.AddWithValue("run_id", runId);
+            command.Parameters.AddWithValue("sequence", index + 1);
+            command.Parameters.AddWithValue("name", row.Name);
+            command.Parameters.AddWithValue("status", row.Status);
+            command.Parameters.AddWithValue("stdout", row.Stdout);
+            command.Parameters.AddWithValue("stderr", row.Stderr);
+            command.Parameters.Add("ago", NpgsqlTypes.NpgsqlDbType.Integer).Value = (object?)row.CompletedSecondsAgo ?? DBNull.Value;
+            await command.ExecuteNonQueryAsync();
+            inserted.Add(row with { Id = id });
+        }
+        return [.. inserted];
+    }
+
     private static async Task InsertReasoning(
         string connectionString, Guid ownerId, Guid conversationId,
         params (Guid Id, int RunSequence, string Content, string CreatedAt)[] rows)

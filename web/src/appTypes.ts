@@ -277,15 +277,18 @@ export type ToolExecution = {
   providerToolName: string | null
   command: string | null
   status: 'pending' | 'running' | 'succeeded' | 'failed' | 'timed_out' | 'malformed_arguments' | 'execution_failed'
-  stdout: string
-  stderr: string
   error: string | null
   exitCode: number | null
   requestedAt: string
   startedAt: string | null
   completedAt: string | null
   question: UserQuestion | null
-}
+} & (
+  /** Output inline: live snapshots, every non-succeeded row, and recent completions. */
+  | { stdout: string; stderr: string; stdoutBytes?: undefined; stderrBytes?: undefined }
+  /** A succeeded row listed with `includeOutput=false`: UTF-8 sizes; output is read on demand (toolOutput.ts). */
+  | { stdout?: undefined; stderr?: undefined; stdoutBytes: number; stderrBytes: number }
+)
 
 export type ExecJobStatus =
   | 'queued'

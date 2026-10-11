@@ -100,6 +100,57 @@ public sealed partial class ConversationEventsTests
     }
 
     [PostgreSqlFact]
+    public async Task Stream_WithoutToolOutputOmitsOnlyOlderSucceededOutput()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var user = await DatabaseInitializer.InitializeAsync(
+            PostgresTestSupport.Configuration(connectionString, $"sse-tool-output-{Guid.NewGuid():N}", "SSE Tool Output User"));
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, user);
+            using var client = factory.CreateClient();
+            client.Timeout = Timeout.InfiniteTimeSpan;
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await FeatureEndpointTests.InsertToolRows(connectionString, user.Id, conversation,
+                new FeatureEndpointTests.ToolRow("old-succeeded", "succeeded", "old \u2192 out", "old err", 600),
+                new FeatureEndpointTests.ToolRow("recent-succeeded", "succeeded", "recent out", "", 5),
+                new FeatureEndpointTests.ToolRow("old-failed", "failed", "failed out", "failed err", 600));
+
+            async Task<Dictionary<string, JsonElement>> FirstSnapshotTools(string query)
+            {
+                using var cancellation = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+                using var response = await client.GetAsync(
+                    $"/api/conversations/{conversation.Id}/events{query}", HttpCompletionOption.ResponseHeadersRead, cancellation.Token);
+                Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+                await using var stream = await response.Content.ReadAsStreamAsync(cancellation.Token);
+                using var reader = new StreamReader(stream);
+                var frame = await ReadNamedFrame(reader, "conversation-state", cancellation.Token);
+                return frame.Data.GetProperty("toolExecutions").EnumerateArray()
+                    .ToDictionary(row => row.GetProperty("providerCallId").GetString()!, row => row.Clone());
+            }
+
+            var outputless = await FirstSnapshotTools("?includeOutput=false");
+            Assert.False(outputless["old-succeeded"].TryGetProperty("stdout", out _));
+            Assert.False(outputless["old-succeeded"].TryGetProperty("stderr", out _));
+            Assert.Equal(System.Text.Encoding.UTF8.GetByteCount("old \u2192 out"), outputless["old-succeeded"].GetProperty("stdoutBytes").GetInt32());
+            Assert.Equal(7, outputless["old-succeeded"].GetProperty("stderrBytes").GetInt32());
+            Assert.Equal("recent out", outputless["recent-succeeded"].GetProperty("stdout").GetString());
+            Assert.Equal("failed err", outputless["old-failed"].GetProperty("stderr").GetString());
+            Assert.False(outputless["old-failed"].TryGetProperty("stdoutBytes", out _));
+
+            var full = await FirstSnapshotTools("");
+            Assert.Equal("old \u2192 out", full["old-succeeded"].GetProperty("stdout").GetString());
+            Assert.All(full.Values, row => Assert.False(row.TryGetProperty("stdoutBytes", out _)));
+
+            using var rejected = await client.GetAsync($"/api/conversations/{conversation.Id}/events?includeOutput=maybe");
+            Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+            using var error = JsonDocument.Parse(await rejected.Content.ReadAsStringAsync());
+            Assert.Equal("includeOutput must be true or false.", error.RootElement.GetProperty("error").GetString());
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, user.Id); }
+    }
+
+    [PostgreSqlFact]
     public async Task Stream_EmitsOrderedInitialSnapshotAndRelevantDurableUpdatesWithoutLeakage()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;

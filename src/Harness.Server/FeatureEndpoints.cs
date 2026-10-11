@@ -40,6 +40,7 @@ internal static class FeatureEndpoints
             InteractiveTerminalEvents.StreamAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/runs", ListRunsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/tool-executions", ListConversationToolExecutionsAsync);
+        app.MapGet("/api/conversations/{conversationId:guid}/tool-executions/output", ListToolOutputAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs", ListExecJobsAsync);
         app.MapGet("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}", GetExecJobAsync);
         app.MapPost("/api/conversations/{conversationId:guid}/exec-jobs/{jobId:guid}/cancel", CancelExecJobAsync);
@@ -1266,7 +1267,15 @@ internal static class FeatureEndpoints
         }));
     }
 
-    private const int MaxReasoningContentIds = 32;
+    /// <summary>Bound for one by-ID content read (reasoning text, tool output).</summary>
+    private const int MaxContentReadIds = 32;
+
+    /// <summary>An optional <c>true</c>/<c>false</c> query flag; absent means <c>true</c>.</summary>
+    internal static bool TryParseIncludeFlag(string? value, out bool include)
+    {
+        include = value is null or "true";
+        return value is null or "true" or "false";
+    }
 
     /// <summary>
     /// The conversation's reasoning rows in (created_at, id) order. <c>includeContent</c> is
@@ -1282,13 +1291,8 @@ internal static class FeatureEndpoints
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        bool withContent;
-        switch (includeContent)
-        {
-            case null or "true": withContent = true; break;
-            case "false": withContent = false; break;
-            default: return Invalid("includeContent must be true or false.");
-        }
+        if (!TryParseIncludeFlag(includeContent, out var withContent))
+            return Invalid("includeContent must be true or false.");
         var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
@@ -1324,7 +1328,7 @@ internal static class FeatureEndpoints
     }
 
     /// <summary>
-    /// Content of up to <see cref="MaxReasoningContentIds"/> reasoning rows of one owned
+    /// Content of up to <see cref="MaxContentReadIds"/> reasoning rows of one owned
     /// conversation, as <c>[{ id, content }]</c> in (created_at, id) order. <c>ids</c> is a
     /// comma-separated list of 1..32 distinct hyphenated UUIDs (duplicates collapse). IDs that
     /// name no row of this conversation and owner are absent from the result, never an error.
@@ -1338,8 +1342,8 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         response.Headers.CacheControl = "private, no-store";
-        if (!TryParseReasoningContentIds(ids, out var requested))
-            return Invalid($"ids must list 1 to {MaxReasoningContentIds} reasoning message UUIDs separated by commas.");
+        if (!TryParseContentIds(ids, out var requested))
+            return Invalid($"ids must list 1 to {MaxContentReadIds} reasoning message UUIDs separated by commas.");
         const string sql = """
             SELECT EXISTS (
                 SELECT 1 FROM conversations
@@ -1368,7 +1372,7 @@ internal static class FeatureEndpoints
         return Results.Ok(contents);
     }
 
-    private static bool TryParseReasoningContentIds(string? value, out Guid[] ids)
+    private static bool TryParseContentIds(string? value, out Guid[] ids)
     {
         ids = [];
         if (string.IsNullOrEmpty(value)) return false;
@@ -1378,7 +1382,7 @@ internal static class FeatureEndpoints
             // Exactly the 36-character hyphenated form: Guid parsing would also trim whitespace.
             var part = value.AsSpan(range);
             if (part.Length != 36 || !Guid.TryParseExact(part, "D", out var id)) return false;
-            if (distinct.Add(id) && distinct.Count > MaxReasoningContentIds) return false;
+            if (distinct.Add(id) && distinct.Count > MaxContentReadIds) return false;
         }
         ids = [.. distinct];
         return true;
@@ -2131,13 +2135,22 @@ internal static class FeatureEndpoints
         return Results.Ok(executions);
     }
 
+    /// <summary>
+    /// The conversation's tool rows. <c>includeOutput</c> is <c>true</c> (the default) or
+    /// <c>false</c>; without output, older succeeded rows carry <c>stdoutBytes</c>/<c>stderrBytes</c>
+    /// instead of their text (see <see cref="ToolOutputColumns"/>), read by ID through
+    /// <c>.../tool-executions/output</c>.
+    /// </summary>
     private static async Task<IResult> ListConversationToolExecutionsAsync(
         Guid conversationId,
+        string? includeOutput,
         IConfiguration configuration,
         CurrentIdentity currentIdentity,
         CancellationToken cancellationToken)
     {
-        const string sql = """
+        if (!TryParseIncludeFlag(includeOutput, out var withOutput))
+            return Invalid("includeOutput must be true or false.");
+        var sql = $"""
             SELECT EXISTS (
                 SELECT 1 FROM conversations
                 WHERE id = @conversation_id AND owner_user_id = @owner_user_id
@@ -2147,7 +2160,8 @@ internal static class FeatureEndpoints
                    te.sequence, te.run_sequence, te.provider_call_id, te.provider_turn_id,
                    te.provider_tool_name, te.provider_arguments_json,
                    te.command, te.status,
-                   te.stdout, te.stderr, te.error, te.exit_code, te.requested_at, te.started_at, te.completed_at
+                   {ToolOutputColumns.Output("te", withOutput)}, te.error, te.exit_code, te.requested_at, te.started_at,
+                   te.completed_at{ToolOutputColumns.Sizes("te", withOutput)}
             FROM runs recent_runs
             CROSS JOIN LATERAL (
                 SELECT id, owner_user_id, agent_id, conversation_id, run_id,
@@ -2182,6 +2196,50 @@ internal static class FeatureEndpoints
             executions.Add(ToolExecutionResponse.Read(reader));
         }
         return Results.Ok(executions);
+    }
+
+    /// <summary>
+    /// Output of up to <see cref="MaxContentReadIds"/> tool rows of one owned conversation, as
+    /// <c>[{ id, stdout, stderr }]</c> in (requested_at, id) order; <c>ids</c> follows the reasoning
+    /// content read. IDs naming no row of this conversation and owner are absent from the result.
+    /// </summary>
+    private static async Task<IResult> ListToolOutputAsync(
+        Guid conversationId,
+        string? ids,
+        HttpResponse response,
+        IConfiguration configuration,
+        CurrentIdentity currentIdentity,
+        CancellationToken cancellationToken)
+    {
+        response.Headers.CacheControl = "private, no-store";
+        if (!TryParseContentIds(ids, out var requested))
+            return Invalid($"ids must list 1 to {MaxContentReadIds} tool execution UUIDs separated by commas.");
+        const string sql = """
+            SELECT EXISTS (
+                SELECT 1 FROM conversations
+                WHERE id = @conversation_id AND owner_user_id = @owner_user_id
+            );
+
+            SELECT id, stdout, stderr
+            FROM tool_executions
+            WHERE conversation_id = @conversation_id AND owner_user_id = @owner_user_id
+              AND id = ANY(@ids)
+            ORDER BY requested_at, id;
+            """;
+        var outputs = new List<ToolOutputResponse>(requested.Length);
+        await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand(sql, connection);
+        command.Parameters.AddWithValue("conversation_id", conversationId);
+        command.Parameters.AddWithValue("owner_user_id", currentIdentity.User.Id);
+        command.Parameters.AddWithValue("ids", requested);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        await reader.ReadAsync(cancellationToken);
+        if (!reader.GetBoolean(0)) return Results.NotFound();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+            outputs.Add(new ToolOutputResponse(reader.GetGuid(0), reader.GetString(1), reader.GetString(2)));
+        return Results.Ok(outputs);
     }
 
     private static async Task<IResult> CancelRunAsync(
