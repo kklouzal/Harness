@@ -498,6 +498,13 @@ public sealed class GoalLedgerCadenceTests
 
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => Task.FromResult(100);
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Assert.Equal(new HarnessTextCompletionOptions(false,
+                Function: PersistentGoalLedgerContract.SubmissionFunction), options);
+            return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching,
             CancellationToken cancellationToken) => throw new InvalidOperationException("Structured completion required.");
@@ -505,6 +512,8 @@ public sealed class GoalLedgerCadenceTests
             int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching,
             HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
+            Assert.Equal(new HarnessTextCompletionOptions(false,
+                Function: PersistentGoalLedgerContract.SubmissionFunction), options);
             var call = Interlocked.Increment(ref observerCalls);
             lock (ObserverPayloads) ObserverPayloads.Add(messages[1].Content!);
             if (call == 1 && FirstCompletionStarted is not null)

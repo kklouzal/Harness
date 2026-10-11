@@ -6,6 +6,20 @@ namespace Harness.Server.Tests;
 public sealed class ProviderThinkingProfileTests
 {
     [Fact]
+    public void VllmPreparationIsNotInferredFromTokenizerOrTemplate()
+    {
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(new
+        {
+            chat_template = ProviderThinkingFixtures.Qwen3Template,
+            tokenizer_class = "CachedKimiK3Tokenizer",
+            vllmRenderer = "kimi_k3"
+        }));
+        var profile = ProviderThinkingProfiles.FromMetadata(ProviderTypes.Vllm, json.RootElement);
+        Assert.Equal(VllmPromptPreparation.Unqualified, profile.PromptPreparation);
+        Assert.Equal(VllmPromptPreparation.Unqualified, ProviderThinkingProfile.Unknown.PromptPreparation);
+    }
+
+    [Fact]
     public void PinnedGptOssTemplatePermitsOnlyDocumentedEfforts()
     {
         var profile = ProviderThinkingProfiles.FromTemplate(ProviderThinkingFixtures.GptOssTemplate);

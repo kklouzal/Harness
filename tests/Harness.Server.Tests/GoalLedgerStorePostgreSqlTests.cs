@@ -680,6 +680,8 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             runtime.Value = runtime.Value with { GoalLedgerMode = "active" };
             var (thinkingConversation, thinkingRun) = await InsertRunningConversationAsync(
                 connectionString, owner.Id, "Observe this with reasoning enabled.");
+            plugin.ExpectedOptions = new(true, Function: PersistentGoalLedgerContract.SubmissionFunction,
+                ThinkingTokenBudget: 1024);
             Assert.NotNull(await shadow.ObserveAsync(owner.Id, thinkingConversation, thinkingRun, false, CancellationToken.None));
             Assert.True(plugin.LastOptions!.EnableThinking);
             Assert.Equal(1024, plugin.LastOptions.ThinkingTokenBudget);
@@ -707,6 +709,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             var (failedShadowConversation, failedShadowRun) =
                 await InsertRunningConversationAsync(
                     connectionString, owner.Id, "Shadow goal validation remains strict just like active.");
+            plugin.ExpectedOptions = new(false, Function: PersistentGoalLedgerContract.SubmissionFunction);
             await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => shadow.ObserveAsync(
                 owner.Id, failedShadowConversation, failedShadowRun, isolated: false,
                 CancellationToken.None));
@@ -720,6 +723,8 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             var (failedActiveConversation, failedActiveRun) =
                 await InsertRunningConversationAsync(
                     connectionString, owner.Id, "Active goal validation must reject invalid proposals.");
+            plugin.ExpectedOptions = new(true, Function: PersistentGoalLedgerContract.SubmissionFunction,
+                ThinkingTokenBudget: 1024);
             await Assert.ThrowsAsync<GoalLedgerUnavailableException>(() => active.ObserveAsync(
                 owner.Id, failedActiveConversation, failedActiveRun, isolated: false,
                 CancellationToken.None));
@@ -991,6 +996,8 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
 
         internal int CallCount { get; private set; }
         internal HarnessTextCompletionOptions? LastOptions { get; private set; }
+        internal HarnessTextCompletionOptions ExpectedOptions { get; set; } = new(false,
+            Function: PersistentGoalLedgerContract.SubmissionFunction);
         internal double? LastTemperature { get; private set; }
         internal HarnessPromptCaching LastPromptCaching { get; private set; }
         internal int LastMaxResponseBytes { get; private set; }
@@ -1045,6 +1052,13 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             return Task.FromResult(CountTokens(messages));
         }
 
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Assert.Equal(ExpectedOptions, options);
+            return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        }
+
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
@@ -1065,6 +1079,7 @@ public sealed partial class GoalLedgerStorePostgreSqlTests
             HarnessTextCompletionOptions options,
             CancellationToken cancellationToken)
         {
+            Assert.Equal(ExpectedOptions, options);
             CallCount++;
             if (BeforeCompletion is not null) await BeforeCompletion(cancellationToken);
             LastCompletionAllowance = maxCompletionTokens;

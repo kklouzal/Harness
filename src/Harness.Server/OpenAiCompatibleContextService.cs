@@ -418,6 +418,7 @@ internal sealed class OpenAiCompatibleContextService
     {
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
         var selectedControl = profile.Toggle.ForRequest(enableThinking);
+        OpenAiCompatibleRequestBuilder.RequireVllmOutputControlCounting(profile, jsonSchema is not null || function is not null);
         OpenAiCompatibleRequestBuilder.ValidateModelCapabilities(profile, messages, function is not null,
             jsonSchema is not null, enableThinking is null ? ThinkingControl.Unknown
                 : selectedControl with { OnValue = enableThinking.Value ? selectedControl.OnValue : selectedControl.OffValue });
@@ -642,6 +643,9 @@ internal sealed class OpenAiCompatibleContextService
         };
         ThinkingControl.ApplyForPrompt(ProviderTypes.Vllm, payload, thinkingControl, enableThinking);
         OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
+        // Neither forced choice nor parallel decoding is part of TokenizeChatRequest.
+        payload.Remove("tool_choice");
+        payload.Remove("parallel_tool_calls");
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
         {

@@ -280,6 +280,90 @@ public sealed class ThinkingControlDiscoveryTests
     }
 
     [Theory]
+    [InlineData("{}", "Unqualified")]
+    [InlineData("""{"vllmRenderer":""}""", "Unqualified")]
+    [InlineData("""{"vllmRenderer":" \t "}""", "Unqualified")]
+    [InlineData("""{"vllmRenderer":"hf"}""", "Hf")]
+    [InlineData("""{"vllmRenderer":"kimi_k3"}""", "NativeK3")]
+    public async Task ExplicitVllmPreparationSurvivesUnavailableMetadata(string configuration, string expected)
+    {
+        using var json = JsonDocument.Parse(configuration);
+        Assert.True(ThinkingControlDiscovery.ValidateConfiguration(json.RootElement, out _));
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.Vllm) with
+        { ConfigurationJson = configuration }, CancellationToken.None);
+        Assert.Equal(Enum.Parse<VllmPromptPreparation>(expected), profile.PromptPreparation);
+        Assert.Empty(profile.SupportedSelections);
+        Assert.Null(profile.Toggle.Keyword);
+    }
+
+    [Theory]
+    [InlineData("null")]
+    [InlineData("true")]
+    [InlineData("1")]
+    [InlineData("{}")]
+    [InlineData("[]")]
+    [InlineData("\"auto\"")]
+    [InlineData("\"HF\"")]
+    [InlineData("\" hf \"")]
+    [InlineData("\"\\uD800\"")]
+    public async Task InvalidVllmPreparationFailsBeforeNetwork(string value)
+    {
+        var configuration = "{\"vllmRenderer\":" + value + "}";
+        using var json = JsonDocument.Parse(configuration);
+        Assert.False(ThinkingControlDiscovery.ValidateConfiguration(json.RootElement, out var error));
+        Assert.Contains("vllmRenderer", error);
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(_ => { requests++; return "{}"; }));
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => discovery.ResolveProfileAsync(
+            Provider(ProviderTypes.Vllm) with { ConfigurationJson = configuration }, CancellationToken.None));
+        Assert.Equal(0, requests);
+    }
+
+    [Fact]
+    public async Task PreparationDeclarationIsPinnedAndPartitionsSharedCache()
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(_ => { requests++; return "{}"; }));
+        var hf = Provider(ProviderTypes.Vllm) with { ConfigurationJson = """{"vllmRenderer":"hf"}""" };
+        var native = hf with { ConfigurationJson = """{"vllmRenderer":"kimi_k3"}""" };
+        var hfProfile = await discovery.ResolveProfileAsync(hf, CancellationToken.None);
+        Assert.Equal(VllmPromptPreparation.Hf, hfProfile.PromptPreparation);
+        Assert.Equal(VllmPromptPreparation.NativeK3,
+            (await discovery.ResolveProfileAsync(native, CancellationToken.None)).PromptPreparation);
+        Assert.Same(hfProfile, await discovery.ResolveProfileAsync(hf, CancellationToken.None));
+        Assert.Same(hfProfile, await discovery.ResolveProfileAsync(hf with { }, CancellationToken.None));
+        Assert.Equal(2, requests);
+    }
+
+    [Fact]
+    public async Task HfDeclarationCannotExpandPinnedHarmonyCountingSupport()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(request => request.Method == HttpMethod.Get
+            ? JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.GptOssTemplate })
+            : "{\"tokens\":[1]}"));
+        var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.Vllm) with
+        { ConfigurationJson = """{"vllmRenderer":"hf"}""" }, CancellationToken.None);
+        Assert.Equal(VllmPromptPreparation.Hf, profile.PromptPreparation);
+        Assert.False(profile.SupportsExactChatCounting);
+        Assert.True(profile.RequiresNativeHarmonyReplay);
+        Assert.Equal(["low", "medium", "high"], profile.SupportedSelections);
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.TensorFold)]
+    public async Task VllmPreparationCannotQualifyOtherBackends(string type)
+    {
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory((_, _) =>
+            Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound))));
+        var profile = await discovery.ResolveProfileAsync(Provider(type) with
+        { ConfigurationJson = """{"vllmRenderer":"hf"}""" }, CancellationToken.None);
+        Assert.Equal(VllmPromptPreparation.Unqualified, profile.PromptPreparation);
+    }
+
+    [Theory]
     [InlineData("{\"thinkingKeyword\":\"messages\",\"thinkingOnValue\":\"true\",\"thinkingOffValue\":\"false\",\"thinkingTopLevel\":true}")]
     [InlineData("{\"thinkingKeyword\":\"thinking\",\"thinkingOnValue\":\"[]\",\"thinkingOffValue\":\"false\"}")]
     [InlineData("{\"thinkingKeyword\":\"thinking\"}")]

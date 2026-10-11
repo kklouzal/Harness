@@ -93,7 +93,10 @@ public sealed class ThinkingRequestIntegrationTests
         Assert.True(JsonElement.DeepEquals(measured.GetProperty("chat_template_kwargs").GetProperty("enable_thinking"),
             generated.GetProperty("chat_template_kwargs").GetProperty("enable_thinking")));
         Assert.True(JsonElement.DeepEquals(measured.GetProperty("messages"), generated.GetProperty("messages")));
-        Assert.True(JsonElement.DeepEquals(measured.GetProperty("tools"), generated.GetProperty("tools")));
+        Assert.False(measured.TryGetProperty("tools", out _));
+        Assert.False(generated.TryGetProperty("tools", out _));
+        Assert.False(measured.TryGetProperty("tool_choice", out _));
+        Assert.False(generated.TryGetProperty("tool_choice", out _));
     }
 
     [Theory]

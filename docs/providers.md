@@ -44,6 +44,16 @@ it does not authorize execution or replay of an external effect.
 
 Exact prompt measurement is provider-specific. llama.cpp uses its template/tokenization facilities with the actual selected model and matching generation options; vLLM uses its supported model/tokenization contract. Training context size, another model’s metadata, byte length, or cumulative usage is not substituted for runtime capacity. Required measurement follows the configured timeout and cancellation; informational probes have their own short deadline.
 
+For vLLM, exact counting with JSON output or required/named functions additionally
+needs an explicitly verified preparation contract. Set the advanced `vllmRenderer`
+field to `hf` only when the active renderer and parser use ordinary Hugging Face
+preparation without adding output-format or forced-choice prompt inputs. The
+declaration applies to every model selected through that provider. Blank values
+remain unqualified. `kimi_k3` records native preparation; its affected counts stay
+unavailable until shared native preparation is supported. Tokenizer class and
+model names do not establish the active renderer. Ordinary auto-tool requests
+without an output schema retain their existing path.
+
 ## TensorFold
 
 Select **TensorFold** in Settings and enter the server root or OpenAI API base, for example

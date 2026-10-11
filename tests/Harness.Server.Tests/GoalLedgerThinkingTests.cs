@@ -41,9 +41,17 @@ public sealed class GoalLedgerThinkingTests
                 Assert.Equal(321, payload.RootElement.GetProperty("thinking_budget_tokens").GetInt32());
             Assert.Equal("submit_goal_delta", payload.RootElement.GetProperty("tools")[0].GetProperty("function").GetProperty("name").GetString());
             Assert.False(payload.RootElement.TryGetProperty("response_format", out _));
-            foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
+            foreach (var field in type == ProviderTypes.Vllm ? new[] { "messages", "tools", "chat_template_kwargs" }
+                : new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
                 Assert.True(JsonElement.DeepEquals(countedPayload.GetProperty(field), payload.RootElement.GetProperty(field)),
                     $"Prompt measurement and generation differ for {field}.");
+            if (type == ProviderTypes.Vllm)
+            {
+                Assert.False(countedPayload.TryGetProperty("tool_choice", out _));
+                Assert.False(countedPayload.TryGetProperty("parallel_tool_calls", out _));
+                Assert.Equal("submit_goal_delta", payload.RootElement.GetProperty("tool_choice").GetProperty("function").GetProperty("name").GetString());
+                Assert.False(payload.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
+            }
             checkedCompletion = true;
             return Json(JsonSerializer.Serialize(new { choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new { role = "assistant", tool_calls = new[] { new { id = "goal-submission", type = "function", function = new { name = "submit_goal_delta", arguments = "{\"decision\":\"apply\",\"operations\":[]}" } } } } } } }));
         });
@@ -56,7 +64,7 @@ public sealed class GoalLedgerThinkingTests
             new LlamaCppProviderAdapter(context, probe, chat, embeddings),
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Ledger", type,
-            new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            new Uri("http://ledger.invalid/"), "ledger-model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: type == ProviderTypes.Vllm ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
         var options = new HarnessTextCompletionOptions(thinking, Function: PersistentGoalLedgerContract.SubmissionFunction,
             ThinkingTokenBudget: 321);
         HarnessMessage[] messages = [HarnessMessage.Instruction("Maintain goals"), HarnessMessage.User("Continue")];
@@ -82,14 +90,19 @@ public sealed class GoalLedgerThinkingTests
                 || type == ProviderTypes.Vllm && path.EndsWith("/tokenize", StringComparison.Ordinal))
             {
                 counted = payload.RootElement.Clone();
-                Assert.Equal("required", counted.GetProperty("tool_choice").GetString());
+                if (type == ProviderTypes.Vllm) Assert.False(counted.TryGetProperty("tool_choice", out _));
+                else Assert.Equal("required", counted.GetProperty("tool_choice").GetString());
                 Assert.Equal(2, counted.GetProperty("tools").GetArrayLength());
                 return Json(path.EndsWith("/apply-template", StringComparison.Ordinal) ? "{\"prompt\":\"rendered\"}" : "{\"count\":100}");
             }
             if (path.EndsWith("/tokenize", StringComparison.Ordinal)) return Json("{\"tokens\":[1]}");
             Assert.EndsWith("/v1/chat/completions", path, StringComparison.Ordinal);
-            foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
+            foreach (var field in type == ProviderTypes.Vllm ? new[] { "messages", "tools", "chat_template_kwargs" }
+                : new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
                 Assert.True(JsonElement.DeepEquals(counted.GetProperty(field), payload.RootElement.GetProperty(field)));
+            Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
+            Assert.False(payload.RootElement.GetProperty("parallel_tool_calls").GetBoolean());
+            if (type == ProviderTypes.Vllm) Assert.False(counted.TryGetProperty("parallel_tool_calls", out _));
             return Json(JsonSerializer.Serialize(new
             {
                 choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new
@@ -106,7 +119,7 @@ public sealed class GoalLedgerThinkingTests
         var adapters = new ProviderAdapterCatalog([new LlamaCppProviderAdapter(context, probe, chat, embeddings),
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Test", type, new Uri("http://private.invalid/"),
-            "model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            "model", TimeSpan.FromSeconds(10), true, 0, ConfigurationJson: type == ProviderTypes.Vllm ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
         var options = new HarnessTextCompletionOptions(false, Function: PersistentGoalLedgerContract.SubmissionFunction,
             AdditionalFunction: GoalProgressSummary.Function);
         IReadOnlyList<HarnessMessage> messages = [HarnessMessage.Instruction("private observation"), HarnessMessage.User("current task"),

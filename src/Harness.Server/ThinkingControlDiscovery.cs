@@ -114,6 +114,13 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             error = "Provider configuration must be an object.";
             return false;
         }
+        if (configuration.TryGetProperty("vllmRenderer", out var renderer)
+            && (!ConfigurationJson.TryReadString(renderer, out var mode)
+                || !string.IsNullOrWhiteSpace(mode) && mode is not ("hf" or "kimi_k3")))
+        {
+            error = "vllmRenderer must be hf, kimi_k3, or blank to leave prompt preparation unqualified.";
+            return false;
+        }
         var keys = new[] { "thinkingKeyword", "thinkingOnValue", "thinkingOffValue", "thinkingTopLevel" };
         var present = keys.Count(key => configuration.TryGetProperty(key, out _));
         if (present == 0 || present == 1 && configuration.TryGetProperty("thinkingTopLevel", out var alone)
@@ -204,21 +211,32 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         finally { pinned.Gate.Release(); }
     }
 
-    private static ThinkingControl? ReadConfiguredControl(ProviderConfig provider)
+    private static (ThinkingControl? Control, VllmPromptPreparation Preparation) ReadConfiguration(ProviderConfig provider)
     {
         using var configuration = JsonDocument.Parse(provider.ConfigurationJson);
         if (!ValidateConfiguration(configuration.RootElement, out var error)) throw new ProviderProtocolException(error!);
-        if (!configuration.RootElement.TryGetProperty("thinkingKeyword", out var keyword)) return null;
+        // This is an explicit operator declaration of the complete effective
+        // renderer/parser preparation contract. Tokenizer/model names and a
+        // template fingerprint cannot establish that server runtime policy.
+        var preparation = provider.Type == ProviderTypes.Vllm
+            && configuration.RootElement.TryGetProperty("vllmRenderer", out var renderer)
+            ? renderer.GetString() switch
+            {
+                "hf" => VllmPromptPreparation.Hf,
+                "kimi_k3" => VllmPromptPreparation.NativeK3,
+                _ => VllmPromptPreparation.Unqualified
+            } : VllmPromptPreparation.Unqualified;
+        if (!configuration.RootElement.TryGetProperty("thinkingKeyword", out var keyword)) return (null, preparation);
         TryScalar(configuration.RootElement, "thinkingOnValue", out var on);
         TryScalar(configuration.RootElement, "thinkingOffValue", out var off);
-        return new(keyword.GetString(), on, off,
-            configuration.RootElement.TryGetProperty("thinkingTopLevel", out var top) && top.GetBoolean(), "configured");
+        return (new(keyword.GetString(), on, off,
+            configuration.RootElement.TryGetProperty("thinkingTopLevel", out var top) && top.GetBoolean(), "configured"), preparation);
     }
 
     private async Task<ProviderThinkingProfile> ResolveUnpinnedAsync(ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var configured = ReadConfiguredControl(provider);
+        var (configured, preparation) = ReadConfiguration(provider);
         if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold))
             return configured is null ? ProviderThinkingProfile.Unknown : ProviderThinkingProfiles.Configured(configured);
         var discoveryBudget = provider.RequestTimeout < ProbeTimeout ? provider.RequestTimeout : ProbeTimeout;
@@ -261,6 +279,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 { profile = ProviderThinkingProfile.Unknown; }
                 cancellationToken.ThrowIfCancellationRequested();
                 if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile);
+                profile = profile with { PromptPreparation = preparation };
                 entry.Profile = profile;
                 entry.Timestamp = clock.GetTimestamp();
                 entry.Lifetime = profile.Selections.Count == 0 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);

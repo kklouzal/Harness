@@ -3,6 +3,16 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
 
+// Expert declaration of the complete renderer/parser preparation contract.
+// Provider-wide qualification requires every selected model to share it; it
+// never grants new model capabilities or qualified native K3 count controls.
+internal enum VllmPromptPreparation
+{
+    Unqualified,
+    Hf,
+    NativeK3
+}
+
 // This is a contract for the effective template, never a model-name classifier.
 // Selection controls are fixed wire values; Toggle retains the independent
 // boolean contract needed by maintenance requests.
@@ -22,7 +32,8 @@ internal sealed record ProviderThinkingProfile(
     bool? SupportsImages = null,
     bool? SupportsVideos = null,
     bool? SupportsExactChatCounting = null,
-    bool RequiresNativeHarmonyReplay = false)
+    bool RequiresNativeHarmonyReplay = false,
+    VllmPromptPreparation PromptPreparation = VllmPromptPreparation.Unqualified)
 {
     internal static readonly ProviderThinkingProfile Unknown = new(
         ThinkingControl.Unknown, FrozenDictionary<string, ThinkingControl>.Empty, "unknown");

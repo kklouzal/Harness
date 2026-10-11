@@ -142,8 +142,17 @@ public sealed class SubagentToolsTests
             "test", messages, false, 100, tools: tools));
         using var llama = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: tools));
         using var vllm = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("test", messages, "auto", tools));
+        if (empty)
+        {
+            foreach (var request in new[] { chat, llama, vllm })
+            {
+                Assert.False(request.RootElement.TryGetProperty("tools", out _));
+                Assert.False(request.RootElement.TryGetProperty("tool_choice", out _));
+            }
+            return;
+        }
         var expected = chat.RootElement.GetProperty("tools");
-        Assert.Equal(empty ? 0 : 1, expected.GetArrayLength());
+        Assert.Equal(1, expected.GetArrayLength());
         Assert.True(JsonElement.DeepEquals(expected, llama.RootElement.GetProperty("tools")));
         Assert.True(JsonElement.DeepEquals(expected, vllm.RootElement.GetProperty("tools")));
     }

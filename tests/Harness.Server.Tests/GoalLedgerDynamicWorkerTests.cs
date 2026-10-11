@@ -180,9 +180,18 @@ public sealed class GoalLedgerDynamicWorkerTests
             return Task.FromResult(100);
         }
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, CancellationToken cancellationToken) => Task.FromResult(100);
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Assert.Equal(new HarnessTextCompletionOptions(false,
+                Function: PersistentGoalLedgerContract.SubmissionFunction), options);
+            return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken) => throw new InvalidOperationException("Expected private function submission.");
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature, int maxResponseBytes, HarnessPromptCaching promptCaching, HarnessTextCompletionOptions options, CancellationToken cancellationToken)
         {
+            Assert.Equal(new HarnessTextCompletionOptions(false,
+                Function: PersistentGoalLedgerContract.SubmissionFunction), options);
             Interlocked.Increment(ref calls);
             return Task.FromResult(new HarnessTextCompletion(GoalLedgerTestDelta.FromPrompt(messages[1].Content!,
                 "Implement the requested feature", "Finish the work"), HarnessFinishReason.Completed, new(100, 30, 130)));

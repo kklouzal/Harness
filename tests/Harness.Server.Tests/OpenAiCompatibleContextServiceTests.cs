@@ -638,7 +638,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/prefix/"), "selected",
-            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.QualifiedVllm());
         var messages = HarnessTranscript.Create("system", [("user", "hello")]);
 
         var metadata = await service.GetVllmMetadataAsync(provider, CancellationToken.None);
@@ -654,7 +654,7 @@ public sealed class OpenAiCompatibleContextServiceTests
         Assert.True(payload.RootElement.GetProperty("add_generation_prompt").GetBoolean());
         Assert.False(payload.RootElement.GetProperty("add_special_tokens").GetBoolean());
         Assert.NotEmpty(payload.RootElement.GetProperty("tools").EnumerateArray());
-        Assert.Equal("required", payload.RootElement.GetProperty("tool_choice").GetString());
+        Assert.False(payload.RootElement.TryGetProperty("tool_choice", out _));
     }
 
     [Theory]

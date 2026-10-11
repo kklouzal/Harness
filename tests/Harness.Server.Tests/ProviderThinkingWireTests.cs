@@ -320,6 +320,94 @@ public sealed class ProviderThinkingWireTests
         Assert.Equal(1, probes);
     }
 
+    [Fact]
+    public void ToolFreeAutoRequestsOmitToolInputsAndRequiredNeedsAnAvailableTool()
+    {
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task")];
+        byte[][] requests =
+        [
+            OpenAiCompatibleRequestBuilder.SerializeChatRequest("model", messages, false, 32, tools: []),
+            OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: []),
+            OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "auto", [])
+        ];
+        foreach (var bytes in requests)
+        {
+            using var request = JsonDocument.Parse(bytes);
+            Assert.False(request.RootElement.TryGetProperty("tools", out _));
+            Assert.False(request.RootElement.TryGetProperty("tool_choice", out _));
+        }
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, "required", []));
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, "required", []));
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest("model", messages, "required", []));
+    }
+
+    [Theory]
+    [InlineData((int)VllmPromptPreparation.Unqualified)]
+    [InlineData((int)VllmPromptPreparation.NativeK3)]
+    public void ForcedVllmCountingRequiresQualifiedPreparation(int mode)
+    {
+        var profile = ProviderThinkingProfile.Unknown with { PromptPreparation = (VllmPromptPreparation)mode };
+        Assert.Throws<ProviderContextDiagnosticException>(() => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+            "model", [HarnessMessage.User("Synthetic task")], "required", thinkingProfile: profile));
+        using var ordinary = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+            "model", [HarnessMessage.User("Synthetic task")], "auto", thinkingProfile: profile));
+        Assert.False(ordinary.RootElement.TryGetProperty("tool_choice", out _));
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("kimi_k3")]
+    public async Task UnqualifiedVllmSchemaAndNamedFunctionsFailBeforeTaskCounting(string? renderer)
+    {
+        using var handler = new WireHandler(_ => throw new InvalidOperationException("Task HTTP must not be sent."));
+        var service = new OpenAiCompatibleContextService(new WireFactory(handler), ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", ProviderTypes.Vllm,
+            new Uri("http://fixture.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0,
+            ConfigurationJson: renderer is null ? "{}" : "{\"vllmRenderer\":\"kimi_k3\"}");
+        var schema = JsonSerializer.SerializeToElement(new { type = "object" });
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountPlainVllmPromptTokensAsync(provider,
+            [HarnessMessage.User("Synthetic task")], TestContext.Current.CancellationToken,
+            jsonSchema: new("fixture", schema)));
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountPlainVllmPromptTokensAsync(provider,
+            [HarnessMessage.User("Synthetic task")], TestContext.Current.CancellationToken,
+            function: new("submit_fixture", "Submit the fixture.", schema)));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task QualifiedHfCountingPreservesPromptDefinitionsWithoutUnsupportedTokenizeFields(bool function)
+    {
+        string? captured = null;
+        using var handler = new WireHandler(async request =>
+        {
+            Assert.EndsWith("/tokenize", request.RequestUri!.AbsolutePath);
+            captured = await request.Content!.ReadAsStringAsync();
+            return Json("{\"count\":3}");
+        });
+        var service = new OpenAiCompatibleContextService(new WireFactory(handler), ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", ProviderTypes.Vllm,
+            new Uri("http://fixture.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0,
+            ConfigurationJson: "{\"vllmRenderer\":\"hf\"}");
+        var schema = JsonSerializer.SerializeToElement(new { type = "object" });
+        var definition = function ? new HarnessFunctionDefinition("submit_fixture", "Submit the fixture.", schema) : null;
+        var responseSchema = function ? null : new HarnessJsonSchema("fixture", schema);
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task")];
+        Assert.Equal(3, await service.CountPlainVllmPromptTokensAsync(provider, messages,
+            TestContext.Current.CancellationToken, function: definition, jsonSchema: responseSchema));
+        using var counting = JsonDocument.Parse(captured!);
+        using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", messages, 32, jsonSchema: responseSchema, function: definition));
+        Assert.False(counting.RootElement.TryGetProperty("tool_choice", out _));
+        Assert.False(counting.RootElement.TryGetProperty("parallel_tool_calls", out _));
+        Assert.False(counting.RootElement.TryGetProperty("response_format", out _));
+        Assert.False(counting.RootElement.TryGetProperty("chat_template_kwargs", out _));
+        Assert.True(JsonElement.DeepEquals(generation.RootElement.GetProperty("messages"), counting.RootElement.GetProperty("messages")));
+        if (function) Assert.True(JsonElement.DeepEquals(generation.RootElement.GetProperty("tools"), counting.RootElement.GetProperty("tools")));
+        else Assert.True(generation.RootElement.TryGetProperty("response_format", out _));
+    }
+
     private static HttpResponseMessage Json(string value) => new(System.Net.HttpStatusCode.OK)
     { Content = new StringContent(value, System.Text.Encoding.UTF8, "application/json") };
 

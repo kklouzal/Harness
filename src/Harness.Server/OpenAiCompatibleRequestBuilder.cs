@@ -7,6 +7,28 @@ internal readonly record struct OpenAiCompatibleRequestOptions(
 
 internal static class OpenAiCompatibleRequestBuilder
 {
+    internal static void RequireVllmOutputControlCounting(ProviderThinkingProfile profile, bool hasOutputControls)
+    {
+        if (hasOutputControls && profile.PromptPreparation != VllmPromptPreparation.Hf)
+            throw new ProviderContextDiagnosticException(
+                "Exact vLLM counting with JSON output or forced functions requires a verified HF renderer/parser preparation contract. "
+                + "Set vllmRenderer=hf only after verifying the serving configuration; native or unqualified renderers require shared native preparation.");
+    }
+
+    private static void AddForegroundTools(Dictionary<string, object?> payload,
+        IReadOnlyList<HarnessToolDefinition> tools, string toolChoice, bool useCachedDefault = false)
+    {
+        var choice = ValidateToolChoice(toolChoice);
+        if (tools.Count == 0)
+        {
+            if (choice == "required") throw new ArgumentException("Required tool choice needs at least one available tool.", nameof(tools));
+            return;
+        }
+        payload["tools"] = useCachedDefault && ReferenceEquals(tools, HarnessToolCatalog.All)
+            ? ToolDefinitions : ToolDefinitionsFor(tools);
+        payload["tool_choice"] = choice;
+    }
+
     private static ThinkingControl EffectiveBudgetControl(ProviderThinkingProfile? profile,
         ThinkingControl control, string budgetField, int? budget)
     {
@@ -76,11 +98,10 @@ internal static class OpenAiCompatibleRequestBuilder
             ["stream"] = stream,
             ["max_tokens"] = maxCompletionTokens,
             ["stream_options"] = stream ? new { include_usage = true } : null,
-            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile),
-            ["tools"] = ToolDefinitionsFor(tools ?? HarnessToolCatalog.All),
-            ["tool_choice"] = ValidateToolChoice(toolChoice)
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile)
         };
-        if (thinkingProfile?.SupportsParallelToolCalls == false) payload["parallel_tool_calls"] = false;
+        AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice);
+        if (thinkingProfile?.SupportsParallelToolCalls == false && payload.ContainsKey("tools")) payload["parallel_tool_calls"] = false;
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload, thinkingControl, true);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
         if (includePromptProgress) payload["return_progress"] = true;
@@ -103,10 +124,9 @@ internal static class OpenAiCompatibleRequestBuilder
             tools is null || tools.Count > 0, false, thinkingControl ?? ThinkingControl.Unknown);
         var payload = new Dictionary<string, object?>
         {
-            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile),
-            ["tools"] = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
-            ["tool_choice"] = ValidateToolChoice(toolChoice)
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile)
         };
+        AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, useCachedDefault: true);
         thinkingControl?.Apply(payload, true);
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes);
     }
@@ -125,11 +145,14 @@ internal static class OpenAiCompatibleRequestBuilder
         {
             ["model"] = model,
             ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile),
-            ["tools"] = tools is null || ReferenceEquals(tools, HarnessToolCatalog.All) ? ToolDefinitions : ToolDefinitionsFor(tools),
-            ["tool_choice"] = ValidateToolChoice(toolChoice),
             ["add_generation_prompt"] = true,
             ["add_special_tokens"] = false
         };
+        AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, useCachedDefault: true);
+        RequireVllmOutputControlCounting(thinkingProfile ?? ProviderThinkingProfile.Unknown, toolChoice != "auto");
+        // TokenizeChatRequest has no tool_choice field. Qualified HF preparation
+        // consumes the definitions; forced choice constrains decoding separately.
+        payload.Remove("tool_choice");
         ThinkingControl.ApplyForPrompt(ProviderTypes.Vllm, payload, thinkingControl, true);
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
             messages.Any(message => message.HasVisualInput));

@@ -320,8 +320,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken)
     {
         ProviderCompletionOptionsContract.ValidateMeasurement(options);
-        // Schema grammar, decode budget and execution lane do not inject prompt
-        // content on llama/vLLM. Model admission still checks schema support.
+        // Decoder/scheduling controls do not affect ordinary HF preparation.
+        // vLLM schema/function counts additionally require a verified renderer.
         return await OpenAiCompatibleFailureBoundary.InvokeAsync(
             () => IsVllm
                 ? contextService.CountPlainVllmPromptTokensAsync(
@@ -482,7 +482,9 @@ internal sealed class VllmProviderAdapter(
         ProviderTypes.Vllm,
         "vLLM",
         OpenAiCompatibleProviderAdapter.Capabilities,
-        OpenAiCompatibleProviderAdapter.ConfigurationFields);
+        [.. OpenAiCompatibleProviderAdapter.ConfigurationFields,
+            new("vllmRenderer", "vLLM prompt preparation", ProviderConfigurationFieldType.String,
+                HelpText: "Optional verified serving contract for every selected model: hf requires an HF renderer/parser that adds no output-format or forced-choice prompt inputs. kimi_k3 records native preparation; forced/schema exact counts remain unavailable. Leave blank when unverified.", MaximumLength: 32)]);
 
     public override ProviderPluginDescriptor Descriptor => PluginDescriptor;
     protected override bool IsVllm => true;

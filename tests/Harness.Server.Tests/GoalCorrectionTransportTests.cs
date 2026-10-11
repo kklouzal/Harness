@@ -40,7 +40,8 @@ public sealed class GoalCorrectionTransportTests
                     INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
                         VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Implement the authorized parser change.');
                 """, connection);
-                setup.Parameters.AddWithValue("configuration", ThinkingTestConfiguration.Boolean);
+                setup.Parameters.AddWithValue("configuration", providerType == ProviderTypes.Vllm
+                    ? ThinkingTestConfiguration.QualifiedVllm() : ThinkingTestConfiguration.Boolean);
                 setup.Parameters.AddWithValue("type", providerType);
                 setup.Parameters.AddWithValue("provider", provider.Id);
                 setup.Parameters.AddWithValue("owner", owner.Id);
@@ -81,8 +82,18 @@ public sealed class GoalCorrectionTransportTests
                 }
                 Assert.Equal("/v1/chat/completions", request.RequestUri.AbsolutePath);
                 requests.Add(bytes);
-                foreach (var field in new[] { "messages", "tools", "tool_choice", "parallel_tool_calls", "chat_template_kwargs" })
+                foreach (var field in new[] { "messages", "tools", "chat_template_kwargs" })
                     Assert.True(JsonElement.DeepEquals(counted.GetProperty(field), root.GetProperty(field)), field);
+                if (providerType == ProviderTypes.LlamaCpp)
+                {
+                    foreach (var field in new[] { "tool_choice", "parallel_tool_calls" })
+                        Assert.True(JsonElement.DeepEquals(counted.GetProperty(field), root.GetProperty(field)), field);
+                }
+                else
+                {
+                    Assert.False(counted.TryGetProperty("tool_choice", out _));
+                    Assert.False(counted.TryGetProperty("parallel_tool_calls", out _));
+                }
                 Assert.False(root.GetProperty("parallel_tool_calls").GetBoolean());
                 Assert.False(root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
                 if (providerType == ProviderTypes.LlamaCpp)
@@ -139,9 +150,12 @@ public sealed class GoalCorrectionTransportTests
                 }));
             });
             var factory = new Factory(handler);
+            var discovery = ThinkingTestConfiguration.UnavailableMetadata();
+            var context = new OpenAiCompatibleContextService(factory, discovery);
+            var transport = new OpenAiChatTransport(factory, discovery);
             var adapters = new ProviderAdapterCatalog([
-                new LlamaCppProviderAdapter(new(factory), new(factory), new(factory), new(factory)),
-                new VllmProviderAdapter(new(factory), new(factory), new(factory), new(factory))]);
+                new LlamaCppProviderAdapter(context, new(factory), transport, new(factory)),
+                new VllmProviderAdapter(context, new(factory), transport, new(factory))]);
             using var broadcaster = new AssistantDeltaBroadcaster();
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Active, new HashSet<Guid>(), new HashSet<Guid>()), new(config), registry,
                 adapters, broadcaster, NullLogger<GoalLedgerObserver>.Instance, new StaticRuntimeSettingsAccessor(16));

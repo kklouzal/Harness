@@ -8,6 +8,13 @@ internal static class ThinkingTestConfiguration
     // endpoints need not implement unrelated capability discovery. Discovery has
     // its own protocol and concurrency tests.
     internal const string Boolean = """{"thinkingKeyword":"enable_thinking","thinkingOnValue":"true","thinkingOffValue":"false"}""";
+    // Used only by transport fixtures that implement ordinary HF preparation.
+    internal static string QualifiedVllm(string configuration = Boolean)
+    {
+        var values = JsonNode.Parse(configuration)!.AsObject();
+        values["vllmRenderer"] = "hf";
+        return values.ToJsonString();
+    }
     // Transport oracles isolate the optional model-profile endpoint. Its
     // unavailable response is explicit; discovery and integration tests use
     // their own real metadata fixtures rather than this helper.

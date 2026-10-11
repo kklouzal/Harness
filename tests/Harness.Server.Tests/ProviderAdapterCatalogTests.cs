@@ -78,7 +78,7 @@ public sealed class ProviderAdapterCatalogTests
         var turn = await adapter.CompleteChatAsync(provider, new HarnessTurnRequest(
             [HarnessMessage.User("hello")], provider.Model,
             MaxCompletionTokens: 123,
-            ToolChoice: HarnessToolChoice.Required,
+            ToolChoice: HarnessToolChoice.Required, Tools: [ExecTool.ToolDefinition],
             ContentDeltaCallback: delta => { contentDeltas.Add(delta); return ValueTask.CompletedTask; },
             ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
             ProviderProgressCallback: progress =>
@@ -196,7 +196,7 @@ public sealed class ProviderAdapterCatalogTests
         var turn = await adapter.CompleteChatAsync(provider, new HarnessTurnRequest(
             [HarnessMessage.User("hello")], provider.Model,
             MaxCompletionTokens: 123,
-            ToolChoice: HarnessToolChoice.Required,
+            ToolChoice: HarnessToolChoice.Required, Tools: [ExecTool.ToolDefinition],
             ContentDeltaCallback: _ => ValueTask.CompletedTask,
             ReasoningDeltaCallback: delta => { reasoningDeltas.Add(delta); return ValueTask.CompletedTask; },
             PromptCaching: HarnessPromptCaching.PreferReuse),
@@ -266,7 +266,7 @@ public sealed class ProviderAdapterCatalogTests
         using var countPayload = JsonDocument.Parse(requests[0].Body!);
         Assert.Equal("selected-model", countPayload.RootElement.GetProperty("model").GetString());
         Assert.Equal(3, countPayload.RootElement.GetProperty("messages").GetArrayLength());
-        Assert.Equal("auto", countPayload.RootElement.GetProperty("tool_choice").GetString());
+        Assert.False(countPayload.RootElement.TryGetProperty("tool_choice", out _));
         Assert.True(countPayload.RootElement.GetProperty("tools").GetArrayLength() > 0);
     }
 
