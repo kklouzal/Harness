@@ -734,6 +734,8 @@ div.provider-wide-field small { color: var(--color-muted); font-size: 0.7rem; li
 .messages article.reasoning-bubble summary { color: #b9ace8; font-weight: 700; }
 .messages article.reasoning-bubble summary span { color: var(--color-muted); font-weight: 400; margin-left: var(--space-2); }
 .messages article.reasoning-bubble details[open] summary { margin-bottom: 0.5rem; }
+.messages article.reasoning-bubble .reasoning-status { margin: 0; color: var(--color-muted); line-height: 1.48; }
+.messages article.reasoning-bubble .reasoning-status button { margin-left: var(--space-2); }
 .messages article.partial-reasoning { border-style: dashed; }
 .messages article.tool-group { margin-left: 1.5rem; border-color: var(--color-tool-border); background: #191812; }
 .tool-group > details > summary { overflow-wrap: anywhere; color: var(--color-tool-heading); font-size: 0.8rem; font-weight: 700; }

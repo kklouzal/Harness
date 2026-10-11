@@ -589,12 +589,20 @@ const isRun = (run: unknown, conversationId: string): run is SnapshotRun => isRe
     (typeof run.cacheWritePromptTokens === 'number' && run.cacheWritePromptTokens >= 0 &&
      typeof run.promptTokens === 'number' && run.cacheWritePromptTokens <= run.promptTokens))
 
+// Stored reasoning is 1..1 MiB of UTF-8 (reasoning_messages_content_check).
+const MAX_REASONING_BYTES = 1_048_576
+
+/** Exactly one of `content` (snapshot/full rows) or `contentBytes` (content-less list rows). */
 const isReasoningMessage = (message: unknown, conversationId: string): message is SnapshotReasoningMessage =>
   isRecord(message) &&
   isId(message.id) && message.conversationId === conversationId && isId(message.runId) &&
   typeof message.runSequence === 'number' && Number.isInteger(message.runSequence) &&
-  message.runSequence >= 0 && typeof message.content === 'string' &&
-  message.content.length > 0 && typeof message.createdAt === 'string'
+  message.runSequence >= 0 && typeof message.createdAt === 'string' &&
+  (message.contentBytes === undefined
+    ? typeof message.content === 'string' && message.content.length > 0
+    : message.content === undefined && typeof message.contentBytes === 'number' &&
+      Number.isSafeInteger(message.contentBytes) && message.contentBytes >= 1 &&
+      message.contentBytes <= MAX_REASONING_BYTES)
 
 // Row shape only; run ownership/linkage needs the runs of the same snapshot.
 const isToolExecution = (tool: unknown, conversationId: string): tool is SnapshotToolExecution =>

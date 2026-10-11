@@ -205,14 +205,17 @@ export type Message = {
   completionTokens?: number | null
 }
 
+/** One durable reasoning row. Live snapshots (and servers without content-less listing)
+ * carry its text; the REST list read with `includeContent=false` carries only the UTF-8
+ * octet count, and the text is read on demand (reasoningContent.ts). Rows are insert-only,
+ * so known text never changes. */
 export type ReasoningMessage = {
   id: string
   conversationId: string
   runId: string
   runSequence: number
-  content: string
   createdAt: string
-}
+} & ({ content: string; contentBytes?: undefined } | { content?: undefined; contentBytes: number })
 
 export type Run = {
   id: string
