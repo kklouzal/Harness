@@ -189,6 +189,19 @@ var app = builder.Build();
 // Channel descriptors are a startup contract. Force the otherwise-lazy singleton
 // graph to snapshot and validate every installed plugin before serving requests.
 _ = app.Services.GetRequiredService<ChannelPluginDescriptorCatalog>().All;
+// API bodies are owner data that is re-read on every use: keep them out of browser
+// and intermediary caches unless an endpoint states its own policy (attachments, SSE).
+app.Use((context, next) =>
+{
+    if (context.Request.Path.StartsWithSegments("/api", StringComparison.Ordinal))
+        context.Response.OnStarting(static state =>
+        {
+            var headers = ((HttpResponse)state).Headers;
+            if (!headers.ContainsKey("Cache-Control")) headers.CacheControl = "no-store";
+            return Task.CompletedTask;
+        }, context.Response);
+    return next(context);
+});
 app.UseApiErrors();
 
 app.MapGet("/api/health/live", () => Results.Ok(new { status = "live", runtime = RuntimeIdentity.Current }));
