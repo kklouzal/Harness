@@ -2,6 +2,7 @@ import { api } from './appApi.ts'
 import { isConversationCompaction } from './appState.ts'
 import type { ConversationCompaction } from './appTypes.ts'
 import { compareTimestamps } from './timestampOrder.ts'
+import { createLinkedReadCancellation } from './readCancellation.ts'
 
 export type CompactionPage = { items: ConversationCompaction[]; beforeId: string | null; hasMore: boolean }
 export type InitialCompactions = {
@@ -25,8 +26,8 @@ export const compareCompactions = (left: ConversationCompaction, right: Conversa
  */
 export function reconcileCompactionSnapshot(
   current: ConversationCompaction[], snapshot: ConversationCompaction[],
+  complete = snapshot.filter((item) => item.active).length < 50,
 ): ConversationCompaction[] {
-  const complete = snapshot.filter((item) => item.active).length < 50
   const known = new Map(current.map((item) => [item.id, item]))
   const updated = new Map<string, ConversationCompaction>(snapshot.map((item): [string, ConversationCompaction] => {
     const previous = known.get(item.id)
@@ -54,10 +55,10 @@ export function reconcileCompactionSnapshot(
 export function mergeHistoricalCompactions(
   current: ConversationCompaction[], page: ConversationCompaction[],
   latestSnapshot: ConversationCompaction[] | null,
+  complete = latestSnapshot !== null && latestSnapshot.filter((item) => item.active).length < 50,
 ): ConversationCompaction[] {
   const merged = new Map(current.map((item) => [item.id, item]))
   const live = latestSnapshot === null ? null : new Map(latestSnapshot.map((item) => [item.id, item]))
-  const complete = latestSnapshot !== null && latestSnapshot.filter((item) => item.active).length < 50
   for (const item of page) {
     if (merged.has(item.id)) continue
     const snapshotItem = live?.get(item.id)
@@ -122,10 +123,19 @@ export async function loadRecentCompactions(
   signal: AbortSignal,
 ): Promise<InitialCompactions> {
   signal.throwIfAborted()
-  const [attempts, boundary] = await Promise.all([
-    loadCompactionPage(conversationId, null, signal),
-    loadSuccessfulCompaction(conversationId, null, signal),
-  ])
+  const cancellation = createLinkedReadCancellation(signal)
+  const controller = cancellation.controller
+  const readSignal = controller.signal
+  const reads = [loadCompactionPage(conversationId, null, readSignal),
+    loadSuccessfulCompaction(conversationId, null, readSignal)] as const
+  let attempts: CompactionPage
+  let boundary: ConversationCompaction | null
+  try { [attempts, boundary] = await Promise.all(reads) }
+  catch (reason) {
+    controller.abort()
+    await Promise.allSettled(reads)
+    throw reason
+  } finally { cancellation.dispose() }
   signal.throwIfAborted()
   const items = attempts.items.slice()
   if (boundary) {

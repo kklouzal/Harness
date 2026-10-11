@@ -1,0 +1,320 @@
+// Production App, isolated HTTP/EventSource fixtures. No production data or providers.
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+import { isConversationState } from '../web/src/appState.ts'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { build, preview } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const output = await fs.mkdtemp(path.join(os.tmpdir(), 'harness-live-snapshots-'))
+const failures = [], checks = []
+let browser, server
+try {
+  await build({ configFile: false, root: root + '/web', logLevel: 'error', build: { outDir: output, emptyOutDir: false } })
+  server = await preview({ configFile: false, root: root + '/web', build: { outDir: output }, preview: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
+  page.setDefaultTimeout(15000)
+  const origin = 'http://127.0.0.1:' + server.httpServer.address().port
+  const errors = [], abortedHistoryReads = []
+  page.on('requestfailed', request => {
+    if (request.url().endsWith('/messages') && /abort|cancel/i.test(request.failure()?.errorText ?? '')) abortedHistoryReads.push(request.url())
+  })
+  page.on('pageerror', error => errors.push(error.message))
+  await page.addInitScript(() => {
+    // Vite8's declared target includes Safari16.4/Chrome111. AbortSignal.any is
+    // newer, so exercise the supported listener-based cancellation path directly.
+    AbortSignal.any = undefined
+    const sources = []
+    let requests = 0
+    const nativeFetch = window.fetch.bind(window)
+    window.fetch = (...args) => { requests++; return nativeFetch(...args).finally(() => { requests-- }) }
+    window.EventSource = class extends EventTarget {
+      static CONNECTING = 0; static OPEN = 1; static CLOSED = 2
+      constructor(url) { super(); this.url = url; this.readyState = 1; sources.push(this); queueMicrotask(() => this.onopen?.(new Event('open'))) }
+      close() { this.readyState = 2 }
+    }
+    window.__liveFixture = {
+      emit(type, value) { let delivered = 0; for (const source of sources) if (source.readyState === 1 && source.url.includes('/conversations/')) {
+        source.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(value) })); delivered++
+      } return delivered },
+      reconnect() { for (const source of sources) if (source.readyState === 1 && source.url.includes('/conversations/')) source.onerror?.(new Event('error')) },
+      pending() { return requests },
+      urls() { return sources.filter(source => source.readyState === 1).map(source => source.url) },
+    }
+  })
+  const owner = 'fixture-user', agentId = '11111111-1111-4111-8111-111111111111'
+  const conversationId = '22222222-2222-4222-8222-222222222222', otherId = '33333333-3333-4333-8333-333333333333'
+  const stamp = '2026-10-06T00:00:00Z'
+  let fixtureRuns = [], fixtureSessions = [], fixtureCompactions = []
+  let failRuns = false
+  let messages = Array.from({ length: 8 }, (_, i) => ({ id: 'message-' + i, conversationId, runId: null,
+    runSequence: null, role: 'user', content: 'Durable message ' + i, createdAt: new Date(Date.parse(stamp) + i * 1000).toISOString() }))
+  const agent = { id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }
+  const conversation = id => ({ id, ownerUserId: owner, agentId, title: id === conversationId ? 'Live fixture' : 'Other fixture',
+    providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null })
+  const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
+    interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
+    goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
+    goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
+  const provider = { id: 'provider-a', name: 'Fixture provider', type: 'tensorfold', baseUrl: 'http://fixture/v1', model: 'fixture-model',
+    requestTimeoutSeconds: 60, enabled: true, displayOrder: 0, embeddingDimensions: null, configuration: { baseUrl: 'http://fixture/v1' },
+    isDefaultChat: true, isDefaultCompaction: false, isDefaultMemoryCurator: false, isDefaultEmbedding: false,
+    isDefaultSpeechToText: false, isDefaultTextToSpeech: false, isDefaultImageGeneration: false, isDefaultGoalLedger: false, isDefaultSkillLearning: false }
+  const coverage = complete => ({ messagesComplete: complete, reasoningComplete: true, runsComplete: true,
+    toolsComplete: true, compactionsComplete: true, historyComplete: complete })
+  const snapshot = complete => ({ conversationId, agentId, messages: complete ? messages : messages.slice(-2), runs: fixtureRuns,
+    reasoningMessages: [], toolExecutions: [], execJobs: [], interactiveSessions: fixtureSessions, compactions: complete ? fixtureCompactions : fixtureCompactions.slice(-1), goalLedger: null,
+    coverage: { ...coverage(complete), compactionsComplete: complete || fixtureCompactions.length <= 1 } })
+  const emit = async (type, value) => {
+    if (type === 'conversation-state') assert.equal(isConversationState(value, conversationId), true)
+    assert.ok(await page.evaluate(([type, value]) => window.__liveFixture.emit(type, value), [type, value]) > 0)
+  }
+  const idle = async () => {
+    await page.waitForFunction(() => window.__liveFixture.pending() === 0)
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))))
+    await page.waitForFunction(() => window.__liveFixture.pending() === 0)
+  }
+  let reads = 0, hold = false, held = null, fail = false
+  const eventually = async predicate => { for (let i = 0; i < 150; i++) { if (predicate()) return; await new Promise(resolve => setTimeout(resolve, 20)) } assert.fail('Fixture condition did not settle') }
+  await page.route('**/*', async route => {
+    const url = new URL(route.request().url()), pathname = url.pathname
+    if (url.origin !== origin) { errors.push('Unexpected external request'); return route.abort() }
+    if (!pathname.startsWith('/api/')) return route.continue()
+    if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
+    if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation(conversationId), conversation(otherId)] })
+    if (pathname === `/api/conversations/${conversationId}/messages`) {
+      reads++
+      if (hold) { hold = false; held = route; return }
+      if (fail) return route.fulfill({ status: 503, json: { error: 'Fixture history read failed' } })
+      return route.fulfill({ json: messages })
+    }
+    if (pathname === `/api/conversations/${conversationId}/compactions`) {
+      if (url.searchParams.get('succeededOnly') === 'true') {
+        const before = url.searchParams.get('beforeId')
+        const index = before === null ? fixtureCompactions.length : fixtureCompactions.findIndex(row => row.id === before)
+        assert.ok(index >= 0)
+        return route.fulfill({ json: index > 0 ? [fixtureCompactions[index - 1]] : [] })
+      }
+      return route.fulfill({ json: fixtureCompactions.slice(-1) })
+    }
+    if (pathname === `/api/conversations/${conversationId}/turns`) {
+      const content = route.request().postDataJSON().content
+      const run = { id: 'accepted-local-run', ownerUserId: owner, conversationId, status: 'queued', createdAt: '2026-10-06T00:03:00Z',
+        startedAt: null, completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+        totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+        providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }
+      const message = { id: 'accepted-local-message', conversationId, runId: run.id, runSequence: 0,
+        role: 'user', content, createdAt: run.createdAt }
+      messages = [...messages, message]; fixtureRuns = [run]
+      return route.fulfill({ status: 201, json: { message, run } })
+    }
+    if (pathname === `/api/conversations/${conversationId}/runs`) return route.fulfill(failRuns
+      ? { status: 503, json: { error: 'Fixture sibling failure' } } : { json: fixtureRuns })
+    if (pathname.startsWith('/api/runs/')) return route.fulfill({ json: fixtureRuns[0] })
+    if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
+    if (pathname === `/api/conversations/${conversationId}/context-estimate`) return route.fulfill({ json: {
+      contextMaximum: 8192, currentPromptTokens: 100, promptTokens: 100, candidateMessageTokens: 0, availableTokens: 8092 } })
+    if (pathname === '/api/providers') return route.fulfill({ json: [provider] })
+    if (pathname === '/api/provider-plugins') return route.fulfill({ json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1,
+      capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [] }] })
+    if (pathname === '/api/runtime-settings') return route.fulfill({ json: settings })
+    if (pathname === '/api/me') return route.fulfill({ json: { id: owner, displayName: 'Fixture user' } })
+    if (pathname.endsWith('/execution-scopes')) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
+    if (pathname.endsWith('/context-estimate')) return route.fulfill({ status: 503, json: { error: 'No selected provider' } })
+    if (pathname === '/api/providers/provider-a/models') return route.fulfill({ json: { providerId: 'provider-a', providerType: 'tensorfold', availability: 'available', error: null,
+      connectionStatus: 'reachable', models: [{ id: 'fixture-model', contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } })
+    return route.fulfill({ json: [] })
+  })
+  await page.goto(origin)
+  await page.getByText('Durable message 0', { exact: true }).waitFor()
+  await emit('conversation-state', snapshot(false))
+  assert.ok((await page.evaluate(() => window.__liveFixture.urls())).some(url => url.includes('liveWindow=true')))
+  await idle()
+  const initialReads = reads
+  messages = messages.filter(row => row.id !== 'message-1').map(row => row.id === 'message-0' ? { ...row, content: 'Edited historical message' } : row)
+  messages.push({ ...messages.at(-1), id: 'message-new', content: 'New live message', createdAt: '2026-10-06T00:01:00Z' })
+  await emit('conversation-state', snapshot(false))
+  await emit('conversation-history-invalidated', { conversationId })
+  await page.getByText('Edited historical message', { exact: true }).waitFor()
+  await page.getByText('New live message', { exact: true }).waitFor()
+  assert.equal(await page.getByText('Durable message 1', { exact: true }).count(), 0)
+  await idle()
+  assert.equal(reads, initialReads + 1)
+  checks.push('Partial window reconciles old edits, deletions and simultaneous new rows through REST')
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  const heldReads = reads
+  for (let i = 0; i < 20; i++) await emit('conversation-history-invalidated', { conversationId })
+  assert.equal(reads, heldReads)
+  await held.fulfill({ json: messages }); held = null
+  await eventually(() => reads === heldReads + 1)
+  await idle()
+  checks.push('Invalidation burst retains one in-flight history read and one coalesced follow-up')
+  await emit('conversation-state', snapshot(true))
+  messages = messages.filter(row => row.id !== 'message-3')
+  await idle()
+  const beforeComplete = reads
+  await emit('conversation-state', snapshot(true))
+  await page.getByText('Durable message 3', { exact: true }).waitFor({ state: 'detached' })
+  await idle()
+  assert.equal(reads, beforeComplete + 1)
+  checks.push('Complete-window omission reconciles authoritative deletion without revoking newer local receipts')
+  await emit('conversation-state', snapshot(false))
+  const beforeReconnect = reads
+  await page.evaluate(() => window.__liveFixture.reconnect())
+  await eventually(() => reads === beforeReconnect + 1)
+  checks.push('Reconnect refreshes partial history even when the visible window has not changed')
+  fail = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor()
+  await page.getByText('Edited historical message', { exact: true }).waitFor()
+  fail = false
+  await emit('conversation-history-invalidated', { conversationId })
+  await page.getByRole('alert').filter({ hasText: 'Fixture history read failed' }).waitFor({ state: 'detached' })
+  checks.push('History failure is visible, retains loaded history and a later invalidation retries')
+  // A healthy stream continues applying during a slow canonical reconciliation.
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  messages.push({ ...messages.at(-1), id: 'while-held', content: 'Live row while history read waits', createdAt: '2026-10-06T00:02:00Z' })
+  await emit('conversation-state', snapshot(false))
+  await page.getByText('Live row while history read waits', { exact: true }).waitFor()
+  await held.fulfill({ json: messages }); held = null
+  await idle()
+  checks.push('Slow history reconciliation keeps healthy live durable updates visible')
+  // Failure of one sibling aborts the held read; a later invalidation can restart.
+  const abortedBefore = abortedHistoryReads.length
+  hold = true; failRuns = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  await page.getByRole('alert').filter({ hasText: 'Fixture sibling failure' }).waitFor()
+  await eventually(() => abortedHistoryReads.length > abortedBefore)
+  failRuns = false
+  await emit('conversation-history-invalidated', { conversationId })
+  await page.getByRole('alert').filter({ hasText: 'Fixture sibling failure' }).waitFor({ state: 'detached' })
+  await held.fulfill({ json: messages }).catch(() => {}); held = null
+  await idle()
+  checks.push('Failed batch aborts and settles a held sibling before retry')
+  // The first frame after reconnect may be partial even if the old one was complete.
+  await emit('conversation-state', snapshot(true)); await idle()
+  messages[0] = { ...messages[0], content: 'Offline historical edit' }
+  const beforeCompleteReconnect = reads
+  await page.evaluate(() => window.__liveFixture.reconnect())
+  await eventually(() => reads > beforeCompleteReconnect)
+  await emit('conversation-state', snapshot(false))
+  await page.getByText('Offline historical edit', { exact: true }).waitFor()
+  await idle()
+  checks.push('Complete-to-partial reconnect reconciles an invisible offline edit')
+  // Acknowledgement can arrive before an older complete durable frame.
+  const preAcknowledgement = structuredClone(snapshot(true))
+  await page.locator('#message').fill('Accepted local acknowledgement')
+  await page.getByRole('button', { name: 'Send', exact: true }).click()
+  await page.getByText('Accepted local acknowledgement', { exact: true }).waitFor()
+  hold = true
+  await emit('conversation-state', preAcknowledgement)
+  await eventually(() => held !== null)
+  await page.getByText('Accepted local acknowledgement', { exact: true }).waitFor()
+  await held.fulfill({ json: messages }); held = null
+  await idle()
+  await page.getByText('Accepted local acknowledgement', { exact: true }).waitFor()
+  fixtureRuns = [{ ...fixtureRuns[0], status: 'succeeded', completedAt: '2026-10-06T00:03:01Z' }]
+  await emit('conversation-state', snapshot(true)); await idle()
+  checks.push('Older complete durable frame cannot revoke a later accepted turn; canonical repair preserves it')
+  // Establish a fresh lifecycle with three successful summary boundaries and
+  // no immediate SSE: same-conversation Reload must retain the canonical rows.
+  fixtureRuns = []; fixtureSessions = []
+  fixtureCompactions = [0, 2, 5].map((index, ordinal) => ({ id: 'summary-' + ordinal, conversationId,
+    parentCompactionId: ordinal === 0 ? null : 'summary-' + (ordinal - 1), triggerRunId: null,
+    status: 'succeeded', cutoffKind: 'ordinary_turn', cutoffSourceId: messages[index].id,
+    sourceUnitCount: 1, sourceUsage: 100, outputUsage: 20, contextUsageBefore: 150, contextUsageAfter: 70,
+    contextUsageMaximum: 200, contextUsageUnit: 'tokens', archiveContent: 'Historical summary ' + ordinal,
+    recentContent: 'Recent summary ' + ordinal, error: null, createdAt: new Date(Date.parse(stamp) + index * 1000 + 500).toISOString(),
+    completedAt: new Date(Date.parse(stamp) + index * 1000 + 600).toISOString(),
+    providerName: 'Fixture provider', providerModel: 'fixture-model', active: ordinal === 2 }))
+  await emit('conversation-interactive-sessions', {})
+  await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
+  await page.locator('[data-transcript-key="message:accepted-local-message"]').waitFor()
+  await page.locator('[data-transcript-key="compaction:summary-2"]').waitFor()
+  checks.push('Same-conversation Reload loads canonical history while the new SSE baseline is delayed')
+  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await page.locator('[data-transcript-key="compaction:summary-1"]').waitFor()
+  await page.getByRole('button', { name: 'Load older history', exact: true }).click()
+  await page.locator('[data-transcript-key="compaction:summary-0"]').waitFor()
+  await emit('conversation-state', snapshot(false))
+  await emit('conversation-history-invalidated', { conversationId })
+  await idle()
+  await page.locator('[data-transcript-key="compaction:summary-0"]').waitFor()
+  await page.locator('[data-transcript-key="compaction:summary-1"]').waitFor()
+  checks.push('Background reconciliation preserves revealed summary pages and their paging authority')
+  const retainedSummary = fixtureCompactions[0]
+  fixtureCompactions = []
+  await emit('conversation-state', snapshot(true)); await idle()
+  // A runtime terminal heartbeat supersedes the running state in any buffered frame.
+  fixtureRuns = [{ id: 'heartbeat-run', ownerUserId: owner, conversationId, status: 'running', createdAt: stamp,
+    startedAt: stamp, completedAt: null, error: null, goalLedgerError: null, promptTokens: null, completionTokens: null,
+    totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+    providerId: 'provider-a', providerName: 'Fixture provider', providerModel: 'fixture-model', providerReasoningEffort: null }]
+  const running = { sessionId: 'heartbeat-session', agentId, runId: 'heartbeat-run', command: 'bash', status: 'running',
+    exitCode: null, outputBytes: 5, rows: 24, columns: 80, startedAt: stamp, completedAt: null, error: null }
+  fixtureSessions = [running]
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  await emit('conversation-state', snapshot(false))
+  fixtureSessions = [{ ...running, status: 'succeeded', exitCode: 0, completedAt: '2026-10-06T00:02:00Z' }]
+  await emit('conversation-interactive-sessions', { conversationId, agentId, interactiveSessions: fixtureSessions })
+  await page.getByRole('button', { name: /Runtime .*open inspector/ }).click()
+  await page.getByRole('heading', { name: 'Interactive terminals · 0 active' }).waitFor()
+  await held.fulfill({ json: messages }); held = null
+  await idle()
+  await page.getByRole('heading', { name: 'Interactive terminals · 0 active' }).waitFor()
+  await emit('conversation-interactive-sessions', { conversationId, agentId, interactiveSessions: [{ ...running, runId: 'foreign-run' }] })
+  await page.getByRole('alert').filter({ hasText: 'invalid response; reconnecting' }).waitFor()
+  checks.push('Terminal heartbeat survives pending history; foreign-run heartbeat visibly reconnects')
+  // Let the bounded invalid-response reconnect restore its conversation stream.
+  await page.waitForFunction(() => window.__liveFixture.urls().some(url => url.includes('liveWindow=true')))
+  await idle()
+  // An invariant failure owns the lifecycle: a queued repair must not later
+  // clear its diagnosis or start another automatic read after physical abort.
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  const beforeFatal = reads
+  await emit('conversation-history-invalidated', { conversationId })
+  fixtureCompactions = [{ ...retainedSummary, status: 'failed', archiveContent: null, recentContent: null,
+    outputUsage: null, contextUsageAfter: null, error: 'Contradictory fixture receipt', active: false }]
+  await emit('conversation-state', snapshot(false))
+  await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
+  await held.fulfill({ json: messages }).catch(() => {}); held = null
+  await idle()
+  assert.equal(reads, beforeFatal)
+  await page.getByRole('alert').filter({ hasText: 'conflicting terminal outcomes' }).waitFor()
+  assert.equal((await page.evaluate(() => window.__liveFixture.urls())).filter(url => url.includes('liveWindow=true')).length, 0)
+  checks.push('Conflicting terminal receipt aborts and joins repair, suppresses queued retries and retains fatal diagnosis')
+  fixtureCompactions = []
+  await page.getByRole('button', { name: 'Reload conversation', exact: true }).click()
+  await page.locator('[data-transcript-key="message:accepted-local-message"]').waitFor()
+  await idle()
+  hold = true
+  await emit('conversation-history-invalidated', { conversationId })
+  await eventually(() => held !== null)
+  await page.getByRole('button', { name: 'Other fixture', exact: true }).click()
+  await held.fulfill({ json: [{ ...messages[0], content: 'Stale navigation result' }] }).catch(() => {})
+  held = null
+  assert.equal(await page.getByText('Stale navigation result', { exact: true }).count(), 0)
+  checks.push('Conversation switch aborts pending history and rejects a late response')
+  assert.deepEqual(errors, [])
+  console.log(JSON.stringify({ checks, reads, browser: browser.version(), productionBuild: true }, null, 2))
+} catch (error) { failures.push(error) } finally {
+  const cleanup = await Promise.allSettled([browser?.close(), server ? new Promise((resolve, reject) => server.httpServer.close(error => error ? reject(error) : resolve())) : undefined,
+    fs.rm(output, { recursive: true, force: true })])
+  for (const result of cleanup) if (result.status === 'rejected') failures.push(result.reason)
+}
+if (failures.length) throw new AggregateError(failures, 'Live snapshot checks failed.')

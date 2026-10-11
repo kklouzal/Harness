@@ -482,6 +482,17 @@ export type GoalLedgerDeploymentStatus = {
   providerModel: string | null
 }
 
+/** Every listed collection is a complete conversation or an explicitly bounded suffix.
+ * Partial history is reconciled through REST after durable invalidation. */
+export type ConversationLiveCoverage = {
+  messagesComplete: boolean
+  reasoningComplete: boolean
+  runsComplete: boolean
+  toolsComplete: boolean
+  compactionsComplete: boolean
+  historyComplete: boolean
+}
+
 export type ConversationState = {
   conversationId: string
   agentId: string
@@ -494,4 +505,5 @@ export type ConversationState = {
   interactiveSessions: InteractiveSession[]
   compactions: ConversationCompaction[]
   goalLedger: ConversationGoalLedger | null
+  coverage?: ConversationLiveCoverage
 }

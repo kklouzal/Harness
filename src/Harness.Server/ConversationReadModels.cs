@@ -161,13 +161,18 @@ internal static class ToolOutputColumns
 {
     internal const int InlineWindowSeconds = 120;
 
-    private static string Omitted(string alias) =>
-        $"({alias}.status = 'succeeded' AND {alias}.completed_at < statement_timestamp() - interval '{InlineWindowSeconds} seconds')";
+    private static string Omitted(string alias, bool transactionTime) =>
+        $"({alias}.status = 'succeeded' AND {alias}.completed_at < {(transactionTime ? "transaction_timestamp()" : "statement_timestamp()")} - interval '{InlineWindowSeconds} seconds')";
 
     /// <summary>Columns 13-14 (stdout, stderr).</summary>
-    internal static string Output(string alias, bool include) => include
+    internal static string Output(string alias, bool include, bool transactionTime = false) => include
         ? $"{alias}.stdout, {alias}.stderr"
-        : $"CASE WHEN {Omitted(alias)} THEN NULL ELSE {alias}.stdout END, CASE WHEN {Omitted(alias)} THEN NULL ELSE {alias}.stderr END";
+        : $"CASE WHEN {Omitted(alias, transactionTime)} THEN NULL ELSE {alias}.stdout END, CASE WHEN {Omitted(alias, transactionTime)} THEN NULL ELSE {alias}.stderr END";
+
+    // The live byte preflight must measure exactly the same omitted/inline policy.
+    internal static string Bytes(string alias, bool include, bool transactionTime = false) => include
+        ? $"octet_length({alias}.stdout)+octet_length({alias}.stderr)"
+        : $"CASE WHEN {Omitted(alias, transactionTime)} THEN 0 ELSE octet_length({alias}.stdout)+octet_length({alias}.stderr) END";
 
     /// <summary>Columns 20-21 (UTF-8 sizes of stdout, stderr; octet_length reads the stored length).</summary>
     internal static string Sizes(string alias, bool include) =>
