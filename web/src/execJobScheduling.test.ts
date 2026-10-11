@@ -6,6 +6,7 @@ import type { ExecJob, ExecJobScheduling } from './appTypes.ts'
 import { decodeExecJobScheduling, decodeExecJobsScheduling, execJobReadiness, ExecJobSchedulingDecodeError } from './execJobScheduling.ts'
 import { reconcileExecJobs, RuntimeInspector } from './execJobs.ts'
 import { createExecJobActions } from './execJobActions.ts'
+import { ApiError } from './appApi.ts'
 
 const stamp = '2026-10-06T01:00:00Z'
 const capacity = { finiteRunning: 2, finiteLimit: 2, serviceRunning: 2, serviceLimit: 2,
@@ -100,6 +101,91 @@ test('actual settlement handler keeps its confirmed acknowledgment when canonica
   assert.equal(reads, 1)
   assert.match(notice, /Process settlement confirmed/)
   assert.match(error, /confirmed.*Controlled refresh failure/)
+})
+
+test('cancellation conflict reports canonical refresh failures and rejects a different job without repeating the write', async () => {
+  for (const wrongIdentity of [false, true]) {
+    let writes = 0, reads = 0, error = '', applied = false, busy: string | null = null
+    const { cancelExecJob } = createExecJobActions({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
+      selectedConversationIdRef: { current: 'conversation-a' },
+      setCancellingExecJobId(value) { busy = value }, setExecJobNotice() {},
+      setExecJobError(value) { error = value ?? '' },
+      setExecJobs() { applied = true },
+      async api<T>(_path: string, init?: RequestInit) {
+        if (init?.method === 'POST') { writes++; throw new ApiError('Already terminal.', 409) }
+        reads++
+        if (wrongIdentity) return { ...queued, id: 'other-job', status: 'cancelled', completedAt: stamp } as T
+        throw new Error('Controlled refresh failure')
+      },
+    })
+    await cancelExecJob(queued)
+    assert.equal(writes, 1)
+    assert.equal(reads, 1)
+    assert.equal(applied, false)
+    assert.equal(busy, null)
+    assert.match(error, /already terminal.*canonical state refresh failed/)
+    assert.match(error, /cancellation was not repeated/)
+    if (!wrongIdentity) assert.match(error, /Controlled refresh failure/)
+  }
+})
+
+test('successful canonical cancellation-conflict refresh clears the pending error and preserves the returned job', async () => {
+  const durable: ExecJob = { ...queued, status: 'succeeded', completedAt: stamp, exitCode: 0 }
+  let jobs = [queued], error: string | null = null, notice = '', writes = 0, reads = 0
+  const { cancelExecJob } = createExecJobActions({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
+    selectedConversationIdRef: { current: 'conversation-a' }, setCancellingExecJobId() {},
+    setExecJobError(value) { error = value }, setExecJobNotice(value) { notice = value?.text ?? '' },
+    setExecJobs(update) { jobs = update(jobs) },
+    async api<T>(_path: string, init?: RequestInit) {
+      if (init?.method === 'POST') { writes++; throw new ApiError('Already terminal.', 409) }
+      reads++; return durable as T
+    },
+  })
+  await cancelExecJob(queued)
+  assert.equal(writes, 1)
+  assert.equal(reads, 1)
+  assert.equal(error, null)
+  assert.equal(jobs[0], durable)
+  assert.match(notice, /durable state was refreshed/)
+})
+
+test('cancellation acknowledgment for a different job is not applied', async () => {
+  let writes = 0, error = '', applied = false
+  const { cancelExecJob } = createExecJobActions({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
+    selectedConversationIdRef: { current: 'conversation-a' }, setCancellingExecJobId() {}, setExecJobNotice() {},
+    setExecJobError(value) { error = value ?? '' }, setExecJobs() { applied = true },
+    async api<T>(_path: string, init?: RequestInit) {
+      assert.equal(init?.method, 'POST')
+      writes++; return { ...queued, id: 'other-job', status: 'cancelled', completedAt: stamp } as T
+    },
+  })
+  await cancelExecJob(queued)
+  assert.equal(writes, 1)
+  assert.equal(applied, false)
+  assert.match(error, /Cancellation was acknowledged.*metadata was invalid/)
+})
+
+test('late cancellation-conflict refresh failures do not modify the next conversation', async () => {
+  const selected = { current: 'conversation-a' }
+  let rejectRefresh: ((reason: Error) => void) | undefined
+  let error = '', writes = 0
+  const { cancelExecJob } = createExecJobActions({ selectedConversationId: 'conversation-a', cancellingExecJobId: null,
+    selectedConversationIdRef: selected, setCancellingExecJobId() {}, setExecJobNotice() {},
+    setExecJobError(value) { error = value ?? '' }, setExecJobs() { throw new Error('Late state must not apply') },
+    async api<T>(_path: string, init?: RequestInit) {
+      if (init?.method === 'POST') { writes++; throw new ApiError('Already terminal.', 409) }
+      return new Promise<T>((_resolve, reject) => { rejectRefresh = reject })
+    },
+  })
+  const pending = cancelExecJob(queued)
+  await new Promise<void>((resolve) => setImmediate(resolve))
+  assert.ok(rejectRefresh)
+  selected.current = 'conversation-b'
+  error = 'The next conversation error.'
+  rejectRefresh(new Error('Controlled late failure'))
+  await pending
+  assert.equal(writes, 1)
+  assert.equal(error, 'The next conversation error.')
 })
 
 test('a stale terminal observation cannot revoke durable process-settlement proof', () => {

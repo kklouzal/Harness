@@ -334,7 +334,8 @@ internal sealed class CodexProviderAdapter(
                 await request.ToolCallStartedCallback(
                     new HarnessToolCallStart(call.CallId, call.Tool));
             var toolResult = await request.ToolCallback!(
-                new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText()),
+                new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText())
+                { OversizedArgumentBytes = call.OversizedArgumentBytes },
                 token);
             if (toolResult is null)
                 throw new InvalidOperationException("Provider tool callback returned no result.");
@@ -354,7 +355,8 @@ internal sealed class CodexProviderAdapter(
                     new HarnessToolCallStart(call.CallId, call.Tool));
             var toolResult = await request.OrderedToolCallback!(
                 new HarnessToolInvocation(
-                    new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText()),
+                    new HarnessToolCall(call.CallId, call.Tool, call.Arguments.GetRawText())
+                    { OversizedArgumentBytes = call.OversizedArgumentBytes },
                     precedingOutput.Select(item =>
                         new HarnessOutputItem(item.Reasoning, item.Text)).ToArray()),
                 token);

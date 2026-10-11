@@ -785,10 +785,24 @@ internal sealed class CodexAppServerRuntime(
                         if (!seenToolCallIds.Add(toolCall.CallId))
                             throw new CodexAppServerProtocolException(
                                 "Codex app-server repeated a dynamic-tool call ID.");
-                        if (Encoding.UTF8.GetByteCount(toolCall.Arguments.GetRawText())
-                            > HarnessProviderLimits.MaxToolArgumentsBytes)
+                        if (toolCall.Arguments.ValueKind == JsonValueKind.Undefined)
                             throw new CodexAppServerProtocolException(
-                                $"Codex app-server tool arguments exceeded the {HarnessProviderLimits.MaxToolArgumentsBytes}-byte limit.");
+                                "Codex app-server omitted dynamic-tool arguments.");
+                        var argumentBytes = Encoding.UTF8.GetByteCount(toolCall.Arguments.GetRawText());
+                        if (argumentBytes > HarnessProviderLimits.MaxToolArgumentsBytes)
+                        {
+                            // Preserve the trustworthy call identity and ordered output,
+                            // but keep none of the oversized text in Core's durable call.
+                            // The existing admission path records and answers this failed
+                            // call, letting Codex correct it without restarting the turn.
+                            using var omittedArguments = JsonDocument.Parse(
+                                HarnessToolCall.OversizedArgumentsPlaceholder(argumentBytes));
+                            toolCall = toolCall with
+                            {
+                                Arguments = omittedArguments.RootElement.Clone(),
+                                OversizedArgumentBytes = argumentBytes
+                            };
+                        }
                     }
                     catch (CodexAppServerProtocolException)
                     {

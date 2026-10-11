@@ -40,6 +40,7 @@ export function createExecJobActions(environment: ExecJobActionEnvironment) {
       if (selectedConversationIdRef.current === conversationId) {
         try {
           const receipt = decodeExecJobScheduling(cancelled)
+          if (receipt.id !== job.id) throw new ExecJobSchedulingDecodeError()
           setExecJobs((current) => reconcileExecJobs(current, [receipt]))
         } catch (reason) {
           if (!(reason instanceof ExecJobSchedulingDecodeError)) throw reason
@@ -57,10 +58,14 @@ export function createExecJobActions(environment: ExecJobActionEnvironment) {
           try {
             const durable = decodeExecJobScheduling(await api<unknown>(execJobDetailPath(conversationId, job.id)))
             if (selectedConversationIdRef.current === conversationId) {
+              if (durable.id !== job.id) throw new ExecJobSchedulingDecodeError()
               setExecJobs((current) => reconcileExecJobs(current, [durable]))
+              setExecJobError(null)
+              setExecJobNotice({ conversationId, jobId: job.id, text: 'This job is already terminal. Its durable state was refreshed.' })
             }
-          } catch {
-            // SSE remains the durable reconciliation path if the one-shot refresh fails.
+          } catch (refreshReason) {
+            if (selectedConversationIdRef.current === conversationId)
+              setExecJobError(`This job is already terminal, but canonical state refresh failed: ${refreshReason instanceof Error ? refreshReason.message : 'unavailable'}. The cancellation was not repeated.`)
           }
         } else {
           setExecJobError(reason instanceof Error ? reason.message : 'Could not cancel background job.')

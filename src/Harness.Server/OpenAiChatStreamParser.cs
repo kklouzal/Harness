@@ -146,7 +146,7 @@ internal static class OpenAiChatStreamParser
                     throw Protocol(providerLabel, "returned an incomplete function tool call.");
                 if (!ids.Add(call.Id)) throw Protocol(providerLabel, $"returned duplicate tool-call ID '{Bound(call.Id)}'.");
                 result.Add(call.Oversized
-                    ? new ProviderToolCall(call.Id, call.Name, OversizedArgumentsPlaceholder(call.ArgumentBytes), call.ArgumentBytes)
+                    ? new ProviderToolCall(call.Id, call.Name, HarnessToolCall.OversizedArgumentsPlaceholder(call.ArgumentBytes), call.ArgumentBytes)
                     : new ProviderToolCall(call.Id, call.Name, call.Arguments.ToString()));
             }
             return new ProviderTurn(
@@ -907,7 +907,5 @@ internal static class OpenAiChatStreamParser
     // JSON string that records the omission, not the provider's text.
     internal sealed record ProviderToolCall(string Id, string Name, string ArgumentsJson, int? OversizedArgumentBytes = null);
 
-    internal static string OversizedArgumentsPlaceholder(int receivedBytes) => JsonSerializer.Serialize(
-        $"Harness did not keep these tool arguments: {receivedBytes} bytes exceeded the {MaxToolArgumentsBytes}-byte limit.");
     internal sealed record ProviderToolCallStart(string Id, string Name);
 }
