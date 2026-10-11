@@ -430,13 +430,16 @@ internal interface IProviderPromptMetricsCapability
         HarnessToolChoice toolChoice,
         IReadOnlyList<HarnessToolDefinition> tools,
         HarnessPromptMeasurementOptions options,
-        CancellationToken cancellationToken) =>
-        options.ReasoningEffort is null
-            ? ReferenceEquals(tools, HarnessToolCatalog.All)
-                ? CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken)
-                : CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken)
-            : throw new UnsupportedProviderCapabilityException(
+        CancellationToken cancellationToken)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.ReasoningEffort is not null)
+            throw new UnsupportedProviderCapabilityException(
                 provider.Type, "Exact counting with reasoning-effort selection");
+        return ReferenceEquals(tools, HarnessToolCatalog.All)
+            ? CountPromptTokensAsync(provider, messages, toolChoice, cancellationToken)
+            : CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken);
+    }
 
     Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
@@ -447,8 +450,12 @@ internal interface IProviderPromptMetricsCapability
         ProviderConfig provider,
         IReadOnlyList<HarnessMessage> messages,
         HarnessTextCompletionOptions options,
-        CancellationToken cancellationToken) =>
-        CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        CancellationToken cancellationToken)
+    {
+        ProviderCompletionOptionsContract.RequireDefault(
+            provider.Type, options, "Exact counting with explicit completion options");
+        return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+    }
 }
 
 internal sealed record HarnessPromptMeasurementOptions(string? ReasoningEffort = null);
@@ -472,9 +479,35 @@ internal interface IProviderTextCompletionCapability
         int maxResponseBytes,
         HarnessPromptCaching promptCaching,
         HarnessTextCompletionOptions options,
-        CancellationToken cancellationToken) => CompleteNonStreamingAsync(
+        CancellationToken cancellationToken)
+    {
+        ProviderCompletionOptionsContract.RequireDefault(
+            provider.Type, options, "Text completion with explicit completion options");
+        return CompleteNonStreamingAsync(
             provider, messages, maxCompletionTokens, temperature, maxResponseBytes,
             promptCaching, cancellationToken);
+    }
+}
+
+internal static class ProviderCompletionOptionsContract
+{
+    // The basic overload has no channel for explicit request policy. A provider
+    // supporting these controls must implement the options overload itself.
+    internal static void RequireDefault(
+        string providerType, HarnessTextCompletionOptions options, string capability)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options is not
+            {
+                EnableThinking: null,
+                JsonSchema: null,
+                Function: null,
+                AdditionalFunction: null,
+                ThinkingTokenBudget: null,
+                RequestLane: HarnessProviderRequestLane.BackgroundMaintenance
+            })
+            throw new UnsupportedProviderCapabilityException(providerType, capability);
+    }
 }
 
 // Marker capability: the provider enforces caller-supplied JSON schemas for
