@@ -167,6 +167,198 @@ public sealed class CodexProviderAdapterTests
             ProviderTypes.Codex, out _));
     }
 
+    [Theory]
+    [InlineData("none", false, null)]
+    [InlineData("future-default", true, null)]
+    [InlineData("none", true, null)]
+    [InlineData("high", true, "high")]
+    public async Task NativeCatalogDefaultsRemainIndependentOfSelectableUiChoices(
+        string nativeDefault, bool advertiseHigh, string? selectableDefault)
+    {
+        CodexAppServerProtocol.ReasoningEffortOption[] efforts = advertiseHigh
+            ? [new("high", "High")]
+            : [];
+        var nativeModel = new CodexAppServerProtocol.Model(
+            "native-model", "native-model", null, null, null, "Native model",
+            "Model description", null, false, efforts, nativeDefault,
+            ["text"], true, null, [], [], null, true);
+        var accountService = new MutableAccountService
+        {
+            Status = new("chatgpt", null, null, false, false, "test-runtime"),
+            Models = [nativeModel]
+        };
+
+        var model = Assert.Single(await CodexProviderAdapter.ListVisibleTextModelsAsync(
+            accountService, TimeSpan.FromSeconds(5), TestContext.Current.CancellationToken));
+
+        Assert.Equal("native-model", model.Id);
+        Assert.Equal(efforts.Select(effort => effort.ReasoningEffort), model.SupportedReasoningEfforts);
+        Assert.DoesNotContain("none", model.SupportedReasoningEfforts!);
+        Assert.DoesNotContain("future-default", model.SupportedReasoningEfforts!);
+        Assert.Equal(selectableDefault, model.DefaultReasoningEffort);
+        Assert.Equal(nativeDefault, nativeModel.DefaultReasoningEffort);
+        var normalized = Assert.Single(ProviderModelCatalogContract.Normalize([model]));
+        Assert.Equal(selectableDefault, normalized.DefaultReasoningEffort);
+        Assert.Equal(model.SupportedReasoningEfforts, normalized.SupportedReasoningEfforts);
+    }
+
+    [Theory]
+    [InlineData("text-only", false)]
+    [InlineData("text-only-native", false)]
+    [InlineData("image-enabled", true)]
+    [InlineData("image-enabled-native", true)]
+    [InlineData("hidden-text-only", false)]
+    [InlineData("not-declared", true)]
+    public async Task NativeModelVisualSupportUsesSelectedIdentityAndDeclaredModalities(
+        string selectedModel, bool images)
+    {
+        var service = new MutableAccountService
+        {
+            Status = new("chatgpt", null, null, false, false, "test-runtime"),
+            Models =
+            [
+                NativeSupportModel("text-only", "text-only-native", ["text"]),
+                NativeSupportModel("image-enabled", "image-enabled-native", ["text", "image"]),
+                NativeSupportModel("hidden-text-only", "hidden-text-only-native", ["text"], hidden: true),
+                NativeSupportModel("empty-inputs", "empty-inputs-native", []),
+                NativeSupportModel("image-only", "image-only-native", ["image"])
+            ]
+        };
+        var adapter = new CodexProviderAdapter(new RecordingRuntime(),
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, selectedModel, TimeSpan.FromSeconds(5), true, 0);
+
+        var support = await adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken);
+
+        Assert.Equal(images, support.Images);
+        Assert.False(support.Videos);
+        Assert.Equal(ProviderReasoningReplayPolicy.Unknown, support.ReplayPolicy);
+        Assert.True(Assert.Single(service.IncludeHiddenRequests));
+        var publicModels = await adapter.ListModelsAsync(provider, TestContext.Current.CancellationToken);
+        Assert.Equal(["text-only", "image-enabled"], publicModels.Select(model => model.Id));
+        Assert.False(service.IncludeHiddenRequests[^1]);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeModelWithoutDeclaredTextInputRejectsAdmissionBeforeExecution(bool imageOnly)
+    {
+        var service = new MutableAccountService
+        {
+            Status = new("chatgpt", null, null, false, false, "test-runtime"),
+            Models = [NativeSupportModel("no-text", "no-text-native", imageOnly ? ["image"] : [])]
+        };
+        var runtime = new RecordingRuntime();
+        var adapter = new CodexProviderAdapter(runtime,
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, "no-text", TimeSpan.FromSeconds(5), true, 0);
+
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+            adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken));
+        Assert.Null(runtime.Execution);
+    }
+
+    [Fact]
+    public async Task NativeModelVisualSupportRejectsAmbiguousIdAndNameInsteadOfChoosingOne()
+    {
+        var service = new MutableAccountService
+        {
+            Status = new("chatgpt", null, null, false, false, "test-runtime"),
+            Models =
+            [
+                NativeSupportModel("first", "shared", ["text"]),
+                NativeSupportModel("shared", "second", ["text", "image"])
+            ]
+        };
+        var adapter = new CodexProviderAdapter(new RecordingRuntime(),
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, "shared", TimeSpan.FromSeconds(5), true, 0);
+
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken));
+    }
+
+    [Fact]
+    public async Task NativeModelVisualSupportPreservesUnknownTransportAndCallerCancellation()
+    {
+        var adapter = new CodexProviderAdapter(new RecordingRuntime(),
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"));
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, "not-declared", TimeSpan.FromSeconds(5), true, 0);
+        var support = await adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken);
+        Assert.True(support.Images);
+        Assert.False(support.Videos);
+        Assert.Equal(ProviderReasoningReplayPolicy.Unknown, support.ReplayPolicy);
+        using var cancellation = new CancellationTokenSource();
+        cancellation.Cancel();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() =>
+            adapter.GetModelSupportAsync(provider, cancellation.Token));
+    }
+
+    [Fact]
+    public async Task NativeModelVisualSupportReportsCatalogFailureInsteadOfInventingSupport()
+    {
+        var service = new MutableAccountService
+        {
+            Status = new("chatgpt", null, null, false, false, "test-runtime"),
+            ModelFailure = new TimeoutException("Synthetic model catalog deadline")
+        };
+        var adapter = new CodexProviderAdapter(new RecordingRuntime(),
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, "text-only", TimeSpan.FromSeconds(5), true, 0);
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+            adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken));
+    }
+
+    [Theory]
+    [InlineData("id", true)]
+    [InlineData("id", false)]
+    [InlineData("name", true)]
+    [InlineData("name", false)]
+    [InlineData("modality", true)]
+    [InlineData("modality", false)]
+    [InlineData("default", true)]
+    [InlineData("default", false)]
+    public async Task NativeModelSupportRejectsUnpersistableMetadataBeforeUnknownFallback(
+        string field, bool nul)
+    {
+        // CLI attribute strings encode UTF-8 and repair an unpaired surrogate.
+        // Construct the UTF-16 hazard in the test body so the boundary sees it.
+        var invalidCharacter = nul ? '\0' : '\ud800';
+        var invalid = "invalid" + invalidCharacter + "value";
+        var model = NativeSupportModel("valid-model", "valid-name", ["text"]);
+        model = field switch
+        {
+            "id" => model with { Id = invalid },
+            "name" => model with { ModelName = invalid },
+            "modality" => model with { InputModalities = ["text", invalid] },
+            "default" => model with { DefaultReasoningEffort = invalid },
+            _ => throw new ArgumentOutOfRangeException(nameof(field))
+        };
+        var service = new MutableAccountService
+        {
+            Status = new("chatgpt", null, null, false, false, "test-runtime"),
+            Models = [model]
+        };
+        var adapter = new CodexProviderAdapter(new RecordingRuntime(),
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.149.0"), service);
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, "not-declared", TimeSpan.FromSeconds(5), true, 0);
+
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken));
+    }
+
+    private static CodexAppServerProtocol.Model NativeSupportModel(
+        string id, string name, IReadOnlyList<string> modalities, bool hidden = false) =>
+        new(id, name, null, null, null, "Native model", "Model description", null,
+            hidden, [], "none", modalities, true, null, [], [], null, false);
+
     [Fact]
     public async Task ExecutesResumedNativeTurnWithOrderedMessagesToolsIdsDeltasAndNullableUsage()
     {
@@ -503,6 +695,9 @@ public sealed class CodexProviderAdapterTests
     private sealed class MutableAccountService : ICodexAccountService
     {
         internal required CodexAccountStatus Status { get; set; }
+        internal IReadOnlyList<CodexAppServerProtocol.Model>? Models { get; init; }
+        internal Exception? ModelFailure { get; init; }
+        internal List<bool?> IncludeHiddenRequests { get; } = [];
 
         public Task<CodexAccountStatus> ReadAccountAsync(
             CancellationToken cancellationToken = default) => Task.FromResult(Status);
@@ -511,7 +706,15 @@ public sealed class CodexProviderAdapterTests
             string? cursor = null,
             uint? limit = null,
             bool? includeHidden = null,
-            CancellationToken cancellationToken = default) => throw new NotSupportedException();
+            CancellationToken cancellationToken = default)
+        {
+            IncludeHiddenRequests.Add(includeHidden);
+            if (ModelFailure is { } failure)
+                return Task.FromException<CodexAppServerProtocol.ModelListResponse>(failure);
+            return Models is { } models
+                ? Task.FromResult(new CodexAppServerProtocol.ModelListResponse(models, null))
+                : throw new NotSupportedException();
+        }
 
         public Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(
             CancellationToken cancellationToken = default) => throw new NotSupportedException();

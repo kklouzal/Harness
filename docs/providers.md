@@ -197,6 +197,20 @@ in-place edit of installed TensorFold dependencies.
 
 The shipped image pins `codex-cli 0.149.0`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.
 
+Native model defaults and selectable effort lists are independent. A visible text model can
+have no selectable efforts while its native policy defaults to `none`, or use a default
+outside its advertised choices. Harness keeps that model and exposes the catalog's
+`defaultReasoningEffort` only when it names a selectable choice; otherwise that UI field is
+null. **Provider default** still restores the native policy and does not invent a selectable
+`none` or `off` level.
+
+Image admission resolves the selected native model's declared input modalities before media
+read or transmission, including hidden models when explicitly configured. Known text-only
+models reject image input; a model with no declared text input rejects Harness chat admission,
+and native video input is unsupported. Missing model metadata retains
+transport capability without claiming a model capability, while malformed or unavailable
+catalog metadata remains an explicit failure.
+
 Continuation fingerprints include the relevant account, model, instructions, tool definitions and configuration. Durable account identity permits continuation across normal restarts; unidentifiable credential scope stays conservative. A failed/cancelled turn invalidates its continuation without necessarily killing a healthy shared transport. Logout, process exit or actual transport corruption has separate lifecycle handling.
 
 Provider inactivity timeout pauses while Core owns a tool callback; caller cancellation still applies. Do not use this to infer an unlimited wall-clock runtime, guaranteed external cancellation, or exactly-once effects. Explicit `context_compact` uses the existing acknowledged checkpoint; ordinary skill/goal changes do not request a new thread or interrupt loop.

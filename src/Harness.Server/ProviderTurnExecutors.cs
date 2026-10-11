@@ -63,6 +63,34 @@ internal sealed class CodexProviderAdapter(
     public IProviderTurnExecutor TurnExecutor => this;
     public bool SupportsImageToolResults => true;
 
+    public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (provider.Type != ProviderType)
+            throw new ArgumentException("Provider type does not match this executor.", nameof(provider));
+        if (accountService is null)
+            return new(SupportsImageToolResults, false);
+
+        var models = await CodexFailureBoundary.InvokeAsync(
+            () => ListVisibleTextModelsAsync(accountService, provider.RequestTimeout,
+                cancellationToken, includeHidden: true, includeNonText: true),
+            "Codex model support is unavailable.", cancellationToken);
+        var matches = models.Where(model =>
+            string.Equals(model.Id, provider.Model, StringComparison.Ordinal)
+            || string.Equals(model.Name, provider.Model, StringComparison.Ordinal)).Take(2).ToArray();
+        if (matches.Length > 1)
+            throw new CodexAppServerProtocolException(
+                "Codex model identifier matches multiple catalog entries.");
+        if (matches.Length == 1 && !matches[0].InputModalities!.Contains("text", StringComparer.Ordinal))
+            throw new ProviderUnavailableException(
+                "The selected Codex model does not support the text input required by Harness.");
+        // Missing metadata retains transport support without claiming model proof.
+        // Native continuation owns reasoning replay; video is not a native input.
+        return new(matches.Length == 0 || matches[0].InputModalities!.Contains("image", StringComparer.Ordinal),
+            false, ProviderReasoningReplayPolicy.Unknown);
+    }
+
     public async Task<ProviderAuthenticationStatus> GetAuthenticationStatusAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken)
@@ -203,7 +231,9 @@ internal sealed class CodexProviderAdapter(
     internal static async Task<IReadOnlyList<ProviderModel>> ListVisibleTextModelsAsync(
         ICodexAccountService accountService,
         TimeSpan requestTimeout,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool includeHidden = false,
+        bool includeNonText = false)
     {
         const int maxModels = 1_000;
         const int maxPages = 32;
@@ -216,7 +246,7 @@ internal sealed class CodexProviderAdapter(
         for (var page = 0; page < maxPages; page++)
         {
             var response = await accountService.ListModelsAsync(
-                cursor, (uint)(maxModels - ids.Count), false, timeout.Token);
+                cursor, (uint)(maxModels - ids.Count), includeHidden, timeout.Token);
             if (response.Data is null)
                 throw new CodexAppServerProtocolException("Codex app-server returned invalid model metadata.");
             foreach (var model in response.Data)
@@ -225,6 +255,7 @@ internal sealed class CodexProviderAdapter(
                     || string.IsNullOrWhiteSpace(model.Id)
                     || model.Id != model.Id.Trim()
                     || model.Id.Length > ProviderConfig.MaxModelLength
+                    || !TextBounds.IsPersistable(model.Id)
                     || !ValidOptionalCatalogText(model.ModelName, ProviderConfig.MaxModelLength)
                     || !ValidOptionalCatalogText(model.DisplayName, 500)
                     || !ValidOptionalCatalogText(model.Description, 10_000)
@@ -237,18 +268,21 @@ internal sealed class CodexProviderAdapter(
                     || !ValidCatalogStrings(
                         model.SupportedReasoningEfforts.Select(option => option.ReasoningEffort), 100)
                     || !ValidOptionalCatalogText(model.DefaultReasoningEffort, 100)
-                    || model.DefaultReasoningEffort is not null
-                    && !model.SupportedReasoningEfforts.Any(option => string.Equals(
-                        option.ReasoningEffort, model.DefaultReasoningEffort,
-                        StringComparison.Ordinal))
                     || !ids.Add(model.Id))
                     throw new CodexAppServerProtocolException(
                         "Codex app-server model catalog exceeded its limit or contained invalid or duplicate models.");
-                if (!model.Hidden && model.InputModalities.Contains("text", StringComparer.Ordinal))
+                if ((includeHidden || !model.Hidden)
+                    && (includeNonText || model.InputModalities.Contains("text", StringComparer.Ordinal)))
                 {
                     if (model.IsDefault && models.Any(item => item.IsDefault == true))
                         throw new CodexAppServerProtocolException(
                             "Codex app-server model catalog contained multiple default models.");
+                    // Native defaults and selectable efforts are independent (pinned
+                    // openai_models.rs:790-803). The shared UI default describes a
+                    // selectable choice; null selection restores the native policy.
+                    var selectableDefault = model.SupportedReasoningEfforts.Any(option =>
+                        string.Equals(option.ReasoningEffort, model.DefaultReasoningEffort,
+                            StringComparison.Ordinal)) ? model.DefaultReasoningEffort : null;
                     models.Add(new ProviderModel(
                         model.Id,
                         Name: model.ModelName,
@@ -257,7 +291,7 @@ internal sealed class CodexProviderAdapter(
                         InputModalities: model.InputModalities.ToArray(),
                         SupportedReasoningEfforts: model.SupportedReasoningEfforts
                             .Select(option => option.ReasoningEffort).ToArray(),
-                        DefaultReasoningEffort: model.DefaultReasoningEffort,
+                        DefaultReasoningEffort: selectableDefault,
                         IsDefault: model.IsDefault));
                 }
             }
@@ -276,13 +310,15 @@ internal sealed class CodexProviderAdapter(
     }
 
     private static bool ValidOptionalCatalogText(string? value, int maximum) =>
-        value is null || value.Length is > 0 && value.Length <= maximum
+        value is null || TextBounds.IsPersistable(value)
+            && value.Length is > 0 && value.Length <= maximum
             && value == value.Trim();
 
     private static bool ValidCatalogStrings(IEnumerable<string?> values, int maximum)
     {
         var seen = new HashSet<string>(StringComparer.Ordinal);
         return values.All(value => value is not null
+            && TextBounds.IsPersistable(value)
             && value.Length is > 0 && value.Length <= maximum
             && value == value.Trim() && seen.Add(value));
     }
