@@ -229,6 +229,23 @@ public sealed class ToolPairAccountingTests
         }
         public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
             CancellationToken cancellationToken) => Task.FromResult(1 + HarnessTranscript.MeasureUtf8(messages));
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            // The synthetic counter/result supports only the fixture's background
+            // plain-text summary mode with thinking disabled and no other controls.
+            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        }
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature,
+            int maxResponseBytes, HarnessPromptCaching promptCaching,
+            HarnessTextCompletionOptions options, CancellationToken cancellationToken)
+        {
+            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            return CompleteNonStreamingAsync(provider, messages, maxCompletionTokens,
+                temperature, maxResponseBytes, promptCaching, cancellationToken);
+        }
         public Task<HarnessTextCompletion> CompleteNonStreamingAsync(ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages, int maxCompletionTokens, double? temperature,
             int maxResponseBytes, HarnessPromptCaching promptCaching, CancellationToken cancellationToken)

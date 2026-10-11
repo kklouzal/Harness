@@ -1,0 +1,98 @@
+using Microsoft.Extensions.Logging.Abstractions;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed partial class SubagentStoreTests
+{
+    [PostgreSqlTheory]
+    [InlineData(false, false)]
+    [InlineData(false, true)]
+    [InlineData(true, false)]
+    [InlineData(true, true)]
+    public async Task ToolPairMaintenanceMeasuresEffectiveToolsAndInstructions(
+        bool childConversation, bool pinnedRun)
+    {
+        await WithStore(async f =>
+        {
+            var child = childConversation ? await f.Create() : null;
+            var conversationId = child?.Conversation ?? f.Parent.ConversationId;
+            var runId = child?.Id ?? f.Parent.Id;
+            if (child is null)
+                await f.Execute("""
+                    INSERT INTO messages(id,owner_user_id,conversation_id,run_id,run_sequence,role,content)
+                    VALUES(gen_random_uuid(),@owner,@conversation,@run,0,'user','Inspect the assigned boundary.');
+                    """);
+            await f.Execute("""
+                UPDATE conversations SET reasoning_effort='none'
+                WHERE id=@target_conversation AND owner_user_id=@owner;
+                UPDATE runs SET status='running',started_at=clock_timestamp(),provider_reasoning_effort='high'
+                WHERE id=@target_run AND owner_user_id=@owner;
+                INSERT INTO tool_executions (
+                    id,owner_user_id,agent_id,conversation_id,run_id,sequence,run_sequence,
+                    provider_call_id,provider_turn_id,provider_tool_name,provider_arguments_json,
+                    provider_result_content,command,status,stdout,stderr,exit_code,
+                    requested_at,started_at,completed_at)
+                VALUES (gen_random_uuid(),@owner,@agent,@target_conversation,@target_run,2,2,
+                    'completed-pair',gen_random_uuid(),'exec','{}','Verified output','inspect',
+                    'succeeded','','',0,clock_timestamp(),clock_timestamp(),clock_timestamp());
+                """, ("target_conversation", conversationId), ("target_run", runId));
+
+            var configuration = PostgresTestSupport.Configuration(f.ConnectionString, "unused", "unused");
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(
+                await registry.GetDefaultChatAsync(f.Parent.OwnerUserId, f.Token));
+            var expectedEffort = pinnedRun ? "high" : "none";
+            var plugin = new ToolPairScopedMetricsPlugin(provider.Type, childConversation, expectedEffort);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(70, 1000, 16);
+            var summary = new ProviderCompactionService(policy, registry,
+                new CurrentIdentity(new(f.Parent.OwnerUserId, "Tool-pair owner")), adapters);
+            var maintenance = new ToolPairCompactionMaintenance(configuration, policy, adapters, summary,
+                NullLogger<ToolPairCompactionMaintenance>.Instance);
+
+            await maintenance.MaintainConversationAsync(f.Parent.OwnerUserId, conversationId, provider,
+                DateTime.UtcNow, f.Token, pinnedRun ? runId : null);
+
+            Assert.NotEmpty(plugin.CountedInstructions);
+            var effective = Assert.Single(plugin.CountedInstructions,
+                instruction => instruction.Contains("Original instructions", StringComparison.Ordinal));
+            if (childConversation) Assert.Contains(SubagentTools.SystemPrompt, effective, StringComparison.Ordinal);
+            else Assert.DoesNotContain(SubagentTools.SystemPrompt, effective, StringComparison.Ordinal);
+        });
+    }
+
+    private sealed class ToolPairScopedMetricsPlugin(string type, bool child, string effort)
+        : IProviderPlugin, IProviderPromptMetricsCapability
+    {
+        internal List<string> CountedInstructions { get; } = [];
+        public ProviderPluginDescriptor Descriptor { get; } =
+            new(type, "Tool-pair scope test", ProviderCapabilities.PromptMetrics, []);
+
+        public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) =>
+            Task.FromResult(new ProviderMetadata(new(ProviderContextState.Available, 100_000),
+                new(ProviderCompatibilityState.Compatible, null)));
+
+        public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken token) =>
+            GetMetadataAsync(provider, token);
+
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, CancellationToken token) =>
+            throw new InvalidOperationException("Maintenance must pass its selected tools and reasoning mode.");
+
+        public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools,
+            HarnessPromptMeasurementOptions options, CancellationToken token)
+        {
+            Assert.Same(child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All, tools);
+            Assert.Equal(effort, options.ReasoningEffort);
+            HarnessTranscript.Validate(messages);
+            CountedInstructions.Add(messages[0].Content!);
+            return Task.FromResult(100);
+        }
+
+        public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+            CancellationToken token) =>
+            throw new InvalidOperationException("No summary is needed below the pressure threshold.");
+    }
+}

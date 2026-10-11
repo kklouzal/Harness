@@ -79,6 +79,7 @@ internal sealed class ToolPairCompactionMaintenance(
                     loaded.Provider.Type, out var providerAdapter))
             {
                 phase = "measurement";
+                if (loaded.IsSubagent) providerAdapter = new SubagentPromptMetrics(providerAdapter!);
                 var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
                 Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
                     providerAdapter!.CountPromptTokensAsync(
@@ -357,7 +358,9 @@ internal sealed class ToolPairCompactionMaintenance(
                        SELECT provider_reasoning_effort FROM runs selected_run
                        WHERE selected_run.id=@scope_run AND selected_run.owner_user_id=c.owner_user_id
                          AND selected_run.conversation_id=c.id AND selected_run.execution_scope_id=scope.id
-                   ) END, c.agent_id
+                   ) END, c.agent_id,
+                   EXISTS (SELECT 1 FROM subagent_tasks task
+                       WHERE task.child_conversation_id=c.id AND task.owner_user_id=c.owner_user_id)
             FROM conversations c
             INNER JOIN execution_scopes scope
                 ON scope.id={ExecutionScopes.ContextSelectionSql} AND scope.kind<>'legacy_unknown'
@@ -419,6 +422,8 @@ internal sealed class ToolPairCompactionMaintenance(
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
         var systemPrompt = reader.GetString(0);
+        var isSubagent = reader.GetBoolean(17);
+        if (isSubagent) systemPrompt += "\n\n" + SubagentTools.SystemPrompt;
         var scopeId = reader.GetGuid(14);
         var effort = reader.IsDBNull(15) ? null : reader.GetString(15);
         var agentId = reader.GetGuid(16);
@@ -495,7 +500,7 @@ internal sealed class ToolPairCompactionMaintenance(
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills, effort, scopeId);
+            goalLedger, frames, false, skills, effort, scopeId, isSubagent);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -688,7 +693,7 @@ internal sealed class ToolPairCompactionMaintenance(
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
         GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
-        string? ReasoningEffort, Guid ScopeId);
+        string? ReasoningEffort, Guid ScopeId, bool IsSubagent);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
     // ToolName/ArgumentsJson/ResultContent are the stored executed values used for

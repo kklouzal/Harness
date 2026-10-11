@@ -1511,6 +1511,33 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             return Task.FromResult(Count(messages, bytesPerToken));
         }
 
+        public Task<int> CountPlainPromptTokensAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            HarnessTextCompletionOptions options,
+            CancellationToken cancellationToken)
+        {
+            // This fixture supports background plain-text summaries with thinking
+            // disabled; no schema, private function, or reasoning budget is modeled.
+            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            return CountPlainPromptTokensAsync(provider, messages, cancellationToken);
+        }
+
+        public Task<HarnessTextCompletion> CompleteNonStreamingAsync(
+            ProviderConfig provider,
+            IReadOnlyList<HarnessMessage> messages,
+            int maxCompletionTokens,
+            double? temperature,
+            int maxResponseBytes,
+            HarnessPromptCaching promptCaching,
+            HarnessTextCompletionOptions options,
+            CancellationToken cancellationToken)
+        {
+            Assert.Equal(new HarnessTextCompletionOptions(false), options);
+            return CompleteNonStreamingAsync(provider, messages, maxCompletionTokens,
+                temperature, maxResponseBytes, promptCaching, cancellationToken);
+        }
+
         public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
             ProviderConfig provider,
             IReadOnlyList<HarnessMessage> messages,
