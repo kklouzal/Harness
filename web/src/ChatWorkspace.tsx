@@ -1947,7 +1947,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationProviderError(null)
     try {
       const catalog = decodeProviderModelCatalog(await api<unknown>(
-        `/api/providers/${encodeURIComponent(providerId)}/models?model=${encodeURIComponent(provider.model)}`,
+        `/api/providers/${encodeURIComponent(providerId)}/models?model=${encodeURIComponent(selectedConversation.selectedModel)}`,
         { signal: controller.signal },
       ))
       if (catalog.providerId !== providerId) {

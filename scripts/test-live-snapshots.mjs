@@ -59,10 +59,11 @@ try {
   let messages = Array.from({ length: 8 }, (_, i) => ({ id: 'message-' + i, conversationId, runId: null,
     runSequence: null, role: 'user', content: 'Durable message ' + i, createdAt: new Date(Date.parse(stamp) + i * 1000).toISOString() }))
   const agent = { id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }
-  let selectedModel = 'fixture-model', selectedReasoningEffort = null
-  const modelCatalogQueries = []
+  let selectedModel = 'fixture-model', selectedReasoningEffort = null, selectedProviderId = 'provider-a'
+  const modelCatalogQueries = [], providerCatalogQueries = [], providerSelectionMutations = []
   const conversation = id => ({ id, ownerUserId: owner, agentId, title: id === conversationId ? 'Live fixture' : 'Other fixture',
-    providerId: 'provider-a', providerName: 'Fixture provider', selectedModel, reasoningEffort: selectedReasoningEffort })
+    providerId: selectedProviderId, providerName: selectedProviderId === 'provider-a' ? 'Fixture provider' : 'Second provider',
+    selectedModel, reasoningEffort: selectedReasoningEffort })
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
@@ -95,8 +96,9 @@ try {
     if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation(conversationId), conversation(otherId)] })
     if (pathname === `/api/conversations/${conversationId}/provider-selection` && route.request().method() === 'PUT') {
       const body = route.request().postDataJSON()
-      assert.equal(body.providerId, 'provider-a')
-      selectedModel = body.model; selectedReasoningEffort = body.reasoningEffort
+      assert.ok(['provider-a', 'provider-b'].includes(body.providerId))
+      providerSelectionMutations.push(body)
+      selectedProviderId = body.providerId; selectedModel = body.model; selectedReasoningEffort = body.reasoningEffort
       return route.fulfill({ json: conversation(conversationId) })
     }
     if (pathname === `/api/conversations/${conversationId}/messages`) {
@@ -146,21 +148,30 @@ try {
     if (pathname === `/api/conversations/${conversationId}/execution-scopes`) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
     if (pathname === `/api/conversations/${conversationId}/context-estimate`) return route.fulfill({ json: {
       contextMaximum: 8192, currentPromptTokens: 100, promptTokens: 100, candidateMessageTokens: 0, availableTokens: 8092 } })
-    if (pathname === '/api/providers') return route.fulfill({ json: [provider] })
+    if (pathname === '/api/providers') return route.fulfill({ json: [provider,
+      { ...provider, id: 'provider-b', name: 'Second provider', displayOrder: 1, isDefaultChat: false }] })
     if (pathname === '/api/provider-plugins') return route.fulfill({ json: [{ type: 'tensorfold', displayName: 'TensorFold', capabilities: 1,
-      capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [] }] })
+      capabilityNames: ['health'], supportedPurposes: ['chat'], configurationFields: [
+        { key: 'baseUrl', label: 'Base URL', kind: 'httpUrl', required: true, helpText: null,
+          minimum: null, maximum: null, maximumLength: 2000, projectionName: 'baseUrl' },
+      ] }] })
     if (pathname === '/api/runtime-settings') return route.fulfill({ json: settings })
     if (pathname === '/api/me') return route.fulfill({ json: { id: owner, displayName: 'Fixture user' } })
     if (pathname.endsWith('/execution-scopes')) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
     if (pathname.endsWith('/context-estimate')) return route.fulfill({ status: 503, json: { error: 'No selected provider' } })
-    if (pathname === '/api/providers/provider-a/models') {
+    const catalogProvider = /^\/api\/providers\/(provider-a|provider-b)\/models$/.exec(pathname)?.[1]
+    if (catalogProvider) {
       const requestedModel = url.searchParams.get('model')
       modelCatalogQueries.push(requestedModel)
-      return route.fulfill({ json: { providerId: 'provider-a', providerType: 'tensorfold', availability: 'available', error: null,
-        models: ['fixture-model', 'secondary/model'].map(id => ({ id, name: null, displayName: null, description: null,
-          contextMaximum: 8192, supportedReasoningEfforts: id === 'secondary/model' ? ['low', 'high'] : null,
-          defaultReasoningEffort: id === 'secondary/model' ? 'low' : null,
-          inputModalities: ['text'], isDefault: id === 'fixture-model' })) } })
+      providerCatalogQueries.push({ providerId: catalogProvider, model: requestedModel })
+      return route.fulfill({ json: { providerId: catalogProvider, providerType: 'tensorfold', availability: 'available', error: null,
+        models: ['fixture-model', 'secondary/model'].map(id => {
+          const knownEfforts = id === 'secondary/model' && (catalogProvider === 'provider-a' || requestedModel === id)
+          return { id, name: null, displayName: null, description: null,
+            contextMaximum: 8192, supportedReasoningEfforts: knownEfforts ? ['low', 'high'] : null,
+            defaultReasoningEffort: knownEfforts ? (catalogProvider === 'provider-b' ? 'high' : 'low') : null,
+            inputModalities: ['text'], isDefault: id === 'fixture-model' }
+        }) } })
     }
     return route.fulfill({ json: [] })
   })
@@ -180,6 +191,25 @@ try {
   assert.equal(await page.locator('#conversation-thinking').inputValue(), '')
   await page.locator('#conversation-thinking').selectOption('high')
   await eventually(() => selectedReasoningEffort === 'high')
+  await idle()
+  await page.locator('#conversation-thinking').selectOption('low')
+  await eventually(() => selectedReasoningEffort === 'low')
+  await idle()
+  await page.locator('#conversation-provider').selectOption('provider-b')
+  await eventually(() => selectedProviderId === 'provider-b')
+  await idle()
+  assert.deepEqual(providerCatalogQueries.find(query => query.providerId === 'provider-b'), {
+    providerId: 'provider-b', model: 'secondary/model',
+  })
+  assert.deepEqual(providerSelectionMutations.find(mutation => mutation.providerId === 'provider-b'), {
+    providerId: 'provider-b', model: 'secondary/model', reasoningEffort: 'low',
+  })
+  assert.equal(await page.locator('#conversation-thinking').inputValue(), 'low')
+  await page.locator('#conversation-provider').selectOption('provider-a')
+  await eventually(() => selectedProviderId === 'provider-a')
+  await idle()
+  assert.equal(selectedReasoningEffort, 'low')
+  checks.push('Provider switch probes the retained model and preserves its valid explicit thinking preference')
   await page.locator('#conversation-model').selectOption('fixture-model')
   await page.waitForFunction(() => document.querySelector('#conversation-model').value === 'fixture-model'
     && !document.querySelector('#conversation-model').disabled && document.querySelector('#conversation-thinking').disabled)
