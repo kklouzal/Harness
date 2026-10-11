@@ -189,7 +189,11 @@ export function App() {
     selectedConversationId,
     conversations,
     reconciledConversationAgentId,
-  )
+  ).map((item) => item.routeStatus === 'routable' ? { ...item, removalWarning: null } : {
+    ...item,
+    removalWarning: `Remove this orphaned local unsent work? ${describeLocalUnsentWork(
+      summarizeConversationUnsentWork(composerSession, item.conversationId))} Deletion is permanent for this tab and cannot be undone.`,
+  })
 
   const setChannelError = useCallback((
     channel: ErrorChannel,
@@ -577,8 +581,6 @@ export function App() {
   }
 
   function removeOrphanedUnsentWork(conversationId: string) {
-    const summary = summarizeConversationUnsentWork(composerSessionRef.current, conversationId)
-    if (!window.confirm(`Remove this orphaned local unsent work? ${describeLocalUnsentWork(summary)} Deletion is permanent for this tab and cannot be undone.`)) return
     setComposerDrafts((current) => removeConversationsFromComposerSession(
       { ...composerSessionRef.current, drafts: current }, [conversationId],
     ).drafts)
@@ -707,7 +709,9 @@ export function App() {
         active={activeView === 'agents'}
         agentMutations={agentMutations}
         agents={agents}
+        composerSession={composerSession}
         controls={controls}
+        conversations={conversations}
         loadingAgents={loadingAgents}
         selectedAgent={selectedAgent}
         selectedAgentId={selectedAgentId}

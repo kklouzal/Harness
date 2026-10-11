@@ -63,7 +63,7 @@ function fixture(editing: string | null = idA) {
     settingsGoalLedgerMode: null, settingsGoalLedgerEnableThinking: false, settingsCompactionEnableThinking: false,
     settingsGoalLedgerPromptCaching: false, settingsCompactionPromptCaching: false,
     settingsMemoryPromptCaching: false, settingsSkillLearningPromptCaching: false,
-    runtimeSettings: { revision: 1 },
+    runtimeSettings: { revision: 1 }, providerRemovalReview: null,
   }
   if (editing === null) state.providerForm = { ...state.providerForm, name: 'New provider', model: 'test-model' }
   const shared: Record<string, any> = {
@@ -76,9 +76,7 @@ function fixture(editing: string | null = idA) {
         reject(error: Error) { call.done = true; reject(error) } }
       pending.push(call)
     }),
-    providerDeletionBlocker: () => null, providerDeletionConfirmation: () => 'Confirm removal',
-    providerDeletionPath: (preview: any) => `/api/providers/${preview.providerId}`,
-    HTMLElement: class {}, window: { requestAnimationFrame: (fn: () => void) => fn(), confirm: () => true },
+    HTMLElement: class {}, window: { requestAnimationFrame: (fn: () => void) => fn() },
     document: { activeElement: null, getElementById: () => ({ focus() {} }) },
   }
   for (const key of Object.keys(state)) shared[`set${key[0].toUpperCase()}${key.slice(1)}`] = (value: any) => {
@@ -160,7 +158,7 @@ for (const second of ['save', 'default', 'reorder', 'delete']) {
     const first = handlers.saveProvider(event)
     const other = second === 'save' ? handlers.saveProvider(event) :
       second === 'default' ? handlers.mutateProvider('/api/providers/default-chat/x', 'PUT', 'default-chat:x', 'Saved') :
-      second === 'reorder' ? handlers.reorderProvider(idA, 1) : handlers.deleteProvider(provider(idA))
+      second === 'reorder' ? handlers.reorderProvider(idA, 1) : handlers.reviewProviderRemoval(provider(idA))
     assert.equal(f.pending.length, 1)
     await other
     f.pending[0].resolve(undefined)
@@ -173,7 +171,7 @@ for (const firstAction of ['default', 'reorder', 'delete']) {
     const f = fixture()
     const handlers = f.render()
     const first = firstAction === 'default' ? handlers.mutateProvider('/api/providers/default-chat/x', 'PUT', 'default-chat:x', 'Saved') :
-      firstAction === 'reorder' ? handlers.reorderProvider(idA, 1) : handlers.deleteProvider(provider(idA))
+      firstAction === 'reorder' ? handlers.reorderProvider(idA, 1) : handlers.reviewProviderRemoval(provider(idA))
     const second = handlers.saveProvider(event)
     assert.equal(f.pending.length, 1)
     await second
@@ -348,7 +346,7 @@ for (const action of ['save', 'default', 'reorder', 'delete']) {
     assert.equal(f.state.providersLoading, true)
     const write = action === 'save' ? h.saveProvider(event) :
       action === 'default' ? h.mutateProvider('/api/providers/default-chat/x', 'PUT', 'default-chat:x', 'Saved') :
-      action === 'reorder' ? h.reorderProvider(idA, 1) : h.deleteProvider(provider(idA))
+      action === 'reorder' ? h.reorderProvider(idA, 1) : h.reviewProviderRemoval(provider(idA))
     f.pending[1].reject(new Error('Mutation failed'))
     await write
     assert.equal(f.state.providersLoading, false)
@@ -359,3 +357,47 @@ for (const action of ['save', 'default', 'reorder', 'delete']) {
     assert.equal(f.state.providerError, 'Mutation failed')
   })
 }
+
+const removalPreview = (overrides: Record<string, unknown> = {}) => ({ providerId: idA, providerName: 'Provider A',
+  conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: idB, replacementProviderName: 'Provider B',
+  replacementModel: 'test-model', blocker: null, ...overrides })
+
+test('a reviewed removal sends one DELETE bound to the reviewed consequences', async () => {
+  const f = fixture()
+  const review = f.render().reviewProviderRemoval(provider(idA))
+  assert.equal(f.pending[0].path, `/api/providers/${idA}/deletion-preview`)
+  f.pending[0].resolve(removalPreview())
+  await review
+  assert.equal(f.state.providerRemovalReview.conversationCount, 2)
+  assert.equal(f.refs.providerMutationPendingRef.current, false)
+  assert.equal(f.pending.filter((call) => call.init?.method === 'DELETE').length, 0, 'reviewing never deletes')
+  const removal = f.render().removeReviewedProvider()
+  const deletes = f.pending.filter((call) => call.init?.method === 'DELETE')
+  assert.equal(deletes.length, 1)
+  const url = new URL(deletes[0].path, 'https://harness.example')
+  assert.equal(url.pathname, `/api/providers/${idA}`)
+  assert.equal(url.searchParams.get('expectedConversationCount'), '2')
+  assert.equal(url.searchParams.get('expectedReplacementProviderId'), idB)
+  f.render().removeReviewedProvider() // same-tick repeat is not admitted
+  assert.equal(f.pending.filter((call) => call.init?.method === 'DELETE').length, 1)
+  deletes[0].resolve(undefined)
+  await flush(); await f.finishReads(); await removal
+  assert.equal(f.state.providerRemovalReview, null)
+  assert.equal(f.state.providerNotice, 'Provider removed. Conversations and historical attribution were preserved.')
+  assert.equal(f.state.contextControlRevision, 1)
+})
+
+test('a blocked, foreign or deselected removal review never deletes', async () => {
+  for (const [preview, selected] of [[removalPreview({ defaultRoles: ['chat'] }), idA], [removalPreview(), idB]] as const) {
+    const f = fixture(selected)
+    f.state.providerRemovalReview = preview
+    await f.render().removeReviewedProvider()
+    assert.equal(f.pending.length, 0)
+  }
+  const f = fixture()
+  const review = f.render().reviewProviderRemoval(provider(idA))
+  f.pending[0].resolve(removalPreview({ providerId: idB }))
+  await review
+  assert.equal(f.state.providerRemovalReview, null)
+  assert.match(f.state.providerError, /preview is invalid/)
+})

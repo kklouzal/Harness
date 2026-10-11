@@ -41,11 +41,13 @@ export function providerDeletionBlocker(preview: ProviderDeletionPreview): strin
   return null
 }
 
-export function providerDeletionConfirmation(preview: ProviderDeletionPreview): string {
+/** What removing the previewed provider does, one paragraph per entry, shown
+ * inline before the removal is confirmed. */
+export function providerDeletionConsequences(preview: ProviderDeletionPreview): string[] {
   const migration = preview.conversationCount === 0
     ? 'No conversations need to be moved.'
     : `${preview.conversationCount} conversation${preview.conversationCount === 1 ? '' : 's'} will move to the default chat provider “${preview.replacementProviderName}” using model “${preview.replacementModel}”. This includes any affected channel and scheduled-job conversations. Provider-specific reasoning and continuation settings will be reset.`
-  return `Remove provider “${preview.providerName}”?\n\n${migration}\n\nConversations and historical provider/model attribution will be preserved. The provider will no longer be available for new work.\n\nThis cannot be undone.`
+  return [migration, 'Conversations and historical provider/model attribution will be preserved. The provider will no longer be available for new work.']
 }
 
 export function providerDeletionPath(preview: ProviderDeletionPreview): string {

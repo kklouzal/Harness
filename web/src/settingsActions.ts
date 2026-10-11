@@ -2,7 +2,7 @@ import type { Dispatch, FormEvent, SetStateAction } from 'react'
 import { api as defaultApi, jsonRequest } from './appApi.ts'
 import { latestRequestGuard } from './appState.ts'
 import type { Conversation, GoalLedgerDeploymentStatus, ProviderStatus, RegistryProviderStatus, RuntimeSettings } from './appTypes.ts'
-import { providerDeletionBlocker, providerDeletionConfirmation, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
+import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
   decodeProviders,
@@ -24,11 +24,11 @@ type Setter<T> = Dispatch<SetStateAction<T>>
 type Ref<T> = { current: T }
 
 /**
- * Browser seams of the settings actions (focus restoration, confirmation and
- * animation frames). Production passes the real globals; tests pass fakes.
+ * Browser seams of the settings actions (focus restoration and animation
+ * frames). Production passes the real globals; tests pass fakes.
  */
 export type SettingsDom = {
-  window: Pick<Window, 'requestAnimationFrame' | 'confirm'>
+  window: Pick<Window, 'requestAnimationFrame'>
   document: Pick<Document, 'activeElement' | 'body' | 'getElementById'>
   HTMLElement: typeof HTMLElement
 }
@@ -86,6 +86,8 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   editingProviderId: string | null
   providerForm: ProviderDraft
   providerModelCatalogLoading: boolean
+  /** The removal preview currently shown for the selected provider. */
+  providerRemovalReview: ProviderDeletionPreview | null
   providerFormRef: Ref<ProviderDraft>
   providerDiscoveryRequestRef: Ref<{ generation: number; source: ProviderDiscoverySource } | null>
   providerDiscoveryAbortRef: Ref<AbortController | null>
@@ -113,6 +115,7 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setRegistryStatusLoading: Setter<boolean>
   setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
   setProviderStatus: Setter<ProviderStatus | null>
+  setProviderRemovalReview: Setter<ProviderDeletionPreview | null>
   setConversations: Setter<Conversation[]>
   setContextEstimate: (value: null) => void
   acknowledgeContextControlChange: () => void
@@ -124,13 +127,13 @@ export type ProviderRegistryEnvironment = SettingsDom & {
 export function createProviderRegistryActions(environment: ProviderRegistryEnvironment) {
   const {
     providers, providerPlugins, providerMutation, providerFormMode, editingProviderId, providerForm,
-    providerModelCatalogLoading, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
+    providerModelCatalogLoading, providerRemovalReview, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
     providerMutationPendingRef, providerLoadGenerationRef, providerEditorGenerationRef, providerFormReturnFocusRef,
     selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
-    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setConversations, setContextEstimate,
+    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
     acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   } = environment
@@ -153,6 +156,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       setRegistryProviderStatus(null)
       setRegistryStatusLoading(false)
     }
+    setProviderRemovalReview(null)
     setEditingProviderId(provider?.id ?? null)
     setProviderForm(providerDraft(provider, providerPlugins))
     setProviderFormErrors({})
@@ -179,6 +183,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setSelectedSettingsProviderId(null)
     setRegistryProviderStatus(null)
     setRegistryStatusLoading(false)
+    setProviderRemovalReview(null)
     setProviderFormMode('closed')
     setEditingProviderId(null)
     setProviderFormErrors({})
@@ -337,8 +342,38 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     }
   }
 
-  async function deleteProvider(provider: ProviderRecord) {
+  // Removal is two steps: this read admits like a write (so no other registry
+  // change interleaves with it) and shows the preview's consequences inline;
+  // removeReviewedProvider then sends that preview's expectations once.
+  async function reviewProviderRemoval(provider: ProviderRecord) {
     if (providerMutation !== null || providerMutationPendingRef.current) return
+    providerMutationPendingRef.current = true
+    providerLoadGenerationRef.current += 1
+    setProvidersLoading(false)
+    setProviderMutation(`review-removal:${provider.id}`)
+    setProviderError(null)
+    setProviderNotice(null)
+    setProviderRemovalReview(null)
+    try {
+      const preview = decodeProviderDeletionPreview(await api<unknown>(
+        `/api/providers/${encodeURIComponent(provider.id)}/deletion-preview`), provider.id)
+      if (selectedSettingsProviderIdRef.current === provider.id) setProviderRemovalReview(preview)
+    } catch (error) {
+      setProviderError(error instanceof Error ? error.message : 'Provider removal could not be reviewed.')
+    } finally {
+      providerMutationPendingRef.current = false
+      setProviderMutation(null)
+    }
+  }
+
+  // The DELETE carries the reviewed conversation count and replacement, so the
+  // server refuses it if the consequences shown are no longer accurate.
+  async function removeReviewedProvider() {
+    const preview = providerRemovalReview
+    if (!preview || providerDeletionBlocker(preview) !== null
+        || selectedSettingsProviderIdRef.current !== preview.providerId
+        || providerMutation !== null || providerMutationPendingRef.current) return
+    const provider = { id: preview.providerId }
     providerMutationPendingRef.current = true
     providerLoadGenerationRef.current += 1
     setProvidersLoading(false)
@@ -347,19 +382,10 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderNotice(null)
     let removed = false
     try {
-      const path = `/api/providers/${encodeURIComponent(provider.id)}`
-      const preview = await api<ProviderDeletionPreview>(`${path}/deletion-preview`)
-      if (selectedSettingsProviderIdRef.current !== provider.id) return
-      if (preview.providerId !== provider.id) throw new Error('Provider removal preview did not match the selected provider.')
-      const blocker = providerDeletionBlocker(preview)
-      if (blocker) {
-        setProviderError(blocker)
-        return
-      }
-      if (!window.confirm(providerDeletionConfirmation(preview))) return
       await api<void>(providerDeletionPath(preview), { method: 'DELETE' })
       acknowledgeContextControlChange()
       removed = true
+      setProviderRemovalReview(null)
       if (selectedSettingsProviderIdRef.current === provider.id) closeProviderForm()
       await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       const agentId = selectedAgentIdRef.current
@@ -406,7 +432,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
   }
   return {
     openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider,
-    refreshGoalLedgerDeployment, deleteProvider, reorderProvider,
+    refreshGoalLedgerDeployment, reviewProviderRemoval, removeReviewedProvider, reorderProvider,
   }
 }
 

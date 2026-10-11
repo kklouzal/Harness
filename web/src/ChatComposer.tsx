@@ -4,7 +4,7 @@ import { shouldSubmitComposerKey } from './appState.ts'
 import { setComposerDraft } from './composerDrafts.ts'
 import { composerActionLabel, queuedTurnPreview, type QueuedTurn } from './composerQueue.ts'
 import { providerMetricsLabel } from './providerTelemetry.ts'
-import { AttachmentInlineMedia, attachmentKindLabel, compactByteCount } from './AppPrimitives.tsx'
+import { AttachmentInlineMedia, ConfirmButton, attachmentKindLabel, compactByteCount } from './AppPrimitives.tsx'
 
 export type ExecutionScopes = {
   conversationId: string
@@ -243,13 +243,14 @@ export const ChatComposer = memo(function ChatComposer({
           />
           Expand Reasoning Blocks
         </label>
-        <button
+        <ConfirmButton
           className="manual-compaction"
+          confirmLabel="Confirm clear"
           disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}
-          onClick={clearConversationContext}
+          message="Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context."
+          onConfirm={clearConversationContext}
           title="Keep the transcript but remove all earlier context from the next model turn."
-          type="button"
-        >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</button>
+        >{clearingContext ? 'Clearing…' : 'Clear Ctx'}</ConfirmButton>
         <button
           className="manual-compaction"
           disabled={contextEmpty || clearingContext || manualCompacting || Boolean(activeRun) || Boolean(pendingCompaction) || queuedTurns.length > 0}

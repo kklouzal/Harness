@@ -117,7 +117,7 @@ try {
 
   async function open({ agents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
     { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' }], viewport = { width: 1400, height: 1000 },
-  storage = null, clock = false } = {}) {
+  storage = null, clock = false, providers = [] } = {}) {
     const context = await browser.newContext({ viewport, locale: 'en-US' })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0 }
@@ -147,6 +147,7 @@ try {
           candidateMessageTokens: 0, availableTokens: 262044 })
         if (tail === 'goals') return json({ goals: [], nextCursor: null, scopeId: uuid(400) })
         if (tail === 'turns') return json({ error: 'Turn fixture rejects' }, 503)
+        if (tail === 'context-reset') return json({ status: 'reset' })
         return json({ error: 'Unexpected conversation route ' + tail }, 404)
       }
       if (p === '/api/agents') return json(agents)
@@ -157,7 +158,12 @@ try {
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
       if (/\/memory-index$/.test(p)) return json({ pending: 0, running: 0, retrying: 0, quarantined: 0, maxAttempts: 8, failures: [] })
       if (p === '/api/providers' && request.method() === 'POST') return json(null)
-      if (p === '/api/providers') return json([])
+      if (p === '/api/providers') return json(providers)
+      if (p === '/api/providers/provider-a/deletion-preview') return json({ providerId: 'provider-a', providerName: 'Fixture provider',
+        conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: 'provider-b',
+        replacementProviderName: 'Replacement provider', replacementModel: 'replacement-model', blocker: null })
+      if (p === '/api/providers/provider-a' && request.method() === 'DELETE') return route.fulfill({ status: 204 })
+      if (p === `/api/agents/${agentA}` && request.method() === 'DELETE') return route.fulfill({ status: 204 })
       if (p === '/api/provider-plugins') return json([{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
         supportedPurposes: ['chat'], configurationFields: [] }])
       if (p === '/api/providers/provider-a/models') return json({ providerId: 'provider-a', providerType: 'codex', availability: 'available',
@@ -441,16 +447,79 @@ try {
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha,
         data: snapshot(alpha, { runs: [...runs[alpha], live], interactiveSessions: [session] }) })
       assert.equal(requested(/\/assets\/xterm-/).length, 0)
-      await page.getByRole('button', { name: /Open Runtime inspector/ }).click()
-      await page.getByRole('button', { name: `Show live terminal ${session.sessionId}` }).click()
+      await page.getByRole('button', { name: /open inspector$/ }).click()
+      await page.getByRole('article', { name: 'Interactive terminal 1' }).getByRole('button', { name: 'Show live terminal' }).click()
       await page.waitForFunction(() => document.querySelector('.xterm'))
       assert.ok(requested(/\/assets\/xterm-.*\.js$/).length >= 1)
       assert.ok(requested(/\/assets\/xterm-.*\.css$/).length >= 1)
-      await page.getByRole('button', { name: `Hide live terminal ${session.sessionId}` }).click()
+      await page.getByRole('article', { name: 'Interactive terminal 1' }).getByRole('button', { name: 'Hide live terminal' }).click()
       await page.evaluate(({ alpha, data }) => window.__emit(alpha, 'conversation-state', data), { alpha, data: snapshot(alpha, { goalLedger }) })
     })
 
     await check('no page errors in the goal and terminal session', async () => assert.deepEqual(state.errors, []))
+    await context.close()
+  }
+
+  {
+    const fixtureProvider = { id: 'provider-a', name: 'Fixture provider', type: 'codex', baseUrl: null, model: 'fixture-model',
+      requestTimeoutSeconds: 120, enabled: true, displayOrder: 0, isDefaultChat: false, isDefaultCompaction: false,
+      isDefaultMemoryCurator: false, isDefaultEmbedding: false, isDefaultSpeechToText: false, isDefaultTextToSpeech: false,
+      embeddingDimensions: null, configuration: {} }
+    const { context, page, state, requested } = await open({ providers: [fixtureProvider] })
+    const dialogs = []
+    page.on('dialog', (dialog) => { dialogs.push(dialog.message()); void dialog.dismiss() })
+    const writes = (method, pattern) => state.requests.filter((request) => request.method === method && pattern.test(request.path + request.search))
+    await page.goto(origin)
+    await page.waitForFunction((n) => document.querySelectorAll('[data-transcript-key]').length >= n, 6)
+
+    await check('clearing model context is confirmed inline before any request', async () => {
+      const clear = page.getByRole('button', { name: 'Clear Ctx', exact: true })
+      await clear.click()
+      const confirm = page.getByRole('button', { name: 'Confirm clear', exact: true })
+      await confirm.waitFor()
+      assert.equal(await confirm.evaluate((element) => element === document.activeElement), true)
+      await page.getByRole('status').filter({ hasText: 'the next message starts with no prior conversation context' }).waitFor()
+      assert.equal(writes('POST', /context-reset$/).length, 0)
+      await confirm.click()
+      await page.waitForFunction(() => document.querySelector('.manual-compaction')?.textContent === 'Clear Ctx')
+      assert.equal(writes('POST', /context-reset$/).length, 1)
+    })
+
+    await check('provider removal shows the reviewed consequences inline, then deletes once with them', async () => {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.locator('.provider-card-select').filter({ hasText: 'Fixture provider' }).click()
+      await page.locator('.provider-danger-zone > summary').click()
+      await page.getByRole('button', { name: 'Review removal of Fixture provider', exact: true }).click()
+      await page.getByText('2 conversations will move to the default chat provider “Replacement provider” using model “replacement-model”', { exact: false }).waitFor()
+      assert.equal(writes('DELETE', /^\/api\/providers\//).length, 0)
+      await page.getByRole('button', { name: 'Remove Fixture provider', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm removal', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Provider removed.' }).waitFor()
+      const removals = writes('DELETE', /^\/api\/providers\//)
+      assert.equal(removals.length, 1)
+      const query = new URLSearchParams(removals[0].search)
+      assert.equal(query.get('expectedConversationCount'), '2')
+      assert.equal(query.get('expectedReplacementProviderId'), 'provider-b')
+      assert.equal(query.get('expectedReplacementModel'), 'replacement-model')
+    })
+
+    await check('agent deletion names its consequences inline and deletes only when confirmed', async () => {
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.locator('.agent-danger-zone > summary').click()
+      await page.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Permanently delete agent “Alpha agent”' }).waitFor()
+      await page.keyboard.press('Escape')
+      assert.equal(writes('DELETE', /^\/api\/agents\//).length, 0)
+      await page.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      await page.waitForFunction(() => !document.body.textContent.includes('Alpha agent'))
+      assert.equal(writes('DELETE', /^\/api\/agents\//).length, 1)
+    })
+
+    await check('no browser dialog or page error in the inline confirmation session', async () => {
+      assert.deepEqual(dialogs, [])
+      assert.deepEqual(state.errors, [])
+    })
     await context.close()
   }
 

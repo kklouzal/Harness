@@ -1440,7 +1440,6 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   function clearConversationContext() {
     const conversationId = selectedConversationId
     if (!conversationId || conversationContextEmpty || clearingContext || manualCompacting || activeRun || pendingCompaction || queuedTurns.length > 0) return
-    if (!window.confirm('Clear the model context for this conversation? The transcript stays visible, but the next message starts with no prior conversation context.')) return
     setClearingContext(true)
     setChannelError('mutation', null)
     void api<{ status: string }>(

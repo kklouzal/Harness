@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { providerDeletionBlocker, providerDeletionConfirmation, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
+import { providerDeletionBlocker, providerDeletionConsequences, providerDeletionPath, type ProviderDeletionPreview } from './providerDeletion.ts'
+
+const consequences = (value: ProviderDeletionPreview) => providerDeletionConsequences(value).join('\n')
 
 const preview = (overrides: Partial<ProviderDeletionPreview> = {}): ProviderDeletionPreview => ({
   providerId: 'old', providerName: 'Old provider', conversationCount: 2, defaultRoles: [], activeWork: false,
@@ -8,8 +10,8 @@ const preview = (overrides: Partial<ProviderDeletionPreview> = {}): ProviderDele
   ...overrides,
 })
 
-test('provider removal confirmation explains migration and preserved history', () => {
-  const result = providerDeletionConfirmation(preview())
+test('provider removal consequences explain migration and preserved history', () => {
+  const result = consequences(preview())
   assert.match(result, /2 conversations will move/)
   assert.match(result, /Default provider/)
   assert.match(result, /new-model/)
@@ -17,7 +19,7 @@ test('provider removal confirmation explains migration and preserved history', (
   assert.match(result, /reasoning and continuation settings will be reset/)
   assert.match(result, /historical provider\/model attribution will be preserved/)
   assert.equal(providerDeletionBlocker(preview()), null)
-  assert.match(providerDeletionConfirmation(preview({ conversationCount: 1 })), /1 conversation will move/)
+  assert.match(consequences(preview({ conversationCount: 1 })), /1 conversation will move/)
 })
 
 test('provider removal prevents defaults, active work, and missing replacement', () => {
@@ -31,7 +33,7 @@ test('provider removal prevents defaults, active work, and missing replacement',
 test('unreferenced providers can be removed without a replacement', () => {
   const value = preview({ conversationCount: 0, replacementProviderId: null, replacementProviderName: null, replacementModel: null })
   assert.equal(providerDeletionBlocker(value), null)
-  const result = providerDeletionConfirmation(value)
+  const result = consequences(value)
   assert.match(result, /No conversations need to be moved/)
   assert.doesNotMatch(result, /null/)
 })

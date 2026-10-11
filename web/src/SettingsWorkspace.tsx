@@ -34,6 +34,7 @@ import {
   type ProviderStatusRequestIdentity,
 } from './providerRegistry.ts'
 import type { ProviderModelCatalog } from './providerSelection.ts'
+import type { ProviderDeletionPreview } from './providerDeletion.ts'
 import { createProviderRegistryActions, createRuntimeSettingsActions } from './settingsActions.ts'
 import {
   decodeProviderAccount,
@@ -203,6 +204,7 @@ function useSettingsController({
   const providerPollTimerRef = useRef<number | null>(null)
   const activeRef = useRef(active)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
+  const [providerRemovalReview, setProviderRemovalReview] = useState<ProviderDeletionPreview | null>(null)
   const providerMutationPendingRef = useRef(false)
   const providerEditorGenerationRef = useRef(0)
   const [providerNotice, setProviderNotice] = useState<string | null>(null)
@@ -621,7 +623,6 @@ function useSettingsController({
 
   async function disableHttps() {
     if (httpsWritePendingRef.current || !httpsMountedRef.current) return
-    if (!window.confirm('Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address. The private CA is retained so future certificates remain trusted.')) return
     httpsWritePendingRef.current = true
     invalidateHttpsRead()
     setHttpsSaving(true)
@@ -739,18 +740,18 @@ function useSettingsController({
     acknowledgeContextControlChange, api, window, document,
   })
   const {
-    openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider, deleteProvider,
-    reorderProvider,
+    openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider,
+    reviewProviderRemoval, removeReviewedProvider, reorderProvider,
   } = createProviderRegistryActions({
     providers, providerPlugins, providerMutation, providerFormMode, editingProviderId, providerForm,
-    providerModelCatalogLoading, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
+    providerModelCatalogLoading, providerRemovalReview, providerFormRef, providerDiscoveryRequestRef, providerDiscoveryAbortRef,
     providerMutationPendingRef, providerLoadGenerationRef, providerEditorGenerationRef, providerFormReturnFocusRef,
     selectedSettingsProviderIdRef, selectedAgentIdRef, setProvidersLoading, setProviderError, setProviderNotice,
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
-    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setConversations, setContextEstimate,
-    acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
+    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setProviderRemovalReview, setConversations,
+    setContextEstimate, acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   })
 
@@ -781,6 +782,7 @@ function useSettingsController({
     setProviderFormErrors({})
     setProviderError(null)
     setProviderNotice(null)
+    setProviderRemovalReview(null)
     setSettingsSection(section)
   }
 
@@ -802,7 +804,9 @@ function useSettingsController({
     authenticationPlugins,
     closeProviderForm,
     configureHttps,
-    deleteProvider,
+    removeReviewedProvider,
+    reviewProviderRemoval,
+    providerRemovalReview,
     disableDesktopNotifications,
     disableHttps,
     discoverProviderModels,

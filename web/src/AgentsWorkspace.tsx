@@ -2,7 +2,8 @@ import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from 'reac
 import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes } from './agentView.ts'
 import { api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
-import type { Agent } from './appTypes.ts'
+import type { Agent, Conversation } from './appTypes.ts'
+import type { ComposerSessionState } from './composerSession.ts'
 import {
   describeLocalUnsentWork,
   knownConversationIdsForAgent,
@@ -19,6 +20,7 @@ import {
   WorkspaceHeader,
   WorkspaceRail,
   WorkspaceSurfaceHeader,
+  ConfirmButton,
 } from './AppPrimitives.tsx'
 import type { WorkspaceControls } from './workspaceControls.ts'
 
@@ -31,11 +33,14 @@ type AgentsWorkspaceProps = {
   selectedAgentId: string | null
   loadingAgents: boolean
   agentMutations: RequestGuard
+  /** Read for the deletion warning only while the view is shown. */
+  conversations: Conversation[]
+  composerSession: ComposerSessionState
 }
 
 /** Agent directory, creation and editing. Drafts survive switching views. */
 export const AgentsWorkspace = memo(function AgentsWorkspace({
-  active, controls, agents, selectedAgent, selectedAgentId, loadingAgents, agentMutations,
+  active, controls, agents, selectedAgent, selectedAgentId, loadingAgents, agentMutations, conversations, composerSession,
 }: AgentsWorkspaceProps) {
   const {
     selectedAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents, setSelectedAgentId,
@@ -141,11 +146,6 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     const agentId = selectedAgent.id
     if (agentMutationsRef.current.has(agentId)) return
     const knownAgentConversations = conversationsRef.current.filter((conversation) => conversation.agentId === agentId)
-    const localSummary = summarizeAgentUnsentWork(composerSessionRef.current, agentId, knownAgentConversations)
-    const localDescription = localSummary.conversationCount === 0
-      ? 'No local drafts or queued turns are known for this agent.'
-      : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)}`
-    if (!window.confirm(`Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? ${localDescription} That local unsent work will also be permanently deleted from this tab. This cannot be undone.`)) return
     if (!tryAcquireAgentMutation(agentId)) return
     setDeletingAgentId(agentId)
     setChannelError('mutation', null)
@@ -185,6 +185,17 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       setDeletingAgentId((current) => current === agentId ? null : current)
     }
   }
+
+  // The inline confirmation names the local unsent work this tab will lose.
+  const agentDeletionWarning = useMemo(() => {
+    if (!active || !selectedAgent) return ''
+    const localSummary = summarizeAgentUnsentWork(composerSession, selectedAgent.id,
+      conversations.filter((conversation) => conversation.agentId === selectedAgent.id))
+    const localDescription = localSummary.conversationCount === 0
+      ? 'No local drafts or queued turns are known for this agent.'
+      : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)} That local unsent work will also be permanently deleted from this tab.`
+    return `Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? ${localDescription} This cannot be undone.`
+  }, [active, composerSession, conversations, selectedAgent])
 
   if (!active) return null
   return (
@@ -292,9 +303,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
               <div>
                 <div><strong>Delete this agent</strong><p>Deletes this agent and its conversations and history. Shared skills remain in the Skill Library; delete a skill there to withdraw it from every agent. You will be asked to confirm before anything is removed.</p></div>
-                <button className="danger-button" disabled={selectedAgentMutating} onClick={deleteAgent} type="button">
+                <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={selectedAgentMutating}
+                  message={agentDeletionWarning} onConfirm={() => void deleteAgent()}>
                   {deletingAgentId === selectedAgent.id ? 'Deleting…' : `Delete ${selectedAgent.name}`}
-                </button>
+                </ConfirmButton>
               </div>
             </details>
           </>

@@ -295,7 +295,7 @@ export function WorkspaceEmptyState({
  * is always presented first. While armed, Cancel, the button and the message
  * form one compact block (message below) that fits toolbars that do not wrap.
  */
-export function ConfirmButton({ children, confirmLabel, message, onConfirm, disabled = false, className, label }: {
+export function ConfirmButton({ children, confirmLabel, message, onConfirm, disabled = false, className, label, title }: {
   children: ReactNode
   confirmLabel: string
   message: string
@@ -304,6 +304,8 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, disa
   className?: string
   /** Accessible name while idle, when the visible text alone is ambiguous. */
   label?: string
+  /** Hover description of what the action does. */
+  title?: string
 }) {
   const [armed, setArmed] = useState(false)
   const messageId = useId()
@@ -320,6 +322,7 @@ export function ConfirmButton({ children, confirmLabel, message, onConfirm, disa
         aria-label={armed ? undefined : label}
         className={className}
         disabled={disabled}
+        title={title}
         onClick={(event) => {
           if (!armed) setArmed(true)
           else if (event.detail <= 1) {

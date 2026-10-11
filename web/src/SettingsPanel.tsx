@@ -11,6 +11,7 @@ import {
   type ProviderRecord,
 } from './providerRegistry.ts'
 import { providerModelLabel } from './providerSelection.ts'
+import { providerDeletionBlocker, providerDeletionConsequences } from './providerDeletion.ts'
 import { reservePercentage } from './runtimeSettings.ts'
 import type { GoalLedgerDeploymentStatus } from './appTypes.ts'
 import { api } from './appApi.ts'
@@ -22,6 +23,7 @@ import {
   WorkspaceHeader,
   WorkspaceRail,
   WorkspaceSurfaceHeader,
+  ConfirmButton,
   compactByteCount,
 } from './AppPrimitives.tsx'
 import type { SettingsController } from './SettingsWorkspace.tsx'
@@ -129,6 +131,11 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
 function SettingsContent({ settings, channelSettings }: { settings: SettingsController; channelSettings: ChannelSettingsView }) {
   const { authenticationPlugin, providerError, providerFormMode, providerNotice, selectedRegistryProvider,
     selectedSettingsProviderId, settingsSection, settingsSectionPresentation } = settings
+  const providerGroupShown = providerFormMode !== 'closed' || Boolean(selectedRegistryProvider) || settingsSection === 'connections'
+  const providerMessages = <>
+    {providerError && <p className="error" role="alert">{providerError}</p>}
+    {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
+  </>
   return (
     <WorkspaceContent labelledBy="settings-content-title">
       <WorkspaceHeader
@@ -154,10 +161,11 @@ function SettingsContent({ settings, channelSettings }: { settings: SettingsCont
         titleId="settings-content-title"
       />
       <WorkspaceBody className="settings-body">
-        {(providerFormMode !== 'closed' || selectedRegistryProvider || settingsSection === 'connections') && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : undefined} className="settings-group">
+        {/* Registry results (e.g. "Provider added.") stay visible in every section. */}
+        {!providerGroupShown && providerMessages}
+        {providerGroupShown && <section aria-label={providerFormMode !== 'closed' || selectedRegistryProvider ? 'Provider configuration' : undefined} className="settings-group">
         {providerFormMode === 'closed' && !selectedRegistryProvider && settingsSection === 'connections' && authenticationPlugin && <ProviderAuthCard settings={settings} />}
-        {providerError && <p className="error" role="alert">{providerError}</p>}
-        {providerNotice && <p className="workspace-success" role="status">{providerNotice}</p>}
+        {providerMessages}
         {providerFormMode !== 'closed' && <ProviderFormCard settings={settings} />}
         {selectedRegistryProvider && <ProviderDetailCard key={selectedRegistryProvider.id} provider={selectedRegistryProvider} settings={settings} />}
         </section>}
@@ -267,8 +275,11 @@ function ProviderFormCard({ settings }: { settings: SettingsController }) {
 }
 
 function ProviderDetailCard({ settings, provider }: { settings: SettingsController; provider: ProviderRecord }) {
-  const { deleteProvider, mutateProvider, providerMutation, providerPlugins, refreshRegistryProviderStatus,
-    registryProviderStatus, registryStatusLoading } = settings
+  const { mutateProvider, providerMutation, providerPlugins, providerRemovalReview, refreshRegistryProviderStatus,
+    registryProviderStatus, registryStatusLoading, removeReviewedProvider, reviewProviderRemoval } = settings
+  // A review belongs to the provider it was read for.
+  const review = providerRemovalReview?.providerId === provider.id ? providerRemovalReview : null
+  const blocker = review ? providerDeletionBlocker(review) : null
   const plugin = providerPlugins.find((item) => item.type === provider.type)
   const hasHealth = providerSupports(plugin, 'health')
   const supportsChat = providerSupportsPurpose(plugin, 'chat')
@@ -332,7 +343,16 @@ function ProviderDetailCard({ settings, provider }: { settings: SettingsControll
     </div>
     <details className="provider-danger-zone">
       <summary><span><strong>Remove provider</strong><small>Move conversations to the chat default; preserve history.</small></span><span aria-hidden="true">›</span></summary>
-      <div><p>Review affected conversations before removing <strong>{provider.name}</strong>. Default roles must be reassigned first, and queued or running work must finish.</p><button aria-label={`Remove ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void deleteProvider(provider)} type="button">{providerMutation === `delete:${provider.id}` ? 'Checking removal…' : 'Review removal'}</button></div>
+      <div><p>Review affected conversations before removing <strong>{provider.name}</strong>. Default roles must be reassigned first, and queued or running work must finish.</p><button aria-label={`Review removal of ${provider.name}`} className="danger-button" disabled={providerMutation !== null} onClick={() => void reviewProviderRemoval(provider)} type="button">{providerMutation === `review-removal:${provider.id}` ? 'Checking removal…' : review ? 'Review again' : 'Review removal'}</button></div>
+      {review && <div className="provider-removal-review" aria-label={`Removal review for ${provider.name}`} role="group">
+        {blocker
+          ? <p className="error" role="alert">{blocker}</p>
+          : <><div>{providerDeletionConsequences(review).map((paragraph) => <p key={paragraph}>{paragraph}</p>)}</div>
+            <ConfirmButton className="danger-button" confirmLabel="Confirm removal" disabled={providerMutation !== null}
+              message={`Remove provider “${review.providerName}”? This cannot be undone.`} onConfirm={() => void removeReviewedProvider()}>
+              {providerMutation === `delete:${provider.id}` ? 'Removing…' : `Remove ${provider.name}`}
+            </ConfirmButton></>}
+      </div>}
     </details>
   </article>
   )
@@ -369,7 +389,9 @@ function ManagedHttpsForm({ settings }: { settings: SettingsController }) {
             <button disabled={!httpsAutomation.supported || httpsSaving || httpsHostname.trim().length === 0} type="submit">{httpsSaving ? 'Saving…' : httpsAutomation.configured ? 'Update hostname' : 'Enable HTTPS'}</button>
             <button disabled={httpsLoading || httpsSaving} onClick={() => void loadHttpsAutomation()} type="button">Refresh status</button>
             {httpsAutomation.caCertificateAvailable && <a className="button-link" download href="/api/https/ca-certificate">Download Harness CA</a>}
-            {httpsAutomation.configured && <button className="danger-button" disabled={httpsSaving} onClick={() => void disableHttps()} type="button">Disable HTTPS</button>}
+            {httpsAutomation.configured && <ConfirmButton className="danger-button" confirmLabel="Confirm disable" disabled={httpsSaving}
+              message="Disable the managed HTTPS route? Existing HTTPS tabs will need the direct HTTP address. The private CA is retained so future certificates remain trusted."
+              onConfirm={() => void disableHttps()}>Disable HTTPS</ConfirmButton>}
           </div>
         </>}
     </form>

@@ -4,8 +4,10 @@ import { notificationText, type HarnessNotification } from './notifications.ts'
 import { compactModelName, shellHealthLabel } from './shellStatus.ts'
 import type { summarizeUnsentWork } from './unsentWork.ts'
 import { workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
+import { ConfirmButton } from './AppPrimitives.tsx'
 
-type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number]
+/** An unsent-work entry; orphaned ones carry their inline removal warning. */
+type UnsentWorkItem = ReturnType<typeof summarizeUnsentWork>[number] & { removalWarning: string | null }
 
 type ShellHeaderProps = {
   activeView: WorkspaceViewId
@@ -152,7 +154,8 @@ export const UnsentWorkNavigation = memo(function UnsentWorkNavigation({
               {item.headStatus === 'failed' ? ' · failed head' : item.headStatus === 'ambiguous' ? ' · delivery unknown' : ''}
               {loadingTarget ? ' · verify target' : item.routeStatus === 'missing' ? ' · target missing' : ''}
             </button>
-            {removable && <button aria-label={`Remove orphaned unsent work for ${item.title}`} onClick={() => removeOrphanedUnsentWork(item.conversationId)} type="button">Remove</button>}
+            {removable && item.removalWarning !== null && <ConfirmButton confirmLabel="Confirm remove" label={`Remove orphaned unsent work for ${item.title}`}
+              message={item.removalWarning} onConfirm={() => removeOrphanedUnsentWork(item.conversationId)}>Remove</ConfirmButton>}
           </span>
         })}
       </div>
