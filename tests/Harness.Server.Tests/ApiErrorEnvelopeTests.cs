@@ -159,6 +159,30 @@ public sealed class ApiErrorEnvelopeTests : IClassFixture<ApiErrorFactory>
         Assert.False(body.RootElement.TryGetProperty("error", out _));
     }
 
+    [Theory]
+    [InlineData("/api/health/live", HttpStatusCode.OK)]
+    [InlineData("/api/does-not-exist", HttpStatusCode.NotFound)]
+    [InlineData("/api/health/ready", HttpStatusCode.ServiceUnavailable)]
+    public async Task ApiResponses_DefaultToNoStore(string path, HttpStatusCode expectedStatus)
+    {
+        using var response = await _client.GetAsync(path);
+
+        Assert.Equal(expectedStatus, response.StatusCode);
+        Assert.True(response.Headers.CacheControl?.NoStore);
+    }
+
+    [Fact]
+    public async Task ApiResponses_KeepEndpointCachePolicy()
+    {
+        using var response = await _client.GetAsync("/api/test/error-envelope/cacheable");
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        var cacheControl = response.Headers.CacheControl!;
+        Assert.True(cacheControl.Private);
+        Assert.Equal(TimeSpan.FromSeconds(60), cacheControl.MaxAge);
+        Assert.False(cacheControl.NoStore);
+    }
+
     [Fact]
     public async Task NoContentResponse_IsUnchanged()
     {
@@ -226,6 +250,13 @@ public sealed class ApiErrorFactory : WebApplicationFactory<Program>
             app.UseWhen(
                 context => context.Request.Path == "/api/test/error-envelope/throw",
                 branch => branch.Run(_ => throw new InvalidOperationException("sensitive implementation detail")));
+            app.UseWhen(
+                context => context.Request.Path == "/api/test/error-envelope/cacheable",
+                branch => branch.Run(context =>
+                {
+                    context.Response.Headers.CacheControl = "private, max-age=60";
+                    return context.Response.WriteAsync("cacheable");
+                }));
             app.UseWhen(
                 context => context.Request.Path == "/api/test/error-envelope/no-content",
                 branch => branch.Run(context =>

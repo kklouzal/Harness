@@ -6,6 +6,10 @@ The route catalogue below is derived from the literal public `/api/` route regis
 
 JSON uses the configured camel-case web contract. The trusted-LAN identity is server-controlled; clients never choose an owner UUID. An absent or foreign owned resource normally returns `404`. Non-2xx API responses use a nonempty bounded `error` field, with specific conflict/status codes where the operation defines them. Model/provider bodies and credentials are not arbitrary diagnostics.
 
+API responses carry `Cache-Control: no-store` unless the endpoint states its own policy (for
+example immutable attachment content or event streams); owner data is not kept in browser or
+intermediary caches.
+
 Numeric JSON fields require number tokens of their declared integer/number type;
 quoted numeric strings are rejected before mutation. Query-string selectors retain
 their separate documented textual parsing contracts.
