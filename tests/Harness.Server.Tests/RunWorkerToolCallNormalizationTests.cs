@@ -178,13 +178,91 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.False(File.Exists(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "big.md")));
             var row = Assert.Single(await ReadCorrectionAuditAsync(fixture.ConnectionString, fixture.RunId));
             Assert.Equal(("malformed_arguments", FileTools.CreateName), (row.Status, row.ToolName));
-            var placeholder = OpenAiChatStreamParser.OversizedArgumentsPlaceholder(System.Text.Encoding.UTF8.GetByteCount(oversized));
+            var placeholder = HarnessToolCall.OversizedArgumentsPlaceholder(System.Text.Encoding.UTF8.GetByteCount(oversized));
             Assert.Equal(placeholder, row.Arguments);
             Assert.Null(row.ReceivedArguments);
             using (var stored = JsonDocument.Parse(row.Result))
                 Assert.Contains("content at most 30000 characters", stored.RootElement.GetProperty("error").GetString(), StringComparison.Ordinal);
             // The placeholder is not an object, so replay uses the existing safe projection.
             Assert.Equal(row.Result, AssertInvalidToolReplay(requests[1], "too_big", placeholder, FileTools.CreateName));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
+    public async Task NativeOversizedArgumentsPersistOnlyTheOmissionAndDoNotExecuteOrFailSiblingCalls()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var workspace = Workspace(fixture);
+            var runtime = new RecordingExecRuntime(workspace);
+            const int receivedBytes = 80_033;
+            var placeholder = HarnessToolCall.OversizedArgumentsPlaceholder(receivedBytes);
+            var requests = new List<HarnessTurnRequest>();
+            var executor = new DelegateTurnExecutor(async (_, request, cancellationToken) =>
+            {
+                requests.Add(request);
+                if (requests.Count == 1)
+                {
+                    var failed = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                        new HarnessToolCall("native-too-big", FileTools.CreateName, placeholder)
+                        { OversizedArgumentBytes = receivedBytes },
+                        [new(false, "Preparing the file.")]), cancellationToken);
+                    Assert.False(failed.Success);
+                    Assert.Contains($"{receivedBytes} bytes", failed.Content, StringComparison.Ordinal);
+                    Assert.Contains("no tool ran", failed.Content, StringComparison.Ordinal);
+                    Assert.Contains("content at most 30000 characters", failed.Content, StringComparison.Ordinal);
+                    var sibling = await request.OrderedToolCallback!(new HarnessToolInvocation(
+                        new HarnessToolCall("native-valid", ExecTool.Name, "{\"command\":\"printf native-ok\"}"),
+                        []), cancellationToken);
+                    Assert.True(sibling.Success);
+                }
+                return new HarnessTurnResult("thread-native-bound", "turn-native-bound", "Will split the file.",
+                    null, [], new HarnessTurnUsage(null, null, null), HarnessFinishReason.Completed);
+            });
+            using var client = new HttpClient(new StubHandler(_ => throw new InvalidOperationException("Native run must not use HTTP.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, claim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                execRuntime: runtime);
+
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            Assert.Equal(1, runtime.CallCount);
+            var rows = await ReadCorrectionAuditAsync(fixture.ConnectionString, fixture.RunId);
+            Assert.Equal(["malformed_arguments", "succeeded"], rows.Select(row => row.Status));
+            Assert.Equal(placeholder, rows[0].Arguments);
+            Assert.Null(rows[0].ReceivedArguments);
+            Assert.Null(rows[0].Note);
+
+            // An established native thread receives only new input. Invalidate
+            // its fingerprint to exercise a fresh thread's durable history replay.
+            await using (var connection = new NpgsqlConnection(fixture.ConnectionString))
+            {
+                await connection.OpenAsync(TestContext.Current.CancellationToken);
+                await using var invalidate = new NpgsqlCommand("""
+                    UPDATE execution_scopes SET provider_continuation_fingerprint=repeat('0', 64)
+                    WHERE conversation_id=@conversation AND kind='ordinary';
+                    """, connection);
+                invalidate.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                Assert.Equal(1, await invalidate.ExecuteNonQueryAsync(TestContext.Current.CancellationToken));
+            }
+            var continuedId = await QueueToolReplayContinuationAsync(fixture);
+            var continuedClaim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            Assert.Equal(continuedId, continuedClaim.Id);
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, client, continuedClaim,
+                providerTurnExecutor: executor,
+                providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution,
+                execRuntime: runtime);
+            var replayed = Assert.Single(requests[1].Messages.SelectMany(message => message.ToolCalls ?? []),
+                call => call.CallId == "native-too-big");
+            Assert.Equal("{}", replayed.ArgumentsJson);
+            using var result = JsonDocument.Parse(Assert.Single(requests[1].Messages,
+                message => message.ToolCallId == "native-too-big").Content!);
+            Assert.Equal(placeholder, result.RootElement.GetProperty("harnessReplay").GetProperty("receivedArguments").GetString());
+            Assert.Equal(rows[0].Result, result.RootElement.GetProperty("receivedResult").GetString());
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
     }

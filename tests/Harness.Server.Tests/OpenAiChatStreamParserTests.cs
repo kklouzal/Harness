@@ -639,7 +639,7 @@ public sealed class OpenAiChatStreamParserTests
         Assert.Equal(2, turn.ToolCalls.Count);
         var oversized = turn.ToolCalls[0];
         Assert.Equal(("a", "file_create", total), (oversized.Id, oversized.Name, oversized.OversizedArgumentBytes));
-        Assert.Equal(OpenAiChatStreamParser.OversizedArgumentsPlaceholder(total), oversized.ArgumentsJson);
+        Assert.Equal(HarnessToolCall.OversizedArgumentsPlaceholder(total), oversized.ArgumentsJson);
         Assert.True(oversized.ArgumentsJson.Length < 200);
         Assert.Equal(new OpenAiChatStreamParser.ProviderToolCall("b", "exec", "{}"), turn.ToolCalls[1]);
     }

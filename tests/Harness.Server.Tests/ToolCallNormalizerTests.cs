@@ -485,7 +485,7 @@ public sealed class ToolCallNormalizerTests
     [Fact]
     public void OversizedArgumentsGetTheLimitAndTheToolsPerCallLimits()
     {
-        var placeholder = OpenAiChatStreamParser.OversizedArgumentsPlaceholder(70_000);
+        var placeholder = HarnessToolCall.OversizedArgumentsPlaceholder(70_000);
         var admission = RunWorker.AdmitToolCall(
             new HarnessToolCall("big", FileTools.CreateName, placeholder) { OversizedArgumentBytes = 70_000 },
             Label, HarnessToolCatalog.All);

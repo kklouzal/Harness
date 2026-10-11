@@ -232,7 +232,13 @@ internal static class CodexAppServerProtocol
         [property: JsonPropertyName("callId")] string CallId,
         [property: JsonPropertyName("namespace")] string? Namespace,
         [property: JsonPropertyName("tool")] string Tool,
-        [property: JsonPropertyName("arguments")] JsonElement Arguments);
+        [property: JsonPropertyName("arguments")] JsonElement Arguments)
+    {
+        // Harness-owned admission metadata, never part of the pinned wire schema.
+        // Arguments is an omission placeholder when the received document exceeded
+        // the foreground bound; the shared tool path returns the failed receipt.
+        [JsonIgnore] internal int? OversizedArgumentBytes { get; init; }
+    }
 
     internal sealed record DynamicToolCallResponse(
         [property: JsonPropertyName("contentItems")] IReadOnlyList<DynamicToolCallOutputContentItem> ContentItems,

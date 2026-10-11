@@ -57,6 +57,9 @@ internal sealed record HarnessToolCall(
     // ArgumentsJson is then a placeholder string recording the omission.
     // Core answers such a call with a malformed-arguments receipt.
     internal int? OversizedArgumentBytes { get; init; }
+
+    internal static string OversizedArgumentsPlaceholder(int receivedBytes) => JsonSerializer.Serialize(
+        $"Harness did not keep these tool arguments: {receivedBytes} bytes exceeded the {HarnessProviderLimits.MaxToolArgumentsBytes}-byte limit.");
 }
 
 internal sealed record HarnessToolCallStart(
