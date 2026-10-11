@@ -60,6 +60,7 @@ import type {
   StorageGovernanceStatus,
 } from './appTypes.ts'
 import { LazyView } from './ViewLoading.tsx'
+import { pollWhileVisible } from './visiblePolling.ts'
 import { useStableCallback, type WorkspaceControls } from './workspaceControls.ts'
 
 const SettingsPanel = lazy(() => import('./SettingsPanel.tsx').then((module) => ({ default: module.SettingsPanel })))
@@ -203,7 +204,6 @@ function useSettingsController({
   const providerStartGenerationRef = useRef(0)
   const providerStartAbortRef = useRef<AbortController | null>(null)
   const providerPollAbortRef = useRef<AbortController | null>(null)
-  const providerPollTimerRef = useRef<number | null>(null)
   const activeRef = useRef(active)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
   const [providerRemovalReview, setProviderRemovalReview] = useState<ProviderDeletionPreview | null>(null)
@@ -404,8 +404,6 @@ function useSettingsController({
       providerStartAbortRef.current = null
       providerPollAbortRef.current?.abort()
       providerPollAbortRef.current = null
-      if (providerPollTimerRef.current !== null) window.clearTimeout(providerPollTimerRef.current)
-      providerPollTimerRef.current = null
       setProviderAccountLoading(false)
       setProviderLoginStarting(false)
       return
@@ -445,20 +443,20 @@ function useSettingsController({
     if (!active || !providerLogin) return
     const controller = new AbortController()
     providerPollAbortRef.current = controller
-    let timer: number | null = null
-    let polling = false
     const stopWithError = (message: string) => {
       if (!providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) return
       setProviderLogin(null)
       setProviderLoginError(message)
     }
+    // One long-poll of the device sign-in. A terminal outcome aborts the
+    // controller, which ends the polling; it never rejects.
     const poll = async () => {
-      if (controller.signal.aborted || polling || !providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) return
+      if (controller.signal.aborted || !providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) return
       if (providerAuthenticationIsExpired(providerLogin.expiresAt, Date.now())) {
         stopWithError(`This ${authenticationPlugin?.displayName ?? 'provider'} sign-in code expired. Start again.`)
+        controller.abort()
         return
       }
-      polling = true
       try {
         const response = await api<unknown>(
           `/api/provider-plugins/${encodeURIComponent(authenticationPlugin?.type ?? '')}/authentication/login/${encodeURIComponent(providerLogin.loginId)}?waitSeconds=${providerLogin.maxWaitSeconds}`,
@@ -470,32 +468,31 @@ function useSettingsController({
           setProviderLogin(null)
           setProviderLoginError(null)
           setProviderAccountRevision((current) => current + 1)
+          controller.abort()
           return
         }
         if (completion.status === 'failed') {
           stopWithError(completion.error ?? `${authenticationPlugin?.displayName ?? 'Provider'} sign-in was not completed. Start again.`)
+          controller.abort()
           return
         }
         if (providerAuthenticationIsExpired(completion.expiresAt, Date.now())) {
           stopWithError(`This ${authenticationPlugin?.displayName ?? 'provider'} sign-in code expired. Start again.`)
-          return
+          controller.abort()
         }
-        timer = window.setTimeout(poll, providerLogin.pollIntervalSeconds * 1000)
-        providerPollTimerRef.current = timer
       } catch (error) {
         if (!controller.signal.aborted && providerAuthenticationRequestIsCurrent(generation, providerLoginGenerationRef.current)) {
           stopWithError(providerAuthenticationFailureMessage(
             authenticationPlugin?.displayName ?? 'Provider', error, 'poll'))
+          controller.abort()
         }
-      } finally {
-        polling = false
       }
     }
-    void poll()
+    // Paused while this tab is hidden (the user is usually on the verification
+    // page); returning to it polls at once.
+    pollWhileVisible(poll, () => providerLogin.pollIntervalSeconds * 1000, controller.signal)
     return () => {
       controller.abort()
-      if (timer !== null) window.clearTimeout(timer)
-      if (providerPollTimerRef.current === timer) providerPollTimerRef.current = null
       if (providerPollAbortRef.current === controller) providerPollAbortRef.current = null
     }
   }, [active, providerLogin, authenticationPlugin?.type])
@@ -714,8 +711,6 @@ function useSettingsController({
     providerStartAbortRef.current = null
     providerPollAbortRef.current?.abort()
     providerPollAbortRef.current = null
-    if (providerPollTimerRef.current !== null) window.clearTimeout(providerPollTimerRef.current)
-    providerPollTimerRef.current = null
     providerStartGenerationRef.current += 1
     providerLoginGenerationRef.current += 1
     setProviderLogin(null)

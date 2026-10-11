@@ -117,7 +117,7 @@ try {
 
   async function open({ agents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
     { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' }], viewport = { width: 1400, height: 1000 },
-  storage = null, clock = false, providers = [] } = {}) {
+  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null } = {}) {
     const context = await browser.newContext({ viewport, locale: 'en-US' })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0 }
@@ -164,8 +164,17 @@ try {
         replacementProviderName: 'Replacement provider', replacementModel: 'replacement-model', blocker: null })
       if (p === '/api/providers/provider-a' && request.method() === 'DELETE') return route.fulfill({ status: 204 })
       if (p === `/api/agents/${agentA}` && request.method() === 'DELETE') return route.fulfill({ status: 204 })
-      if (p === '/api/provider-plugins') return json([{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
+      if (p === '/api/provider-plugins') return json(plugins ?? [{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
         supportedPurposes: ['chat'], configurationFields: [] }])
+      if (deviceSignIn && p === '/api/provider-plugins/device/authentication') return json({ authenticated: deviceSignIn.complete,
+        accountType: null, displayIdentifier: deviceSignIn.complete ? 'owner@example.invalid' : null, planType: null })
+      if (deviceSignIn && p === '/api/provider-plugins/device/authentication/login') return json({ loginId: 'login-1',
+        verificationUrl: 'https://verify.example.invalid/device', userCode: 'ABCD-1234',
+        expiresAt: new Date(Date.now() + 600_000).toISOString(), maxWaitSeconds: 0, pollIntervalSeconds: 1 })
+      if (deviceSignIn && p === '/api/provider-plugins/device/authentication/login/login-1') {
+        deviceSignIn.polls++
+        return json({ status: deviceSignIn.complete ? 'succeeded' : 'pending', expiresAt: new Date(Date.now() + 600_000).toISOString(), error: null })
+      }
       if (p === '/api/providers/provider-a/models') return json({ providerId: 'provider-a', providerType: 'codex', availability: 'available',
         error: null, models: [{ id: 'fixture-model', name: null, displayName: null, description: null, contextMaximum: 262144,
           supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
@@ -293,6 +302,12 @@ try {
       assert.equal(await page.evaluate(() => document.activeElement?.textContent), 'Skip to message composer')
       await page.keyboard.press('Enter')
       assert.equal(await page.evaluate(() => document.activeElement?.id), 'message')
+    })
+
+    await check('the status menu labels the workspace default provider as such', async () => {
+      assert.equal(await page.locator('.status-list dt').filter({ hasText: /^Default provider$/ }).count(), 1)
+      assert.equal(await page.locator('.status-list dt').filter({ hasText: /^Default model$/ }).count(), 1)
+      assert.equal(await page.locator('.status-provider').getAttribute('title'), 'Default provider')
     })
 
     await check('the status menu closes on Escape and returns focus to its summary', async () => {
@@ -530,6 +545,36 @@ try {
   }
 
   {
+    const deviceSignIn = { complete: false, polls: 0 }
+    const { context, page, state } = await open({ deviceSignIn, plugins: [{ type: 'device', displayName: 'Device',
+      capabilities: 0, capabilityNames: ['interactiveAuthentication'], supportedPurposes: ['chat'], configurationFields: [] }] })
+    await page.goto(origin)
+    await check('device sign-in polling pauses while the tab is hidden and completes on return', async () => {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.getByRole('button', { name: 'Connect Device', exact: true }).click()
+      await page.getByText('ABCD-1234', { exact: true }).waitFor()
+      const setHidden = (hidden) => page.evaluate((value) => {
+        Object.defineProperty(document, 'hidden', { configurable: true, get: () => value })
+        document.dispatchEvent(new Event('visibilitychange'))
+      }, hidden)
+      const started = Date.now()
+      while (deviceSignIn.polls < 2 && Date.now() - started < 10_000) await page.waitForTimeout(100)
+      assert.ok(deviceSignIn.polls >= 2, 'polls while visible')
+      await setHidden(true)
+      await page.waitForTimeout(300) // let an in-flight poll settle
+      const hiddenPolls = deviceSignIn.polls
+      await page.waitForTimeout(2_500)
+      assert.equal(deviceSignIn.polls, hiddenPolls, 'no polling while hidden')
+      deviceSignIn.complete = true
+      await setHidden(false)
+      await page.getByText('Connected', { exact: true }).waitFor()
+      assert.equal(await page.getByText('ABCD-1234', { exact: true }).count(), 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
     const { context, page, state, requested } = await open({ agents: [] })
     await page.goto(origin)
     await check('Skill Library opens without any agent', async () => {
@@ -571,7 +616,6 @@ try {
       await page.waitForTimeout(400)
       assert.equal(requested(/\/turns$/).length, 0, 'sent before run state was observed')
       release()
-      await page.waitForFunction(() => true)
       await page.waitForTimeout(400)
       assert.equal(requested(/\/turns$/).length, 0, 'sent while a run is running')
       assert.deepEqual(state.errors, [])

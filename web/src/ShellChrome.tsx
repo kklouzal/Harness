@@ -58,14 +58,15 @@ export const ShellHeader = memo(function ShellHeader({
           <small className="visually-hidden">System status: </small>
           <span className={`health-dot ${apiStatus === 'unavailable' || databaseStatus === 'unavailable' ? 'unavailable' : apiStatus === 'checking' || databaseStatus === 'checking' ? 'checking' : 'ready'}`} aria-hidden="true" />
           <span>{shellHealthLabel(apiStatus, databaseStatus)}</span>
-          <span className="status-provider">{providerStatus?.provider ?? 'Provider checking'}</span>
+          {/* The workspace default chat provider, not the open conversation's. */}
+          <span className="status-provider" title="Default provider">{providerStatus?.provider ?? 'Provider checking'}</span>
           <strong title={providerStatus?.model}>{compactModelName(providerStatus?.model)}</strong>
         </summary>
         <dl className="status-list" aria-label="System status">
           <div><dt>API</dt><dd className={apiStatus}>{apiStatus}</dd></div>
           <div><dt>Database</dt><dd className={databaseStatus}>{databaseStatus}</dd></div>
-          <div><dt>Provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
-          <div><dt>Model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
+          <div><dt>Default provider</dt><dd className={providerStatus?.status ?? 'checking'}>{providerStatus ? `${providerStatus.provider} · ${providerStatus.status}` : 'checking'}</dd></div>
+          <div><dt>Default model</dt><dd>{providerStatus?.model ?? 'checking'}</dd></div>
           <div><dt>Context</dt><dd>{providerStatus
             ? providerStatus.contextMaximum === null
               ? providerStatus.contextCapabilityStatus
