@@ -31,6 +31,8 @@ The adapter validates tool-call identities, framing, finish reasons, usage, boun
 
 A well-formed terminal turn with neither an answer nor a tool call—for example a thinking model that stops inside, or directly after, its reasoning—fails the run as an empty terminal response. Its usage and reasoning are saved first (`…after reasoning; partial output was saved.`). Harness does not retry, continue or reprompt that turn automatically.
 
+A terminal turn whose whole content is tool-call markup naming an advertised tool—an envelope the server's parser rejected and returned as text—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a bounded runtime correction (at most two per run; a third fails the run). See [tool calls returned as text](development.md#tool-calls-returned-as-text).
+
 Historical function arguments must be template-ready JSON objects (depth at most 32,
 duplicate-free properties and persistable decoded text). Unsafe documents replay
 as `{}` with explicit `harnessReplay` original-argument provenance and the unchanged
@@ -121,6 +123,15 @@ for a lane or prefills its uncached prompt suffix, and nothing while it withhold
 written after a `<tool_call>` opener inside a still-open think block. A silent phase longer
 than the configured timeout (at most 600 seconds) fails the turn with its streamed partial
 output saved; TensorFold does not log individual requests.
+
+TensorFold parses tool calls from the model's text and keeps an envelope it cannot parse, or one
+naming an unoffered tool, as ordinary content with finish reason stop. Its `<tool_call>` block
+match is non-greedy, so a repeated opener (`<tool_call>\n<tool_call>\n<function=exec>…`, seen
+in production with Qwen3.8 Flash on 2026-10-10) leaves a payload that no longer starts with
+`<function=` and the whole call arrives as text. Harness does not execute such text; it applies
+the bounded correction in [tool calls returned as text](development.md#tool-calls-returned-as-text).
+Tolerating repeated openers belongs in TensorFold's parser (an upstream or maintained-fork change),
+not in an in-place edit of the installed server.
 
 Optional statistics with explicit provenance are kept separate from native fields:
 

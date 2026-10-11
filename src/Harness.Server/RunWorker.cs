@@ -610,6 +610,7 @@ internal sealed class RunWorker(
         var seenProviderCallIds = new HashSet<string>(StringComparer.Ordinal);
         var toolSequence = 0;
         var runSequence = 1;
+        var textualToolCallCorrections = 0;
         var usageAccumulator = new RunUsageAccumulator();
         var promptMetrics = providerPromptMetrics
             ?? throw new UnsupportedProviderCapabilityException(
@@ -863,6 +864,41 @@ internal sealed class RunWorker(
                 {
                     throw new InvalidOperationException(
                         $"{providerLabel} assistant content exceeded the {MaxAssistantContentBytes}-byte UTF-8 limit.");
+                }
+
+                // Deferred (HTTP) providers parse tool calls from model text server-side;
+                // a rejected envelope arrives here as content. It is not an answer, and it
+                // is never executed (see TextualToolCall). Native inline providers return
+                // structured calls only, so their terminal path has no equivalent.
+                if (TextualToolCall.Detect(turn.AssistantContent,
+                        claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All) is { } textualCall)
+                {
+                    var exhausted = ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
+                    LogTextualToolCall(logger, claim, textualCall, textualToolCallCorrections, exhausted);
+                    if (exhausted)
+                    {
+                        await PersistPartialProviderTurnAsync(
+                            connectionString, claim, runSequence,
+                            new HarnessPartialTurn(turn.AssistantContent,
+                                string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null : turn.ReasoningContent),
+                            cancellationToken);
+                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                        throw new InvalidOperationException(
+                            TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
+                    }
+                    var correction = TextualToolCall.Correction(textualCall);
+                    runSequence = await PersistTextualToolCallTurnAsync(
+                        connectionString, claim, runSequence, turn.ReasoningContent,
+                        turn.AssistantContent, correction, cancellationToken);
+                    // The reply and its correction are durable: replace the transient
+                    // stream with them while the run stays active for the next turn.
+                    deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                    deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
+                    ledgerRefresh?.Request();
+                    messages.Add(HarnessMessage.Assistant(turn.AssistantContent));
+                    messages.Add(HarnessMessage.User(correction));
+                    continue;
                 }
 
                 if (!string.IsNullOrWhiteSpace(turn.ReasoningContent))
@@ -2204,6 +2240,19 @@ internal sealed class RunWorker(
             correction.ReceivedArgumentsJson is not null);
     }
 
+    // Names and fixed defect labels only: the textual arguments stay out of logs.
+    private static void LogTextualToolCall(ILogger<RunWorker>? logger, RunClaim claim,
+        TextualToolCall.Detection detection, int occurrence, bool exhausted)
+    {
+        if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
+        logger.LogWarning(
+            "Run {RunId} provider returned tool-call markup for {ToolNames} as plain text ({Defects}); occurrence {Occurrence} of at most {CorrectionLimit} corrections, nothing executed{Outcome}",
+            claim.Id, string.Join(",", detection.ToolNames),
+            detection.Defects.Count == 0 ? "no structural defect recognized" : string.Join("; ", detection.Defects),
+            occurrence, TextualToolCall.MaxCorrectionsPerRun,
+            exhausted ? "; failing the run" : "; returning a correction");
+    }
+
     // A call refused after admission did not run, so it is recorded exactly as received.
     private static ParsedToolCall RejectAfterParsing(ParsedToolCall call, string error)
     {
@@ -3416,7 +3465,7 @@ internal sealed class RunWorker(
             throw new InvalidOperationException("Assistant usage boundary could not be saved for the active run.");
     }
 
-    internal static async Task InsertNativeOutputAsync(
+    internal static async Task<Guid> InsertNativeOutputAsync(
         NpgsqlConnection connection,
         NpgsqlTransaction transaction,
         RunClaim claim,
@@ -3452,6 +3501,7 @@ internal sealed class RunWorker(
             await AttachPendingAssistantFilesAsync(
                 connection, transaction, claim, outputId, runSequence,
                 cancellationToken);
+        return outputId;
     }
 
     internal static int CalculateProviderStreamByteLimit(int maxCompletionTokens)
@@ -4515,6 +4565,72 @@ internal sealed class RunWorker(
             await InsertNativeOutputAsync(connection, transaction, claim,
                 runSequence++, item.Content, item.Reasoning, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
+        return runSequence;
+    }
+
+    // One transaction keeps a textual tool-call reply and its correction together.
+    // The reply is an ordinary nonterminal assistant message (reasoning first, as in
+    // the tool path; pending files and usage attach to it). The correction uses the
+    // existing Harness-authored input append (origin internal_wake, like boundary
+    // wakes): it is appended to the run's user message with provenance, so replay,
+    // compaction, provider translation and the UI see it as Harness input rather
+    // than user intent. Replay therefore carries it with the run's input, ahead of
+    // the reply; its wording does not depend on that position.
+    private static async Task<int> PersistTextualToolCallTurnAsync(
+        string connectionString,
+        RunClaim claim,
+        int runSequence,
+        string? reasoningContent,
+        string assistantContent,
+        string correction,
+        CancellationToken cancellationToken)
+    {
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var transaction = await connection.BeginTransactionAsync(cancellationToken);
+        await using (var runLock = new NpgsqlCommand("""
+            SELECT 1 FROM runs
+            WHERE id=@run_id AND owner_user_id=@owner_user_id
+              AND conversation_id=@conversation_id AND status='running'
+            FOR UPDATE;
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(runLock, claim);
+            if (await runLock.ExecuteScalarAsync(cancellationToken) is null)
+                throw new InvalidOperationException("Run was no longer active while saving a textual tool-call reply.");
+        }
+        if (!string.IsNullOrWhiteSpace(reasoningContent))
+            await InsertNativeOutputAsync(connection, transaction, claim, runSequence++,
+                reasoningContent, reasoning: true, cancellationToken);
+        var assistantSequence = runSequence++;
+        var assistantMessageId = await InsertNativeOutputAsync(connection, transaction, claim, assistantSequence,
+            assistantContent, reasoning: false, cancellationToken);
+        await CaptureAssistantUsageAsync(connection, transaction, claim, assistantSequence, cancellationToken);
+
+        var addition = "\n\n" + correction;
+        await ConversationInputMutation.MarkAppendAsync(connection, transaction, "internal_wake",
+            $"textual_tool_call_correction:{assistantMessageId:D}", cancellationToken);
+        bool appended;
+        await using (var append = new NpgsqlCommand("""
+            UPDATE messages
+            SET content=content || @addition
+            WHERE run_id=@run_id AND owner_user_id=@owner_user_id AND conversation_id=@conversation_id
+              AND role='user' AND run_sequence=0
+              AND octet_length(content) <= @maximum_message_bytes - octet_length(@addition);
+            """, connection, transaction))
+        {
+            AddActiveRunParameters(append, claim);
+            append.Parameters.AddWithValue("addition", addition);
+            append.Parameters.AddWithValue("maximum_message_bytes", ConversationWakeStore.MaximumMessageBytes);
+            appended = await append.ExecuteNonQueryAsync(cancellationToken) == 1;
+        }
+        // Without room for the correction the reply is still kept, and the run fails
+        // explicitly rather than continuing without telling the model what happened.
+        await transaction.CommitAsync(cancellationToken);
+        if (!appended)
+            throw new InvalidOperationException(
+                "The provider returned a tool call as plain text, and Harness could not record its correction " +
+                "because this run's input message is at its size limit. Nothing from that text was executed.");
         return runSequence;
     }
 
