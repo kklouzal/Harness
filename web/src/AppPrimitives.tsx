@@ -1,4 +1,4 @@
-import { Fragment, type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
+import { Fragment, memo, type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import {
   isRecentToolCompletion,
   isTerminalToolStatus,
@@ -13,9 +13,12 @@ import type { Attachment, ConversationCompaction, ToolExecution } from './appTyp
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
 import { KeyboardScrollable } from './messageBody.ts'
 
+// One formatter per module: constructing Intl.NumberFormat per call dominated
+// boundary rendering when many compaction rows are mounted.
+const compactTokenFormat = new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
+
 function compactTokenCount(value: number): string {
-  return new Intl.NumberFormat(undefined, { notation: 'compact', maximumFractionDigits: 1 })
-    .format(value)
+  return compactTokenFormat.format(value)
 }
 
 export function compactByteCount(bytes: number): string {
@@ -550,7 +553,9 @@ export function UserQuestionCard({
   )
 }
 
-export function ToolGroupBubble({
+/** Memoized: revealing older history re-renders the transcript window, whose existing
+ * groups keep the same tools array and question state, so they skip re-rendering. */
+export const ToolGroupBubble = memo(function ToolGroupBubble({
   tools,
   presentedQuestionIds = new Set<string>(),
   activeQuestionId = null,
@@ -615,7 +620,7 @@ export function ToolGroupBubble({
       ))}
     </Fragment>
   )
-}
+})
 
 export function ToolCallStartedGroupBubble({ toolCalls }: { toolCalls: LiveToolCallStart[] }) {
   const requests = `${toolCalls.length} tool request${toolCalls.length === 1 ? '' : 's'}`

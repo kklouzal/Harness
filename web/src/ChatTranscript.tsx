@@ -3,7 +3,7 @@ import type { ConversationCompaction, Message, ReasoningMessage, Run, ToolExecut
 import { MessageBody } from './messageBody.ts'
 import { messageUsageLabel } from './messageUsage.ts'
 import { hasTerminalRunError } from './transcript.ts'
-import { renderTranscript, type TranscriptRow } from './transcriptView.ts'
+import { renderTranscript, type TranscriptElementCache, type TranscriptRow } from './transcriptView.ts'
 import { renderedMessageEqual } from './transcriptMessageEquality.ts'
 import {
   AttachmentInlineMedia,
@@ -40,6 +40,12 @@ export const ChatTranscript = memo(function ChatTranscript({
   presentedQuestionIds, expandReasoningBlocks, answerQuestion, dismissQuestion,
 }: ChatTranscriptProps) {
   const runsById = useMemo(() => new Map(runs.map((run) => [run.id, run])), [runs])
+  // Every prop except `rows` is a renderer input: row elements are reused only while all
+  // of them are unchanged, so moving the history window re-renders only rows it adds.
+  const elements = useMemo((): TranscriptElementCache => new Map(), [
+    runsById, questionByTerminalMessageId, activeQuestionId, queuedQuestionIds, deferredQuestionIds,
+    presentedQuestionIds, expandReasoningBlocks, answerQuestion, dismissQuestion,
+  ])
   return renderTranscript(
     rows,
     (message) => {
@@ -90,6 +96,7 @@ export const ChatTranscript = memo(function ChatTranscript({
     (compaction) => (
       <ConversationCompactionBubble compaction={compaction} boundary />
     ),
+    elements,
   )
 })
 

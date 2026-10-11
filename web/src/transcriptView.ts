@@ -1,4 +1,4 @@
-import { createElement, type ReactNode } from 'react'
+import { createElement, type ReactElement, type ReactNode } from 'react'
 import { insertCompactionBoundaries, orderedTranscriptItemsWithReasoning, type SequencedCompaction, type SequencedRunError, type SequencedMessage, type SequencedReasoning, type SequencedTool } from './transcript.ts'
 
 export type TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction> =
@@ -53,7 +53,17 @@ export function prepareTranscript<
   return rows
 }
 
-/** Render only the prepared rows supplied; omitted history never constructs rich content. */
+/** Reusable row elements by row key, valid while the caller's renderers and their inputs
+ * are unchanged; the caller replaces the cache whenever any renderer input changes. */
+export type TranscriptElementCache = Map<string, { item: unknown; element: ReactElement }>
+
+const sameTools = (left: unknown, right: readonly unknown[]) => Array.isArray(left) &&
+  left.length === right.length && left.every((tool, index) => tool === right[index])
+
+/** Render only the prepared rows supplied; omitted history never constructs rich content.
+ * With `elements`, a row whose data objects are the ones it was last rendered with reuses
+ * that element, so React skips the row entirely: moving the history window, or preparing
+ * the rows again after unrelated data changed, renders only new or changed rows. */
 export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction>(
   rows: TranscriptRow<Message, Tool, Reasoning, FailedRun, Compaction>[],
   renderMessage: (message: Message) => ReactNode,
@@ -61,17 +71,27 @@ export function renderTranscript<Message, Tool, Reasoning, FailedRun, Compaction
   renderReasoning: (reasoning: Reasoning) => ReactNode = () => null,
   renderFailure: (run: FailedRun) => ReactNode = () => null,
   renderCompaction: (compaction: Compaction) => ReactNode = () => null,
+  elements?: TranscriptElementCache,
 ): ReactNode {
   return createElement(
     'div',
     { className: 'chat-history', 'data-transcript-history': true, role: 'log' },
-    rows.map((row) => createElement(
-      'div',
-      { key: row.key, 'data-transcript-key': row.key },
-      row.kind === 'message' ? renderMessage(row.message)
-        : row.kind === 'tool-group' ? renderToolGroup(row.tools)
-          : row.kind === 'reasoning' ? renderReasoning(row.reasoning)
-            : row.kind === 'failure' ? renderFailure(row.run) : renderCompaction(row.compaction),
-    )),
+    rows.map((row) => {
+      const item = row.kind === 'message' ? row.message : row.kind === 'tool-group' ? row.tools
+        : row.kind === 'reasoning' ? row.reasoning : row.kind === 'failure' ? row.run : row.compaction
+      const cached = elements?.get(row.key)
+      if (cached && (row.kind === 'tool-group' ? sameTools(cached.item, row.tools) : cached.item === item))
+        return cached.element
+      const element = createElement(
+        'div',
+        { key: row.key, 'data-transcript-key': row.key },
+        row.kind === 'message' ? renderMessage(row.message)
+          : row.kind === 'tool-group' ? renderToolGroup(row.tools)
+            : row.kind === 'reasoning' ? renderReasoning(row.reasoning)
+              : row.kind === 'failure' ? renderFailure(row.run) : renderCompaction(row.compaction),
+      )
+      elements?.set(row.key, { item, element })
+      return element
+    }),
   )
 }

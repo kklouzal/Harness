@@ -160,3 +160,33 @@ test('goal-only warnings remain visible while the main run is active or successf
   assert.match(html, /data-run="running"/)
   assert.match(html, /data-run="succeeded"/)
 })
+
+test('a row element is reused while its data objects are unchanged, even after rows are prepared again', () => {
+  const at = (second: number) => `2026-01-01T00:00:0${second}Z`
+  const message = { id: 'm', runId: null, runSequence: null, createdAt: at(1), content: 'Hello' }
+  const toolA = { id: 'a', runId: 'run', runSequence: 1, providerTurnId: 'turn', requestedAt: at(2) }
+  const toolB = { id: 'b', runId: 'run', runSequence: 2, providerTurnId: 'turn', requestedAt: at(3) }
+  const thought = { id: 't', runId: 'run', runSequence: 0, createdAt: at(1), contentBytes: 4 }
+  const elements = new Map()
+  let rendered = 0
+  const render = (rows: ReturnType<typeof prepareTranscript>) => {
+    const tree = renderTranscript(rows,
+      (item) => { rendered += 1; return createElement('p', null, item.id) },
+      (tools) => { rendered += 1; return createElement('ul', null, tools.length) },
+      (item) => { rendered += 1; return createElement('i', null, item.id) },
+      () => null, () => null, elements) as { props: { children: { key: string }[] } }
+    return tree.props.children
+  }
+  const first = render(prepareTranscript([message], [toolA, toolB], [thought]))
+  assert.equal(rendered, 3)
+  // A window move passes a slice of the same rows; preparing again yields new row objects.
+  assert.deepEqual(render(prepareTranscript([message], [toolA, toolB], [thought]).slice(1)), first.slice(1))
+  assert.equal(rendered, 3)
+  // A changed message and a replaced tool in a group render again; unchanged rows do not.
+  const second = render(prepareTranscript([{ ...message, content: 'Hello again' }], [toolA, { ...toolB }], [thought]))
+  assert.equal(rendered, 5)
+  assert.notEqual(second[0], first[0])
+  assert.notEqual(second.at(-1), first.at(-1))
+  assert.equal(second[1], first[1])
+  assert.deepEqual(second.map((element) => element.key), first.map((element) => element.key))
+})
