@@ -56,7 +56,7 @@ The installed server audited for this integration is TensorFold **0.6.1**, commi
 `17c73e189f5e6a5304cda7ea37f086f9c49b4788`. It supplies OpenAI chat/tool and structured-output
 APIs and supports image and video data URLs when launched with `--vision` and a suitable model. The current
 deployment already enables `--vision --vision-max-images 50 --thinking` and uses
-`--context 262144`. Optional `--vision-urls` permits server-side retrieval of public HTTP(S)
+`--context 1048576` (its `/health` reports `context_length` 1,048,576). Optional `--vision-urls` permits server-side retrieval of public HTTP(S)
 image URLs; Harness's data URL input does not require it. Model/API support still governs the
 available input modalities. The audited Flash-Next CUDA frontend accepts at most two video clips,
 64 MiB per clip and 96 MiB total, sampling at 2 fps up to 256 frames. Video decoding requires
@@ -82,7 +82,7 @@ For example, replace `MODEL` below with the existing container's model path:
 ```bash
 python3 /opt/harness/tensorfold_harness.py serve MODEL \
   --host 0.0.0.0 --port 8888 --name Qwen3.8-Flash-Next \
-  --parallel 4 --context 262144 --kv-dtype int8 \
+  --parallel 4 --context 1048576 --kv-dtype int8 \
   --mtp-drafts 4 --mtp-confidence .50 \
   --temperature 1 --top-p .95 --top-k 20 --max-tokens 32768 \
   --decode-share .5 --ple-on-ssd \
