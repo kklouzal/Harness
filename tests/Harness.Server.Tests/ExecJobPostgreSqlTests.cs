@@ -483,7 +483,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
                 : Sse(TextStream("Admission rejected; no service was started.")))));
             var factory = new FixedClientFactory(client);
             var adapter = new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
             await RunWorker.ExecuteClaimedRunAsync(fixture.ConnectionString, Workspace(fixture), claim,
                 adapter.TurnExecutor, adapter, ProviderCapabilities.DeferredToolExecution,
                 execJobStore: store, runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(4096));
@@ -762,7 +762,7 @@ public sealed class ExecJobPostgreSqlTests(ITestOutputHelper output)
             var factory = new FixedClientFactory(client);
             var adapter = new LlamaCppProviderAdapter(
                 CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
             await RunWorker.ExecuteClaimedRunAsync(
                 fixture.ConnectionString, workspace, claim, adapter.TurnExecutor,
                 adapter, ProviderCapabilities.DeferredToolExecution,

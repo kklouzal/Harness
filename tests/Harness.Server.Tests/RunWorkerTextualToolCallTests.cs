@@ -55,15 +55,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         TextualCallProvider(string providerType, HttpClient client)
     {
         var factory = new FixedClientFactory(client);
+        var discovery = ThinkingTestConfiguration.UnavailableMetadata();
         OpenAiCompatibleProviderAdapter adapter = providerType switch
         {
             ProviderTypes.Vllm => new VllmProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory)),
-            ProviderTypes.TensorFold => new TensorFoldProviderAdapter(
-                new TensorFoldContextService(CreateProviderContextService(), new(factory)),
-                new ProviderStatusProbe(factory), new OpenAiChatTransport(factory)),
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory)),
+            ProviderTypes.TensorFold => CreateTensorFoldTransportAdapter(factory),
             _ => new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
+                new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
         };
         // Generation uses the real adapter and its wire translation; exact counting
         // is a separate, already-covered provider contract.

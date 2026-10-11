@@ -105,7 +105,7 @@ public sealed class ConversationTransportBoundsTests
             Assert.Equal("/prefix/v1/tokenize", request.RequestUri!.AbsolutePath);
             return Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(123));
         });
-        Assert.Equal(123, await TensorFoldContextServiceTests.CreateService(tensorFold).CountPromptTokensAsync(
+        Assert.Equal(123, await TensorFoldContextServiceTests.CreateService(tensorFold, ThinkingTestConfiguration.UnavailableMetadata()).CountPromptTokensAsync(
             TensorFoldContextServiceTests.Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean },
             messages, HarnessToolChoice.Auto, HarnessToolCatalog.All, cancellationToken));
         AssertWithinRequestBound(Assert.Single(tensorFold.Requests).Body!, text);
@@ -116,7 +116,7 @@ public sealed class ConversationTransportBoundsTests
             Assert.Equal("/prefix/tokenize", request.RequestUri!.AbsolutePath);
             return Task.FromResult(TensorFoldTestHttpClientFactory.Json("{\"count\":456}"));
         });
-        Assert.Equal(456, await new OpenAiCompatibleContextService(vllm).CountVllmPromptTokensAsync(
+        Assert.Equal(456, await new OpenAiCompatibleContextService(vllm, ThinkingTestConfiguration.UnavailableMetadata()).CountVllmPromptTokensAsync(
             CompatibleProvider(ProviderTypes.Vllm), messages, "auto", cancellationToken, HarnessToolCatalog.All));
         AssertWithinRequestBound(Assert.Single(vllm.Requests).Body!, text);
 
@@ -126,7 +126,7 @@ public sealed class ConversationTransportBoundsTests
             request.RequestUri!.AbsolutePath.EndsWith("apply-template", StringComparison.Ordinal)
                 ? TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(new { prompt = rendered }))
                 : TensorFoldTestHttpClientFactory.Json("{\"tokens\":[1,2,3]}")));
-        Assert.Equal(3, await new OpenAiCompatibleContextService(llama).CountPromptTokensAsync(
+        Assert.Equal(3, await new OpenAiCompatibleContextService(llama, ThinkingTestConfiguration.UnavailableMetadata()).CountPromptTokensAsync(
             CompatibleProvider(ProviderTypes.LlamaCpp), messages, "auto", cancellationToken, HarnessToolCatalog.All));
         Assert.Equal(2, llama.Requests.Count);
         Assert.All(llama.Requests, request => AssertWithinRequestBound(request.Body!, text));

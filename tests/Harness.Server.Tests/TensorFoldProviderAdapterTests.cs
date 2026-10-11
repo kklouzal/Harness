@@ -20,7 +20,7 @@ public sealed class TensorFoldProviderAdapterTests
                 + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":3,\"total_tokens\":11,\"prompt_tokens_details\":{\"cached_tokens\":4}},\"tensorfold\":{\"prefill_s\":1.2,\"decode_s\":0.5,\"decode_tps\":20}}\n\n"
                 + "data: [DONE]\n\n"));
         });
-        var adapter = CreateAdapter(factory);
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider(endpoint)
             with
         { ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -78,7 +78,7 @@ public sealed class TensorFoldProviderAdapterTests
                 usage = new { prompt_tokens = 7, completion_tokens = 3, total_tokens = 10 }
             })));
         });
-        IProviderTextCompletionCapability adapter = CreateAdapter(factory);
+        IProviderTextCompletionCapability adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var function = new HarnessFunctionDefinition("submit_result", "Submit a bounded result.",
             JsonSerializer.Deserialize<JsonElement>("""
                 {"type":"object","properties":{"value":{"type":"string"}},"required":["value"],"additionalProperties":false}
@@ -117,7 +117,7 @@ public sealed class TensorFoldProviderAdapterTests
     {
         var factory = new TensorFoldTestHttpClientFactory((_, _) =>
             Task.FromResult(TensorFoldTestHttpClientFactory.Json("{}", status)));
-        IProviderTextCompletionCapability adapter = CreateAdapter(factory);
+        IProviderTextCompletionCapability adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
 
         var error = await Assert.ThrowsAsync<ProviderTransientCompletionException>(() =>
             adapter.CompleteNonStreamingAsync(TensorFoldContextServiceTests.Provider(),
@@ -138,15 +138,16 @@ public sealed class TensorFoldProviderAdapterTests
             token.ThrowIfCancellationRequested();
             throw new InvalidOperationException("Cancelled provider work must not complete.");
         });
-        IProviderTextCompletionCapability adapter = CreateAdapter(factory);
+        IProviderTextCompletionCapability adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
 
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.CompleteNonStreamingAsync(
             TensorFoldContextServiceTests.Provider(), [HarnessMessage.User("hello")],
             16, null, 8192, HarnessPromptCaching.PreferReuse, cancelled.Token));
     }
 
-    internal static TensorFoldProviderAdapter CreateAdapter(IHttpClientFactory factory) =>
-        new(TensorFoldContextServiceTests.CreateService(factory), new(factory), new(factory));
+    internal static TensorFoldProviderAdapter CreateAdapter(
+        IHttpClientFactory factory, ThinkingControlDiscovery? discovery = null) =>
+        new(TensorFoldContextServiceTests.CreateService(factory, discovery), new(factory), new(factory, discovery));
 
     [Theory]
     [InlineData(-1, 0, true)]
@@ -161,7 +162,7 @@ public sealed class TensorFoldProviderAdapterTests
                 : TensorFoldTestHttpClientFactory.Json("""
                     {"choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"summary"}}],"usage":{"prompt_tokens":17,"completion_tokens":2,"total_tokens":19}}
                     """)));
-        var adapter = CreateAdapter(factory);
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider()
             with
         { ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -198,7 +199,7 @@ public sealed class TensorFoldProviderAdapterTests
                 + "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"long reasoning\"},\"finish_reason\":null}]}\n\n"
                 + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":7,\"total_tokens\":17,\"prompt_tokens_details\":{\"cached_tokens\":8}},\"tensorfold\":{\"prefill_s\":0.1,\"decode_s\":0.2}}\n\n"
                 + "data: [DONE]\n\n")));
-        var adapter = CreateAdapter(factory);
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider()
             with
         { ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -222,7 +223,7 @@ public sealed class TensorFoldProviderAdapterTests
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
                 + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"length\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":16,\"total_tokens\":26}}\n\n"
                 + "data: [DONE]\n\n")));
-        var adapter = CreateAdapter(factory);
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider()
             with
         { ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -245,7 +246,7 @@ public sealed class TensorFoldProviderAdapterTests
     {
         var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
             TensorFoldTestHttpClientFactory.Sse("data: " + frame + "\n\ndata: [DONE]\n\n")));
-        var adapter = CreateAdapter(factory);
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = TensorFoldContextServiceTests.Provider()
             with
         { ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -263,7 +264,7 @@ public sealed class TensorFoldProviderAdapterTests
     {
         var factory = new TensorFoldTestHttpClientFactory((_, _) =>
             throw new InvalidOperationException("Descriptor validation must not use HTTP."));
-        var adapter = CreateAdapter(factory);
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var catalog = new ProviderAdapterCatalog([adapter]);
 
         foreach (var purpose in new[]

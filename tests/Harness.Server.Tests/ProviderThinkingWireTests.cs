@@ -1,0 +1,335 @@
+using System.Text.Json;
+using Xunit;
+
+namespace Harness.Server.Tests;
+
+public sealed class ProviderThinkingWireTests
+{
+    [Theory]
+    [InlineData("low", true)]
+    [InlineData("medium", true)]
+    [InlineData("xhigh", true)]
+    [InlineData("none", false)]
+    public void VllmTokenizationReceivesGenerationNormalizedTemplateControls(string effort, bool enabled)
+    {
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic parity task")];
+        var control = ThinkingControl.ReasoningEffort(effort);
+        using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, tools: [], thinkingControl: control, providerType: ProviderTypes.Vllm));
+        using var counting = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+            "model", messages, "auto", [], control));
+        Assert.Equal(effort, generation.RootElement.GetProperty("reasoning_effort").GetString());
+        Assert.False(counting.RootElement.TryGetProperty("reasoning_effort", out _));
+        var kwargs = counting.RootElement.GetProperty("chat_template_kwargs");
+        Assert.Equal(effort, kwargs.GetProperty("reasoning_effort").GetString());
+        Assert.Equal(enabled, kwargs.GetProperty("enable_thinking").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(kwargs, generation.RootElement.GetProperty("chat_template_kwargs")));
+        Assert.True(JsonElement.DeepEquals(generation.RootElement.GetProperty("messages"),
+            counting.RootElement.GetProperty("messages")));
+    }
+
+    [Fact]
+    public void ExplicitThinkingRequiresAResolvedControl()
+    {
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], 32, enableThinking: false));
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], 32, enableThinking: false,
+            thinkingControl: ThinkingControl.Boolean("thinking", "fixture-contract")));
+        Assert.False(request.RootElement.GetProperty("chat_template_kwargs").GetProperty("thinking").GetBoolean());
+    }
+
+    [Fact]
+    public void ProviderDefaultDoesNotForceThinkingOn()
+    {
+        var profile = ProviderThinkingProfiles.Create(ThinkingControl.Boolean("enable_thinking", "fixture-contract"), [], "fixture");
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], false, 32, tools: [], thinkingProfile: profile));
+        Assert.False(request.RootElement.TryGetProperty("chat_template_kwargs", out _));
+        Assert.False(request.RootElement.TryGetProperty("reasoning_effort", out _));
+    }
+
+    [Theory]
+    [InlineData((int)ProviderReasoningReplayPolicy.Unknown, false, false)]
+    [InlineData((int)ProviderReasoningReplayPolicy.Preserve, true, true)]
+    [InlineData((int)ProviderReasoningReplayPolicy.CurrentUserTurn, false, true)]
+    [InlineData((int)ProviderReasoningReplayPolicy.ToolTurns, false, true)]
+    public void CountingAndGenerationShareSeparateModelSpecificReasoningReplay(
+        int policyValue, bool earlier, bool toolTurn)
+    {
+        HarnessMessage[] messages =
+        [
+            HarnessMessage.User("Earlier task"),
+            HarnessMessage.Assistant("Earlier answer", reasoningContent: "earlier analysis"),
+            HarnessMessage.User("Current task"),
+            HarnessMessage.Assistant(null, [new("call_1", "fixture_tool", "{}")], "tool analysis"),
+            HarnessMessage.ToolResult("call_1", "synthetic receipt")
+        ];
+        var profile = ProviderThinkingProfile.Unknown with { ReasoningReplayField = "reasoning", ReplayPolicy = (ProviderReasoningReplayPolicy)policyValue };
+        using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, tools: [], thinkingProfile: profile));
+        using var counting = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+            "model", messages, "auto", [], thinkingProfile: profile));
+        var wire = generation.RootElement.GetProperty("messages");
+        Assert.True(JsonElement.DeepEquals(wire, counting.RootElement.GetProperty("messages")));
+        Assert.Equal(earlier, wire[1].TryGetProperty("reasoning", out _));
+        Assert.Equal(toolTurn, wire[3].TryGetProperty("reasoning", out _));
+        Assert.Equal("Earlier answer", wire[1].GetProperty("content").GetString());
+        Assert.Equal(JsonValueKind.Null, wire[3].GetProperty("content").ValueKind);
+    }
+
+    [Fact]
+    public void TensorFoldZeroBudgetProducesTheSameOffPromptForCountingAndGeneration()
+    {
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task")];
+        var control = ThinkingControl.Boolean("enable_thinking", "fixture-contract");
+        var profile = ProviderThinkingProfile.Unknown with { Toggle = control };
+        using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, true, 32, tools: [], thinkingControl: control,
+            thinkingTokenBudget: 0, thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile));
+        using var counting = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 1, tools: [], thinkingControl: control,
+            thinkingTokenBudget: 0, thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile));
+        Assert.False(generation.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(generation.RootElement.GetProperty("chat_template_kwargs"),
+            counting.RootElement.GetProperty("chat_template_kwargs")));
+    }
+    [Fact]
+    public void ExplicitBudgetControlIsNotOverwrittenByProviderDefault()
+    {
+        var control = new ThinkingControl("thinking_token_budget", JsonSerializer.SerializeToElement(0), IsTopLevel: true);
+        using var request = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], false, 32, tools: [],
+            thinkingControl: control, thinkingTokenBudget: -1));
+        Assert.Equal(0, request.RootElement.GetProperty("thinking_token_budget").GetInt32());
+        Assert.Throws<ArgumentException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], false, 32, tools: [],
+            thinkingControl: control, thinkingTokenBudget: 12));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void TensorFoldHardZeroRequiresAnAuthoritativeOffSwitch(bool knownAlwaysThinking)
+    {
+        var profile = knownAlwaysThinking
+            ? ProviderThinkingProfiles.FromTemplate(ProviderThinkingFixtures.GptOssTemplate)
+            : ProviderThinkingProfile.Unknown;
+        var control = knownAlwaysThinking ? profile.Select("low") : ThinkingControl.Unknown;
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], false, 32, tools: [], thinkingControl: control,
+            thinkingTokenBudget: 0, thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile));
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("Synthetic task")], 32, thinkingControl: control,
+            thinkingTokenBudget: 0, thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile));
+    }
+
+    [Fact]
+    public void TensorFoldHardZeroRetainsIndependentOffSwitchForConfiguredEffortAlias()
+    {
+        var model = ProviderThinkingProfiles.FromTemplateFingerprint(
+            "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041");
+        var configured = new ThinkingControl("reasoning_effort", JsonSerializer.SerializeToElement("low"),
+            JsonSerializer.SerializeToElement("none"), true, "configured");
+        var profile = ProviderThinkingProfiles.Configured(configured, model);
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task")];
+        using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", messages, 32, enableThinking: true, thinkingControl: profile.Toggle,
+            thinkingTokenBudget: 0, thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile));
+        using var counting = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", messages, 1, enableThinking: true, thinkingControl: profile.Toggle,
+            thinkingTokenBudget: 0, thinkingTokenBudgetFieldName: "thinking_budget", thinkingProfile: profile));
+        Assert.False(generation.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean());
+        Assert.True(JsonElement.DeepEquals(generation.RootElement.GetProperty("chat_template_kwargs"),
+            counting.RootElement.GetProperty("chat_template_kwargs")));
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void LossfulNativeHarmonyHistoryIsRejectedForCountingAndGeneration(bool commentary)
+    {
+        var calls = commentary ? new HarnessToolCall[] { new("call_1", "fixture_tool", "{}") }
+            : [new("call_1", "fixture_tool", "{}"), new("call_2", "fixture_tool", "{}")];
+        IReadOnlyList<HarnessMessage> history = [HarnessMessage.User("Synthetic task"),
+            HarnessMessage.Assistant(commentary ? "Visible commentary" : null, calls, "analysis"),
+            .. calls.Select(call => HarnessMessage.ToolResult(call.CallId, "Synthetic receipt"))];
+        var profile = ProviderThinkingProfile.Unknown with { RequiresNativeHarmonyReplay = true };
+        Assert.Throws<ProviderProtocolException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", history, false, 32, tools: [], thinkingProfile: profile));
+        Assert.Throws<ProviderProtocolException>(() => OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+            history, tools: [], thinkingProfile: profile));
+    }
+
+    [Fact]
+    public async Task NativeHarmonyCountingGapCannotBeReportedAsVerifiedCompatibility()
+    {
+        var genericCounts = 0;
+        using var handler = new WireHandler(async request =>
+        {
+            if (request.RequestUri!.AbsolutePath.EndsWith("/v1/models", StringComparison.Ordinal))
+                return Json("{\"data\":[{\"id\":\"synthetic-harmony\",\"max_model_len\":8192}]}");
+            if (request.RequestUri.AbsolutePath.EndsWith("/tokenizer_info", StringComparison.Ordinal))
+                return Json(JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.GptOssTemplate }));
+            if (request.RequestUri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal))
+            {
+                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+                if (body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString()
+                    != "Reply briefly.") genericCounts++;
+                return Json("{\"count\":10,\"tokens\":[1,2,3],\"prompt\":\"stable native fixture\"}");
+            }
+            throw new InvalidOperationException("Unexpected fixture protocol request.");
+        });
+        var service = new OpenAiCompatibleContextService(new WireFactory(handler));
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", ProviderTypes.Vllm,
+            new Uri("http://fixture.invalid/"), "synthetic-harmony", TimeSpan.FromSeconds(10), true, 0);
+        var metadata = await service.GetVllmMetadataAsync(provider, TestContext.Current.CancellationToken);
+        var orchestration = await service.GetVllmOrchestrationMetadataAsync(provider, TestContext.Current.CancellationToken);
+        Assert.Equal("incompatible", metadata.Compatibility.Status);
+        Assert.Equal("incompatible", orchestration.Compatibility.Status);
+        Assert.Equal(8192, metadata.Capability.ContextMaximum);
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountVllmPromptTokensAsync(
+            provider, [HarnessMessage.User("Synthetic task")], "auto", TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() => service.CountPlainVllmPromptTokensAsync(
+            provider, [HarnessMessage.User("Synthetic task")], TestContext.Current.CancellationToken));
+        Assert.Equal(0, genericCounts);
+    }
+
+    [Fact]
+    public void IncludedReasoningReferenceMustBePreparedBeforeWireSerialization()
+    {
+        var assistant = HarnessMessage.Assistant("Visible answer")
+            .WithReasoningSource(new(Guid.NewGuid(), 3));
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task"), assistant];
+        var profile = ProviderThinkingProfile.Unknown with
+        { ReasoningReplayField = "reasoning_content", ReplayPolicy = ProviderReasoningReplayPolicy.Preserve };
+        Assert.Throws<ProviderProtocolException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, tools: [], thinkingProfile: profile));
+        using var unavailable = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, tools: [], thinkingProfile: ProviderThinkingProfile.Unknown));
+        Assert.False(unavailable.RootElement.GetProperty("messages")[1].TryGetProperty("reasoning_content", out _));
+    }
+
+    [Fact]
+    public void KnownUnsupportedToolsRejectGenerationAndBothGenericCountingRequests()
+    {
+        var profile = ProviderThinkingProfile.Unknown with { SupportsTools = false };
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task")];
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, thinkingProfile: profile));
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+            messages, thinkingProfile: profile));
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+            "model", messages, "auto", thinkingProfile: profile));
+        using var plain = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", messages, 32, thinkingProfile: profile));
+        Assert.False(plain.RootElement.TryGetProperty("tools", out _));
+    }
+
+    [Fact]
+    public void ToolThinkingAdmissionAcceptsActualOffAndRejectsOnForGenerationAndCounting()
+    {
+        var toggle = ThinkingControl.Boolean("thinking", "fixture");
+        var profile = ProviderThinkingProfile.Unknown with
+        { Toggle = toggle, SupportsReasoningWithTools = false };
+        HarnessMessage[] messages = [HarnessMessage.User("Synthetic task")];
+        var off = toggle with { OnValue = toggle.OffValue };
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, thinkingControl: toggle, thinkingProfile: profile));
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+            messages, thinkingControl: toggle, thinkingProfile: profile));
+        Assert.Throws<ProviderUnavailableException>(() => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
+            "model", messages, "auto", thinkingControl: toggle, thinkingProfile: profile));
+        using var generation = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", messages, false, 32, thinkingControl: off, thinkingProfile: profile));
+        using var counting = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
+            messages, thinkingControl: off, thinkingProfile: profile));
+        Assert.True(JsonElement.DeepEquals(generation.RootElement.GetProperty("chat_template_kwargs"),
+            counting.RootElement.GetProperty("chat_template_kwargs")));
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    [InlineData(ProviderTypes.TensorFold)]
+    public async Task InvalidMeasurementBudgetFailsBeforeDiscoveryOrCounting(string providerType)
+    {
+        using var handler = new WireHandler(_ => throw new InvalidOperationException("No HTTP expected."));
+        var factory = new WireFactory(handler);
+        var context = new OpenAiCompatibleContextService(factory);
+        var status = new ProviderStatusProbe(factory);
+        var transport = new OpenAiChatTransport(factory);
+        IProviderPromptMetricsCapability adapter = providerType switch
+        {
+            ProviderTypes.LlamaCpp => new LlamaCppProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory)),
+            ProviderTypes.Vllm => new VllmProviderAdapter(context, status, transport, new OpenAiEmbeddingTransport(factory)),
+            _ => new TensorFoldProviderAdapter(new(context, new(factory)), status, transport)
+        };
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", providerType,
+            new Uri("http://fixture.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0);
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => adapter.CountPromptTokensAsync(provider,
+            [HarnessMessage.User("Synthetic task")], HarnessToolChoice.Auto, [],
+            new(ThinkingTokenBudget: -2), TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ArgumentOutOfRangeException>(() => adapter.CountPlainPromptTokensAsync(provider,
+            [HarnessMessage.User("Synthetic task")], new(null, ThinkingTokenBudget: -2), TestContext.Current.CancellationToken));
+        HarnessTextCompletionOptions[] invalidOptions =
+        [
+            new(null, ThinkingTokenBudget: -2),
+            new(null, RequestLane: (HarnessProviderRequestLane)99),
+            new(null, JsonSchema: new(" ", JsonSerializer.SerializeToElement(new { type = "object" }))),
+            new(null, JsonSchema: new("fixture", JsonSerializer.SerializeToElement(Array.Empty<object>())))
+        ];
+        foreach (var options in invalidOptions)
+        {
+            await Assert.ThrowsAnyAsync<ArgumentException>(() => adapter.CountPlainPromptTokensAsync(provider,
+                [HarnessMessage.User("Synthetic task")], options, TestContext.Current.CancellationToken));
+            await Assert.ThrowsAnyAsync<ArgumentException>(() => ((IProviderTextCompletionCapability)adapter)
+                .CompleteNonStreamingAsync(provider, [HarnessMessage.User("Synthetic task")],
+                    32, null, 4096, HarnessPromptCaching.NoReuse, options, TestContext.Current.CancellationToken));
+        }
+    }
+
+    [Fact]
+    public async Task TensorFoldKnownUnsupportedSchemaRejectsCountingAndGenerationBeforeTaskRequests()
+    {
+        var probes = 0;
+        using var handler = new WireHandler(async request =>
+        {
+            Assert.EndsWith("/v1/tokenize", request.RequestUri!.AbsolutePath);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            Assert.Equal("Reply briefly.", body.RootElement.GetProperty("messages")[0].GetProperty("content").GetString());
+            probes++;
+            return Json("""
+                {"harness_tokenizer_version":1,"model":"model","context_length":8192,"count":3,
+                 "capabilities":{"structured_output":false}}
+                """);
+        });
+        var factory = new WireFactory(handler);
+        var discovery = new ThinkingControlDiscovery(factory);
+        var context = new OpenAiCompatibleContextService(factory, discovery);
+        var adapter = new TensorFoldProviderAdapter(new(context, discovery), new(factory), new(factory, discovery));
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Synthetic", ProviderTypes.TensorFold,
+            new Uri("http://fixture.invalid/"), "model", TimeSpan.FromSeconds(10), true, 0);
+        var options = new HarnessTextCompletionOptions(null, JsonSchema: new("fixture",
+            JsonSerializer.SerializeToElement(new { type = "object" })));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.CountPlainPromptTokensAsync(provider,
+            [HarnessMessage.User("Synthetic task")], options, TestContext.Current.CancellationToken));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => adapter.CompleteNonStreamingAsync(provider,
+            [HarnessMessage.User("Synthetic task")], 32, null, 4096, HarnessPromptCaching.NoReuse,
+            options, TestContext.Current.CancellationToken));
+        Assert.Equal(1, probes);
+    }
+
+    private static HttpResponseMessage Json(string value) => new(System.Net.HttpStatusCode.OK)
+    { Content = new StringContent(value, System.Text.Encoding.UTF8, "application/json") };
+
+    private sealed class WireFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private sealed class WireHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);
+    }
+}

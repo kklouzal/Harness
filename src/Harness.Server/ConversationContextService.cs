@@ -51,9 +51,11 @@ internal sealed class ConversationContextService(
             loaded.SystemPrompt,
             loaded.Compaction,
             loaded.Messages,
-            loaded.Tools);
+            loaded.Tools, replayPolicy: loaded.ReplayPolicy);
         currentMessages = GoalGuidance.Current(currentMessages, retainedGoals, loaded.GoalLedger, useSystem);
         currentMessages = SkillContextSession.Project(currentMessages, retainedSkills);
+        await HarnessReasoningReplay.MaterializeAsync(currentMessages, loaded.ReplayPolicy,
+            configuration.GetConnectionString("Postgres")!, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await adapter.CountPromptTokensAsync(
                 loaded.Provider, currentMessages, HarnessToolChoice.Auto,
@@ -66,9 +68,11 @@ internal sealed class ConversationContextService(
                 loaded.Compaction,
                 loaded.Messages,
                 loaded.Tools,
-                candidateUserMessage);
+                candidateUserMessage, replayPolicy: loaded.ReplayPolicy);
             candidateMessages = GoalGuidance.Current(candidateMessages, retainedGoals, loaded.GoalLedger, useSystem);
             candidateMessages = SkillContextSession.Project(candidateMessages, retainedSkills);
+            await HarnessReasoningReplay.MaterializeAsync(candidateMessages, loaded.ReplayPolicy,
+                configuration.GetConnectionString("Postgres")!, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await adapter.CountPromptTokensAsync(
                     loaded.Provider, candidateMessages, HarnessToolChoice.Auto,
@@ -89,7 +93,7 @@ internal sealed class ConversationContextService(
         CancellationToken cancellationToken,
         Guid? resumeRunId)
     {
-        const string sql = $"""
+        var sql = $"""
             SELECT a.system_prompt, p.id, p.owner_user_id, p.name, p.type, p.base_url, c.selected_model,
                    p.request_timeout_seconds, p.enabled, p.display_order, p.embedding_dimensions,
                    p.configuration::text,
@@ -128,7 +132,7 @@ internal sealed class ConversationContextService(
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {AttachmentSql.MessageContent},
-                   m.created_at
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
             FROM messages m
             INNER JOIN conversations c ON c.id = m.conversation_id
             WHERE m.conversation_id = @conversation_id
@@ -140,7 +144,7 @@ internal sealed class ConversationContextService(
                    te.provider_tool_name, te.provider_arguments_json,
                    te.provider_result_content, te.provider_pair_summary,
                    te.provider_turn_id, te.assistant_message_id, te.requested_at, te.completed_at,
-                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note
+                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note, {HarnessReasoningReplaySql.ToolContent("te")}, {HarnessReasoningReplaySql.ToolReference("te")}
             FROM tool_executions te
             INNER JOIN conversations c ON c.id = te.conversation_id
             WHERE te.conversation_id = @conversation_id
@@ -170,6 +174,9 @@ internal sealed class ConversationContextService(
         command.Parameters.AddWithValue("scope_id", scopeId);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        // The provider snapshot is in the first result set; model support is
+        // resolved from it before projecting/admitting the remaining history.
+        command.Parameters.AddWithValue("include_reasoning", true);
         GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
@@ -211,10 +218,15 @@ internal sealed class ConversationContextService(
             ownerUserId, agentId, scopeId, SkillContextSession.WindowKey(compaction?.Id, provider, reasoningEffort),
             cancellationToken, connection, transaction,
             providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation));
-        var projected = ConversationCompactionProjection.Apply(messages, tools, compaction);
+        var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
+        if (!providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation)
+            && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out var metrics))
+            replayPolicy = HarnessProviderModelSupport.Validate(await metrics!.GetModelSupportAsync(provider, cancellationToken)).ReplayPolicy;
+        var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
+        var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, compaction);
         await transaction.CommitAsync(cancellationToken);
         return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
-            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills);
+            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy);
     }
 
     private sealed record LoadedConversation(
@@ -224,7 +236,8 @@ internal sealed class ConversationContextService(
         IReadOnlyList<HarnessDurableMessage> Messages,
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent,
-        GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills);
+        GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
+        ProviderReasoningReplayPolicy ReplayPolicy);
 }
 
 internal sealed record ConversationContextEstimate(

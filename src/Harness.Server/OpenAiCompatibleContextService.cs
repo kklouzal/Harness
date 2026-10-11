@@ -18,10 +18,8 @@ internal sealed class OpenAiCompatibleContextService
         this.thinkingDiscovery = thinkingDiscovery ?? new(httpClientFactory);
     }
 
-    internal Task<IReadOnlyList<string>> ResolveReasoningEffortsAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken) =>
-        thinkingDiscovery.ResolveReasoningEffortsAsync(provider, cancellationToken);
+    internal Task<ProviderThinkingProfile> ResolveThinkingProfileAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
 
     internal const string HttpClientName = "openai-compatible.context";
     internal const int MaxMetadataResponseBytes = 262_144;
@@ -33,6 +31,8 @@ internal sealed class OpenAiCompatibleContextService
     // retains the smaller budget so it can select smaller chunks instead.
     internal const int MaxContextMeasurementResponseBytes = 4 * HarnessProviderLimits.MaxConversationContextContentBytes;
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
+    private const string VllmNativeCountingUnavailable =
+        "This vLLM model uses native Harmony generation, which the generic tokenizer endpoint does not reproduce; exact prompt admission is unavailable.";
     private const string RuntimeProbeBaseInstruction =
         "Harness runtime-system-message capability probe base instruction.";
     private const string RuntimeProbeLateInstruction =
@@ -327,8 +327,12 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var probeTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             probeTimeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
-            // This short compatibility probe must not spend its deadline on optional
-            // thinking discovery. The real prompt measurement resolves that control.
+            // Profile resolution shares the existing bounded probe deadline.
+            // A successful generic token response cannot attest native Harmony.
+            var profile = await thinkingDiscovery.ResolveProfileAsync(provider, probeTimeout.Token);
+            if (profile.SupportsExactChatCounting == false)
+                return new(new(ProviderContextState.Available, context),
+                    new(ProviderCompatibilityState.Incompatible, VllmNativeCountingUnavailable));
             await CountVllmPromptTokensAsync(
                 provider,
                 () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
@@ -370,6 +374,11 @@ internal sealed class OpenAiCompatibleContextService
                     "vLLM model metadata was unavailable."));
         }
 
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        if (profile.SupportsExactChatCounting == false)
+            return new(new(ProviderContextState.Available, context),
+                new(ProviderCompatibilityState.Incompatible, VllmNativeCountingUnavailable));
+
         // Orchestration exact-counts the real request immediately after metadata admission.
         // Avoid a redundant synthetic tokenize request here; that real count remains the
         // authoritative chat-template compatibility check.
@@ -386,13 +395,14 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessToolDefinition>? tools = null,
         string? reasoningEffort = null)
     {
-        var control = reasoningEffort is null
-            ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
-            : ThinkingControl.ReasoningEffort(reasoningEffort);
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        if (profile.SupportsExactChatCounting == false)
+            throw new ProviderContextDiagnosticException(VllmNativeCountingUnavailable);
+        var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
         return await CountVllmPromptTokensAsync(
             provider,
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
-                provider.Model, messages, toolChoice, tools, control),
+                provider.Model, messages, toolChoice, tools, control, profile),
             cancellationToken, MaxContextMeasurementResponseBytes,
             images: messages.Any(message => message.HasVisualInput));
     }
@@ -403,12 +413,19 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null)
+        HarnessFunctionDefinition? additionalFunction = null,
+        HarnessJsonSchema? jsonSchema = null)
     {
-        var control = enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking);
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        var selectedControl = profile.Toggle.ForRequest(enableThinking);
+        OpenAiCompatibleRequestBuilder.ValidateModelCapabilities(profile, messages, function is not null,
+            jsonSchema is not null, enableThinking is null ? ThinkingControl.Unknown
+                : selectedControl with { OnValue = enableThinking.Value ? selectedControl.OnValue : selectedControl.OffValue });
+        if (profile.SupportsExactChatCounting == false)
+            throw new ProviderContextDiagnosticException(VllmNativeCountingUnavailable);
         return await CountVllmPromptTokensAsync(
             provider,
-            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, control, additionalFunction),
+            () => SerializePlainVllmTokenizeRequest(provider.Model, messages, enableThinking, function, selectedControl, additionalFunction, profile),
             cancellationToken);
     }
 
@@ -479,7 +496,7 @@ internal sealed class OpenAiCompatibleContextService
         IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => await CountPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout), messages, "auto", cancellationToken,
-            thinkingControl: await thinkingDiscovery.ResolveAsync(provider, cancellationToken));
+            thinkingProfile: await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken));
 
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider,
@@ -487,13 +504,14 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken,
         IReadOnlyList<HarnessToolDefinition>? tools = null,
-        string? reasoningEffort = null) => await CountPromptTokensAsync(
+        string? reasoningEffort = null)
+    {
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        return await CountPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
-            messages,
-            toolChoice,
-            cancellationToken, tools, reasoningEffort is null
-                ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
-                : ThinkingControl.ReasoningEffort(reasoningEffort));
+            messages, toolChoice, cancellationToken, tools,
+            reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort), profile);
+    }
 
     internal async Task<int> CountPlainPromptTokensAsync(
         ProviderConfig provider,
@@ -501,17 +519,19 @@ internal sealed class OpenAiCompatibleContextService
         CancellationToken cancellationToken,
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
-        HarnessFunctionDefinition? additionalFunction = null) => await CountPlainPromptTokensAsync(
+        HarnessFunctionDefinition? additionalFunction = null,
+        HarnessJsonSchema? jsonSchema = null)
+    {
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        var selectedControl = profile.Toggle.ForRequest(enableThinking);
+        OpenAiCompatibleRequestBuilder.ValidateModelCapabilities(profile, messages, function is not null,
+            jsonSchema is not null, enableThinking is null ? ThinkingControl.Unknown
+                : selectedControl with { OnValue = enableThinking.Value ? selectedControl.OnValue : selectedControl.OffValue });
+        return await CountPlainPromptTokensAsync(
             new OpenAiCompatibleEndpoint(provider.RequireBaseUrl(), provider.Model, provider.RequestTimeout),
-            messages,
-            cancellationToken, enableThinking, function,
-            enableThinking is null ? null : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(enableThinking), additionalFunction);
-
-    private async Task<int> CountPromptTokensAsync(
-        OpenAiCompatibleEndpoint provider,
-        IReadOnlyList<HarnessMessage> messages,
-        CancellationToken cancellationToken) =>
-        await CountPromptTokensAsync(provider, messages, "auto", cancellationToken);
+            messages, cancellationToken, enableThinking, function,
+            selectedControl, additionalFunction, profile);
+    }
 
     private async Task<int> CountPromptTokensAsync(
         OpenAiCompatibleEndpoint provider,
@@ -519,7 +539,8 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken,
         IReadOnlyList<HarnessToolDefinition>? tools = null,
-        ThinkingControl? thinkingControl = null)
+        ThinkingControl? thinkingControl = null,
+        ProviderThinkingProfile? thinkingProfile = null)
     {
         if (messages.Any(message => message.HasVisualInput))
             throw new ProviderContextDiagnosticException("llama.cpp visual token measurement is not supported by this adapter.");
@@ -527,7 +548,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             templateTimeout.CancelAfter(provider.RequestTimeout);
-            var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token, tools, thinkingControl);
+            var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token, tools, thinkingControl, thinkingProfile);
             return await TokenizeAsync(provider, rendered, templateTimeout.Token,
                 HarnessProviderLimits.MaxConversationRequestBytes, MaxContextMeasurementResponseBytes);
         }
@@ -554,7 +575,8 @@ internal sealed class OpenAiCompatibleContextService
         bool? enableThinking = null,
         HarnessFunctionDefinition? function = null,
         ThinkingControl? thinkingControl = null,
-        HarnessFunctionDefinition? additionalFunction = null)
+        HarnessFunctionDefinition? additionalFunction = null,
+        ProviderThinkingProfile? thinkingProfile = null)
     {
         try
         {
@@ -562,10 +584,10 @@ internal sealed class OpenAiCompatibleContextService
             templateTimeout.CancelAfter(provider.RequestTimeout);
             var payload = new Dictionary<string, object?>
             {
-                ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+                ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile),
                 ["add_generation_prompt"] = true
             };
-            (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
+            (thinkingControl ?? ThinkingControl.Unknown).ForRequest(enableThinking).Apply(payload, enableThinking);
             OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
             if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
@@ -608,16 +630,17 @@ internal sealed class OpenAiCompatibleContextService
         bool? enableThinking,
         HarnessFunctionDefinition? function,
         ThinkingControl? thinkingControl,
-        HarnessFunctionDefinition? additionalFunction = null)
+        HarnessFunctionDefinition? additionalFunction = null,
+        ProviderThinkingProfile? thinkingProfile = null)
     {
         var payload = new Dictionary<string, object?>
         {
             ["model"] = model,
-            ["messages"] = OpenAiChatMessageTranslator.Translate(messages),
+            ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile),
             ["add_generation_prompt"] = true,
             ["add_special_tokens"] = false
         };
-        (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
+        ThinkingControl.ApplyForPrompt(ProviderTypes.Vllm, payload, thinkingControl, enableThinking);
         OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload);
         if (bytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
@@ -758,10 +781,11 @@ internal sealed class OpenAiCompatibleContextService
         string toolChoice,
         CancellationToken cancellationToken,
         IReadOnlyList<HarnessToolDefinition>? tools = null,
-        ThinkingControl? thinkingControl = null)
+        ThinkingControl? thinkingControl = null,
+        ProviderThinkingProfile? thinkingProfile = null)
     {
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(
-            messages, toolChoice, tools, thinkingControl);
+            messages, toolChoice, tools, thinkingControl, thinkingProfile);
         using var document = await SendJsonAsync(
             provider,
             HttpMethod.Post,

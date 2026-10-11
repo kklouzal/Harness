@@ -27,6 +27,8 @@ internal sealed class SubagentWorker(SubagentStore store, DatabaseInitialization
 // execution without adding tool-policy arguments to the compaction pipeline.
 internal sealed class SubagentPromptMetrics(IProviderPromptMetricsCapability inner) : IProviderPromptMetricsCapability
 {
+    public Task<HarnessProviderModelSupport> GetModelSupportAsync(ProviderConfig provider, CancellationToken token) =>
+        inner.GetModelSupportAsync(provider, token);
     public Task<ProviderMetadata> GetMetadataAsync(ProviderConfig provider, CancellationToken token) =>
         inner.GetMetadataAsync(provider, token);
     public Task<ProviderMetadata> GetOrchestrationMetadataAsync(ProviderConfig provider, CancellationToken token) =>

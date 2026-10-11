@@ -8,121 +8,290 @@ namespace Harness.Server.Tests;
 public sealed class ThinkingControlDiscoveryTests
 {
     [Theory]
+    [InlineData(ProviderTypes.Vllm)]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.TensorFold)]
+    public async Task NullSelectionHonorsDefaultWithoutMetadataOrControl(string type)
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(_ => throw new Exception("No discovery expected")));
+        var control = await discovery.ResolveSelectionAsync(Provider(type), null, CancellationToken.None);
+        var payload = new Dictionary<string, object?>();
+        control.Apply(payload, true);
+        Assert.Empty(payload);
+        Assert.Same(ThinkingControl.Unknown, control);
+    }
+
+    [Theory]
+    [InlineData(ProviderTypes.Vllm)]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.TensorFold)]
+    public async Task SupportedBinarySelectionsSendResolvedBooleanAndCacheOneProfile(string type)
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            requests++;
+            Assert.DoesNotContain("completions", request.RequestUri!.AbsolutePath);
+            if (request.Method == HttpMethod.Get)
+                return JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.Qwen3Template });
+            Assert.NotNull(request.Content!.Headers.ContentLength);
+            Assert.False(request.Headers.TransferEncodingChunked == true);
+            using var body = JsonDocument.Parse(request.Content.ReadAsStringAsync().GetAwaiter().GetResult());
+            var enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.GetProperty("enable_thinking").GetBoolean();
+            return type == ProviderTypes.TensorFold ? Envelope(enabled ? 1 : 0)
+                : type == ProviderTypes.Vllm ? JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : 0 } })
+                : JsonSerializer.Serialize(new { prompt = enabled ? "<think>" : "</think>" });
+        }));
+        var provider = Provider(type);
+        Assert.Equal(["off", "on"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        var count = requests;
+        foreach (var (selection, expected) in new[] { ("off", false), ("on", true), ("none", false) })
+        {
+            var payload = new Dictionary<string, object?>();
+            (await discovery.ResolveSelectionAsync(provider, selection, CancellationToken.None)).Apply(payload, true);
+            Assert.False(payload.ContainsKey("reasoning_effort"));
+            var kwargs = Assert.IsType<Dictionary<string, object?>>(payload["chat_template_kwargs"]);
+            Assert.Equal(expected, ((JsonElement)kwargs["enable_thinking"]!).GetBoolean());
+        }
+        Assert.Equal(count, requests);
+        Assert.Equal(5, count);
+    }
+
+    [Fact]
+    public async Task DistinctArbitraryInterpolationDoesNotEstablishModelSupport()
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            requests++;
+            Assert.Equal(HttpMethod.Get, request.Method);
+            return "{\"chat_template\":\"{{ reasoning_effort }} {{ enable_thinking }}\"}";
+        }));
+        var provider = Provider(ProviderTypes.Vllm) with { Model = "Qwen3.8-Flash-Next" };
+        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => discovery.ResolveSelectionAsync(provider, "high", CancellationToken.None));
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
+    public async Task GptOssDoesNotRequireDisabledBaselineAndTokenizeUsesNormalizedKwargs()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.GptOssTemplate });
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            Assert.False(body.RootElement.TryGetProperty("reasoning_effort", out _));
+            var kwargs = body.RootElement.GetProperty("chat_template_kwargs");
+            Assert.True(kwargs.GetProperty("enable_thinking").GetBoolean());
+            var effort = kwargs.GetProperty("reasoning_effort").GetString();
+            Assert.Contains(effort, new[] { "low", "medium", "high" });
+            return JsonSerializer.Serialize(new { tokens = new[] { effort == "low" ? 1 : effort == "medium" ? 2 : 3 } });
+        }));
+        var provider = Provider(ProviderTypes.Vllm);
+        Assert.Equal(["low", "medium", "high"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        var profile = await discovery.ResolveProfileAsync(provider, CancellationToken.None);
+        Assert.Equal("reasoning", profile.ReasoningReplayField);
+        Assert.False(profile.SupportsExactChatCounting);
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => discovery.ResolveSelectionAsync(provider, "none", CancellationToken.None));
+        await Assert.ThrowsAsync<ProviderUnavailableException>(() => discovery.ResolveSelectionAsync(provider, "max", CancellationToken.None));
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task KnownConfiguredContradictionUsesExpectedProviderProtocolFailure(bool maintenanceControl)
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.GptOssTemplate });
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var effort = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("reasoning_effort").GetString();
+            return JsonSerializer.Serialize(new { tokens = new[] { effort == "low" ? 1 : effort == "medium" ? 2 : 3 } });
+        }));
+        var provider = Provider(ProviderTypes.Vllm) with
+        {
+            ConfigurationJson = """{"thinkingKeyword":"enable_thinking","thinkingOnValue":"true","thinkingOffValue":"false"}"""
+        };
+        if (maintenanceControl)
+            await Assert.ThrowsAsync<ProviderProtocolException>(() => discovery.ResolveAsync(provider, CancellationToken.None));
+        else
+            await Assert.ThrowsAsync<ProviderProtocolException>(() => discovery.ResolveProfileAsync(provider, CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task TensorFoldCanonicalEffortsRemainCanonicalAndSupportedAliasesResolve()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var effort = body.RootElement.TryGetProperty("reasoning_effort", out var level) ? level.GetString() : null;
+            Assert.DoesNotContain(effort, new[] { "minimal", "high", "max", "none" });
+            var enabled = !body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                || !kwargs.TryGetProperty("enable_thinking", out var flag) || flag.GetBoolean();
+            return Envelope(!enabled ? 0 : effort switch { "low" => 1, "medium" => 2, "xhigh" => 3, _ => 4 },
+                efforts: ["low", "medium", "xhigh"], fingerprint: FlashNextHash);
+        }));
+        var provider = Provider(ProviderTypes.TensorFold);
+        Assert.Equal(["off", "low", "medium", "xhigh"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        var payload = new Dictionary<string, object?>();
+        (await discovery.ResolveSelectionAsync(provider, "high", CancellationToken.None)).Apply(payload, true);
+        Assert.Equal("xhigh", ((JsonElement)payload["reasoning_effort"]!).GetString());
+    }
+
+    [Fact]
+    public async Task AuthoritativeCanonicalTiersAreNotDeduplicatedByRendering()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            return Envelope(1,
+                efforts: ["low", "medium"], control: false);
+        }));
+        Assert.Equal(["low", "medium"], await discovery.ResolveReasoningEffortsAsync(
+            Provider(ProviderTypes.TensorFold), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task EqualAuthoritativeRenderingDoesNotRefuteSupportedControls()
+    {
+        var discovery = new ThinkingControlDiscovery(new Factory(_ =>
+            Envelope(1, efforts: ["low", "medium", "xhigh"], fingerprint: FlashNextHash)));
+        var provider = Provider(ProviderTypes.TensorFold);
+        Assert.Equal(["off", "low", "medium", "xhigh"],
+            await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        var profile = await discovery.ResolveProfileAsync(provider, CancellationToken.None);
+        Assert.Equal("xhigh", profile.ReasoningEffortAliases!["high"]);
+        Assert.Equal("enable_thinking", profile.Toggle.ForRequest(false).Keyword);
+        var payload = new Dictionary<string, object?>();
+        (await discovery.ResolveSelectionAsync(provider, "off", CancellationToken.None)).Apply(payload, true);
+        Assert.False(((JsonElement)Assert.IsType<Dictionary<string, object?>>(payload["chat_template_kwargs"])
+            ["enable_thinking"]!).GetBoolean());
+    }
+
+    [Fact]
+    public async Task UnstableTierDoesNotLeaveAliasesToAnUnavailableSelection()
+    {
+        var changing = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var effort = body.RootElement.TryGetProperty("reasoning_effort", out var value) ? value.GetString() : null;
+            return Envelope(effort == "xhigh" ? ++changing : 1,
+                efforts: ["low", "medium", "xhigh"], fingerprint: FlashNextHash);
+        }));
+        var profile = await discovery.ResolveProfileAsync(Provider(ProviderTypes.TensorFold), CancellationToken.None);
+        Assert.Equal(["off", "low", "medium"], profile.SupportedSelections);
+        Assert.False(profile.ReasoningEffortAliases!.ContainsKey("high"));
+        Assert.False(profile.ReasoningEffortAliases.ContainsKey("max"));
+        Assert.Equal("low", profile.ReasoningEffortAliases["minimal"]);
+    }
+
+    [Theory]
     [InlineData("duplicate")]
     [InlineData("surrogate")]
     [InlineData("nul")]
-    public async Task AmbiguousOrUnpersistableTemplateRenderingCannotAdvertiseAControl(string malformed)
+    [InlineData("empty")]
+    public async Task InvalidRenderingCannotAdvertiseAControl(string malformed)
     {
-        var factory = new Factory(request =>
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
         {
-            if (request.Method == HttpMethod.Get) return "{}";
+            if (request.Method == HttpMethod.Get)
+                return JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.Qwen3Template });
             using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
-                && kwargs.TryGetProperty("enable_thinking", out var flag) && flag.ValueKind == JsonValueKind.True;
+            var enabled = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
             var text = enabled ? "on" : "off";
             return malformed switch
             {
                 "duplicate" => "{\"prompt\":\"ignored\",\"prompt\":\"" + text + "\"}",
                 "surrogate" => "{\"prompt\":\"" + text + "\\ud800\"}",
                 "nul" => "{\"prompt\":\"" + text + "\\u0000\"}",
+                "empty" => "{\"prompt\":\"\"}",
                 _ => throw new InvalidOperationException("Unknown fixture")
             };
-        });
-        var result = await new ThinkingControlDiscovery(factory).ResolveAsync(Provider("llama.cpp"), CancellationToken.None);
-        Assert.Null(result.Keyword);
+        }));
+        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(Provider(ProviderTypes.LlamaCpp), CancellationToken.None));
     }
 
     [Fact]
-    public async Task InvalidOptionalTemplateHintDoesNotEscapeAsAnUnclassifiedDecoderFailure()
+    public async Task StableOnAndUnstableOffCannotEstablishToggle()
     {
-        var discovery = new ThinkingControlDiscovery(new Factory(request => request.Method == HttpMethod.Get
-            ? "{\"chat_template\":\"\\ud800\"}" : "{\"prompt\":\"unchanged\"}"));
-        Assert.Null((await discovery.ResolveAsync(Provider("llama.cpp"), CancellationToken.None)).Keyword);
+        var count = 0;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            if (request.Method == HttpMethod.Get)
+                return JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.Qwen3Template });
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var enabled = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
+            return JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : ++count + 1 } });
+        }));
+        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(Provider(ProviderTypes.Vllm), CancellationToken.None));
     }
 
     [Theory]
-    [InlineData("vllm", "thinking")]
-    [InlineData("llama.cpp", "enable_thinking")]
-    [InlineData("tensorfold", "enable_thinking")]
-    public async Task DiscoversBooleanControlAndCachesWithoutGeneration(string type, string keyword)
+    [InlineData("harness_tokenizer_version", "2")]
+    [InlineData("model", "\"other-model\"")]
+    [InlineData("context_length", "0")]
+    [InlineData("count", "-1")]
+    [InlineData("count", "\"1\"")]
+    public async Task TensorFoldCapabilityEnvelopeMustBindTheServedModel(string field, string value)
     {
-        var count = 0;
-        var factory = new Factory(request =>
+        var envelope = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(Envelope(1))!;
+        envelope[field] = JsonDocument.Parse(value).RootElement.Clone();
+        var discovery = new ThinkingControlDiscovery(new Factory(_ => JsonSerializer.Serialize(envelope)));
+        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(Provider(ProviderTypes.TensorFold), CancellationToken.None));
+    }
+
+    [Fact]
+    public async Task UnsupportedToggleDoesNotGrantNonReasoningOff()
+    {
+        var requests = 0;
+        var envelope = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(Envelope(1))!;
+        envelope["capabilities"] = JsonSerializer.SerializeToElement(new { thinking_control = new { supported = false } });
+        var discovery = new ThinkingControlDiscovery(new Factory(_ => { requests++; return JsonSerializer.Serialize(envelope); }));
+        var control = await discovery.ResolveAsync(Provider(ProviderTypes.TensorFold), CancellationToken.None);
+        Assert.Null(control.Keyword);
+        Assert.Throws<ProviderUnavailableException>(() => control.ForRequest(false));
+        Assert.Throws<ProviderUnavailableException>(() => control.ForRequest(true));
+        Assert.Equal(1, requests);
+    }
+
+    [Fact]
+    public async Task ExplicitOverrideWorksWhenMetadataIsUnavailable()
+    {
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory((_, _) =>
         {
-            count++;
-            if (request.Method == HttpMethod.Get)
-                return JsonSerializer.Serialize(new { chat_template = "{% if " + keyword + " %} reasoning {% endif %}" });
-            Assert.DoesNotContain("completions", request.RequestUri!.AbsolutePath);
-            Assert.NotNull(request.Content!.Headers.ContentLength);
-            Assert.False(request.Headers.TransferEncodingChunked == true);
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var enabled = body.RootElement.GetProperty("chat_template_kwargs").GetProperty(keyword).GetBoolean();
-            return type is "vllm" or "tensorfold" ? JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : 2 } })
-                : JsonSerializer.Serialize(new { prompt = enabled ? "<think>" : "</think>" });
-        });
-        var discovery = new ThinkingControlDiscovery(factory);
-        var provider = Provider(type);
-        var result = await discovery.ResolveAsync(provider, CancellationToken.None);
-        Assert.Equal(keyword, result.Keyword);
-        Assert.Equal("template-probe", result.Source);
-        Assert.Equal(result, await discovery.ResolveAsync(provider, CancellationToken.None));
-        Assert.Equal(type == "tensorfold" ? 4 : 5, count);
-    }
-
-    [Fact]
-    public async Task IgnoredKwargsRemainUnknownAndTokenCountsAreNotEnough()
-    {
-        var discovery = new ThinkingControlDiscovery(new Factory(request => request.Method == HttpMethod.Get
-            ? "{\"chat_template\":\"enable_thinking\"}" : "{\"count\":42}"));
-        Assert.Null((await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)).Keyword);
-    }
-
-    [Fact]
-    public async Task NondeterministicRenderingDoesNotEstablishControl()
-    {
-        var calls = 0;
-        var discovery = new ThinkingControlDiscovery(new Factory(request => request.Method == HttpMethod.Get
-            ? "{\"chat_template\":\"enable_thinking\"}"
-            : JsonSerializer.Serialize(new { tokens = new[] { ++calls } })));
-        Assert.Null((await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)).Keyword);
-    }
-
-    [Fact]
-    public async Task MalformedFirstCandidateDoesNotPreventSecondCandidateDiscovery()
-    {
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
-        {
-            if (request.Method == HttpMethod.Get) return "{}";
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var kwargs = body.RootElement.GetProperty("chat_template_kwargs");
-            if (kwargs.TryGetProperty("enable_thinking", out _)) return "invalid json";
-            return JsonSerializer.Serialize(new { tokens = new[] { kwargs.GetProperty("thinking").GetBoolean() ? 1 : 2 } });
+            Interlocked.Increment(ref requests);
+            return Task.FromResult(new HttpResponseMessage(HttpStatusCode.NotFound));
         }));
-        Assert.Equal("thinking", (await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)).Keyword);
-    }
-
-    [Fact]
-    public async Task ExplicitOverrideNeedsNoProviderRequestsAndPreservesOtherKwargs()
-    {
-        var discovery = new ThinkingControlDiscovery(new Factory(_ => throw new Exception("No discovery expected")));
-        var provider = Provider("vllm") with { ConfigurationJson = """{"thinkingKeyword":"reasoning_effort","thinkingOnValue":"\"high\"","thinkingOffValue":"\"none\"","thinkingTopLevel":true}""" };
+        var provider = Provider(ProviderTypes.Vllm) with
+        {
+            ConfigurationJson = """{"thinkingKeyword":"reasoning_effort","thinkingOnValue":"\"high\"","thinkingOffValue":"\"none\"","thinkingTopLevel":true}"""
+        };
         var control = await discovery.ResolveAsync(provider, CancellationToken.None);
         var payload = new Dictionary<string, object?>();
-        control.Apply(payload, false);
+        control.ForRequest(false).Apply(payload, false);
         Assert.Equal("none", ((JsonElement)payload["reasoning_effort"]!).GetString());
-        var kwargs = new Dictionary<string, object?> { ["other"] = 7 };
-        payload["chat_template_kwargs"] = kwargs;
-        ThinkingControl.Legacy.Apply(payload, true);
-        Assert.Equal(7, kwargs["other"]);
-        Assert.True(((JsonElement)kwargs["enable_thinking"]!).GetBoolean());
+        Assert.Equal(["off", "on"], await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
+        Assert.Equal(1, requests);
     }
 
     [Theory]
     [InlineData("{\"thinkingKeyword\":\"messages\",\"thinkingOnValue\":\"true\",\"thinkingOffValue\":\"false\",\"thinkingTopLevel\":true}")]
     [InlineData("{\"thinkingKeyword\":\"thinking\",\"thinkingOnValue\":\"[]\",\"thinkingOffValue\":\"false\"}")]
     [InlineData("{\"thinkingKeyword\":\"thinking\"}")]
-    [InlineData("""{"thinkingKeyword":"messages","thinkingOnValue":"true","thinkingOffValue":"false"}""")]
     [InlineData("""{"thinkingKeyword":"thinking_budget","thinkingOnValue":"1","thinkingOffValue":"1.0"}""")]
+    [InlineData("""{"thinkingKeyword":"reasoning_effort","thinkingOnValue":"true","thinkingOffValue":"false","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"thinking_budget","thinkingOnValue":"1.5","thinkingOffValue":"0","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"thinking_token_budget","thinkingOnValue":"2147483648","thinkingOffValue":"0","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"thinking_budget_tokens","thinkingOnValue":"-2","thinkingOffValue":"0","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"thinking_budget","thinkingOnValue":"-1","thinkingOffValue":"0","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"thinking_token_budget","thinkingOnValue":"128","thinkingOffValue":"-1","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"thinking_token_budget","thinkingOnValue":"0","thinkingOffValue":"128","thinkingTopLevel":true}""")]
+    [InlineData("""{"thinkingKeyword":"reasoning_budget","thinkingOnValue":"128","thinkingOffValue":"0","thinkingTopLevel":true}""")]
     public void InvalidOverridesFailValidation(string json)
     {
         using var document = JsonDocument.Parse(json);
@@ -131,138 +300,106 @@ public sealed class ThinkingControlDiscoveryTests
     }
 
     [Fact]
-    public async Task CallerCancellationIsNotCachedAsUnknown()
+    public void IdentifierMustNotContainTrailingNewline()
+    {
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(new
+        { thinkingKeyword = "thinking\n", thinkingOnValue = "true", thinkingOffValue = "false" }));
+        Assert.False(ThinkingControlDiscovery.ValidateConfiguration(json.RootElement, out _));
+    }
+
+    [Theory]
+    [InlineData("thinking_token_budget", "128", "0")]
+    [InlineData("thinking_token_budget", "-1", "0")]
+    [InlineData("thinking_budget_tokens", "-1", "0")]
+    public void TokenBudgetsCannotAdvertiseCompleteBinaryModeControls(string keyword, string on, string off)
+    {
+        using var json = JsonDocument.Parse(JsonSerializer.Serialize(new
+        { thinkingKeyword = keyword, thinkingOnValue = on, thinkingOffValue = off, thinkingTopLevel = true }));
+        Assert.False(ThinkingControlDiscovery.ValidateConfiguration(json.RootElement, out var error));
+        Assert.Contains("Token budgets", error);
+    }
+
+    [Fact]
+    public async Task SnapshotPinsProfileAndNewSnapshotsRefreshAfterExpiry()
+    {
+        var time = new Clock();
+        var available = true;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.GetProperty("enable_thinking").GetBoolean();
+            return available ? Envelope(enabled ? 1 : 0) : "{}";
+        }), timeProvider: time);
+        var provider = Provider(ProviderTypes.TensorFold);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
+        available = false;
+        time.Elapsed += TimeSpan.FromMinutes(11);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
+        Assert.Null((await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
+    }
+
+    [Theory]
+    [InlineData(-365)]
+    [InlineData(365)]
+    public async Task CacheLifetimeUsesElapsedTimeIndependentOfUtcJumps(int days)
+    {
+        var time = new Clock();
+        var available = true;
+        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        {
+            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
+            var enabled = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
+                && kwargs.GetProperty("enable_thinking").GetBoolean();
+            return available ? Envelope(enabled ? 1 : 0) : "{}";
+        }), timeProvider: time);
+        var provider = Provider(ProviderTypes.TensorFold);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
+        available = false;
+        time.Now += TimeSpan.FromDays(days);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
+        time.Elapsed += TimeSpan.FromMinutes(11);
+        Assert.Null((await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
+    }
+
+    [Fact]
+    public async Task CallerCancellationIsNeverCachedAsUnknown()
     {
         var discovery = new ThinkingControlDiscovery(new Factory(_ => "{}"));
         using var cancellation = new CancellationTokenSource();
         cancellation.Cancel();
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ResolveAsync(Provider("vllm"), cancellation.Token));
-    }
-
-    [Fact]
-    public async Task SnapshotPinsControlWhileNewSnapshotsRefreshAfterExpiry()
-    {
-        var time = new Clock();
-        var keyword = "thinking";
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
-        {
-            if (request.Method == HttpMethod.Get) return JsonSerializer.Serialize(new { chat_template = keyword });
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            return JsonSerializer.Serialize(new { tokens = new[] { body.RootElement.GetProperty("chat_template_kwargs").GetProperty(keyword).GetBoolean() ? 1 : 2 } });
-        }), timeProvider: time);
-        var provider = Provider("vllm");
-        Assert.Equal("thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
-        time.Now += TimeSpan.FromMinutes(11);
-        keyword = "enable_thinking";
-        Assert.Equal("thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
-        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
-    }
-
-    [Theory]
-    [InlineData(false, "medium")]
-    [InlineData(true, "high")]
-    public async Task TopLevelEffortRequiresObservableRenderingDifference(bool highOnly, string expectedEffort)
-    {
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
-        {
-            if (request.Method == HttpMethod.Get) return "{}";
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            if (highOnly && body.RootElement.TryGetProperty("reasoning_effort", out var supplied)
-                && supplied.GetString() == "medium") return "{}";
-            return JsonSerializer.Serialize(new
-            {
-                tokens = new[] { body.RootElement.TryGetProperty("reasoning_effort", out var effort)
-                && effort.GetString() == "none" ? 2 : 1 }
-            });
-        }));
-        var control = await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None);
-        Assert.True(control.IsTopLevel);
-        Assert.Equal("reasoning_effort", control.Keyword);
-        Assert.Equal(expectedEffort, control.OnValue!.Value.GetString());
-    }
-
-    [Theory]
-    [InlineData(ProviderTypes.Vllm)]
-    [InlineData(ProviderTypes.LlamaCpp)]
-    [InlineData(ProviderTypes.TensorFold)]
-    public async Task DiscoversOnlyStableDistinctReasoningEffortsAndCaches(string type)
-    {
-        var requests = 0;
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
-        {
-            requests++;
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var effort = body.RootElement.GetProperty("reasoning_effort").GetString();
-            var rendering = effort switch
-            {
-                "none" => 0,
-                "minimal" => 1,
-                "low" => 1, // Same observable contract as minimal: deduplicated.
-                "medium" => 2,
-                "high" => 2,
-                "xhigh" => 3,
-                "max" => 3,
-                _ => -1
-            };
-            return type is ProviderTypes.Vllm or ProviderTypes.TensorFold
-                ? JsonSerializer.Serialize(new { tokens = new[] { rendering } })
-                : JsonSerializer.Serialize(new { prompt = $"render-{rendering}" });
-        }));
-        var provider = Provider(type);
-
-        Assert.Equal(["none", "minimal", "medium", "xhigh"],
-            await discovery.ResolveReasoningEffortsAsync(provider, CancellationToken.None));
-        var afterDiscovery = requests;
-        Assert.Equal(["none", "minimal", "medium", "xhigh"],
-            await discovery.ResolveReasoningEffortsAsync(provider with { }, CancellationToken.None));
-        Assert.Equal(afterDiscovery, requests);
-    }
-
-    [Fact]
-    public async Task UnstableReasoningEffortIsNotAdvertised()
-    {
-        var high = 0;
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
-        {
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var effort = body.RootElement.GetProperty("reasoning_effort").GetString();
-            var token = effort == "none" ? 0 : effort == "high" ? ++high : 0;
-            return JsonSerializer.Serialize(new { tokens = new[] { token } });
-        }));
-
-        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(
-            Provider(ProviderTypes.Vllm), CancellationToken.None));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ResolveProfileAsync(
+            Provider(ProviderTypes.Vllm), cancellation.Token));
     }
 
     [Fact]
     public async Task ProvidersDoNotBlockEachOtherAndCancellationAllowsRetry()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-        var factory = new AsyncFactory(async (request, token) =>
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
         {
             if (request.RequestUri!.Host == "slow")
             {
                 entered.TrySetResult();
                 await Task.Delay(Timeout.Infinite, token);
             }
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
-        });
-        var discovery = new ThinkingControlDiscovery(factory);
-        var slow = Provider("vllm") with { BaseUrl = new Uri("http://slow/") };
+            return Response("{}");
+        }));
+        var slow = Provider(ProviderTypes.Vllm) with { BaseUrl = new Uri("http://slow/") };
         using var cancellation = new CancellationTokenSource();
         var pending = discovery.ResolveAsync(slow, cancellation.Token);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        Assert.Null((await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)
+        Assert.Null((await discovery.ResolveAsync(Provider(ProviderTypes.Vllm), CancellationToken.None)
             .WaitAsync(TimeSpan.FromSeconds(2))).Keyword);
         cancellation.Cancel();
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => pending);
-        // Cancellation releases the snapshot and cache gates; a later attempt can enter again.
-        using var retryCancellation = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
-        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ResolveAsync(slow, retryCancellation.Token));
+        using var retry = new CancellationTokenSource(TimeSpan.FromMilliseconds(50));
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ResolveAsync(slow, retry.Token));
     }
 
     [Fact]
-    public async Task ConcurrentEquivalentSnapshotsShareOneDiscovery()
+    public async Task EquivalentConcurrentSnapshotsShareOneBoundedDiscovery()
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -270,51 +407,27 @@ public sealed class ThinkingControlDiscoveryTests
         var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
         {
             Interlocked.Increment(ref requests);
-            string json;
             if (request.Method == HttpMethod.Get)
             {
                 entered.TrySetResult();
                 await release.Task.WaitAsync(token);
-                json = "{\"chat_template\":\"thinking\"}";
+                return Response(JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.Qwen3Template }));
             }
-            else
-            {
-                using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
-                json = JsonSerializer.Serialize(new
-                {
-                    tokens = new[] { body.RootElement.GetProperty("chat_template_kwargs")
-                    .GetProperty("thinking").GetBoolean() ? 1 : 2 }
-                });
-            }
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(json) };
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
+            var enabled = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
+            return Response(JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : 0 } }));
         }));
-        var provider = Provider("vllm");
+        var provider = Provider(ProviderTypes.Vllm);
         var first = discovery.ResolveAsync(provider, CancellationToken.None);
         await entered.Task.WaitAsync(TimeSpan.FromSeconds(5));
         var second = discovery.ResolveAsync(provider with { }, CancellationToken.None);
         release.TrySetResult();
-        var controls = await Task.WhenAll(first, second);
-        Assert.All(controls, control => Assert.Equal("thinking", control.Keyword));
+        Assert.All(await Task.WhenAll(first, second), control => Assert.Equal("enable_thinking", control.Keyword));
         Assert.Equal(5, requests);
     }
 
-    [Theory]
-    [InlineData(true)]
-    [InlineData(false)]
-    public async Task OversizedMetadataOrRenderingRemainsUnknown(bool oversizedMetadata)
-    {
-        var oversized = JsonSerializer.Serialize(new
-        {
-            prompt = new string('x',
-            OpenAiCompatibleContextService.MaxMetadataResponseBytes + 1)
-        });
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
-            (request.Method == HttpMethod.Get) == oversizedMetadata ? oversized : "{}"));
-        Assert.Null((await discovery.ResolveAsync(Provider("llama.cpp"), CancellationToken.None)).Keyword);
-    }
-
     [Fact]
-    public async Task SaturatedDiscoveryCacheReturnsUnknownAndRecoversAfterCancellation()
+    public async Task SaturatedCacheFailsExplicitlyAndRecoversAfterCancellation()
     {
         const int capacity = 256;
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -324,17 +437,18 @@ public sealed class ThinkingControlDiscoveryTests
         {
             if (Interlocked.Increment(ref requests) == capacity) entered.TrySetResult();
             if (block) await Task.Delay(Timeout.Infinite, token);
-            return new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent("{}") };
+            return Response("{}");
         }));
         using var cancellation = new CancellationTokenSource();
-        var pending = Enumerable.Range(0, capacity)
-            .Select(_ => discovery.ResolveAsync(Provider("vllm"), cancellation.Token)).ToArray();
+        var pending = Enumerable.Range(0, capacity).Select(_ =>
+            discovery.ResolveAsync(Provider(ProviderTypes.Vllm), cancellation.Token)).ToArray();
         try
         {
             await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
-            var overflow = await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)
-                .WaitAsync(TimeSpan.FromSeconds(1));
-            Assert.Null(overflow.Keyword);
+            var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+                discovery.ResolveAsync(Provider(ProviderTypes.Vllm), CancellationToken.None)
+                    .WaitAsync(TimeSpan.FromSeconds(1)));
+            Assert.Contains("capacity is busy", error.Message, StringComparison.Ordinal);
             Assert.Equal(capacity, Volatile.Read(ref requests));
         }
         finally
@@ -343,64 +457,68 @@ public sealed class ThinkingControlDiscoveryTests
             await Assert.ThrowsAnyAsync<OperationCanceledException>(() => Task.WhenAll(pending));
         }
         block = false;
-        Assert.Null((await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)).Keyword);
+        Assert.Null((await discovery.ResolveAsync(Provider(ProviderTypes.Vllm), CancellationToken.None)).Keyword);
         Assert.True(Volatile.Read(ref requests) > capacity);
     }
 
     [Fact]
-    public async Task ServerNormalizedBooleanIsDetectedWithoutTemplateVariable()
+    public async Task SaturatedCacheNeverGrantsConfiguredOffAndRetryEnforcesPinnedModel()
     {
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        const int capacity = 256;
+        var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var metadataRequests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
         {
-            if (request.Method == HttpMethod.Get) return "{\"chat_template\":\"{{ messages }}\"}";
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            var enabled = body.RootElement.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean();
-            return JsonSerializer.Serialize(new { prompt = enabled ? "<think>" : "</think>" });
+            if (request.Method != HttpMethod.Get) return Response("{\"tokens\":[1]}");
+            if (Interlocked.Increment(ref metadataRequests) == capacity) entered.TrySetResult();
+            await release.Task.WaitAsync(token);
+            return Response(JsonSerializer.Serialize(new
+            {
+                chat_template = request.RequestUri!.Host == "overflow"
+                    ? ProviderThinkingFixtures.GptOssTemplate : ProviderThinkingFixtures.Qwen3Template
+            }));
         }));
-        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(Provider("llama.cpp"), CancellationToken.None)).Keyword);
-    }
-
-    [Fact]
-    public async Task StableOnButUnstableOffDoesNotEstablishControl()
-    {
-        var off = 0;
-        var discovery = new ThinkingControlDiscovery(new Factory(request =>
+        var residents = Enumerable.Range(0, capacity).Select(_ => Provider(ProviderTypes.Vllm)).ToArray();
+        var pending = residents.Select(provider => discovery.ResolveAsync(provider, CancellationToken.None)).ToArray();
+        var overflow = Provider(ProviderTypes.Vllm) with
         {
-            if (request.Method == HttpMethod.Get) return "{}";
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            if (!body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
-                || !kwargs.TryGetProperty("enable_thinking", out var value)) return "{}";
-            return JsonSerializer.Serialize(new { tokens = new[] { value.GetBoolean() ? 1 : 2 + off++ } });
-        }));
-        Assert.Null((await discovery.ResolveAsync(Provider("vllm"), CancellationToken.None)).Keyword);
+            BaseUrl = new Uri("http://overflow/"),
+            ConfigurationJson = """{"thinkingKeyword":"enable_thinking","thinkingOnValue":"true","thinkingOffValue":"false"}"""
+        };
+        try
+        {
+            await entered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            var error = await Assert.ThrowsAsync<ProviderUnavailableException>(() =>
+                discovery.ResolveAsync(overflow, CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(1)));
+            Assert.Contains("capacity is busy", error.Message, StringComparison.Ordinal);
+            Assert.Equal(capacity, Volatile.Read(ref metadataRequests));
+            release.TrySetResult();
+            Assert.All(await Task.WhenAll(pending), control => Assert.Equal("enable_thinking", control.Keyword));
+            var cached = await Task.WhenAll(residents.Select(provider =>
+                discovery.ResolveAsync(provider with { }, CancellationToken.None)));
+            Assert.All(cached, control => Assert.Equal("enable_thinking", control.Keyword));
+            Assert.Equal(capacity, Volatile.Read(ref metadataRequests));
+            await Assert.ThrowsAsync<ProviderProtocolException>(() => discovery.ResolveAsync(overflow, CancellationToken.None));
+            Assert.Equal(capacity + 1, Volatile.Read(ref metadataRequests));
+        }
+        finally
+        {
+            release.TrySetResult();
+            await Task.WhenAll(pending);
+        }
     }
 
     [Theory]
-    [InlineData("")]
-    [InlineData(" \n\t")]
-    public async Task EmptyOffRenderingDoesNotEstablishControl(string empty)
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task OversizedMetadataOrRenderingCannotAdvertiseSupport(bool metadata)
     {
+        var oversized = JsonSerializer.Serialize(new { prompt = new string('x', OpenAiCompatibleContextService.MaxMetadataResponseBytes + 1) });
         var discovery = new ThinkingControlDiscovery(new Factory(request =>
-        {
-            if (request.Method == HttpMethod.Get) return "{}";
-            using var body = JsonDocument.Parse(request.Content!.ReadAsStringAsync().GetAwaiter().GetResult());
-            if (!body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
-                || !kwargs.TryGetProperty("enable_thinking", out var value)) return "{}";
-            return JsonSerializer.Serialize(new { prompt = value.GetBoolean() ? "<think>" : empty });
-        }));
-        Assert.Null((await discovery.ResolveAsync(Provider("llama.cpp"), CancellationToken.None)).Keyword);
-    }
-
-    [Fact]
-    public void IdentifierMustNotContainTrailingNewline()
-    {
-        using var document = JsonDocument.Parse(JsonSerializer.Serialize(new
-        {
-            thinkingKeyword = "thinking\n",
-            thinkingOnValue = "true",
-            thinkingOffValue = "false"
-        }));
-        Assert.False(ThinkingControlDiscovery.ValidateConfiguration(document.RootElement, out _));
+            (request.Method == HttpMethod.Get) == metadata ? oversized
+                : request.Method == HttpMethod.Get ? JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.Qwen3Template }) : "{}"));
+        Assert.Empty(await discovery.ResolveReasoningEffortsAsync(Provider(ProviderTypes.LlamaCpp), CancellationToken.None));
     }
 
     [Fact]
@@ -412,14 +530,10 @@ public sealed class ThinkingControlDiscoveryTests
         var discovery = new ThinkingControlDiscovery(new Factory(_ =>
         {
             requests++;
-            if (fail)
-            {
-                cancellation.Cancel();
-                throw new HttpRequestException("Transport failure after cancellation.");
-            }
+            if (fail) { cancellation.Cancel(); throw new HttpRequestException("Transport failure after cancellation."); }
             return "{}";
         }));
-        var provider = Provider("vllm");
+        var provider = Provider(ProviderTypes.Vllm);
         await Assert.ThrowsAnyAsync<OperationCanceledException>(() => discovery.ResolveAsync(provider, cancellation.Token));
         fail = false;
         var before = requests;
@@ -427,10 +541,44 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.True(requests > before);
     }
 
+    private const string FlashNextHash = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
+    private static string Envelope(int token, string[]? efforts = null, bool control = true, string? fingerprint = null) =>
+        JsonSerializer.Serialize(new
+        {
+            tokens = new[] { token },
+            count = 1,
+            model = "model",
+            context_length = 8192,
+            harness_tokenizer_version = 1,
+            chat_template_sha256 = fingerprint,
+            capabilities = new
+            {
+                thinking_control = control ? new { keyword = "enable_thinking", on_value = true, off_value = false, top_level = false } : null,
+                reasoning_efforts = efforts
+            }
+        });
+
     private sealed class Clock : TimeProvider
     {
         internal DateTimeOffset Now = DateTimeOffset.UnixEpoch;
+        internal TimeSpan Elapsed;
         public override DateTimeOffset GetUtcNow() => Now;
+        public override long GetTimestamp() => Elapsed.Ticks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
+    }
+
+    private static ProviderConfig Provider(string type) => new(Guid.NewGuid(), Guid.NewGuid(), "test", type,
+        new Uri("http://localhost/"), "model", TimeSpan.FromSeconds(10), true, 0);
+    private static HttpResponseMessage Response(string json) => new(HttpStatusCode.OK)
+    { Content = new StringContent(json, Encoding.UTF8, "application/json") };
+    private sealed class Factory(Func<HttpRequestMessage, string> response) : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new Handler(response));
+    }
+    private sealed class Handler(Func<HttpRequestMessage, string> response) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            Task.FromResult(Response(response(request)));
     }
     private sealed class AsyncFactory(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response) : IHttpClientFactory
     {
@@ -438,20 +586,6 @@ public sealed class ThinkingControlDiscoveryTests
     }
     private sealed class AsyncHandler(Func<HttpRequestMessage, CancellationToken, Task<HttpResponseMessage>> response) : HttpMessageHandler
     {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => response(request, cancellationToken);
-    }
-
-    private static ProviderConfig Provider(string type) => new(Guid.NewGuid(), Guid.NewGuid(), "test", type,
-        new Uri("http://localhost/"), "model", TimeSpan.FromSeconds(10), true, 0);
-
-    private sealed class Factory(Func<HttpRequestMessage, string> response) : IHttpClientFactory
-    {
-        public HttpClient CreateClient(string name) => new(new Handler(response));
-    }
-    private sealed class Handler(Func<HttpRequestMessage, string> response) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) =>
-            Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
-            { Content = new StringContent(response(request), Encoding.UTF8, "application/json") });
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) => response(request, token);
     }
 }

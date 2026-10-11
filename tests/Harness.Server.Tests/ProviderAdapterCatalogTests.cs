@@ -66,7 +66,7 @@ public sealed class ProviderAdapterCatalogTests
         var adapter = new LlamaCppProviderAdapter(
             CreateContextService(),
             new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory),
+            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
             new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "Local", ProviderTypes.LlamaCpp,
@@ -186,7 +186,7 @@ public sealed class ProviderAdapterCatalogTests
         var adapter = new VllmProviderAdapter(
             CreateContextService(),
             new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory),
+            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
             new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
@@ -233,7 +233,7 @@ public sealed class ProviderAdapterCatalogTests
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
             };
         });
-        var contextService = new OpenAiCompatibleContextService(factory);
+        var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var adapter = new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
             new OpenAiEmbeddingTransport(factory));
@@ -329,10 +329,10 @@ public sealed class ProviderAdapterCatalogTests
         OpenAiCompatibleProviderAdapter adapter = useVllm
             ? new VllmProviderAdapter(
                 CreateContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory))
             : new LlamaCppProviderAdapter(
                 CreateContextService(), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), useVllm ? "vLLM" : "llama.cpp",
             useVllm ? ProviderTypes.Vllm : ProviderTypes.LlamaCpp,
@@ -374,7 +374,7 @@ public sealed class ProviderAdapterCatalogTests
         });
         var context = new OpenAiCompatibleContextService(factory);
         var adapter = new LlamaCppProviderAdapter(
-            context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
+            context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
             new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
@@ -429,7 +429,7 @@ public sealed class ProviderAdapterCatalogTests
         });
         var context = new OpenAiCompatibleContextService(factory);
         var adapter = new LlamaCppProviderAdapter(
-            context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory),
+            context, new ProviderStatusProbe(factory), new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
             new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "llama.cpp", ProviderTypes.LlamaCpp,
@@ -458,7 +458,7 @@ public sealed class ProviderAdapterCatalogTests
         var adapter = new VllmProviderAdapter(
             CreateContextService(),
             new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory),
+            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()),
             new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(
             Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
@@ -491,7 +491,7 @@ public sealed class ProviderAdapterCatalogTests
                 Encoding.UTF8, "text/event-stream")
         }));
         var adapter = new VllmProviderAdapter(CreateContextService(), new ProviderStatusProbe(factory),
-            new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+            new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory));
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "vLLM", ProviderTypes.Vllm,
             new Uri("http://provider.invalid/"), "model", TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         Task<HarnessTurnResult> ExecuteAsync() => adapter.CompleteChatAsync(provider,

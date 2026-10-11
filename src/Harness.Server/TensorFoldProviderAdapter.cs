@@ -31,7 +31,7 @@ internal sealed class TensorFoldProviderAdapter(
     public override Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools,
         HarnessPromptMeasurementOptions options, CancellationToken cancellationToken) =>
-        contextService.CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken, options.ReasoningEffort);
+        contextService.CountPromptTokensAsync(provider, messages, toolChoice, tools, cancellationToken, options.ReasoningEffort, options.ThinkingTokenBudget);
     public override Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         CancellationToken cancellationToken) => contextService.CountPlainPromptTokensAsync(provider, messages, null, cancellationToken);
     public override Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,

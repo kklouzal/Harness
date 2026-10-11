@@ -13,6 +13,8 @@ internal static class CompactionPublicationGuard
             {
                 message.Kind,
                 message.Content,
+                message.ReasoningContent,
+                message.ReasoningSource,
                 message.ToolCallId,
                 message.GoalSystemRole,
                 calls = message.ToolCalls.Select(call => new { call.CallId, call.Name, call.ArgumentsJson })

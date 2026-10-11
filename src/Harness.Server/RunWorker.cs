@@ -487,6 +487,10 @@ internal sealed class RunWorker(
             Enabled: true,
             DisplayOrder: 0,
             ConfigurationJson: claim.ProviderConfigurationJson);
+        var modelSupport = HarnessProviderModelSupport.Validate(
+            await providerTurnExecutor.GetModelSupportAsync(provider, cancellationToken));
+        var replayPolicy = (providerCapabilities & ProviderCapabilities.NativeContinuation) != 0
+            ? ProviderReasoningReplayPolicy.Unknown : modelSupport.ReplayPolicy;
         // Passive restart notices must reach native as well as deferred providers
         // on the next natural turn, before ledger observation and context loading.
         if (conversationWakeStore is not null)
@@ -545,7 +549,10 @@ internal sealed class RunWorker(
                 cancellationToken);
         }
         var context = await LoadContextAsync(connectionString, claim, cancellationToken,
+            replayPolicy: replayPolicy,
             maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes((providerCapabilities & ProviderCapabilities.NativeContinuation) != 0));
+        Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
+            input, replayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
         if ((ledgerRefresh?.ProjectionGeneration ?? 0) != initialProjectionGeneration)
         {
             goalLedgerProjection = null;
@@ -576,7 +583,7 @@ internal sealed class RunWorker(
                         provider, cancellationToken));
             }
             await ExecuteInlineToolRunAsync(
-                connectionString, claim, provider, providerTurnExecutor, context,
+                connectionString, claim, provider, providerTurnExecutor, modelSupport, context,
                 workspace, deltaBroadcaster, cancellationToken, logger,
                 execJobStore, runtimeSettingsAccessor, memoryStore, memoryWikiStore,
                 memoryEditQueue,
@@ -639,7 +646,7 @@ internal sealed class RunWorker(
             cancellationToken,
             claim.ProviderReasoningEffort,
             null,
-            contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync);
+            contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
@@ -659,7 +666,7 @@ internal sealed class RunWorker(
             var outcome = await conversationCompactionMaintenance.MaintainAtBoundaryAsync(
                 claim.OwnerUserId, claim.ConversationId, claim.Id, provider, measurement, cancellationToken);
             if (outcome.Status != "compacted") return null;
-            context = await LoadContextAsync(connectionString, claim, cancellationToken);
+            context = await LoadContextAsync(connectionString, claim, cancellationToken, replayPolicy: replayPolicy);
             contextTools.Context = context;
             contextTools.PreviousNoOp = null;
             MediaViewTool.PreservePendingMedia(measuredMessages, context.Messages);
@@ -681,7 +688,7 @@ internal sealed class RunWorker(
             var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
-                null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync);
+                null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
             messages = refreshed.Messages;
             return refreshed;
         }
@@ -700,7 +707,7 @@ internal sealed class RunWorker(
                 maxCompletionTokens = await CalculateCompletionAdmissionAsync(
                     provider, messages, toolChoice, promptMetrics,
                     runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                    contextTools.RecordMeasurement, MaintainRequestAsync);
+                    contextTools.RecordMeasurement, MaintainRequestAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
             }
             using var providerTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
             providerTimeout.CancelAfter(provider.RequestTimeout);
@@ -887,16 +894,22 @@ internal sealed class RunWorker(
                             TextualToolCall.ExhaustedMessage(providerLabel, textualCall));
                     }
                     var correction = TextualToolCall.Correction(textualCall);
+                    var correctionReasoning = string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null
+                        : new HarnessReasoningReference(Guid.NewGuid(), Encoding.UTF8.GetByteCount(turn.ReasoningContent));
                     runSequence = await PersistTextualToolCallTurnAsync(
                         connectionString, claim, runSequence, turn.ReasoningContent,
-                        turn.AssistantContent, correction, cancellationToken);
+                        turn.AssistantContent, correction, cancellationToken, correctionReasoning?.Id);
                     // The reply and its correction are durable: replace the transient
                     // stream with them while the run stays active for the next turn.
                     deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
                     deltaBroadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);
                     ledgerRefresh?.Request();
-                    messages.Add(HarnessMessage.Assistant(turn.AssistantContent));
+                    messages.Add(HarnessMessage.Assistant(turn.AssistantContent, reasoningContent:
+                        replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns
+                            || string.IsNullOrWhiteSpace(turn.ReasoningContent) ? null : turn.ReasoningContent)
+                        .WithReasoningSource(replayPolicy is ProviderReasoningReplayPolicy.Unknown or ProviderReasoningReplayPolicy.ToolTurns ? null : correctionReasoning));
                     messages.Add(HarnessMessage.User(correction));
+                    HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
                     continue;
                 }
 
@@ -938,12 +951,14 @@ internal sealed class RunWorker(
                 : (int?)null;
             var firstToolSequence = toolSequence + 1;
             var firstToolRunSequence = runSequence;
+            var acceptedReasoning = reasoningSequence.HasValue
+                ? new HarnessReasoningReference(Guid.NewGuid(), Encoding.UTF8.GetByteCount(turn.ReasoningContent!)) : null;
             await PersistAcceptedProviderTurnAsync(
                 connectionString, claim, context.AgentId,
                 reasoningSequence, turn.ReasoningContent,
                 assistantSequence, turn.AssistantContent,
                 firstToolSequence, firstToolRunSequence, acceptedCalls,
-                cancellationToken);
+                cancellationToken, reasoningId: acceptedReasoning?.Id);
             toolSequence += acceptedCalls.Length;
             runSequence += acceptedCalls.Length;
             if (deltaBroadcaster is not null)
@@ -965,7 +980,9 @@ internal sealed class RunWorker(
             var replays = acceptedCalls.Select(call => ToolCallReplay.Create(ProviderCall(call))).ToArray();
             messages.Add(HarnessMessage.Assistant(
                 turn.AssistantContent,
-                replays.Select(replay => replay.Call).ToArray()));
+                replays.Select(replay => replay.Call).ToArray(),
+                replayPolicy == ProviderReasoningReplayPolicy.Unknown || string.IsNullOrWhiteSpace(turn.ReasoningContent)
+                    ? null : turn.ReasoningContent).WithReasoningSource(replayPolicy == ProviderReasoningReplayPolicy.Unknown ? null : acceptedReasoning));
             if (!string.IsNullOrWhiteSpace(turn.AssistantContent)) ledgerRefresh?.Request();
 
             var toolContext = new ToolExecutionContext(
@@ -988,7 +1005,7 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, providerTurnExecutor.SupportsImageToolResults, new MediaViewBudget(), providerTurnExecutor.SupportsVideoToolResults, skillStore, messages, subagents, WebSearch: webSearch);
+                contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1107,7 +1124,7 @@ internal sealed class RunWorker(
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
-                    claim.ProviderReasoningEffort, null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync);
+                    claim.ProviderReasoningEffort, null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync);
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -1127,7 +1144,7 @@ internal sealed class RunWorker(
                 var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
                     promptMetrics, runtimeSettingsAccessor, null,
                     null, cancellationToken, claim.ProviderReasoningEffort,
-                    null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync);
+                    null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync);
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -1139,6 +1156,7 @@ internal sealed class RunWorker(
         RunClaim claim,
         ProviderConfig provider,
         IProviderTurnExecutor providerTurnExecutor,
+        HarnessProviderModelSupport modelSupport,
         RunContext context,
         string workspace,
         AssistantDeltaBroadcaster? deltaBroadcaster,
@@ -1171,6 +1189,8 @@ internal sealed class RunWorker(
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch)
     {
+        Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
+            input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
         var continuationId = supportsNativeContinuation
             ? context.ProviderContinuationId
             : null;
@@ -1222,7 +1242,7 @@ internal sealed class RunWorker(
             supportsNativeContinuation && continuationId is not null,
             goalLedgerObserver,
             logger, claim, cancellationToken);
-        DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation));
+        DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
         int? preparedMaxCompletionTokens = null;
         if (!supportsNativeContinuation)
         {
@@ -1239,7 +1259,7 @@ internal sealed class RunWorker(
                 cancellationToken,
                 claim.ProviderReasoningEffort,
                 null,
-                contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync);
+                contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync);
             messages = preparedPrompt.Messages;
             preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         }
@@ -1269,7 +1289,7 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools, providerTurnExecutor.SupportsImageToolResults, SupportsVideoToolResults: providerTurnExecutor.SupportsVideoToolResults, Skills: skillStore, Subagents: subagents, WebSearch: webSearch);
+            contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -1397,7 +1417,7 @@ internal sealed class RunWorker(
                     maxCompletionTokens = await CalculateCompletionAdmissionAsync(
                         provider, messages, HarnessToolChoice.Auto, promptMetrics,
                         runtimeSettingsAccessor, cancellationToken, claim.ProviderReasoningEffort,
-                        contextTools.RecordMeasurement);
+                        contextTools.RecordMeasurement, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync);
                 }
             }
             using var callbackGate = new SemaphoreSlim(1, 1);
@@ -1783,13 +1803,13 @@ internal sealed class RunWorker(
                 messages = await PrepareGoalInputAsync(goalSession, messages, goalSystemRole, false,
                     goalLedgerObserver,
                     logger, claim, cancellationToken);
-                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation));
+                DropOptionalSkillsForTransport(messages, HarnessProviderLimits.ConversationContextContentBytes(supportsNativeContinuation), context.ReplayPolicy);
                 if (!supportsNativeContinuation)
                 {
                     var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
                         providerPromptMetrics!, runtimeSettingsAccessor, runtimeContextStatusService,
                         providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
-                        null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync);
+                        null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync);
                     messages = refreshed.Messages;
                     preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
                 }
@@ -2341,6 +2361,7 @@ internal sealed class RunWorker(
                     // Completed active iterations can become candidates during this
                     // run. Refresh only when status is requested; never recount tokens.
                     session.Context = await LoadContextAsync(context.ConnectionString, context.Claim, cancellationToken,
+                        replayPolicy: session.Context.ReplayPolicy,
                         completedGroupsOnly: true, maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
                     content = ContextTools.SerializeStatus(service.Create(context.Claim.Id,
                         session.Context.Compaction, session.Context.DurableMessages,
@@ -3471,7 +3492,8 @@ internal sealed class RunWorker(
         int runSequence,
         string content,
         bool reasoning,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? storedOutputId = null)
     {
         var sql = reasoning
             ? """
@@ -3488,7 +3510,7 @@ internal sealed class RunWorker(
               FROM runs WHERE id = @run_id AND owner_user_id = @owner_user_id
                 AND conversation_id = @conversation_id AND status = 'running';
               """;
-        var outputId = Guid.NewGuid();
+        var outputId = storedOutputId ?? Guid.NewGuid();
         await using var command = new NpgsqlCommand(sql, connection, transaction);
         command.Parameters.AddWithValue("id", outputId);
         command.Parameters.AddWithValue("run_sequence", runSequence);
@@ -3535,7 +3557,7 @@ internal sealed class RunWorker(
             return await GoalGuidanceSession.CreateAsync(cs, claim.OwnerUserId, claim.Id, provider, metrics,
                 context.Messages.FirstOrDefault(m => m.Kind == HarnessMessageKind.Instruction)?.Content ?? "",
                 claim.ProviderReasoningEffort, context.Compaction?.Id, native, continuation, continuationScope, reset,
-                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<RunWorker>.Instance, deadline.Token, time);
+                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<RunWorker>.Instance, deadline.Token, time, context.ReplayPolicy);
         }
         catch (Exception error) when (GoalAuxiliaryFailure(error, token))
         {
@@ -3640,10 +3662,11 @@ internal sealed class RunWorker(
     }
 
     internal static void DropOptionalSkillsForTransport(List<HarnessMessage> messages,
-        int maximumBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
+        int maximumBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         // Provider projection may join either guidance type with two bytes.
-        long ProjectedBytes() => (long)HarnessTranscript.MeasureUtf8(messages)
+        long ProjectedBytes() => (long)HarnessTranscript.MeasureUtf8(messages, replayPolicy)
             + 2L * messages.Count(message => message.Kind is HarnessMessageKind.SkillGuidance or HarnessMessageKind.GoalGuidance);
         while (ProjectedBytes() > maximumBytes
             && messages.Any(message => message.OptionalSkill))
@@ -3654,21 +3677,23 @@ internal sealed class RunWorker(
     }
 
     internal static List<HarnessMessage> ProjectGoalLedgerForPrompt(List<HarnessMessage> messages,
-        GoalLedgerProjection goals, bool systemRole = false)
+        GoalLedgerProjection goals, bool systemRole = false,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         var result = GoalGuidance.WithSnapshot(messages, goals, systemRole);
-        DropOptionalSkillsForTransport(result);
-        if (HarnessTranscript.MeasureUtf8(result) > HarnessProviderLimits.MaxConversationContextContentBytes)
+        DropOptionalSkillsForTransport(result, replayPolicy: replayPolicy);
+        if (HarnessTranscript.MeasureUtf8(result, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return result;
     }
 
     internal static async Task<List<HarnessMessage>> ProjectGoalLedgerForPromptAsync(
-        List<HarnessMessage> messages, GoalLedgerProjection goals, Func<string, Task> omitGoalProjection, bool systemRole = false)
+        List<HarnessMessage> messages, GoalLedgerProjection goals, Func<string, Task> omitGoalProjection, bool systemRole = false,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
-        DropOptionalSkillsForTransport(messages);
-        EnsureContextContentBudget(messages);
-        try { return ProjectGoalLedgerForPrompt(messages.ToList(), goals, systemRole); }
+        DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
+        EnsureContextContentBudget(messages, replayPolicy);
+        try { return ProjectGoalLedgerForPrompt(messages.ToList(), goals, systemRole, replayPolicy); }
         catch (ProviderContextUnavailableException)
         {
             await omitGoalProjection("Goal-ledger guidance exceeded the provider transcript limit and was omitted.");
@@ -3689,18 +3714,21 @@ internal sealed class RunWorker(
         GoalLedgerProjection? goalLedgerProjection = null,
         Action<int, int, int>? recordMeasurement = null,
         Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null,
-        Func<string, Task>? omitGoalProjection = null)
+        Func<string, Task>? omitGoalProjection = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
+        Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null)
     {
-        DropOptionalSkillsForTransport(messages);
+        HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
+        DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
         var pressureMessages = messages.Where(message => !message.OptionalSkill && !message.PendingGoalGuidance).ToList();
         // Transport safety net only: the conversation text bound is sized so the
         // exact token trigger below binds first at realistic bytes per token.
         if (maintainContext is not null
             && await maintainContext(pressureMessages, new ContextRequestMeasurement(0, default,
-                HarnessTranscript.MeasureUtf8(pressureMessages), HarnessProviderLimits.MaxConversationContextContentBytes,
+                HarnessTranscript.MeasureUtf8(pressureMessages, replayPolicy), HarnessProviderLimits.MaxConversationContextContentBytes,
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted;
-        EnsureContextContentBudget(messages);
+        EnsureContextContentBudget(messages, replayPolicy);
         var metadata = ProviderResultContract.Validate(
             await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
         if (metadata.Capability.ContextMaximum is not int contextMaximum)
@@ -3710,24 +3738,27 @@ internal sealed class RunWorker(
                 ?? throw new InvalidOperationException("Runtime settings are unavailable."))
             .GetAsync(cancellationToken)).ReservedCompletionTokens;
         var measurementOptions = new HarnessPromptMeasurementOptions(reasoningEffort);
-        Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
-            promptMetrics.CountPromptTokensAsync(
-                provider, input, toolChoice, HarnessToolCatalog.All,
-                measurementOptions, cancellationToken);
+        async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
+        {
+            var prepared = input as List<HarnessMessage> ?? input.ToList();
+            if (prepareReasoning is not null) await prepareReasoning(prepared, cancellationToken);
+            return await promptMetrics.CountPromptTokensAsync(
+                provider, prepared, toolChoice, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+        }
         var unprojectedMessages = goalLedgerProjection is not null && omitGoalProjection is not null
             ? messages.ToList() : null;
         if (goalLedgerProjection is not null)
         {
             var goalSystemRole = await GoalSystemRoleAsync(provider, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken);
-            if (omitGoalProjection is null) messages = ProjectGoalLedgerForPrompt(messages, goalLedgerProjection, goalSystemRole);
+            if (omitGoalProjection is null) messages = ProjectGoalLedgerForPrompt(messages, goalLedgerProjection, goalSystemRole, replayPolicy);
             else messages = await ProjectGoalLedgerForPromptAsync(messages, goalLedgerProjection, async reason =>
             {
                 goalLedgerProjection = null;
                 await omitGoalProjection(reason);
-            }, goalSystemRole);
+            }, goalSystemRole, replayPolicy);
         }
-        DropOptionalSkillsForTransport(messages);
+        DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
             await CountPromptAsync(messages));
         int? optionalFreePromptTokens = null;
@@ -3771,7 +3802,7 @@ internal sealed class RunWorker(
             var withoutGoals = await PreparePromptAsync(provider, unprojectedMessages, toolChoice,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, reasoningEffort,
-                recordMeasurement: recordMeasurement, maintainContext: maintainContext);
+                recordMeasurement: recordMeasurement, maintainContext: maintainContext, replayPolicy: replayPolicy, prepareReasoning: prepareReasoning);
             return withoutGoals;
         }
         var maintenanceMessages = messages;
@@ -3798,7 +3829,7 @@ internal sealed class RunWorker(
                     [await runtimeContextStatusService.CreateAsync(
                         provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken)],
                     useSystemRole,
-                    out var projected))
+                    out var projected, replayPolicy))
             {
                 var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(projected));
@@ -3818,31 +3849,37 @@ internal sealed class RunWorker(
 
     private static async Task<int> CalculateCompletionAdmissionAsync(
         ProviderConfig provider,
-        IReadOnlyList<HarnessMessage> messages,
+        List<HarnessMessage> messages,
         HarnessToolChoice toolChoice,
         IProviderPromptMetricsCapability promptMetrics,
         IRuntimeSettingsAccessor? runtimeSettingsAccessor,
         CancellationToken cancellationToken,
         string? reasoningEffort = null,
         Action<int, int, int>? recordMeasurement = null,
-        Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null)
+        Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
+        Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null)
     {
+        HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
         if (maintainContext is not null
             && await maintainContext(messages, new ContextRequestMeasurement(0, default,
-                HarnessTranscript.MeasureUtf8(messages), HarnessProviderLimits.MaxConversationContextContentBytes,
+                HarnessTranscript.MeasureUtf8(messages, replayPolicy), HarnessProviderLimits.MaxConversationContextContentBytes,
                 "utf8_bytes", null, false)) is { } transportCompacted)
             return transportCompacted.MaxCompletionTokens;
-        EnsureContextContentBudget(messages);
+        EnsureContextContentBudget(messages, replayPolicy);
         var metadata = ProviderResultContract.Validate(
             await promptMetrics.GetOrchestrationMetadataAsync(provider, cancellationToken));
         if (metadata.Capability.ContextMaximum is not int contextMaximum)
             throw new ProviderContextUnavailableException(
                 "Provider context metadata was unavailable.");
         var measurementOptions = new HarnessPromptMeasurementOptions(reasoningEffort);
-        Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
-            promptMetrics.CountPromptTokensAsync(
-                provider, input, toolChoice, HarnessToolCatalog.All,
-                measurementOptions, cancellationToken);
+        async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
+        {
+            var prepared = input as List<HarnessMessage> ?? input.ToList();
+            if (prepareReasoning is not null) await prepareReasoning(prepared, cancellationToken);
+            return await promptMetrics.CountPromptTokensAsync(
+                provider, prepared, toolChoice, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+        }
         var promptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
             await CountPromptAsync(messages));
         var reservedHeadroom = (await (runtimeSettingsAccessor
@@ -3865,12 +3902,22 @@ internal sealed class RunWorker(
         return admitted;
     }
 
-    private static void EnsureContextContentBudget(IReadOnlyList<HarnessMessage> messages)
+    private static void EnsureContextContentBudget(IReadOnlyList<HarnessMessage> messages,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         var bytes = 0;
-        foreach (var message in messages)
-            if (message.Content is not null)
-                HarnessTranscript.AddContextContentBytes(ref bytes, message.Content);
+        var boundary = HarnessReasoningReplay.LastUserBoundary(messages);
+        for (var index = 0; index < messages.Count; index++)
+        {
+            var message = messages[index];
+            if (message.Content is not null) HarnessTranscript.AddContextContentBytes(ref bytes, message.Content);
+            if (!HarnessReasoningReplay.Includes(messages, index, replayPolicy, boundary)) continue;
+            var reasoningBytes = message.ReasoningSource?.Utf8Bytes
+                ?? (message.ReasoningContent is null ? 0 : Encoding.UTF8.GetByteCount(message.ReasoningContent));
+            if (reasoningBytes > HarnessProviderLimits.MaxConversationContextContentBytes - bytes)
+                throw new ProviderProtocolException("Provider context exceeded the aggregate UTF-8 content limit.");
+            bytes += reasoningBytes;
+        }
     }
 
     internal static int CalculateCompletionAdmission(
@@ -4014,15 +4061,16 @@ internal sealed class RunWorker(
         RunClaim claim,
         CancellationToken cancellationToken,
         bool completedGroupsOnly = false,
-        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
     {
-        const string sql = $"""
+        var sql = $"""
             SELECT a.id, a.system_prompt, scope.provider_continuation_id,
                    scope.provider_continuation_fingerprint,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
                    cc.context_tokens_before, cc.context_tokens_after,
                    cc.context_maximum_tokens, cc.protected_suffix_rendered_tokens,
-                   cc.context_usage_unit, cc.completed_at
+                   cc.context_usage_unit, cc.completed_at, scope.id
             FROM runs r
             INNER JOIN conversations c
                 ON c.id = r.conversation_id AND c.owner_user_id = r.owner_user_id
@@ -4041,7 +4089,7 @@ internal sealed class RunWorker(
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {AttachmentSql.MessageContent},
-                   m.created_at
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
             FROM messages m
             INNER JOIN runs r ON r.conversation_id = m.conversation_id
             WHERE r.id = @run_id
@@ -4058,7 +4106,8 @@ internal sealed class RunWorker(
                    te.provider_result_content, te.provider_pair_summary,
                    te.provider_turn_id,
                    te.assistant_message_id, te.requested_at, te.completed_at,
-                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note
+                   te.provider_received_tool_name, te.provider_received_arguments_json, te.provider_correction_note,
+                   {HarnessReasoningReplaySql.ToolContent("te")}, {HarnessReasoningReplaySql.ToolReference("te")}
             FROM tool_executions te
             INNER JOIN runs active_run ON active_run.conversation_id = te.conversation_id
             WHERE active_run.id = @run_id
@@ -4085,6 +4134,7 @@ internal sealed class RunWorker(
         command.Parameters.AddWithValue("owner_user_id", claim.OwnerUserId);
         command.Parameters.AddWithValue("conversation_id", claim.ConversationId);
         command.Parameters.AddWithValue("completed_groups_only", completedGroupsOnly);
+        command.Parameters.AddWithValue("include_reasoning", replayPolicy != ProviderReasoningReplayPolicy.Unknown);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken))
         {
@@ -4102,6 +4152,7 @@ internal sealed class RunWorker(
             : reader.GetString(3);
         var compaction = ActiveConversationCompaction.Read(reader, 4);
         var compactedAt = reader.IsDBNull(14) ? (DateTime?)null : reader.GetDateTime(14);
+        var scopeId = reader.GetGuid(15);
         var durableMessages = new List<HarnessDurableMessage>();
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
@@ -4116,20 +4167,23 @@ internal sealed class RunWorker(
             durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
         }
 
+        var replayHistory = HarnessReasoningReplay.Project(durableMessages, durableTools, replayPolicy);
+        durableMessages = replayHistory.Messages.ToList();
+        durableTools = replayHistory.Tools.ToList();
         var projected = ConversationCompactionProjection.Apply(
             durableMessages, durableTools, compaction);
         return new RunContext(
             agentId,
             HarnessTranscript.CreateConversation(
                 systemPrompt, compaction,
-                projected.Messages, projected.Tools, maximumContentBytes: maximumContentBytes),
+                projected.Messages, projected.Tools, maximumContentBytes: maximumContentBytes, replayPolicy: replayPolicy),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
-                .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content).WithSource(message.Id))
+                .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content, message.ReasoningContent).WithSource(message.Id))
                 .ToList(),
             providerContinuationId,
             providerContinuationFingerprint,
-            compaction, projected.Messages, projected.Tools);
+            compaction, projected.Messages, projected.Tools, replayPolicy, scopeId);
     }
 
     internal static async Task PersistToolStartedAsync(
@@ -4176,7 +4230,8 @@ internal sealed class RunWorker(
         IReadOnlyList<ParsedToolCall> calls,
         CancellationToken cancellationToken,
         Guid? turnGroupId = null,
-        IReadOnlyList<HarnessOutputItem>? orderedOutput = null)
+        IReadOnlyList<HarnessOutputItem>? orderedOutput = null,
+        Guid? reasoningId = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -4229,7 +4284,7 @@ internal sealed class RunWorker(
                 WHERE id = @run_id AND owner_user_id = @owner_user_id
                   AND conversation_id = @conversation_id AND status = 'running';
                 """, connection, transaction);
-            insert.Parameters.AddWithValue("id", Guid.NewGuid());
+            insert.Parameters.AddWithValue("id", reasoningId ?? Guid.NewGuid());
             insert.Parameters.AddWithValue("run_sequence", reasoningAt);
             insert.Parameters.AddWithValue("content", reasoningContent!);
             AddActiveRunParameters(insert, claim);
@@ -4588,7 +4643,8 @@ internal sealed class RunWorker(
         string? reasoningContent,
         string assistantContent,
         string correction,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Guid? reasoningId = null)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -4606,7 +4662,7 @@ internal sealed class RunWorker(
         }
         if (!string.IsNullOrWhiteSpace(reasoningContent))
             await InsertNativeOutputAsync(connection, transaction, claim, runSequence++,
-                reasoningContent, reasoning: true, cancellationToken);
+                reasoningContent, reasoning: true, cancellationToken, reasoningId);
         var assistantSequence = runSequence++;
         var assistantMessageId = await InsertNativeOutputAsync(connection, transaction, claim, assistantSequence,
             assistantContent, reasoning: false, cancellationToken);
@@ -5175,7 +5231,8 @@ internal sealed class RunWorker(
         string? ProviderContinuationFingerprint,
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> DurableMessages,
-        IReadOnlyList<HarnessDurableToolExecution> DurableTools);
+        IReadOnlyList<HarnessDurableToolExecution> DurableTools,
+        ProviderReasoningReplayPolicy ReplayPolicy, Guid ScopeId);
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,
         int MaxCompletionTokens);
@@ -5302,6 +5359,7 @@ internal sealed class RunWorker(
         if (outcome.Status is "not_needed" or "no_eligible_history")
             session.PreviousNoOp = outcome with { Reason = outcome.Reason + " Already evaluated at this checkpoint; continue work before retrying." };
         session.Context = await LoadContextAsync(connectionString, claim, cancellationToken,
+            replayPolicy: session.Context.ReplayPolicy,
             maximumContentBytes: HarnessProviderLimits.ConversationContextContentBytes(session.NativeContinuation));
         session.ResetMeasurement();
         broadcaster?.NotifyDurableStateChanged(claim.OwnerUserId, claim.ConversationId);

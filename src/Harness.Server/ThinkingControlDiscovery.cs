@@ -2,69 +2,109 @@ using System.Runtime.CompilerServices;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 
-// A rendering difference establishes a template control, not a guarantee of model compliance.
+// Rendering validates the effective wire control. Model support comes from
+// an explicit contract or a pinned template profile, not the render's text.
 internal sealed record ThinkingControl(string? Keyword, JsonElement? OnValue = null,
-    JsonElement? OffValue = null, bool IsTopLevel = false, string Source = "unknown")
+    JsonElement? OffValue = null, bool IsTopLevel = false, string Source = "unknown",
+    ThinkingControl? OnControl = null)
 {
     internal static readonly ThinkingControl Unknown = new((string?)null);
-    internal static readonly ThinkingControl Legacy = Boolean("enable_thinking", "unverified-legacy");
     internal static ThinkingControl Boolean(string keyword, string source) =>
         new(keyword, JsonSerializer.SerializeToElement(true), JsonSerializer.SerializeToElement(false), Source: source);
-    internal static ThinkingControl ReasoningEffort(string effort, string source = "selected") =>
-        new("reasoning_effort", JsonSerializer.SerializeToElement(effort), IsTopLevel: true, Source: source);
+    internal static ThinkingControl ReasoningEffort(string effort, string source = "selected", ThinkingControl? onControl = null) =>
+        new("reasoning_effort", JsonSerializer.SerializeToElement(effort), IsTopLevel: true, Source: source, OnControl: onControl);
 
-    internal ThinkingControl ForRequest(bool? enabled) => Keyword is null && enabled.HasValue ? Legacy : this;
+    internal ThinkingControl ForRequest(bool? enabled)
+    {
+        if (enabled is null) return this;
+        if (Keyword is null)
+        {
+            throw new ProviderUnavailableException("The effective provider model does not establish the requested thinking control.");
+        }
+        if ((enabled.Value ? OnValue : OffValue) is null)
+            throw new ProviderUnavailableException("The effective provider model does not support the requested thinking mode.");
+        return this;
+    }
 
     internal void Apply(Dictionary<string, object?> payload, bool? enabled)
     {
         if (Keyword is null || enabled is null) return;
         var value = enabled.Value ? OnValue : OffValue;
         if (value is null) return;
-        if (IsTopLevel) payload[Keyword] = value.Value;
-        else
+        // Positive effort does not activate llama.cpp's template switch when
+        // its server default is off. Carry the independently proved on control;
+        // do not infer a generic enable_thinking keyword from the level name.
+        if (enabled.Value && OnControl?.Keyword is { } onKeyword && OnControl.OnValue is { } onValue)
         {
-            if (!payload.TryGetValue("chat_template_kwargs", out var existing))
-                payload["chat_template_kwargs"] = existing = new Dictionary<string, object?>();
-            if (existing is not Dictionary<string, object?> kwargs)
-                throw new InvalidOperationException("Thinking controls require dictionary template arguments.");
-            kwargs[Keyword] = value.Value;
+            if (OnControl.IsTopLevel) payload[onKeyword] = onValue;
+            else TemplateArguments(payload)[onKeyword] = onValue;
         }
+        if (IsTopLevel) payload[Keyword] = value.Value;
+        else TemplateArguments(payload)[Keyword] = value.Value;
+    }
+
+    // vLLM TokenizeChatRequest has no top-level reasoning_effort. Match
+    // ChatCompletionRequest.build_chat_params, including explicit-kwarg
+    // precedence. This does not add a generic switch for DeepSeek's "thinking".
+    internal static void ApplyForPrompt(string providerType, Dictionary<string, object?> payload,
+        ThinkingControl? control, bool? enabled)
+    {
+        control?.Apply(payload, enabled);
+        NormalizeVllmEffort(providerType, payload, prompt: true);
+    }
+
+    internal static void ApplyForGeneration(string providerType, Dictionary<string, object?> payload,
+        ThinkingControl? control, bool? enabled)
+    {
+        control?.Apply(payload, enabled);
+        NormalizeVllmEffort(providerType, payload, prompt: false);
+    }
+
+    private static void NormalizeVllmEffort(string providerType, Dictionary<string, object?> payload, bool prompt)
+    {
+        if (providerType != ProviderTypes.Vllm || !payload.TryGetValue("reasoning_effort", out var value)) return;
+        if (value is not JsonElement { ValueKind: JsonValueKind.String } effort)
+            throw new InvalidOperationException("Reasoning effort must be a JSON string.");
+        if (prompt) payload.Remove("reasoning_effort");
+        var kwargs = TemplateArguments(payload);
+        kwargs["reasoning_effort"] = effort;
+        if (!kwargs.ContainsKey("enable_thinking"))
+            kwargs["enable_thinking"] = JsonSerializer.SerializeToElement(effort.GetString() != "none");
+    }
+
+    private static Dictionary<string, object?> TemplateArguments(Dictionary<string, object?> payload)
+    {
+        if (!payload.TryGetValue("chat_template_kwargs", out var existing))
+            payload["chat_template_kwargs"] = existing = new Dictionary<string, object?>();
+        return existing as Dictionary<string, object?>
+            ?? throw new InvalidOperationException("Thinking controls require dictionary template arguments.");
     }
 }
 
-internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFactory, ILogger<ThinkingControlDiscovery>? logger = null, TimeProvider? timeProvider = null)
+internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFactory,
+    ILogger<ThinkingControlDiscovery>? logger = null, TimeProvider? timeProvider = null)
 {
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
-    // Identity, not record equality: one immutable provider snapshot keeps one rendering contract.
-    private readonly ConditionalWeakTable<ProviderConfig, PinnedControl> snapshots = new();
-    private sealed class PinnedControl
+    // Identity pins the complete profile for one immutable provider snapshot.
+    private readonly ConditionalWeakTable<ProviderConfig, PinnedProfile> snapshots = new();
+    private sealed class PinnedProfile
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
-        internal ThinkingControl? Control;
+        internal ProviderThinkingProfile? Profile;
     }
     private readonly object cacheLock = new();
-    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config),
-        CacheEntry> cache = new();
-    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config),
-        EffortCacheEntry> effortCache = new();
+    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config), CacheEntry> cache = new();
     private sealed class CacheEntry
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
-        internal DateTimeOffset Expires;
-        internal ThinkingControl Control = ThinkingControl.Unknown;
-        internal int Users;
-    }
-    private sealed class EffortCacheEntry
-    {
-        internal readonly SemaphoreSlim Gate = new(1, 1);
-        internal DateTimeOffset Expires;
-        internal IReadOnlyList<string> Efforts = [];
+        internal bool Initialized;
+        internal long Timestamp;
+        internal TimeSpan Lifetime;
+        internal ProviderThinkingProfile Profile = ProviderThinkingProfile.Unknown;
         internal int Users;
     }
     private const int MaximumEntries = 256;
     private static readonly TimeSpan ProbeTimeout = TimeSpan.FromSeconds(4);
-    private static readonly string[] ReasoningEffortCandidates =
-        ["minimal", "low", "medium", "high", "xhigh", "max"];
 
     internal static bool ValidateConfiguration(JsonElement configuration, out string? error)
     {
@@ -79,8 +119,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         if (present == 0 || present == 1 && configuration.TryGetProperty("thinkingTopLevel", out var alone)
             && alone.ValueKind == JsonValueKind.False) return true;
         if (!configuration.TryGetProperty("thinkingKeyword", out var keyword)
-            || keyword.ValueKind != JsonValueKind.String
-            || !Regex.IsMatch(keyword.GetString()!, "^[A-Za-z_][A-Za-z0-9_]{0,63}\\z", RegexOptions.CultureInvariant)
+            || !ConfigurationJson.TryReadString(keyword, out var name)
+            || !Regex.IsMatch(name, "^[A-Za-z_][A-Za-z0-9_]{0,63}\\z", RegexOptions.CultureInvariant)
             || !TryScalar(configuration, "thinkingOnValue", out var on)
             || !TryScalar(configuration, "thinkingOffValue", out var off)
             || JsonElement.DeepEquals(on, off))
@@ -88,7 +128,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             error = "Thinking overrides require an identifier and distinct JSON scalar on/off values.";
             return false;
         }
-        if (keyword.GetString() is "messages" or "tools" or "documents" or "model"
+        if (name is "messages" or "tools" or "documents" or "model"
             or "bos_token" or "eos_token" or "add_generation_prompt" or "continue_final_message")
         {
             error = "Thinking overrides cannot replace prompt inputs or template framing.";
@@ -101,14 +141,24 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             return false;
         }
         // Top-level overrides must not overwrite authentication, routing, or generation contracts.
-        if (top.ValueKind == JsonValueKind.True && keyword.GetString() is not
-            ("reasoning_effort" or "reasoning_budget" or "thinking_budget" or "thinking_token_budget"))
+        if (top.ValueKind == JsonValueKind.True && name != "reasoning_effort")
         {
-            error = "Top-level thinking controls must use a recognized reasoning field.";
+            error = "Top-level mode overrides support reasoning_effort only. Token budgets bound reasoning but cannot enable a disabled thinking mode; select a separate token budget and use the native toggle.";
+            return false;
+        }
+        if (top.ValueKind == JsonValueKind.True && !ValidTopLevelControl(name, on, off))
+        {
+            error = "Top-level reasoning_effort override values must be JSON strings.";
             return false;
         }
         return true;
     }
+
+    internal static bool ValidTopLevelControl(string keyword, JsonElement on, JsonElement off) => keyword switch
+    {
+        "reasoning_effort" => on.ValueKind == JsonValueKind.String && off.ValueKind == JsonValueKind.String,
+        _ => false
+    };
 
     private static bool TryScalar(JsonElement configuration, string key, out JsonElement value)
     {
@@ -120,117 +170,57 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             using var document = JsonDocument.Parse(json);
             if (document.RootElement.ValueKind is not (JsonValueKind.String or JsonValueKind.Number
                 or JsonValueKind.True or JsonValueKind.False)) return false;
+            if (document.RootElement.ValueKind == JsonValueKind.String
+                && !ConfigurationJson.TryReadString(document.RootElement, out _)) return false;
             value = document.RootElement.Clone();
             return true;
         }
         catch (JsonException) { return false; }
     }
 
-    internal async Task<ThinkingControl> ResolveAsync(ProviderConfig provider, CancellationToken cancellationToken)
+    internal async Task<ThinkingControl> ResolveSelectionAsync(ProviderConfig provider,
+        string? selected, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var pinned = snapshots.GetValue(provider, static _ => new PinnedControl());
+        // The provider default is not an inferred "on" control and needs no probe.
+        if (selected is null) return ThinkingControl.Unknown;
+        return (await ResolveProfileAsync(provider, cancellationToken)).Select(selected);
+    }
+
+    internal async Task<ThinkingControl> ResolveAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+        (await ResolveProfileAsync(provider, cancellationToken)).Toggle;
+
+    internal async Task<IReadOnlyList<string>> ResolveReasoningEffortsAsync(
+        ProviderConfig provider, CancellationToken cancellationToken) =>
+        (await ResolveProfileAsync(provider, cancellationToken)).SupportedSelections;
+
+    internal async Task<ProviderThinkingProfile> ResolveProfileAsync(ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        var pinned = snapshots.GetValue(provider, static _ => new PinnedProfile());
         await pinned.Gate.WaitAsync(cancellationToken);
-        try
-        {
-            return pinned.Control ??= await ResolveUnpinnedAsync(provider, cancellationToken);
-        }
+        try { return pinned.Profile ??= await ResolveUnpinnedAsync(provider, cancellationToken); }
         finally { pinned.Gate.Release(); }
     }
 
-    // Neither OpenAI-compatible server exposes a dependable per-model list of
-    // effort levels. Probe rendering without generation and advertise only
-    // stable, observably distinct levels.
-    internal async Task<IReadOnlyList<string>> ResolveReasoningEffortsAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken)
+    private static ThinkingControl? ReadConfiguredControl(ProviderConfig provider)
     {
-        cancellationToken.ThrowIfCancellationRequested();
-        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold)) return [];
-        var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
-        EffortCacheEntry entry;
-        lock (cacheLock)
-        {
-            if (!effortCache.TryGetValue(key, out entry!))
-            {
-                if (effortCache.Count >= MaximumEntries)
-                {
-                    var oldest = effortCache.Where(pair => pair.Value.Users == 0)
-                        .OrderBy(pair => pair.Value.Expires).FirstOrDefault();
-                    if (oldest.Value is null) return [];
-                    effortCache.Remove(oldest.Key);
-                }
-                entry = new EffortCacheEntry();
-                effortCache.Add(key, entry);
-            }
-            entry.Users++;
-        }
-        try
-        {
-            await entry.Gate.WaitAsync(cancellationToken);
-            try
-            {
-                if (entry.Expires > clock.GetUtcNow()) return entry.Efforts;
-                using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(provider.RequestTimeout < ProbeTimeout ? provider.RequestTimeout : ProbeTimeout);
-                IReadOnlyList<string> efforts;
-                try { efforts = await DiscoverReasoningEffortsAsync(provider, timeout.Token); }
-                catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
-                    || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                { efforts = []; }
-                cancellationToken.ThrowIfCancellationRequested();
-                entry.Efforts = efforts;
-                entry.Expires = clock.GetUtcNow().Add(efforts.Count == 0
-                    ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10));
-                if (logger?.IsEnabled(LogLevel.Information) == true) logger.LogInformation(
-                    "Reasoning-effort discovery for provider {ProviderId}, model {Model}: {Efforts}",
-                    provider.Id, provider.Model, efforts.Count == 0 ? "none" : string.Join(',', efforts));
-                return efforts;
-            }
-            finally { entry.Gate.Release(); }
-        }
-        finally
-        {
-            lock (cacheLock) entry.Users--;
-        }
-    }
-
-    private async Task<IReadOnlyList<string>> DiscoverReasoningEffortsAsync(
-        ProviderConfig provider,
-        CancellationToken cancellationToken)
-    {
-        var off = ThinkingControl.ReasoningEffort("none", "effort-probe");
-        var offFirst = await RenderAsync(provider, off, true, cancellationToken);
-        if (offFirst is null) return [];
-        var offSecond = await RenderAsync(provider, off, true, cancellationToken);
-        if (offFirst != offSecond) return [];
-
-        var result = new List<string>();
-        var distinctRenders = new HashSet<string>(StringComparer.Ordinal) { offFirst };
-        foreach (var effort in ReasoningEffortCandidates)
-        {
-            var control = ThinkingControl.ReasoningEffort(effort, "effort-probe");
-            var first = await RenderAsync(provider, control, true, cancellationToken);
-            if (first is null || first == offFirst) continue;
-            var second = await RenderAsync(provider, control, true, cancellationToken);
-            if (first == second && distinctRenders.Add(first)) result.Add(effort);
-        }
-        return result.Count == 0 ? [] : Array.AsReadOnly(["none", .. result]);
-    }
-
-    private async Task<ThinkingControl> ResolveUnpinnedAsync(ProviderConfig provider, CancellationToken cancellationToken)
-    {
-        cancellationToken.ThrowIfCancellationRequested();
         using var configuration = JsonDocument.Parse(provider.ConfigurationJson);
-        if (!ValidateConfiguration(configuration.RootElement, out var error)) throw new InvalidOperationException(error);
-        if (configuration.RootElement.TryGetProperty("thinkingKeyword", out var keyword))
-        {
-            TryScalar(configuration.RootElement, "thinkingOnValue", out var on);
-            TryScalar(configuration.RootElement, "thinkingOffValue", out var off);
-            return new(keyword.GetString(), on, off,
-                configuration.RootElement.TryGetProperty("thinkingTopLevel", out var top) && top.GetBoolean(), "configured");
-        }
-        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold)) return ThinkingControl.Unknown;
+        if (!ValidateConfiguration(configuration.RootElement, out var error)) throw new ProviderProtocolException(error!);
+        if (!configuration.RootElement.TryGetProperty("thinkingKeyword", out var keyword)) return null;
+        TryScalar(configuration.RootElement, "thinkingOnValue", out var on);
+        TryScalar(configuration.RootElement, "thinkingOffValue", out var off);
+        return new(keyword.GetString(), on, off,
+            configuration.RootElement.TryGetProperty("thinkingTopLevel", out var top) && top.GetBoolean(), "configured");
+    }
+
+    private async Task<ProviderThinkingProfile> ResolveUnpinnedAsync(ProviderConfig provider,
+        CancellationToken cancellationToken)
+    {
+        var configured = ReadConfiguredControl(provider);
+        if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold))
+            return configured is null ? ProviderThinkingProfile.Unknown : ProviderThinkingProfiles.Configured(configured);
         var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
         CacheEntry entry;
         lock (cacheLock)
@@ -239,8 +229,15 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             {
                 if (cache.Count >= MaximumEntries)
                 {
-                    var oldest = cache.Where(pair => pair.Value.Users == 0).OrderBy(pair => pair.Value.Expires).FirstOrDefault();
-                    if (oldest.Value is null) return ThinkingControl.Unknown;
+                    var oldest = cache.Where(pair => pair.Value.Users == 0)
+                        .OrderBy(pair => pair.Value.Initialized
+                            ? pair.Value.Lifetime - clock.GetElapsedTime(pair.Value.Timestamp) : TimeSpan.MinValue)
+                        .FirstOrDefault();
+                    if (oldest.Value is null)
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        throw new ProviderUnavailableException("Thinking profile discovery capacity is busy; retry after in-flight discovery completes.");
+                    }
                     cache.Remove(oldest.Key);
                 }
                 entry = new CacheEntry();
@@ -253,101 +250,89 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             await entry.Gate.WaitAsync(cancellationToken);
             try
             {
-                if (entry.Expires > clock.GetUtcNow()) return entry.Control;
+                if (entry.Initialized && clock.GetElapsedTime(entry.Timestamp) < entry.Lifetime) return entry.Profile;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(provider.RequestTimeout < ProbeTimeout ? provider.RequestTimeout : ProbeTimeout);
-                ThinkingControl result;
-                try { result = await DiscoverAsync(provider, timeout.Token); }
+                ProviderThinkingProfile profile;
+                try { profile = await DiscoverAsync(provider, timeout.Token); }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
                     || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                { result = ThinkingControl.Unknown; }
+                { profile = ProviderThinkingProfile.Unknown; }
                 cancellationToken.ThrowIfCancellationRequested();
-                if (logger?.IsEnabled(LogLevel.Information) == true) logger.LogInformation("Thinking control discovery for provider {ProviderId}, model {Model}: {Keyword}, {Source}; unknown hidden requests use unverified legacy control",
-                    provider.Id, provider.Model, result.Keyword ?? "unknown", result.Source);
-                entry.Control = result;
-                entry.Expires = clock.GetUtcNow().Add(result.Keyword is null ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10));
-                return result;
+                if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile);
+                entry.Profile = profile;
+                entry.Timestamp = clock.GetTimestamp();
+                entry.Lifetime = profile.Selections.Count == 0 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);
+                entry.Initialized = true;
+                if (logger?.IsEnabled(LogLevel.Information) == true)
+                    logger.LogInformation("Thinking profile for provider {ProviderId}, model {Model}: {Source}, {Selections}",
+                        provider.Id, provider.Model, profile.Source, string.Join(',', profile.SupportedSelections));
+                return profile;
             }
             finally { entry.Gate.Release(); }
         }
-        finally
-        {
-            lock (cacheLock) entry.Users--;
-        }
+        finally { lock (cacheLock) entry.Users--; }
     }
 
-    private async Task<ThinkingControl> DiscoverAsync(ProviderConfig provider, CancellationToken cancellationToken)
-    {
-        var vllm = provider.Type == ProviderTypes.Vllm;
-        using var metadata = provider.Type == ProviderTypes.TensorFold
-            ? null : await SendAsync(provider, vllm ? "tokenizer_info" : "props", null, cancellationToken);
-        var template = metadata is null ? null : FindTemplate(metadata.RootElement);
-        // Metadata prioritizes candidates; server normalization can support a control absent from the raw template.
-        bool Mentions(string name) => template is not null
-            && Regex.IsMatch(template, $"\\b{name}\\b", RegexOptions.CultureInvariant);
-        var booleanCandidates = new[] { "enable_thinking", "thinking", "enable_reasoning" }
-            .Where(name => name != "enable_reasoning" || Mentions(name))
-            .OrderByDescending(Mentions);
-        foreach (var name in booleanCandidates)
-        {
-            var candidate = ThinkingControl.Boolean(name, "template-probe");
-            if (await HasStableDifferenceAsync(provider, candidate, cancellationToken)) return candidate;
-        }
-        if (template is not null && template.Contains("none", StringComparison.Ordinal))
-        {
-            foreach (var name in new[] { "reasoning_effort", "reasoning_strength" })
-            {
-                if (!Regex.IsMatch(template, $"\\b{name}\\b", RegexOptions.CultureInvariant)) continue;
-                foreach (var effort in new[] { "medium", "high" })
-                {
-                    var candidate = new ThinkingControl(name, JsonSerializer.SerializeToElement(effort),
-                        JsonSerializer.SerializeToElement("none"), Source: "template-probe");
-                    if (await HasStableDifferenceAsync(provider, candidate, cancellationToken)) return candidate;
-                }
-            }
-        }
-        // Prefer normal effort; only request high when medium cannot establish an on/off control.
-        // Some servers normalize this top-level control before rendering the template.
-        foreach (var effort in new[] { "medium", "high" })
-        {
-            var candidate = new ThinkingControl("reasoning_effort", JsonSerializer.SerializeToElement(effort),
-                JsonSerializer.SerializeToElement("none"), IsTopLevel: true, Source: "template-probe");
-            if (await HasStableDifferenceAsync(provider, candidate, cancellationToken)) return candidate;
-        }
-        return ThinkingControl.Unknown;
-    }
-
-    private async Task<bool> HasStableDifferenceAsync(ProviderConfig provider, ThinkingControl candidate,
+    private async Task<ProviderThinkingProfile> DiscoverAsync(ProviderConfig provider,
         CancellationToken cancellationToken)
     {
-        var on = await RenderAsync(provider, candidate, true, cancellationToken);
-        if (on is null) return false;
-        var off = await RenderAsync(provider, candidate, false, cancellationToken);
-        return off is not null && on != off
-            && on == await RenderAsync(provider, candidate, true, cancellationToken)
-            && off == await RenderAsync(provider, candidate, false, cancellationToken);
+        using var metadata = provider.Type == ProviderTypes.TensorFold
+            ? await SendAsync(provider, "v1/tokenize", ProbePayload(provider), cancellationToken)
+            : await SendAsync(provider, provider.Type == ProviderTypes.Vllm ? "tokenizer_info" : "props", null, cancellationToken);
+        if (metadata is null || provider.Type == ProviderTypes.TensorFold
+            && !ValidTensorFoldEnvelope(provider, metadata.RootElement)) return ProviderThinkingProfile.Unknown;
+        var profile = ProviderThinkingProfiles.FromMetadata(provider.Type, metadata.RootElement);
+        if (profile.Selections.Count == 0) return profile;
+
+        var stable = new Dictionary<string, (ThinkingControl Control, string Render)>(StringComparer.Ordinal);
+        foreach (var selection in profile.SupportedSelections)
+        {
+            var control = profile.Selections[selection];
+            var first = await RenderAsync(provider, control, true, cancellationToken);
+            if (first is null) continue;
+            var second = await RenderAsync(provider, control, true, cancellationToken);
+            if (first == second) stable.Add(selection, (control, first));
+        }
+
+        var toggle = ThinkingControl.Unknown;
+        if (profile.Toggle.Keyword is not null)
+        {
+            var on = stable.TryGetValue("on", out var enabled) ? enabled.Render
+                : await RenderAsync(provider, profile.Toggle, true, cancellationToken);
+            var off = stable.TryGetValue("off", out var disabled) ? disabled.Render
+                : await RenderAsync(provider, profile.Toggle, false, cancellationToken);
+            if (on is not null && off is not null
+                && (stable.ContainsKey("on") || on == await RenderAsync(provider, profile.Toggle, true, cancellationToken))
+                && (stable.ContainsKey("off") || off == await RenderAsync(provider, profile.Toggle, false, cancellationToken)))
+                toggle = profile.Toggle;
+        }
+        if (toggle.Keyword is null)
+        {
+            stable.Remove("on");
+            stable.Remove("off");
+        }
+        // Stable acceptance validates transport preparation. Equal prompts do
+        // not refute an authoritative generation control or collapse its tiers.
+        return profile.WithValidatedSelections(stable.ToDictionary(pair => pair.Key,
+            pair => pair.Value.Control, StringComparer.Ordinal), toggle);
     }
 
-    private static string? FindTemplate(JsonElement root)
+    private static Dictionary<string, object?> ProbePayload(ProviderConfig provider) => new()
     {
-        if (root.ValueKind != JsonValueKind.Object) return null;
-        if (root.TryGetProperty("chat_template", out var template) && ConfigurationJson.TryReadString(template, out var text))
-            return text;
-        return root.TryGetProperty("tokenizer_config", out var config) ? FindTemplate(config) : null;
-    }
+        ["model"] = provider.Model,
+        ["messages"] = new[] { new { role = "user", content = "Reply briefly." } },
+        ["add_generation_prompt"] = true,
+        ["add_special_tokens"] = false,
+        ["return_tokens"] = true
+    };
 
     private async Task<string?> RenderAsync(ProviderConfig provider, ThinkingControl control, bool enabled,
         CancellationToken cancellationToken)
     {
-        var payload = new Dictionary<string, object?>
-        {
-            ["model"] = provider.Model,
-            ["messages"] = new[] { new { role = "user", content = "Reply briefly." } },
-            ["add_generation_prompt"] = true,
-            ["add_special_tokens"] = false
-        };
-        control.Apply(payload, enabled);
-        if (provider.Type == ProviderTypes.TensorFold) payload["return_tokens"] = true;
+        var payload = ProbePayload(provider);
+        if (provider.Type != ProviderTypes.TensorFold) payload.Remove("return_tokens");
+        ThinkingControl.ApplyForPrompt(provider.Type, payload, control, enabled);
         using var response = await SendAsync(provider, provider.Type == ProviderTypes.TensorFold
             ? "v1/tokenize" : provider.Type == ProviderTypes.Vllm ? "tokenize" : "apply-template",
             payload, cancellationToken);
@@ -355,7 +340,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         if (provider.Type is ProviderTypes.Vllm or ProviderTypes.TensorFold)
         {
             if (!response.RootElement.TryGetProperty("tokens", out var tokens) || tokens.ValueKind != JsonValueKind.Array
-                || tokens.GetArrayLength() == 0 || tokens.EnumerateArray().Any(token => token.ValueKind != JsonValueKind.Number || !token.TryGetInt64(out var id) || id < 0)) return null;
+                || tokens.GetArrayLength() == 0 || tokens.EnumerateArray().Any(token => token.ValueKind != JsonValueKind.Number
+                    || !token.TryGetInt64(out var id) || id < 0)) return null;
             return string.Join(',', tokens.EnumerateArray().Select(token => token.GetInt64()));
         }
         return response.RootElement.TryGetProperty("prompt", out var prompt)
@@ -363,25 +349,33 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             && !string.IsNullOrWhiteSpace(rendered) ? rendered : null;
     }
 
+    private static bool ValidTensorFoldEnvelope(ProviderConfig provider, JsonElement root) =>
+        root.ValueKind == JsonValueKind.Object
+        && root.TryGetProperty("harness_tokenizer_version", out var revision) && revision.ValueKind == JsonValueKind.Number
+        && revision.TryGetInt32(out var bridge) && bridge == 1
+        && root.TryGetProperty("model", out var model) && ConfigurationJson.TryReadString(model, out var identity)
+        && identity == provider.Model
+        && root.TryGetProperty("context_length", out var context) && context.ValueKind == JsonValueKind.Number
+        && context.TryGetInt32(out var maximum) && maximum > 0
+        && root.TryGetProperty("count", out var count) && count.ValueKind == JsonValueKind.Number
+        && count.TryGetInt32(out var tokens) && tokens >= 0;
+
     private async Task<JsonDocument?> SendAsync(ProviderConfig provider, string endpoint, object? payload,
         CancellationToken cancellationToken)
     {
         try { return await SendCoreAsync(provider, endpoint, payload, cancellationToken); }
-        catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException)
-        { return null; }
+        catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException) { return null; }
     }
 
     private async Task<JsonDocument?> SendCoreAsync(ProviderConfig provider, string endpoint, object? payload,
         CancellationToken cancellationToken)
     {
         using var client = httpClientFactory.CreateClient(OpenAiCompatibleContextService.HttpClientName);
-        // These small probes contain only the validated model identity and scalar controls.
-        // Use the same length-known JSON transport as counting: TensorFold's bounded
-        // tokenizer deliberately requires Content-Length and does not accept chunked bodies.
+        // Native TensorFold preparation requires Content-Length; retain the
+        // same length-known, bounded JSON transport used by prompt counting.
         using var request = payload is null
             ? new HttpRequestMessage(HttpMethod.Get, new Uri(provider.RequireBaseUrl(), endpoint))
-            : OpenAiCompatibleRequestBuilder.JsonPost(provider, endpoint,
-                JsonSerializer.SerializeToUtf8Bytes(payload));
+            : OpenAiCompatibleRequestBuilder.JsonPost(provider, endpoint, JsonSerializer.SerializeToUtf8Bytes(payload));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
         if (!response.IsSuccessStatusCode) return null;
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);

@@ -2732,14 +2732,14 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             TimeSpan.FromSeconds(30), true, 0,
             EmbeddingDimensions: useEmbeddingProvider ? 2 : null, ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var factory = new TestHttpClientFactory(new TestHandler(response));
-        var context = new OpenAiCompatibleContextService(factory);
+        var context = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var adapters = new ProviderAdapterCatalog([
             new VllmProviderAdapter(
                 context, new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory)),
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()), new OpenAiEmbeddingTransport(factory)),
             new TensorFoldProviderAdapter(
-                new TensorFoldContextService(context, new(factory)), new ProviderStatusProbe(factory),
-                new OpenAiChatTransport(factory))
+                new TensorFoldContextService(context, ThinkingTestConfiguration.UnavailableMetadata()), new ProviderStatusProbe(factory),
+                new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata()))
         ]);
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!),

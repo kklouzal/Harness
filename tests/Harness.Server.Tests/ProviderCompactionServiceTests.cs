@@ -13,7 +13,8 @@ public sealed class ProviderCompactionServiceTests
     {
         var ambient = Guid.NewGuid(); var owner = Guid.NewGuid(); var settings = Settings();
         var provider = new ProviderConfig(Guid.NewGuid(), owner, "Owned compactor", ProviderTypes.LlamaCpp,
-            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0);
+            settings.BaseUrl, settings.Model, settings.RequestTimeout, true, 0,
+            ConfigurationJson: ThinkingTestConfiguration.Boolean);
         var registry = new OwnerRecordingRegistry(provider); var factory = SummaryFactory("owned summary", 4, 1);
         var service = new ProviderCompactionService(Policy(), registry,
             new CurrentIdentity(new CurrentUser(ambient, "Ambient identity")), CreateCatalog(factory));
@@ -849,9 +850,9 @@ public sealed class ProviderCompactionServiceTests
     private static ProviderAdapterCatalog CreateCatalog(RecordingFactory factory)
     {
         var settings = Settings();
-        var contextService = new OpenAiCompatibleContextService(factory);
+        var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var statusProbe = new ProviderStatusProbe(factory);
-        var transport = new OpenAiChatTransport(factory);
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         return new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),

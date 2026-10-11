@@ -1237,9 +1237,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var factory = new HttpClientFactory(fixtureAnswersMeasurement
             ? new CuratorAdmissionHandler { InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests }
             : handler);
-        var contextService = new OpenAiCompatibleContextService(factory);
+        var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var statusProbe = new ProviderStatusProbe(factory);
-        var transport = new OpenAiChatTransport(factory);
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var adapters = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),

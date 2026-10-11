@@ -35,11 +35,26 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
     IOpenAiCompatibleToolChat toolAware,
     bool supportsReasoningEffort = false,
     bool supportsImageToolResults = false,
-    bool supportsVideoToolResults = false) : IProviderTurnExecutor
+    bool supportsVideoToolResults = false,
+    Func<ProviderConfig, CancellationToken, Task<ProviderThinkingProfile>>? resolveProfile = null) : IProviderTurnExecutor
 {
     public string ProviderType { get; } = providerType;
     public bool SupportsImageToolResults => supportsImageToolResults;
     public bool SupportsVideoToolResults => supportsVideoToolResults;
+
+    public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (provider.Type != ProviderType) throw new ArgumentException("Provider type does not match this executor.", nameof(provider));
+        if (resolveProfile is null) return new(supportsImageToolResults, supportsVideoToolResults);
+        var profile = await resolveProfile(provider, cancellationToken);
+        // Backend transport admission is distinct from loaded-model capability.
+        // Explicit native prohibitions produce a tool error before media replay.
+        return new(supportsImageToolResults && profile.SupportsImages != false,
+            supportsVideoToolResults && profile.SupportsVideos != false,
+            profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy);
+    }
 
     public async Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,
@@ -108,9 +123,9 @@ internal abstract class OpenAiCompatibleProviderAdapter(
             Maximum: HarnessProviderLimits.MaxEmbeddingDimensions,
             Projection: ProviderConfigurationProjection.EmbeddingDimensions),
         new("thinkingKeyword", "Thinking control override", ProviderConfigurationFieldType.String,
-            HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank for automatic template probing. Applies to every model selected through this provider.", MaximumLength: 64),
+            HelpText: "Optional provider-wide override, e.g. enable_thinking or thinking. Leave blank for verified model/template capability discovery. Applies to every model selected through this provider.", MaximumLength: 64),
         new("thinkingOnValue", "Thinking on value (JSON)", ProviderConfigurationFieldType.String,
-            HelpText: "Required with an override. JSON scalar, e.g. true or \"high\". Used for normal conversation requests.", MaximumLength: 128),
+            HelpText: "Required with an override. JSON scalar, e.g. true or \"high\". Used when thinking is explicitly enabled. Provider default omits explicit controls.", MaximumLength: 128),
         new("thinkingOffValue", "Thinking off value (JSON)", ProviderConfigurationFieldType.String,
             HelpText: "Required with an override. JSON scalar, e.g. false or \"none\". Used when hidden work requests thinking off.", MaximumLength: 128),
         new("thinkingTopLevel", "Send thinking override at request top level", ProviderConfigurationFieldType.Boolean,
@@ -141,7 +156,19 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     }
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsReasoningEffort: true,
-            supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos);
+            supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos,
+            resolveProfile: contextService.ResolveThinkingProfileAsync);
+
+    public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (provider.Type != ProviderType) throw new ArgumentException("Provider type does not match this adapter.", nameof(provider));
+        var profile = await contextService.ResolveThinkingProfileAsync(provider, cancellationToken);
+        return new(SupportsImages && profile.SupportsImages != false,
+            SupportsVideos && profile.SupportsVideos != false,
+            profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy);
+    }
 
     public async Task<ProviderHealthStatus> GetHealthAsync(
         ProviderConfig provider,
@@ -157,21 +184,16 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         {
             var models = await contextService.ListModelsAsync(
                 provider, cancellationToken, Descriptor.DisplayName);
-            var efforts = new Dictionary<string, IReadOnlyList<string>>(StringComparer.Ordinal);
-            // Probe the selected model, or the sole served model during initial
-            // setup. Never multiply tokenizer traffic by a router-sized catalog.
-            var probedModel = models.FirstOrDefault(model => model.Id == provider.Model)
+            // Resolve only the selected model (or a sole initial model). Routers
+            // keep their complete catalog without probing every served template.
+            var selected = models.FirstOrDefault(model => model.Id == provider.Model)
                 ?? (models.Count == 1 ? models[0] : null);
-            if (probedModel is not null)
-            {
-                var discovered = await contextService.ResolveReasoningEffortsAsync(
-                    provider with { Model = probedModel.Id }, cancellationToken);
-                if (discovered.Count > 0) efforts.Add(probedModel.Id, discovered);
-            }
+            var profile = selected is null ? ProviderThinkingProfile.Unknown
+                : await contextService.ResolveThinkingProfileAsync(provider with { Model = selected.Id }, cancellationToken);
             return (IReadOnlyList<ProviderModel>)models.Select(model => new ProviderModel(
-                model.Id,
-                model.ContextMaximum,
-                SupportedReasoningEfforts: efforts.GetValueOrDefault(model.Id))).ToArray();
+                model.Id, model.ContextMaximum,
+                SupportedReasoningEfforts: model.Id == selected?.Id ? profile.ToolChatSelections : null,
+                ReasoningEffortAliases: model.Id == selected?.Id ? profile.ToolChatReasoningEffortAliases : null)).ToArray();
         },
         $"{Descriptor.DisplayName} model catalog is unavailable.", cancellationToken);
 
@@ -255,6 +277,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
+        if (options.ThinkingTokenBudget is < -1) throw new ArgumentOutOfRangeException(nameof(options));
+        // llama/vLLM budgets constrain decoding, not template rendering.
         return await OpenAiCompatibleFailureBoundary.InvokeAsync(
             () => IsVllm
                 ? contextService.CountVllmPromptTokensAsync(
@@ -295,15 +319,15 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         HarnessTextCompletionOptions options,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(options);
-        if (options.JsonSchema is not null && (options.Function is not null || options.AdditionalFunction is not null))
-            throw new ArgumentException("A completion cannot combine JSON output and function submission.", nameof(options));
+        ProviderCompletionOptionsContract.ValidateMeasurement(options);
+        // Schema grammar, decode budget and execution lane do not inject prompt
+        // content on llama/vLLM. Model admission still checks schema support.
         return await OpenAiCompatibleFailureBoundary.InvokeAsync(
             () => IsVllm
                 ? contextService.CountPlainVllmPromptTokensAsync(
-                    provider, messages, cancellationToken, options.EnableThinking, options.Function, options.AdditionalFunction)
+                    provider, messages, cancellationToken, options.EnableThinking, options.Function, options.AdditionalFunction, options.JsonSchema)
                 : contextService.CountPlainPromptTokensAsync(
-                    provider, messages, cancellationToken, options.EnableThinking, options.Function, options.AdditionalFunction),
+                    provider, messages, cancellationToken, options.EnableThinking, options.Function, options.AdditionalFunction, options.JsonSchema),
             $"{Descriptor.DisplayName} prompt counting is unavailable.", cancellationToken);
     }
 
@@ -336,7 +360,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         HarnessTextCompletionOptions options,
         CancellationToken cancellationToken)
     {
-        ArgumentNullException.ThrowIfNull(options);
+        ProviderCompletionOptionsContract.ValidateMeasurement(options);
         var requestOptions = await RequestOptionsForAsync(
             provider, promptCaching, options.RequestLane, cancellationToken);
         return await OpenAiCompatibleFailureBoundary.InvokeAsync(

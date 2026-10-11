@@ -812,7 +812,7 @@ public sealed class OpenAiCompatibleContextServiceTests
     }
 
     private static OpenAiCompatibleContextService CreateService(HttpMessageHandler handler) =>
-        new(new StubHttpClientFactory(handler));
+        new(new StubHttpClientFactory(handler), ThinkingTestConfiguration.UnavailableMetadata());
 
     [Theory]
     [InlineData(true)]

@@ -48,9 +48,9 @@ public sealed class GoalLedgerThinkingTests
             return Json(JsonSerializer.Serialize(new { choices = new[] { new { index = 0, finish_reason = "tool_calls", message = new { role = "assistant", tool_calls = new[] { new { id = "goal-submission", type = "function", function = new { name = "submit_goal_delta", arguments = "{\"decision\":\"apply\",\"operations\":[]}" } } } } } } }));
         });
         var factory = new Factory(handler);
-        var context = new OpenAiCompatibleContextService(factory);
+        var context = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var probe = new ProviderStatusProbe(factory);
-        var chat = new OpenAiChatTransport(factory);
+        var chat = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(context, probe, chat, embeddings),
@@ -99,9 +99,9 @@ public sealed class GoalLedgerThinkingTests
             }));
         });
         var factory = new Factory(handler);
-        var context = new OpenAiCompatibleContextService(factory);
+        var context = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var probe = new ProviderStatusProbe(factory);
-        var chat = new OpenAiChatTransport(factory);
+        var chat = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var adapters = new ProviderAdapterCatalog([new LlamaCppProviderAdapter(context, probe, chat, embeddings),
             new VllmProviderAdapter(context, probe, chat, embeddings)]);
@@ -131,7 +131,8 @@ public sealed class GoalLedgerThinkingTests
     {
         using var json = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             "model", [HarnessMessage.User("Hello")], 4096,
-            enableThinking: true, thinkingTokenBudget: 2048));
+            enableThinking: true, thinkingTokenBudget: 2048,
+            thinkingControl: ThinkingControl.Boolean("enable_thinking", "fixture-contract")));
         Assert.Equal(2048, json.RootElement.GetProperty("thinking_token_budget").GetInt32());
     }
 

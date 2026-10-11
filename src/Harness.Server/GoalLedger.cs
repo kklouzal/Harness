@@ -384,7 +384,8 @@ internal static class TransientPromptEnvelope
         IReadOnlyList<HarnessMessage> messages,
         IReadOnlyList<string> sections,
         bool useSystemRole,
-        out List<HarnessMessage> projected)
+        out List<HarnessMessage> projected,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(sections);
@@ -403,10 +404,21 @@ internal static class TransientPromptEnvelope
             projected[userIndex] = projected[userIndex].WithContent(content + "\n\n" + projected[userIndex].Content);
 
         var aggregateBytes = 0;
-        foreach (var message in projected)
+        var boundary = HarnessReasoningReplay.LastUserBoundary(projected);
+        for (var index = 0; index < projected.Count; index++)
+        {
+            var message = projected[index];
             if (message.Content is not null
                 && !HarnessTranscript.TryAddContextContentBytes(ref aggregateBytes, message.Content))
                 return false;
+            if (HarnessReasoningReplay.Includes(projected, index, replayPolicy, boundary))
+            {
+                var reasoningBytes = message.ReasoningSource?.Utf8Bytes
+                    ?? (message.ReasoningContent is null ? 0 : Encoding.UTF8.GetByteCount(message.ReasoningContent));
+                if (reasoningBytes > HarnessProviderLimits.MaxConversationContextContentBytes - aggregateBytes) return false;
+                aggregateBytes += reasoningBytes;
+            }
+        }
         HarnessTranscript.Validate(projected);
         return true;
     }

@@ -95,7 +95,7 @@ public sealed class TensorFoldContextServiceTests
             TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(response))));
 
         await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
-            CreateService(factory).CountPlainPromptTokensAsync(Provider(),
+            CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata()).CountPlainPromptTokensAsync(Provider(),
                 [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
         Assert.Single(factory.Requests);
     }
@@ -111,7 +111,7 @@ public sealed class TensorFoldContextServiceTests
             TensorFoldTestHttpClientFactory.Json(json)));
 
         await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
-            CreateService(factory).CountPlainPromptTokensAsync(Provider(),
+            CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata()).CountPlainPromptTokensAsync(Provider(),
                 [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
     }
 
@@ -128,7 +128,7 @@ public sealed class TensorFoldContextServiceTests
             Task.FromResult(TensorFoldTestHttpClientFactory.Json(json)));
 
         await Assert.ThrowsAsync<ProviderPromptMeasurementTooLargeException>(() =>
-            CreateService(factory).CountPlainPromptTokensAsync(Provider(),
+            CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata()).CountPlainPromptTokensAsync(Provider(),
                 [HarnessMessage.User("hello")], null, TestContext.Current.CancellationToken));
     }
 
@@ -171,7 +171,8 @@ public sealed class TensorFoldContextServiceTests
                 "/prefix/v1/tokenize" => malformed,
                 _ => throw new InvalidOperationException("Unexpected provider route.")
             })));
-        var service = CreateService(factory);
+        var service = CreateService(factory, surface is "health" or "models"
+            ? null : ThinkingTestConfiguration.UnavailableMetadata());
         Task InvokeAsync() => surface switch
         {
             "health" or "models" => service.GetOrchestrationMetadataAsync(
@@ -198,7 +199,7 @@ public sealed class TensorFoldContextServiceTests
             : VllmImageViewTests.Messages();
         var provider = Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
 
-        Assert.Equal(1123, await CreateService(factory).CountPromptTokensAsync(provider,
+        Assert.Equal(1123, await CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata()).CountPromptTokensAsync(provider,
             messages, HarnessToolChoice.Auto, HarnessToolCatalog.All,
             TestContext.Current.CancellationToken));
 
@@ -229,7 +230,7 @@ public sealed class TensorFoldContextServiceTests
             Assert.Equal(path, request.RequestUri!.AbsolutePath);
             return Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(42));
         });
-        var service = CreateService(factory);
+        var service = CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = Provider(endpoint) with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
         var schema = JsonSerializer.Deserialize<JsonElement>("""
             {"type":"object","properties":{"query":{"type":"string"}},"required":["query"],"additionalProperties":false}
@@ -261,7 +262,7 @@ public sealed class TensorFoldContextServiceTests
     {
         var factory = new TensorFoldTestHttpClientFactory((_, _) =>
             Task.FromResult(TensorFoldTestHttpClientFactory.TokenCount(73)));
-        var service = CreateService(factory);
+        var service = CreateService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var provider = Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
         var function = new HarnessFunctionDefinition("submit_result", "Submit the result.",
             JsonSerializer.Deserialize<JsonElement>("""
@@ -288,8 +289,9 @@ public sealed class TensorFoldContextServiceTests
         new(Guid.NewGuid(), Guid.NewGuid(), "TensorFold", ProviderTypes.TensorFold,
             new Uri(endpoint), "selected-model", TimeSpan.FromSeconds(30), true, 0);
 
-    internal static TensorFoldContextService CreateService(IHttpClientFactory factory) =>
-        new(new(factory), new(factory));
+    internal static TensorFoldContextService CreateService(
+        IHttpClientFactory factory, ThinkingControlDiscovery? discovery = null) =>
+        new(new(factory, discovery), discovery ?? new(factory));
 }
 
 internal sealed class TensorFoldTestHttpClientFactory(

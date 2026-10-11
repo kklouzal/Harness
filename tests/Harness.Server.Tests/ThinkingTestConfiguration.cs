@@ -8,6 +8,29 @@ internal static class ThinkingTestConfiguration
     // endpoints need not implement unrelated capability discovery. Discovery has
     // its own protocol and concurrency tests.
     internal const string Boolean = """{"thinkingKeyword":"enable_thinking","thinkingOnValue":"true","thinkingOffValue":"false"}""";
+    // Transport oracles isolate the optional model-profile endpoint. Its
+    // unavailable response is explicit; discovery and integration tests use
+    // their own real metadata fixtures rather than this helper.
+    internal static ThinkingControlDiscovery UnavailableMetadata() => new(new MetadataFactory());
+
+    private sealed class MetadataFactory : IHttpClientFactory
+    {
+        public HttpClient CreateClient(string name) => new(new MetadataHandler());
+    }
+
+    private sealed class MetadataHandler : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var path = request.RequestUri?.AbsolutePath;
+            if (!(request.Method == HttpMethod.Get && path?.Split('/')[^1] is "props" or "tokenizer_info")
+                && !(request.Method == HttpMethod.Post && path?.EndsWith("/v1/tokenize", StringComparison.Ordinal) == true))
+                throw new InvalidOperationException("The isolated metadata fixture received an unexpected protocol request.");
+            return Task.FromResult(new HttpResponseMessage(System.Net.HttpStatusCode.NotFound));
+        }
+    }
+
     internal static string WithBooleanControl(string configuration)
     {
         var values = JsonNode.Parse(configuration)!.AsObject();

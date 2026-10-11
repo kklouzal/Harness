@@ -44,7 +44,24 @@ public sealed class TensorFoldClientTimingTests
                 using var payload = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(token));
                 var enabled = payload.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs)
                     && kwargs.TryGetProperty("enable_thinking", out var value) && value.ValueKind == JsonValueKind.True;
-                return TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(new { tokens = new[] { enabled ? 1 : 2 } }));
+                return TensorFoldTestHttpClientFactory.Json(JsonSerializer.Serialize(new
+                {
+                    harness_tokenizer_version = 1,
+                    model = "selected-model",
+                    context_length = 8192,
+                    count = 1,
+                    tokens = new[] { enabled ? 1 : 2 },
+                    capabilities = new
+                    {
+                        thinking_control = new
+                        {
+                            keyword = "enable_thinking",
+                            on_value = true,
+                            off_value = false,
+                            top_level = false
+                        }
+                    }
+                }));
             }
             clock.Advance(TimeSpan.FromMilliseconds(10));
             return Sse(new ClockedSseStream(clock,
@@ -58,7 +75,7 @@ public sealed class TensorFoldClientTimingTests
                 new(TensorFoldTelemetryTests.Done, 0)
             ]));
         });
-        var adapter = CreateAdapter(factory, clock);
+        var adapter = CreateAdapter(factory, clock, new ThinkingControlDiscovery(factory));
         var provider = TensorFoldContextServiceTests.Provider();
         ValueTask SlowSubscriber()
         {
@@ -175,7 +192,7 @@ public sealed class TensorFoldClientTimingTests
             + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110},\"timings\":{\"cache_n\":40,\"prompt_n\":60,\"predicted_n\":10,\"prompt_ms\":50,\"predicted_ms\":20,\"prompt_per_second\":123,\"predicted_per_second\":456}}\n\n"
             + TensorFoldTelemetryTests.Done;
         var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(TensorFoldTestHttpClientFactory.Sse(text)));
-        var transport = new OpenAiChatTransport(factory, timeProvider: clock);
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata(), timeProvider: clock);
         var provider = TensorFoldContextServiceTests.Provider("http://provider.invalid/prefix/")
             with
         { Type = ProviderTypes.LlamaCpp, ConfigurationJson = ThinkingTestConfiguration.Boolean };
@@ -194,8 +211,13 @@ public sealed class TensorFoldClientTimingTests
         Assert.Equal(0, clock.TimestampReads);
     }
 
-    private static TensorFoldProviderAdapter CreateAdapter(IHttpClientFactory factory, TimeProvider clock) =>
-        new(TensorFoldContextServiceTests.CreateService(factory), new(factory), new(factory, timeProvider: clock));
+    private static TensorFoldProviderAdapter CreateAdapter(
+        IHttpClientFactory factory, TimeProvider clock, ThinkingControlDiscovery? discovery = null)
+    {
+        discovery ??= ThinkingTestConfiguration.UnavailableMetadata();
+        return new(TensorFoldContextServiceTests.CreateService(factory, discovery), new(factory),
+            new(factory, discovery, timeProvider: clock));
+    }
 
     private static HttpResponseMessage Sse(Stream stream) => new(HttpStatusCode.OK)
     {

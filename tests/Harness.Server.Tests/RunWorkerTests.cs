@@ -1863,7 +1863,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 Assert.EndsWith("/v1/chat/completions", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
                 return Task.FromResult(TensorFoldTestHttpClientFactory.Sse(streams[calls++]));
             });
-            var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+            var adapter = CreateTensorFoldTransportAdapter(factory);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
             {
                 ProviderType = ProviderTypes.TensorFold,
@@ -1914,7 +1914,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 """{"prefill_s":0.05,"decode_s":0.02}""");
             var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
                 TensorFoldTestHttpClientFactory.Sse(stream)));
-            var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+            var adapter = CreateTensorFoldTransportAdapter(factory);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
             {
                 ProviderType = ProviderTypes.TensorFold,
@@ -2005,11 +2005,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                     ProviderType = providerType
                 };
                 var factory = new FixedClientFactory(client);
+                var discovery = ThinkingTestConfiguration.UnavailableMetadata();
                 OpenAiCompatibleProviderAdapter adapter = providerType == ProviderTypes.Vllm
                     ? new VllmProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                        new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
+                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
                     : new LlamaCppProviderAdapter(CreateProviderContextService(), new ProviderStatusProbe(factory),
-                        new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+                        new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory));
                 var metrics = new StaticRunProviderAdapter(providerType,
                     new OpenAiChatStreamParser.ProviderTurn(response, null, [], HarnessFinishReason.Completed, null));
 
@@ -5584,7 +5585,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 """{"prefill_s":0.05,"decode_s":0.02}""");
             var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
                 TensorFoldTestHttpClientFactory.Sse(stream)));
-            var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+            var adapter = CreateTensorFoldTransportAdapter(factory);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
             {
                 ProviderType = ProviderTypes.TensorFold,
@@ -6187,7 +6188,15 @@ public sealed partial class RunWorkerPostgreSqlTests
                 "/prefix/tokenize" => Json(HttpStatusCode.OK,
                     JsonSerializer.Serialize(new { tokens = Enumerable.Range(1, promptTokenCount) })),
                 _ => new HttpResponseMessage(HttpStatusCode.NotFound)
-            }))));
+            }))), ThinkingTestConfiguration.UnavailableMetadata());
+
+    private static TensorFoldProviderAdapter CreateTensorFoldTransportAdapter(IHttpClientFactory factory)
+    {
+        var discovery = ThinkingTestConfiguration.UnavailableMetadata();
+        var context = new TensorFoldContextService(new OpenAiCompatibleContextService(factory, discovery), discovery);
+        return new TensorFoldProviderAdapter(context, new ProviderStatusProbe(factory),
+            new OpenAiChatTransport(factory, discovery));
+    }
 
     private static async Task ExecuteClaimedRunAsync(
         string connectionString,
@@ -6229,13 +6238,14 @@ public sealed partial class RunWorkerPostgreSqlTests
                 throw new InvalidOperationException(
                     "The test provider transport and context service are required.");
             var factory = new FixedClientFactory(client);
+            var discovery = ThinkingTestConfiguration.UnavailableMetadata();
             OpenAiCompatibleProviderAdapter adapter = claim.ProviderType == ProviderTypes.Vllm
                 ? new VllmProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory))
+                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory))
                 : new LlamaCppProviderAdapter(
                     providerContextService, new ProviderStatusProbe(factory),
-                    new OpenAiChatTransport(factory), new OpenAiEmbeddingTransport(factory));
+                    new OpenAiChatTransport(factory, discovery), new OpenAiEmbeddingTransport(factory));
             descriptor = adapter.Descriptor;
             providerTurnExecutor = adapter.TurnExecutor;
             providerPromptMetrics = adapter;
@@ -6398,9 +6408,10 @@ public sealed partial class RunWorkerPostgreSqlTests
                         "{\"data\":[{\"index\":0,\"embedding\":[1,0,0]}]}",
                         Encoding.UTF8, "application/json")
                 })));
-        var context = new OpenAiCompatibleContextService(factory);
+        var discovery = ThinkingTestConfiguration.UnavailableMetadata();
+        var context = new OpenAiCompatibleContextService(factory, discovery);
         var status = new ProviderStatusProbe(factory);
-        var transport = new OpenAiChatTransport(factory);
+        var transport = new OpenAiChatTransport(factory, discovery);
         var embeddings = new OpenAiEmbeddingTransport(factory);
         return new MemoryStore(
             configuration,

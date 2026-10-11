@@ -14,6 +14,7 @@ internal sealed class GoalGuidanceSession
     private readonly TimeProvider time;
     private readonly ILogger logger;
     private readonly HarnessPromptMeasurementOptions measurementOptions;
+    private readonly ProviderReasoningReplayPolicy replayPolicy;
     private GoalGuidanceState state;
     private long version;
     private bool stopped;
@@ -34,11 +35,12 @@ internal sealed class GoalGuidanceSession
     private GoalGuidanceSession(GoalGuidanceStore store, Guid owner, Guid run, ProviderConfig provider,
         IProviderPromptMetricsCapability? metrics, TimeProvider time, ILogger logger,
         GoalGuidanceLoad loaded, string key, string projectionKey, bool native, string? continuationId, bool reset,
-        string? reasoningEffort)
+        string? reasoningEffort, ProviderReasoningReplayPolicy replayPolicy)
     {
         this.store = store; this.owner = owner; this.run = run; this.provider = provider;
         this.metrics = metrics; this.time = time; this.logger = logger;
         measurementOptions = new(reasoningEffort);
+        this.replayPolicy = replayPolicy;
         scope = loaded.ScopeId; version = loaded.Version;
         state = !reset && loaded.State is { } retained && retained.Key == key && retained.Epoch == loaded.Epoch
             && (!native || retained.NativeThreadId == continuationId && continuationId is not null)
@@ -52,7 +54,8 @@ internal sealed class GoalGuidanceSession
     internal static async Task<GoalGuidanceSession> CreateAsync(string connectionString, Guid owner, Guid run,
         ProviderConfig provider, IProviderPromptMetricsCapability? metrics, string instructions,
         string? reasoningEffort, Guid? compaction, bool native, string? continuationId,
-        string? continuationScope, bool reset, ILogger logger, CancellationToken token, TimeProvider? time = null)
+        string? continuationScope, bool reset, ILogger logger, CancellationToken token, TimeProvider? time = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
     {
         var store = new GoalGuidanceStore(connectionString);
         var loaded = await store.LoadAsync(owner, run, token);
@@ -62,7 +65,7 @@ internal sealed class GoalGuidanceSession
         var key = GoalGuidance.Key(provider, effectiveEffort, instructions, compaction, continuationScope);
         return new(store, owner, run, provider, metrics, time ?? TimeProvider.System, logger,
             loaded, key, GoalGuidance.Key(provider, effectiveEffort, instructions, compaction, null), native, continuationId, reset,
-            effectiveEffort);
+            effectiveEffort, replayPolicy);
     }
 
     internal async Task<List<HarnessMessage>> PrepareAsync(IReadOnlyList<HarnessMessage> messages,
@@ -144,7 +147,7 @@ internal sealed class GoalGuidanceSession
             if (index < 0) { candidate = null; await SetStatusAsync("boundary_unavailable", token); return output; }
             output[index] = GoalGuidance.Message(frame, pending: true);
         }
-        if ((long)HarnessTranscript.MeasureUtf8(output)
+        if ((long)HarnessTranscript.MeasureUtf8(output, replayPolicy)
             + 2L * output.Count(message => message.Kind is HarnessMessageKind.GoalGuidance or HarnessMessageKind.SkillGuidance)
             > HarnessProviderLimits.ConversationContextContentBytes(state.Native))
         {

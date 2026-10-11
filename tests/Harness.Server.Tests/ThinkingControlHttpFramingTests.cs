@@ -19,15 +19,15 @@ public sealed class ThinkingControlHttpFramingTests
         var control = await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken);
 
         Assert.Equal("enable_thinking", control.Keyword);
-        Assert.Equal("template-probe", control.Source);
-        Assert.Equal(4, server.Requests.Count);
+        Assert.Equal("pinned-template:" + FlashNextHash, control.Source);
+        Assert.Equal(11, server.Requests.Count);
         Assert.All(server.Requests, AssertValidTokenizationRequest);
         Assert.Equal(control, await discovery.ResolveAsync(provider, TestContext.Current.CancellationToken));
-        Assert.Equal(4, server.Requests.Count);
+        Assert.Equal(11, server.Requests.Count);
     }
 
     [Fact]
-    public async Task TensorFoldEffortDiscoveryUsesKnownLengthBodiesAndDeduplicatesEquivalentRenders()
+    public async Task TensorFoldCanonicalEffortsUseKnownLengthBodiesAndRetainEqualRenders()
     {
         await using var server = new TokenizerServer();
         var discovery = new ThinkingControlDiscovery(new Factory());
@@ -35,9 +35,12 @@ public sealed class ThinkingControlHttpFramingTests
 
         var efforts = await discovery.ResolveReasoningEffortsAsync(provider, TestContext.Current.CancellationToken);
 
-        Assert.Equal(["none", "minimal", "medium", "xhigh"], efforts);
-        Assert.NotEmpty(server.Requests);
+        Assert.Equal(["off", "low", "medium", "xhigh"], efforts);
+        Assert.Equal(11, server.Requests.Count);
         Assert.All(server.Requests, AssertValidTokenizationRequest);
+        Assert.Equal(["low", "medium", "xhigh"], server.Requests
+            .Where(request => request.Body.TryGetProperty("reasoning_effort", out _))
+            .Select(request => request.Body.GetProperty("reasoning_effort").GetString()).Distinct().ToArray());
         var count = server.Requests.Count;
         Assert.Equal(efforts, await discovery.ResolveReasoningEffortsAsync(provider with { }, TestContext.Current.CancellationToken));
         Assert.Equal(count, server.Requests.Count);
@@ -48,6 +51,7 @@ public sealed class ThinkingControlHttpFramingTests
         Assert.Equal("POST /v1/tokenize HTTP/1.1", request.RequestLine);
         Assert.False(request.Chunked);
         Assert.Equal(request.BodyBytes, request.ContentLength);
+        Assert.InRange(request.BodyBytes, 1, 8192);
         Assert.StartsWith("application/json", request.ContentType);
         Assert.True(request.Body.GetProperty("return_tokens").GetBoolean());
         Assert.Equal("user", request.Body.GetProperty("messages")[0].GetProperty("role").GetString());
@@ -65,6 +69,8 @@ public sealed class ThinkingControlHttpFramingTests
 
     private sealed record CapturedRequest(string RequestLine, bool Chunked, int? ContentLength,
         string? ContentType, int BodyBytes, JsonElement Body);
+
+    private const string FlashNextHash = "c3cf9e34abf4f9e36c2d72165aa9c132d3e2a725b6c2586aaa3a8af9d7a81041";
 
     // Uses a real TCP connection: mock handlers do not exercise HttpClient's wire framing.
     // Only the fixed ASCII discovery fixture is accepted; no external service is contacted.
@@ -126,17 +132,21 @@ public sealed class ThinkingControlHttpFramingTests
                     Requests.Enqueue(new(requestLine, chunked, length, headers.GetValueOrDefault("Content-Type"),
                         body.Length, root.Clone()));
                     if (Requests.Count > 32) throw new IOException("Too many discovery test requests.");
-                    var rendered = root.TryGetProperty("reasoning_effort", out var effort)
-                        ? effort.GetString() switch
-                        {
-                            "none" => 0,
-                            "minimal" or "low" => 1,
-                            "medium" or "high" => 2,
-                            "xhigh" or "max" => 3,
-                            _ => throw new IOException("Unexpected discovery effort.")
-                        }
-                        : root.GetProperty("chat_template_kwargs").GetProperty("enable_thinking").GetBoolean() ? 1 : 0;
-                    await RespondAsync(stream, "200 OK", JsonSerializer.Serialize(new { tokens = new[] { rendered } }), token);
+                    if (root.TryGetProperty("reasoning_effort", out var effort)
+                        && effort.GetString() is not ("low" or "medium" or "xhigh"))
+                        throw new IOException("Unexpected canonical discovery effort.");
+                    var enabled = !root.TryGetProperty("chat_template_kwargs", out var kwargs)
+                        || !kwargs.TryGetProperty("enable_thinking", out var flag) || flag.GetBoolean();
+                    await RespondAsync(stream, "200 OK", JsonSerializer.Serialize(new
+                    {
+                        tokens = new[] { enabled ? 1 : 0 },
+                        count = 1,
+                        model = "model",
+                        context_length = 8192,
+                        harness_tokenizer_version = 1,
+                        chat_template_sha256 = FlashNextHash,
+                        capabilities = new { reasoning_efforts = new[] { "low", "medium", "xhigh" } }
+                    }), token);
                 }
             }
             catch (OperationCanceledException) when (token.IsCancellationRequested) { }

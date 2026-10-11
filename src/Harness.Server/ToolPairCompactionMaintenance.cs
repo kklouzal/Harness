@@ -81,10 +81,14 @@ internal sealed class ToolPairCompactionMaintenance(
                 phase = "measurement";
                 if (loaded.IsSubagent) providerAdapter = new SubagentPromptMetrics(providerAdapter!);
                 var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
-                Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
-                    providerAdapter!.CountPromptTokensAsync(
-                        loaded.Provider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
-                        measurementOptions, cancellationToken);
+                async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
+                {
+                    var prepared = input as List<HarnessMessage> ?? input.ToList();
+                    await HarnessReasoningReplay.MaterializeAsync(prepared, loaded.ReplayPolicy,
+                        _connectionString, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
+                    return await providerAdapter!.CountPromptTokensAsync(
+                        loaded.Provider, prepared, HarnessToolChoice.Auto, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+                }
                 var metadata = ProviderResultContract.Validate(
                     await providerAdapter!.GetOrchestrationMetadataAsync(
                         loaded.Provider, cancellationToken));
@@ -104,7 +108,7 @@ internal sealed class ToolPairCompactionMaintenance(
                 foreach (var message in loaded.Messages)
                 {
                     messageTokens[message.Id] = await measurement.WeightAsync(
-                        HarnessTranscript.Create("", [(message.Role, message.Content)]));
+                        [HarnessMessage.Instruction(""), HarnessMessage.FromStoredText(message.Role, message.Content, message.ReasoningContent).WithReasoningSource(message.ReasoningSource)]);
                 }
 
                 foreach (var tool in loaded.Tools)
@@ -343,6 +347,10 @@ internal sealed class ToolPairCompactionMaintenance(
         CancellationToken cancellationToken,
         Guid? triggerRunId)
     {
+        var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
+        if (!providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation)
+            && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(contextProvider.Type, out var metrics))
+            replayPolicy = HarnessProviderModelSupport.Validate(await metrics!.GetModelSupportAsync(contextProvider, cancellationToken)).ReplayPolicy;
         var sql = $"""
             SELECT a.system_prompt,
                    (SELECT id FROM runs
@@ -387,7 +395,7 @@ internal sealed class ToolPairCompactionMaintenance(
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {AttachmentSql.MessageContent},
-                   m.created_at
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={ExecutionScopes.ContextSelectionSql}
@@ -397,7 +405,8 @@ internal sealed class ToolPairCompactionMaintenance(
                    provider_arguments_json, provider_result_content, provider_pair_summary,
                    provider_turn_id, assistant_message_id, requested_at, status,
                    raw_payload_retired_at, provider_received_tool_name,
-                   provider_received_arguments_json, provider_correction_note
+                   provider_received_arguments_json, provider_correction_note,
+                   {HarnessReasoningReplaySql.ToolContent("tool_executions")}, {HarnessReasoningReplaySql.ToolReference("tool_executions")}
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={ExecutionScopes.ContextSelectionSql})
@@ -418,6 +427,7 @@ internal sealed class ToolPairCompactionMaintenance(
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("include_reasoning", replayPolicy != ProviderReasoningReplayPolicy.Unknown);
         GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -444,7 +454,8 @@ internal sealed class ToolPairCompactionMaintenance(
                 reader.GetGuid(0),
                 reader.IsDBNull(1) ? null : reader.GetGuid(1),
                 reader.IsDBNull(2) ? null : reader.GetInt32(2),
-                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5)));
+                reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
+                reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7)));
         }
 
         var tools = new List<LoadedTool>();
@@ -462,13 +473,34 @@ internal sealed class ToolPairCompactionMaintenance(
                 reader.GetString(11),
                 reader.IsDBNull(13) ? null : reader.GetString(13),
                 reader.IsDBNull(14) ? null : reader.GetString(14),
-                reader.IsDBNull(15) ? null : reader.GetString(15)));
+                reader.IsDBNull(15) ? null : reader.GetString(15),
+                reader.IsDBNull(16) ? null : reader.GetString(16), HarnessReasoningReference.Read(reader, 17)));
+        }
+        if (replayPolicy != ProviderReasoningReplayPolicy.Preserve
+            && (messages.Any(message => message.ReasoningContent is not null || message.ReasoningSource is not null)
+                || tools.Any(tool => tool.ReasoningContent is not null || tool.ReasoningSource is not null)))
+        {
+            var replayHistory = HarnessReasoningReplay.Project(
+            messages.Select(message => new HarnessDurableMessage(message.Id, message.RunId, message.RunSequence,
+                    message.Role, message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)).ToArray(),
+            tools.Select(tool => new HarnessDurableToolExecution(tool.Id, tool.RunId, tool.RunSequence,
+                tool.ProviderCallId, tool.ToolName, tool.ArgumentsJson, tool.ResultContent, false,
+                    tool.TurnGroupId, tool.AssistantMessageId, tool.CreatedAt, tool.ReceivedToolName, tool.ReasoningContent, tool.ReasoningSource)).ToArray(),
+            replayPolicy);
+            var retainedMessageReasoning = replayHistory.Messages.ToDictionary(message => message.Id, message => message.ReasoningContent);
+            var retainedToolReasoning = replayHistory.Tools.ToDictionary(tool => tool.Id, tool => tool.ReasoningContent);
+            var retainedMessageSources = replayHistory.Messages.ToDictionary(message => message.Id, message => message.ReasoningSource);
+            var retainedToolSources = replayHistory.Tools.ToDictionary(tool => tool.Id, tool => tool.ReasoningSource);
+            for (var index = 0; index < messages.Count; index++)
+                messages[index] = messages[index] with { ReasoningContent = retainedMessageReasoning[messages[index].Id], ReasoningSource = retainedMessageSources[messages[index].Id] };
+            for (var index = 0; index < tools.Count; index++)
+                tools[index] = tools[index] with { ReasoningContent = retainedToolReasoning[tools[index].Id], ReasoningSource = retainedToolSources[tools[index].Id] };
         }
         if (activeCompaction is not null)
         {
             var durableMessages = messages.Select(message => new HarnessDurableMessage(
                 message.Id, message.RunId, message.RunSequence, message.Role,
-                message.Content, message.CreatedAt)).ToArray();
+                    message.Content, message.CreatedAt, message.ReasoningContent, message.ReasoningSource)).ToArray();
             var durableTools = tools
                 .Where(tool => tool.Status is not ("pending" or "running"))
                 .Select(tool => new HarnessDurableToolExecution(
@@ -482,7 +514,7 @@ internal sealed class ToolPairCompactionMaintenance(
                     tool.TurnGroupId,
                     tool.AssistantMessageId,
                     tool.CreatedAt,
-                    tool.ReceivedToolName))
+                        tool.ReceivedToolName, tool.ReasoningContent, tool.ReasoningSource))
                 .ToArray();
             var projected = ConversationCompactionProjection.Apply(
                 durableMessages, durableTools, activeCompaction);
@@ -500,7 +532,7 @@ internal sealed class ToolPairCompactionMaintenance(
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills, effort, scopeId, isSubagent);
+            goalLedger, frames, false, skills, effort, scopeId, isSubagent, replayPolicy);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -633,7 +665,7 @@ internal sealed class ToolPairCompactionMaintenance(
             HarnessMessage.Assistant(null,
             [
                 replay.Call
-            ]),
+            ], tool.ReasoningContent).WithReasoningSource(tool.ReasoningSource),
             HarnessMessage.ToolResult(tool.ProviderCallId, replay.ResultContent(resultContent))
         ];
     }
@@ -693,16 +725,18 @@ internal sealed class ToolPairCompactionMaintenance(
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
         GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
-        string? ReasoningEffort, Guid ScopeId, bool IsSubagent);
+        string? ReasoningEffort, Guid ScopeId, bool IsSubagent, ProviderReasoningReplayPolicy ReplayPolicy);
     private sealed record LoadedMessage(
-        Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt);
+        Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt,
+        string? ReasoningContent = null, HarnessReasoningReference? ReasoningSource = null);
     // ToolName/ArgumentsJson/ResultContent are the stored executed values used for
     // optimistic persistence checks; the Replay* forms are what the model saw.
     private sealed record LoadedTool(
         Guid Id, Guid RunId, int RunSequence, string ProviderCallId, string ToolName,
         string ArgumentsJson, string ResultContent, string? PairSummary, Guid TurnGroupId,
         Guid? AssistantMessageId, DateTime CreatedAt, string Status,
-        string? ReceivedToolName = null, string? ReceivedArgumentsJson = null, string? CorrectionNote = null)
+        string? ReceivedToolName = null, string? ReceivedArgumentsJson = null, string? CorrectionNote = null,
+        string? ReasoningContent = null, HarnessReasoningReference? ReasoningSource = null)
     {
         internal string ReplayArgumentsJson => ReceivedArgumentsJson ?? ArgumentsJson;
         internal string ReplayResultContent => CorrectionNote is null

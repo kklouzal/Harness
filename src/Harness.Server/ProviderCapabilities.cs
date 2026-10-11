@@ -391,6 +391,13 @@ internal interface IProviderHealthCapability
 
 internal interface IProviderPromptMetricsCapability
 {
+    Task<HarnessProviderModelSupport> GetModelSupportAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(new HarnessProviderModelSupport(false, false));
+    }
+
     Task<ProviderMetadata> GetMetadataAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken);
@@ -433,7 +440,7 @@ internal interface IProviderPromptMetricsCapability
         CancellationToken cancellationToken)
     {
         ArgumentNullException.ThrowIfNull(options);
-        if (options.ReasoningEffort is not null)
+        if (options.ReasoningEffort is not null || options.ThinkingTokenBudget is not null)
             throw new UnsupportedProviderCapabilityException(
                 provider.Type, "Exact counting with reasoning-effort selection");
         return ReferenceEquals(tools, HarnessToolCatalog.All)
@@ -458,7 +465,7 @@ internal interface IProviderPromptMetricsCapability
     }
 }
 
-internal sealed record HarnessPromptMeasurementOptions(string? ReasoningEffort = null);
+internal sealed record HarnessPromptMeasurementOptions(string? ReasoningEffort = null, int? ThinkingTokenBudget = null);
 
 internal interface IProviderTextCompletionCapability
 {
@@ -491,6 +498,19 @@ internal interface IProviderTextCompletionCapability
 
 internal static class ProviderCompletionOptionsContract
 {
+    internal static void ValidateMeasurement(HarnessTextCompletionOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+        if (options.ThinkingTokenBudget is < -1)
+            throw new ArgumentOutOfRangeException(nameof(options), "Thinking token budget must be -1 or non-negative.");
+        if (!Enum.IsDefined(options.RequestLane)) throw new ArgumentOutOfRangeException(nameof(options));
+        if (options.JsonSchema is { } schema && (string.IsNullOrWhiteSpace(schema.Name)
+            || schema.Name.Length > 100 || schema.Schema.ValueKind != JsonValueKind.Object))
+            throw new ArgumentException("A structured completion requires a valid JSON schema.", nameof(options));
+        if (options.JsonSchema is not null && (options.Function is not null || options.AdditionalFunction is not null))
+            throw new ArgumentException("A completion cannot combine JSON output and function submission.", nameof(options));
+    }
+
     // The basic overload has no channel for explicit request policy. A provider
     // supporting these controls must implement the options overload itself.
     internal static void RequireDefault(
@@ -529,7 +549,8 @@ internal sealed record HarnessTextCompletionOptions(
     // Private goal observation can select one nonterminal helper or its terminal
     // submission. Other hidden workflows retain their single forced function.
     HarnessFunctionDefinition? AdditionalFunction = null,
-    // -1 means provider-defined unlimited reasoning for interactive turns;
+    // -1 retains the provider-defined default/unrestricted reasoning policy;
+    // it does not override independently configured server limits.
     // non-negative values are hard reasoning-token budgets for bounded work.
     int? ThinkingTokenBudget = null,
     HarnessProviderRequestLane RequestLane = HarnessProviderRequestLane.BackgroundMaintenance);

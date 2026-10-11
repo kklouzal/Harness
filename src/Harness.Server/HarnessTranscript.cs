@@ -3,6 +3,7 @@ using System.Globalization;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using Npgsql;
 
 internal enum HarnessMessageKind
 {
@@ -301,6 +302,10 @@ internal sealed record HarnessMessage
 
     internal HarnessMessageKind Kind { get; }
     internal string? Content { get; }
+    // Separate assistant analysis is replayed only by a provider profile whose
+    // template requires it. It is never converted into visible message content.
+    internal string? ReasoningContent { get; private init; }
+    internal HarnessReasoningReference? ReasoningSource { get; private init; }
     internal Guid? SourceMessageId { get; private init; }
     internal SkillGuidanceReference? Skill { get; private init; }
     internal bool OptionalSkill { get; private init; }
@@ -326,10 +331,28 @@ internal sealed record HarnessMessage
         new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
+
+    internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
+
+    internal HarnessMessage WithReasoningSource(HarnessReasoningReference? reference)
+    {
+        if (reference is not null && (Kind != HarnessMessageKind.Assistant || reference.Utf8Bytes is <= 0 or > HarnessProviderLimits.MaxReasoningContentBytes
+            || ReasoningContent is not null && Encoding.UTF8.GetByteCount(ReasoningContent) != reference.Utf8Bytes))
+            throw new InvalidOperationException("Invalid durable assistant reasoning reference.");
+        return this with { ReasoningSource = reference };
+    }
+
+    internal HarnessMessage WithRestoredReasoning(string content)
+    {
+        if (ReasoningSource is not { } reference || !TextBounds.IsPersistable(content)
+            || Encoding.UTF8.GetByteCount(content) != reference.Utf8Bytes)
+            throw new ProviderProtocolException("Durable reasoning did not match its bounded reference.");
+        return this with { ReasoningContent = content };
+    }
 
     internal static HarnessMessage GoalGuidance(string content, bool systemRole = false, Guid? deliveryId = null, bool pending = false, DateTimeOffset? createdAt = null) =>
         new(HarnessMessageKind.GoalGuidance, RequireContent(content), null, [])
@@ -340,14 +363,18 @@ internal sealed record HarnessMessage
 
     internal static HarnessMessage Assistant(
         string? content,
-        IReadOnlyList<HarnessToolCall>? toolCalls = null)
+        IReadOnlyList<HarnessToolCall>? toolCalls = null,
+        string? reasoningContent = null)
     {
         var calls = toolCalls?.ToArray() ?? [];
         if (content is null && calls.Length == 0)
             throw new ArgumentException(
                 "An assistant message requires content or at least one tool call.", nameof(content));
         ValidateToolCalls(calls);
-        return new(HarnessMessageKind.Assistant, content, null, calls);
+        if (reasoningContent is not null && (!TextBounds.IsPersistable(reasoningContent)
+            || Encoding.UTF8.GetByteCount(reasoningContent) > HarnessProviderLimits.MaxReasoningContentBytes))
+            throw new ArgumentException("Assistant reasoning must be persistable text within its UTF-8 byte limit.", nameof(reasoningContent));
+        return new(HarnessMessageKind.Assistant, content, null, calls) { ReasoningContent = reasoningContent };
     }
 
     internal static HarnessMessage ToolResult(string toolCallId, string content, HarnessImageInput? image = null, HarnessVideoInput? video = null)
@@ -362,13 +389,18 @@ internal sealed record HarnessMessage
         { Image = image, Video = video };
     }
 
-    internal static HarnessMessage FromStoredText(string role, string content) => role switch
+    internal static HarnessMessage FromStoredText(string role, string content, string? reasoningContent = null)
     {
-        "system" => Instruction(content),
-        "user" => User(content),
-        "assistant" => Assistant(content),
-        _ => throw new InvalidOperationException($"Unsupported durable message role '{role}'.")
-    };
+        if (reasoningContent is not null && role != "assistant")
+            throw new InvalidOperationException("Separate reasoning can belong only to an assistant message.");
+        return role switch
+        {
+            "system" => Instruction(content),
+            "user" => User(content),
+            "assistant" => Assistant(content, reasoningContent: reasoningContent),
+            _ => throw new InvalidOperationException($"Unsupported durable message role '{role}'.")
+        };
+    }
 
     private static string RequireContent(string content)
     {
@@ -398,14 +430,17 @@ internal sealed record HarnessDurableMessage(
     int? RunSequence,
     string Role,
     string Content,
-    DateTime CreatedAt)
+    DateTime CreatedAt,
+    string? ReasoningContent = null,
+    HarnessReasoningReference? ReasoningSource = null)
 {
     // Shared by foreground context, context estimates and conversation compaction.
     internal static HarnessDurableMessage Read(DbDataReader reader) => new(
         reader.GetGuid(0),
         reader.IsDBNull(1) ? null : reader.GetGuid(1),
         reader.IsDBNull(2) ? null : reader.GetInt32(2),
-        reader.GetString(3), reader.GetString(4), reader.GetDateTime(5));
+        reader.GetString(3), reader.GetString(4), reader.GetDateTime(5),
+        reader.IsDBNull(6) ? null : reader.GetString(6), HarnessReasoningReference.Read(reader, 7));
 }
 
 internal sealed record HarnessDurableToolExecution(
@@ -420,7 +455,9 @@ internal sealed record HarnessDurableToolExecution(
     Guid TurnGroupId,
     Guid? AssistantMessageId,
     DateTime CreatedAt,
-    string? ReceivedToolName = null)
+    string? ReceivedToolName = null,
+    string? ReasoningContent = null,
+    HarnessReasoningReference? ReasoningSource = null)
 {
     // ToolName is the tool that ran (provider_tool_name). ArgumentsJson and
     // ResultContent are the model-facing replay forms: a corrected call replays
@@ -436,7 +473,8 @@ internal sealed record HarnessDurableToolExecution(
 
     // These three completed-history queries share one fixed column contract: the
     // twelve columns read below, then provider_received_tool_name,
-    // provider_received_arguments_json and provider_correction_note.
+    // provider_received_arguments_json, provider_correction_note and the
+    // separately associated assistant reasoning.
     // Live tool-pair maintenance has different status/raw-payload semantics and
     // deliberately keeps its own reader.
     internal static HarnessDurableToolExecution Read(DbDataReader reader, DateTime? compactedAt)
@@ -463,8 +501,203 @@ internal sealed record HarnessDurableToolExecution(
             reader.GetGuid(8),
             reader.IsDBNull(9) ? null : reader.GetGuid(9),
             reader.GetDateTime(10),
-            receivedName);
+            receivedName,
+            reader.IsDBNull(15) ? null : reader.GetString(15), HarnessReasoningReference.Read(reader, 16));
     }
+}
+
+internal sealed record HarnessReasoningReference(Guid Id, int Utf8Bytes)
+{
+    internal static HarnessReasoningReference? Read(DbDataReader reader, int column)
+    {
+        if (reader.IsDBNull(column)) return null;
+        using var document = JsonDocument.Parse(reader.GetString(column));
+        var root = document.RootElement;
+        if (!root.TryGetProperty("id", out var id) || !id.TryGetGuid(out var value)
+            || !root.TryGetProperty("utf8_bytes", out var bytes) || !bytes.TryGetInt32(out var length)
+            || length is <= 0 or > HarnessProviderLimits.MaxReasoningContentBytes)
+            throw new ProviderProtocolException("Invalid durable reasoning reference.");
+        return new(value, length);
+    }
+}
+
+internal static class HarnessReasoningReplaySql
+{
+    // Deferred turns persist one analysis row directly before their assistant
+    // message, or directly before the first tool when there is no visible text.
+    // Both the run identity and sequence are authoritative; timestamps are not.
+    // Native Codex analysis belongs to its app-server continuation and cannot be
+    // reconstructed as a chat message without its encrypted/native item identity.
+    internal const string MessageContent = "NULL::text";
+    internal const string MessageReference = """
+        (SELECT jsonb_build_object('id',reasoning.id,'utf8_bytes',octet_length(reasoning.content))::text FROM reasoning_messages reasoning
+         INNER JOIN runs reasoning_run ON reasoning_run.id=reasoning.run_id
+         WHERE @include_reasoning AND m.role='assistant' AND reasoning.run_id=m.run_id
+           AND reasoning.owner_user_id=m.owner_user_id AND reasoning.conversation_id=m.conversation_id
+           AND reasoning.run_sequence=m.run_sequence-1
+           AND reasoning_run.provider_type IN ('llama.cpp','vllm','tensorfold'))
+        """;
+
+    internal static string ToolContent(string alias) => "NULL::text";
+    internal static string ToolReference(string alias) => $"""
+        (SELECT jsonb_build_object('id',reasoning.id,'utf8_bytes',octet_length(reasoning.content))::text FROM reasoning_messages reasoning
+         INNER JOIN runs reasoning_run ON reasoning_run.id=reasoning.run_id
+         WHERE @include_reasoning AND {alias}.assistant_message_id IS NULL AND reasoning.run_id={alias}.run_id
+           AND reasoning.owner_user_id={alias}.owner_user_id AND reasoning.conversation_id={alias}.conversation_id
+           AND reasoning.run_sequence={alias}.run_sequence-1
+           AND reasoning_run.provider_type IN ('llama.cpp','vllm','tensorfold'))
+        """;
+}
+
+internal static class HarnessReasoningReplay
+{
+    // Match the provider's user-role boundaries, including guidance carriers and
+    // the visual supplement emitted only after all sibling tool results.
+    internal static int LastUserBoundary(IReadOnlyList<HarnessMessage> messages)
+    {
+        var last = -1;
+        var pendingVisual = false;
+        for (var index = 0; index < messages.Count; index++)
+        {
+            var message = messages[index];
+            if (message.Kind == HarnessMessageKind.User
+                || message.Kind == HarnessMessageKind.GoalGuidance && !message.GoalSystemRole
+                || message.Kind == HarnessMessageKind.SkillGuidance && message.Skill?.SystemRole != true)
+                last = index;
+            pendingVisual |= message.HasVisualInput;
+            if (pendingVisual && (index + 1 == messages.Count || messages[index + 1].Kind != HarnessMessageKind.ToolResult))
+            {
+                last = index;
+                pendingVisual = false;
+            }
+        }
+        return last;
+    }
+
+    internal static void ProjectMessages(List<HarnessMessage> messages, ProviderReasoningReplayPolicy policy)
+    {
+        if (!Enum.IsDefined(policy)) throw new ArgumentOutOfRangeException(nameof(policy));
+        if (policy == ProviderReasoningReplayPolicy.Preserve) return;
+        var lastUser = policy == ProviderReasoningReplayPolicy.CurrentUserTurn
+            ? LastUserBoundary(messages) : -1;
+        for (var index = 0; index < messages.Count; index++)
+            if (messages[index] is { ReasoningContent: not null, ReasoningSource: not null } message
+                && !(policy == ProviderReasoningReplayPolicy.ToolTurns && message.ToolCalls.Count > 0)
+                && !(policy == ProviderReasoningReplayPolicy.CurrentUserTurn && index > lastUser))
+                messages[index] = message.WithoutReasoning();
+    }
+
+    internal static bool Includes(IReadOnlyList<HarnessMessage> messages, int index, ProviderReasoningReplayPolicy policy,
+        int lastUserBoundary) => policy switch
+        {
+            ProviderReasoningReplayPolicy.Preserve => true,
+            ProviderReasoningReplayPolicy.ToolTurns => messages[index].ToolCalls.Count > 0,
+            ProviderReasoningReplayPolicy.CurrentUserTurn => index > lastUserBoundary,
+            ProviderReasoningReplayPolicy.Unknown => false,
+            _ => throw new ArgumentOutOfRangeException(nameof(policy))
+        };
+
+    internal static async Task MaterializeAsync(List<HarnessMessage> messages, ProviderReasoningReplayPolicy policy,
+        string connectionString, Guid owner, Guid conversation, Guid scope, CancellationToken token)
+    {
+        if (HarnessTranscript.MeasureUtf8(messages, policy) > HarnessProviderLimits.MaxConversationContextContentBytes)
+            throw new ProviderProtocolException("Provider context exceeded the aggregate UTF-8 content limit while restoring reasoning.");
+        var boundary = LastUserBoundary(messages);
+        var needed = new Dictionary<Guid, HarnessReasoningReference>();
+        var staged = messages.ToArray();
+        for (var index = 0; index < staged.Length; index++)
+        {
+            var message = staged[index];
+            if (!Includes(messages, index, policy, boundary))
+            {
+                if (message.ReasoningSource is not null && message.ReasoningContent is not null)
+                    staged[index] = message.WithoutReasoning();
+                continue;
+            }
+            if (message.ReasoningContent is null && message.ReasoningSource is { } reference)
+            {
+                if (!needed.TryAdd(reference.Id, reference))
+                    throw new ProviderProtocolException("A reasoning reference appeared more than once in the provider transcript.");
+            }
+        }
+        var restored = new Dictionary<Guid, string>();
+        if (needed.Count > 0)
+        {
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync(token);
+            await using var command = new NpgsqlCommand("""
+                SELECT reasoning.id,octet_length(reasoning.content),reasoning.content
+                FROM reasoning_messages reasoning INNER JOIN runs source ON source.id=reasoning.run_id
+                WHERE reasoning.id=ANY(@ids) AND reasoning.owner_user_id=@owner
+                  AND reasoning.conversation_id=@conversation AND source.execution_scope_id=@scope
+                  AND source.provider_type IN ('llama.cpp','vllm','tensorfold');
+                """, connection);
+            command.Parameters.AddWithValue("ids", needed.Keys.ToArray());
+            command.Parameters.AddWithValue("owner", owner);
+            command.Parameters.AddWithValue("conversation", conversation);
+            command.Parameters.AddWithValue("scope", scope);
+            await using var reader = await command.ExecuteReaderAsync(token);
+            while (await reader.ReadAsync(token))
+            {
+                var id = reader.GetGuid(0);
+                if (!needed.TryGetValue(id, out var reference) || reader.GetInt32(1) != reference.Utf8Bytes)
+                    throw new ProviderProtocolException("Durable reasoning did not match its bounded reference.");
+                var content = reader.GetString(2);
+                if (!TextBounds.IsPersistable(content) || Encoding.UTF8.GetByteCount(content) != reference.Utf8Bytes)
+                    throw new ProviderProtocolException("Durable reasoning did not match its bounded reference.");
+                restored.Add(id, content);
+            }
+            if (restored.Count != needed.Count)
+                throw new ProviderProtocolException("A required durable reasoning reference was missing or outside this execution scope.");
+        }
+        for (var index = 0; index < staged.Length; index++)
+            if (staged[index].ReasoningContent is null && staged[index].ReasoningSource is { } reference
+                && Includes(messages, index, policy, boundary))
+                staged[index] = staged[index].WithRestoredReasoning(restored[reference.Id]);
+        for (var index = 0; index < staged.Length; index++) messages[index] = staged[index];
+    }
+
+    internal static ProjectedConversationHistory Project(
+        IReadOnlyList<HarnessDurableMessage> messages,
+        IReadOnlyList<HarnessDurableToolExecution> tools,
+        ProviderReasoningReplayPolicy policy,
+        bool candidateUserMessage = false)
+    {
+        if (!Enum.IsDefined(policy)) throw new ArgumentOutOfRangeException(nameof(policy));
+        if (policy == ProviderReasoningReplayPolicy.Preserve
+            || !messages.Any(message => message.ReasoningContent is not null || message.ReasoningSource is not null)
+                && !tools.Any(tool => tool.ReasoningContent is not null || tool.ReasoningSource is not null)) return new(messages, tools);
+        var linkedAssistants = policy == ProviderReasoningReplayPolicy.ToolTurns
+            ? tools.Where(tool => tool.AssistantMessageId.HasValue).Select(tool => tool.AssistantMessageId!.Value).ToHashSet()
+            : null;
+        HarnessDurableMessage? lastUser = null;
+        if (policy == ProviderReasoningReplayPolicy.CurrentUserTurn && !candidateUserMessage)
+        {
+            // Same envelope ordering as Create: ordinary records by their own
+            // creation time/ID, complete run blocks by their sequence-zero anchor.
+            var anchors = messages.Where(message => message.RunId.HasValue)
+                .GroupBy(message => message.RunId!.Value)
+                .ToDictionary(group => group.Key, group => group.Single(message => message.RunSequence == 0).CreatedAt);
+            lastUser = messages.Where(message => message.Role == "user")
+                .OrderBy(message => message.RunId is { } run ? anchors[run] : message.CreatedAt)
+                .ThenBy(message => message.RunId.HasValue ? 1 : 0)
+                .ThenBy(message => message.RunId ?? message.Id)
+                .ThenBy(message => message.RunSequence ?? 0)
+                .LastOrDefault();
+        }
+        bool InCurrentTurn(Guid? run, int? sequence) => lastUser?.RunId is { } current
+            && run == current && sequence > lastUser.RunSequence;
+        return new(
+            messages.Select(message => message.ReasoningContent is null && message.ReasoningSource is null
+                || policy == ProviderReasoningReplayPolicy.ToolTurns && linkedAssistants!.Contains(message.Id)
+                || policy == ProviderReasoningReplayPolicy.CurrentUserTurn && InCurrentTurn(message.RunId, message.RunSequence)
+                ? message : message with { ReasoningContent = null, ReasoningSource = null }).ToArray(),
+            tools.Select(tool => tool.ReasoningContent is null && tool.ReasoningSource is null
+                || policy == ProviderReasoningReplayPolicy.ToolTurns
+                || policy == ProviderReasoningReplayPolicy.CurrentUserTurn && InCurrentTurn(tool.RunId, tool.RunSequence)
+                ? tool : tool with { ReasoningContent = null, ReasoningSource = null }).ToArray());
+    }
+
 }
 
 internal static class HarnessTranscript
@@ -509,15 +742,20 @@ internal static class HarnessTranscript
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
         string? candidateUserMessage = null,
-        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         ArgumentNullException.ThrowIfNull(durableMessages);
         ArgumentNullException.ThrowIfNull(durableTools);
 
+        ValidateDurableIdentity(durableMessages, durableTools);
+        var replay = HarnessReasoningReplay.Project(durableMessages, durableTools, replayPolicy, candidateUserMessage is not null);
+        durableMessages = replay.Messages;
+        durableTools = replay.Tools;
+
         var aggregateContentBytes = 0;
         AddContextContentBytes(ref aggregateContentBytes, instruction, maximumContentBytes);
         var result = new List<HarnessMessage> { HarnessMessage.Instruction(instruction) };
-        ValidateDurableIdentity(durableMessages, durableTools);
         var linkedAssistantIds = durableTools
             .Where(tool => tool.AssistantMessageId.HasValue)
             .Select(tool => tool.AssistantMessageId!.Value)
@@ -619,7 +857,10 @@ internal static class HarnessTranscript
             if (entry.Message is { } message)
             {
                 AddContextContentBytes(ref aggregateContentBytes, message.Content, maximumContentBytes);
-                result.Add(HarnessMessage.FromStoredText(message.Role, message.Content).WithSource(message.Id));
+                if (message.ReasoningContent is { } reasoning)
+                    AddContextContentBytes(ref aggregateContentBytes, reasoning, maximumContentBytes);
+                result.Add(HarnessMessage.FromStoredText(message.Role, message.Content, message.ReasoningContent)
+                    .WithReasoningSource(message.ReasoningSource).WithSource(message.Id));
                 continue;
             }
 
@@ -630,10 +871,18 @@ internal static class HarnessTranscript
                 : null;
             if (assistantContent is not null)
                 AddContextContentBytes(ref aggregateContentBytes, assistantContent, maximumContentBytes);
+            var assistantReasoning = assistantId.HasValue
+                ? durableMessages.Single(message => message.Id == assistantId.Value).ReasoningContent
+                : tools[0].ReasoningContent;
+            var assistantReasoningSource = assistantId.HasValue
+                ? durableMessages.Single(message => message.Id == assistantId.Value).ReasoningSource
+                : tools[0].ReasoningSource;
+            if (assistantReasoning is not null)
+                AddContextContentBytes(ref aggregateContentBytes, assistantReasoning, maximumContentBytes);
             var replays = tools.Select(tool => ToolCallReplay.Create(
                 tool.ReplayCall(tool.IsSummary ? SummaryDerivedArguments() : tool.ArgumentsJson))).ToArray();
             var assistantMessage = HarnessMessage.Assistant(assistantContent,
-                replays.Select(replay => replay.Call).ToArray());
+                replays.Select(replay => replay.Call).ToArray(), assistantReasoning).WithReasoningSource(assistantReasoningSource);
             result.Add(assistantId is { } sourceId ? assistantMessage.WithSource(sourceId) : assistantMessage);
             for (var toolIndex = 0; toolIndex < tools.Count; toolIndex++)
             {
@@ -662,9 +911,10 @@ internal static class HarnessTranscript
         string? recentSummary,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
-        string? candidateUserMessage = null) => CreateCompacted(
+        string? candidateUserMessage = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve) => CreateCompacted(
             instruction, archiveSummary, recentSummary, null,
-            durableMessages, durableTools, candidateUserMessage);
+            durableMessages, durableTools, candidateUserMessage, replayPolicy: replayPolicy);
 
     internal static List<HarnessMessage> CreateCompacted(
         string instruction,
@@ -674,12 +924,14 @@ internal static class HarnessTranscript
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
         string? candidateUserMessage = null,
-        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes)
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         var result = Create(
-            instruction, durableMessages, durableTools, candidateUserMessage, maximumContentBytes);
+            instruction, durableMessages, durableTools, candidateUserMessage, maximumContentBytes, replayPolicy);
         var aggregateContentBytes = result.Sum(message =>
-            message.Content is null ? 0 : Encoding.UTF8.GetByteCount(message.Content));
+            (message.Content is null ? 0 : Encoding.UTF8.GetByteCount(message.Content))
+            + (message.ReasoningContent is null ? 0 : Encoding.UTF8.GetByteCount(message.ReasoningContent)));
         var hasArchive = !string.IsNullOrWhiteSpace(archiveSummary);
         var hasRecent = !string.IsNullOrWhiteSpace(recentSummary);
         if (receipt is not null && !hasArchive && !hasRecent)
@@ -713,13 +965,14 @@ internal static class HarnessTranscript
         string? recentSummary,
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
-        string? candidateUserMessage = null) => CreateCompacted(
+        string? candidateUserMessage = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve) => CreateCompacted(
             WithCompactionAwareness(instruction),
             archiveSummary,
             recentSummary,
             durableMessages,
             durableTools,
-            candidateUserMessage);
+            candidateUserMessage, replayPolicy);
 
     internal static List<HarnessMessage> CreateConversation(
         string instruction,
@@ -727,7 +980,8 @@ internal static class HarnessTranscript
         IReadOnlyList<HarnessDurableMessage> durableMessages,
         IReadOnlyList<HarnessDurableToolExecution> durableTools,
         string? candidateUserMessage = null,
-        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes) => CreateCompacted(
+        int maximumContentBytes = HarnessProviderLimits.MaxConversationContextContentBytes,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve) => CreateCompacted(
             WithCompactionAwareness(instruction),
             compaction?.ArchiveContent,
             compaction?.RecentContent,
@@ -735,7 +989,7 @@ internal static class HarnessTranscript
             durableMessages,
             durableTools,
             candidateUserMessage,
-            maximumContentBytes);
+            maximumContentBytes, replayPolicy);
 
     private static string FormatCompactionReceipt(ConversationCompactionReceipt receipt)
     {
@@ -817,7 +1071,8 @@ internal static class HarnessTranscript
                 "Harness transcript ended before every tool call received a result.");
     }
 
-    internal static int MeasureUtf8(IReadOnlyList<HarnessMessage> messages)
+    internal static int MeasureUtf8(IReadOnlyList<HarnessMessage> messages,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
     {
         ArgumentNullException.ThrowIfNull(messages);
         var total = 0L;
@@ -827,9 +1082,17 @@ internal static class HarnessTranscript
             total = Math.Min(int.MaxValue, total + Encoding.UTF8.GetByteCount(value));
         }
 
-        foreach (var message in messages)
+        var boundary = HarnessReasoningReplay.LastUserBoundary(messages);
+        for (var index = 0; index < messages.Count; index++)
         {
+            var message = messages[index];
             Add(message.Content);
+            if (HarnessReasoningReplay.Includes(messages, index, replayPolicy, boundary))
+            {
+                if (message.ReasoningSource is { } reference)
+                    total = Math.Min(int.MaxValue, total + reference.Utf8Bytes);
+                else Add(message.ReasoningContent);
+            }
             Add(message.ToolCallId);
             foreach (var call in message.ToolCalls)
             {
@@ -907,6 +1170,16 @@ internal static class HarnessTranscript
         if (durableMessages.Any(message => message.RunId is null && message.RunSequence is not null))
             throw new InvalidOperationException(
                 "A durable message without a run cannot have a run sequence.");
+        if (durableMessages.Any(message => (message.ReasoningContent is not null || message.ReasoningSource is not null)
+            && (message.Role != "assistant" || message.RunId is null)))
+            throw new InvalidOperationException("Durable reasoning must belong to a run's assistant message.");
+        foreach (var group in durableTools.GroupBy(tool => tool.TurnGroupId))
+        {
+            var first = group.Min(tool => tool.RunSequence);
+            if (group.Any(tool => (tool.ReasoningContent is not null || tool.ReasoningSource is not null)
+                && (tool.AssistantMessageId is not null || tool.RunSequence != first)))
+                throw new InvalidOperationException($"Durable turn group '{group.Key}' has invalid reasoning linkage.");
+        }
 
         var messagesById = durableMessages.ToDictionary(message => message.Id);
         var assistantTurns = new Dictionary<Guid, Guid>();

@@ -183,15 +183,19 @@ internal sealed class ConversationCompactionMaintenance(
             var canonicalBefore = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
-                    groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills)
+                    groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy)
                 : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                    projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills);
+                    projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy);
             var countedContextFingerprint = CompactionPublicationGuard.PromptFingerprint(
                 canonicalBefore, loaded.EvidenceEpoch, loaded.ReasoningEffort);
-            Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input) =>
-                promptMetrics!.CountPromptTokensAsync(
-                    contextProvider, input, HarnessToolChoice.Auto, HarnessToolCatalog.All,
-                    measurementOptions, cancellationToken);
+            async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
+            {
+                var prepared = input as List<HarnessMessage> ?? input.ToList();
+                await HarnessReasoningReplay.MaterializeAsync(prepared, loaded.ReplayPolicy,
+                    _connectionString, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
+                return await promptMetrics!.CountPromptTokensAsync(
+                    contextProvider, prepared, HarnessToolChoice.Auto, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+            }
             if (hasExactMetrics)
             {
                 phase = "measurement";
@@ -220,7 +224,7 @@ internal sealed class ConversationCompactionMaintenance(
                 contextMaximum = byteAnalysis
                     ? checked((int)boundaryMeasurement!.MaximumUsage)
                     : HarnessProviderLimits.MaxNativeContextContentBytes;
-                currentUsage = HarnessTranscript.MeasureUtf8(canonicalBefore);
+                currentUsage = HarnessTranscript.MeasureUtf8(canonicalBefore, loaded.ReplayPolicy);
             }
             if (!manual && !ShouldAutomaticallyMaintain(currentUsage, contextMaximum,
                     settings.TriggerPercentage, boundaryMeasurement))
@@ -242,13 +246,13 @@ internal sealed class ConversationCompactionMaintenance(
             {
                 var selected = groups.Skip(start).Take(count).ToArray();
                 var transcript = byteAnalysis
-                    ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), selected)
+                    ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), selected, replayPolicy: loaded.ReplayPolicy)
                     : HarnessTranscript.Create("",
                         selected.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
-                        selected.SelectMany(group => group.Tools).ToArray());
+                        selected.SelectMany(group => group.Tools).ToArray(), replayPolicy: loaded.ReplayPolicy);
                 return measurement is not null
                     ? await measurement.WeightAsync(transcript)
-                    : Math.Max(0, HarnessTranscript.MeasureUtf8(transcript) - byteBaseline);
+                    : Math.Max(0, HarnessTranscript.MeasureUtf8(transcript, loaded.ReplayPolicy) - byteBaseline);
             }
 
             var configuredProtectedSuffix = hasExactMetrics
@@ -304,7 +308,7 @@ internal sealed class ConversationCompactionMaintenance(
                 compactionProvider,
                 compactionAdmission,
                 currentRuntimeSettings.RecentSummaryTargetCharacters,
-                cancellationToken, hint, byteAnalysis);
+                cancellationToken, hint, byteAnalysis, loaded.ReplayPolicy);
             if (preparedPrefix is null) return await FinishAsync(new("no_eligible_history", "The selected historical prefix could not be admitted within the summarizer budget and bounded chunk limits; no summary was generated.", UsageBefore: currentUsage, UsageUnit: usageUnit));
             PreparedConversationSummary? preparedArchive = null;
             var preservedArchive = loaded.ActiveCompaction?.ArchiveContent ?? "";
@@ -375,19 +379,19 @@ internal sealed class ConversationCompactionMaintenance(
             var compactedTranscript = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt,
-                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole)
+                        archiveResult.Content, recentResult.Content, [], []), retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy)
                 : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 archiveResult.Content,
                 recentResult.Content,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
                 retainedGroups.SelectMany(group => group.Tools).ToArray(),
-                loaded.GoalLedger, systemRole: goalSystemRole);
+                loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy);
             compactedTranscript = SkillContextSession.ReserveRebuild(compactedTranscript, loaded.Skills);
             var contextUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(compactedTranscript))
-                : HarnessTranscript.MeasureUtf8(compactedTranscript);
+                : HarnessTranscript.MeasureUtf8(compactedTranscript, loaded.ReplayPolicy);
             if (contextUsageAfter >= currentUsage)
             {
                 await TryFailAsync(pendingId.Value, ownerUserId, conversationId,
@@ -405,17 +409,17 @@ internal sealed class ConversationCompactionMaintenance(
             var withReceipt = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt, candidateCompaction, [], []),
-                    retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole)
+                    retainedGroups, loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy)
                 : CreateProjectedTranscript(
                 loaded.SystemPrompt,
                 candidateCompaction,
                 retainedGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
-                retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger, systemRole: goalSystemRole);
+                retainedGroups.SelectMany(group => group.Tools).ToArray(), loaded.GoalLedger, systemRole: goalSystemRole, replayPolicy: loaded.ReplayPolicy);
             withReceipt = SkillContextSession.ReserveRebuild(withReceipt, loaded.Skills);
             var actualUsageAfter = hasExactMetrics
                 ? ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(withReceipt))
-                : HarnessTranscript.MeasureUtf8(withReceipt);
+                : HarnessTranscript.MeasureUtf8(withReceipt, loaded.ReplayPolicy);
             var aggregateContentBytes = 0;
             var fitsAggregateContent = true;
             if (byteAnalysis)
@@ -536,6 +540,11 @@ internal sealed class ConversationCompactionMaintenance(
         // Idle maintenance instead measures the next current conversation request.
         var effortExpression = triggerRunId.HasValue
             ? "r.provider_reasoning_effort" : "c.reasoning_effort";
+        var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
+        if (contextProvider is not null
+            && !providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation)
+            && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(contextProvider.Type, out var metrics))
+            replayPolicy = HarnessProviderModelSupport.Validate(await metrics!.GetModelSupportAsync(contextProvider, cancellationToken)).ReplayPolicy;
         var sql = $"""
             SELECT a.system_prompt,
                    cc.id, cc.cutoff_kind, cc.cutoff_source_id, cc.content, cc.recent_content,
@@ -573,7 +582,7 @@ internal sealed class ConversationCompactionMaintenance(
 
             SELECT m.id, m.run_id, m.run_sequence, m.role,
                    {AttachmentSql.MessageContent},
-                   m.created_at
+                   m.created_at, {HarnessReasoningReplaySql.MessageContent}, {HarnessReasoningReplaySql.MessageReference}
             FROM messages m
             WHERE m.conversation_id = @conversation_id AND m.owner_user_id = @owner_user_id
               AND m.execution_scope_id={scopeSelection}
@@ -582,7 +591,8 @@ internal sealed class ConversationCompactionMaintenance(
             SELECT id, run_id, run_sequence, provider_call_id, provider_tool_name,
                    provider_arguments_json, provider_result_content, provider_pair_summary,
                    provider_turn_id, assistant_message_id, requested_at, completed_at,
-                   provider_received_tool_name, provider_received_arguments_json, provider_correction_note
+                   provider_received_tool_name, provider_received_arguments_json, provider_correction_note,
+                   {HarnessReasoningReplaySql.ToolContent("tool_executions")}, {HarnessReasoningReplaySql.ToolReference("tool_executions")}
             FROM tool_executions
             WHERE EXISTS (SELECT 1 FROM runs source_run WHERE source_run.id=tool_executions.run_id
                   AND source_run.execution_scope_id={scopeSelection})
@@ -605,6 +615,7 @@ internal sealed class ConversationCompactionMaintenance(
         command.Parameters.AddWithValue("scope_run", NpgsqlTypes.NpgsqlDbType.Uuid, (object?)triggerRunId ?? DBNull.Value);
         command.Parameters.AddWithValue("conversation_id", conversationId);
         command.Parameters.AddWithValue("owner_user_id", ownerUserId);
+        command.Parameters.AddWithValue("include_reasoning", replayPolicy != ProviderReasoningReplayPolicy.Unknown);
         GoalLedgerSettings.AddActiveParameters(command, goalLedgerSettings, ownerUserId, conversationId);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         if (!await reader.ReadAsync(cancellationToken)) return null;
@@ -635,6 +646,9 @@ internal sealed class ConversationCompactionMaintenance(
         {
             tools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
         }
+        var replayHistory = HarnessReasoningReplay.Project(messages, tools, replayPolicy);
+        messages = replayHistory.Messages.ToList();
+        tools = replayHistory.Tools.ToList();
         await reader.DisposeAsync();
         var goalState = await GoalGuidanceStore.ReadAsync(connection, snapshot, ownerUserId, scopeId, cancellationToken);
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills = contextProvider is null ? [] : await SkillContextSession.LoadRetainedAsync(_connectionString,
@@ -642,7 +656,7 @@ internal sealed class ConversationCompactionMaintenance(
             cancellationToken, connection, snapshot,
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
-        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch);
+        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch, replayPolicy);
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -654,10 +668,11 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessMessage> prefix,
         IReadOnlyList<ConversationHistoryGroup> groups,
         GoalLedgerProjection? goalLedger = null, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null)
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
     {
         var result = prefix.ToList();
-        var bytes = HarnessTranscript.MeasureUtf8(result);
+        var bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
         var anchors = new HashSet<Guid>();
         void RequireBounded()
         {
@@ -668,7 +683,7 @@ internal sealed class ConversationCompactionMaintenance(
         RequireBounded();
         foreach (var group in groups)
         {
-            var rendered = HarnessTranscript.Create("", group.Messages, group.Tools);
+            var rendered = HarnessTranscript.Create("", group.Messages, group.Tools, replayPolicy: replayPolicy);
             var skip = 1; // Empty per-group instruction.
             var anchor = group.Messages.SingleOrDefault(message =>
                 message.RunId.HasValue && message.RunSequence == 0);
@@ -680,13 +695,13 @@ internal sealed class ConversationCompactionMaintenance(
                 skip++;
             }
             var fragment = rendered.Skip(skip).ToArray();
-            bytes = checked(bytes + HarnessTranscript.MeasureUtf8(fragment));
+            bytes = checked(bytes + HarnessTranscript.MeasureUtf8(fragment, replayPolicy));
             RequireBounded();
             result.AddRange(fragment);
         }
         result = SkillContextSession.Project(result, skills ?? []);
         result = GoalGuidance.Current(result, frames ?? [], goalLedger, systemRole);
-        bytes = HarnessTranscript.MeasureUtf8(result);
+        bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
         RequireBounded();
         return result;
     }
@@ -697,12 +712,13 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
         GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null)
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
     {
         var transcript = HarnessTranscript.CreateConversation(
-            systemPrompt, compaction, messages, tools);
+            systemPrompt, compaction, messages, tools, replayPolicy: replayPolicy);
         var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
-        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxConversationContextContentBytes)
+        if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return projected;
     }
@@ -714,12 +730,13 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
         GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null)
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
     {
         var transcript = HarnessTranscript.CreateConversation(
-            systemPrompt, archiveContent, recentContent, messages, tools);
+            systemPrompt, archiveContent, recentContent, messages, tools, replayPolicy: replayPolicy);
         var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
-        if (HarnessTranscript.MeasureUtf8(projected) > HarnessProviderLimits.MaxConversationContextContentBytes)
+        if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
         return projected;
     }
@@ -877,9 +894,9 @@ internal sealed class ConversationCompactionMaintenance(
         var currentGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId);
         var canonicalCurrent = byteAnalysis
             ? CreateMaintenanceTranscript(HarnessTranscript.CreateConversation(current.SystemPrompt,
-                current.ActiveCompaction, [], []), currentGroups, current.GoalLedger, frames, goalSystemRole, current.Skills)
+                current.ActiveCompaction, [], []), currentGroups, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy)
             : CreateProjectedTranscript(current.SystemPrompt, current.ActiveCompaction,
-                projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills);
+                projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy);
         if (configuration != expectedConfiguration
             || CompactionPublicationGuard.SettingsFingerprint(settings) != expectedSettings
             || CompactionPublicationGuard.PromptFingerprint(canonicalCurrent,
@@ -959,14 +976,15 @@ internal sealed class ConversationCompactionMaintenance(
         int targetCharacters,
         CancellationToken cancellationToken,
         string? hint,
-        bool byteAnalysis)
+        bool byteAnalysis,
+        ProviderReasoningReplayPolicy replayPolicy)
     {
         if (groups.Count == 0) return null;
 
         var sourceTranscript = byteAnalysis
-            ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), groups)
+            ? CreateMaintenanceTranscript(HarnessTranscript.Create("", []), groups, replayPolicy: replayPolicy)
             : HarnessTranscript.Create("", groups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),
-                groups.SelectMany(group => group.Tools).ToArray());
+                groups.SelectMany(group => group.Tools).ToArray(), replayPolicy: replayPolicy);
         var source = new RecentConversationSummarySource(sourceTranscript);
         var full = await compactionService.TryPrepareRecentConversationAsync(
             provider, source, admission, targetCharacters, cancellationToken, hint);
@@ -999,7 +1017,10 @@ internal sealed class ConversationCompactionMaintenance(
                 message.RunId,
                 message.RunSequence,
                 message.Role,
-                message.Content
+                message.Content,
+                message.ReasoningContent
+                ,
+                message.ReasoningSource
             }),
             tools = tools.Select(tool => new
             {
@@ -1012,7 +1033,10 @@ internal sealed class ConversationCompactionMaintenance(
                 tool.ResultContent,
                 tool.IsSummary,
                 tool.TurnGroupId,
-                tool.AssistantMessageId
+                tool.AssistantMessageId,
+                tool.ReasoningContent
+                ,
+                tool.ReasoningSource
             })
         });
         return Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
@@ -1025,7 +1049,8 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         GoalLedgerProjection? GoalLedger,
         bool IsSubagent, GoalGuidanceState? GoalState, string? ReasoningEffort,
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch);
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch,
+        ProviderReasoningReplayPolicy ReplayPolicy);
 
     private sealed record PreparedPrefix(
         int GroupCount,

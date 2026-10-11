@@ -14,7 +14,8 @@ public sealed class DurableTranscriptRowTests
     public void MessageReaderKeepsIdentitySequenceAndContent(bool linked)
     {
         var id = Guid.NewGuid(); var run = Guid.NewGuid();
-        WithRow([id, linked ? run : null, linked ? 4 : null, "assistant", "Exact content 😀\n", Created], reader =>
+        WithRow([id, linked ? run : null, linked ? 4 : null, "assistant", "Exact content 😀\n", Created,
+            linked ? "Exact analysis 🧠\n" : null, null], reader =>
         {
             var message = HarnessDurableMessage.Read(reader);
             Assert.Equal(id, message.Id);
@@ -23,6 +24,20 @@ public sealed class DurableTranscriptRowTests
             Assert.Equal("assistant", message.Role);
             Assert.Equal("Exact content 😀\n", message.Content);
             Assert.Equal(Created, message.CreatedAt);
+            Assert.Equal(linked ? "Exact analysis 🧠\n" : null, message.ReasoningContent);
+        });
+    }
+
+    [Fact]
+    public void MessageReaderKeepsLightweightReasoningReferenceWithoutMaterializingText()
+    {
+        var reference = Guid.NewGuid();
+        WithRow([Guid.NewGuid(), Guid.NewGuid(), 2, "assistant", "answer", Created, null,
+            System.Text.Json.JsonSerializer.Serialize(new { id = reference, utf8_bytes = 123 })], reader =>
+        {
+            var message = HarnessDurableMessage.Read(reader);
+            Assert.Null(message.ReasoningContent);
+            Assert.Equal(new HarnessReasoningReference(reference, 123), message.ReasoningSource);
         });
     }
 
@@ -31,7 +46,7 @@ public sealed class DurableTranscriptRowTests
     {
         var id = Guid.NewGuid(); var run = Guid.NewGuid(); var turn = Guid.NewGuid();
         WithRow([id, run, 7, "call", "exec", "{\"command\":\"printf test\"}", "test", null,
-            turn, null, Created, Created.AddSeconds(1), null, null, null], reader =>
+            turn, null, Created, Created.AddSeconds(1), null, null, null, "Tool analysis 🧠", null], reader =>
         {
             var tool = HarnessDurableToolExecution.Read(reader, null);
             Assert.Equal(id, tool.Id);
@@ -45,6 +60,7 @@ public sealed class DurableTranscriptRowTests
             Assert.False(tool.IsSummary);
             Assert.Null(tool.AssistantMessageId);
             Assert.Equal(Created, tool.CreatedAt);
+            Assert.Equal("Tool analysis 🧠", tool.ReasoningContent);
         });
     }
 
@@ -55,7 +71,7 @@ public sealed class DurableTranscriptRowTests
     {
         var assistant = Guid.NewGuid();
         WithRow([Guid.NewGuid(), Guid.NewGuid(), 7, "call", "exec", rawArguments, null, "Preserved summary",
-            Guid.NewGuid(), assistant, Created, null, null, null, null], reader =>
+            Guid.NewGuid(), assistant, Created, null, null, null, null, null, null], reader =>
         {
             var tool = HarnessDurableToolExecution.Read(reader, Created);
             Assert.Equal(HarnessTranscript.SummaryDerivedArguments(), tool.ArgumentsJson);
@@ -83,7 +99,7 @@ public sealed class DurableTranscriptRowTests
         WithRow([Guid.NewGuid(), Guid.NewGuid(), 7, "call", SkillLookupTool.Name,
             summary ? null : "{}", summary ? null : raw, summary ? body : null,
             Guid.NewGuid(), null, Created,
-            completionOffset is int offset ? Created.AddTicks(offset) : null, null, null, null], reader =>
+            completionOffset is int offset ? Created.AddTicks(offset) : null, null, null, null, null, null], reader =>
         {
             var tool = HarnessDurableToolExecution.Read(reader, compacted ? Created : null);
             Assert.Equal(expectReceipt ? SkillLookupTool.SummaryReceipt(body) : body, tool.ResultContent);
@@ -96,7 +112,7 @@ public sealed class DurableTranscriptRowTests
     public void CompactionBoundaryDoesNotTurnAnOrdinaryToolIntoASkillReceipt()
     {
         WithRow([Guid.NewGuid(), Guid.NewGuid(), 7, "call", "file_read", "{}", "Exact task data", null,
-            Guid.NewGuid(), null, Created, Created.AddSeconds(-1), null, null, null], reader =>
+            Guid.NewGuid(), null, Created, Created.AddSeconds(-1), null, null, null, null, null], reader =>
             Assert.Equal("Exact task data", HarnessDurableToolExecution.Read(reader, Created).ResultContent));
     }
 
@@ -106,7 +122,7 @@ public sealed class DurableTranscriptRowTests
         const string note = "Harness corrected this call before running it. Next time send: tool name 'exec' (not 'Exec').";
         WithRow([Guid.NewGuid(), Guid.NewGuid(), 7, "call", "exec", "{\"command\":\"true\",\"timeout_seconds\":5}",
             "{\"exit_code\":0}", null, Guid.NewGuid(), null, Created, Created,
-            "Exec", "{\"command\":\"true\",\"timeout_seconds\":\"5\"}", note], reader =>
+            "Exec", "{\"command\":\"true\",\"timeout_seconds\":\"5\"}", note, null, null], reader =>
         {
             var tool = HarnessDurableToolExecution.Read(reader, null);
             Assert.Equal(("exec", "Exec", "Exec"), (tool.ToolName, tool.ReceivedToolName, tool.ReplayToolName));
@@ -118,7 +134,7 @@ public sealed class DurableTranscriptRowTests
         // After pair summarization the summary replaces both the arguments and the noted result,
         // while the replayed name stays the provider's spelling.
         WithRow([Guid.NewGuid(), Guid.NewGuid(), 7, "call", SkillLookupTool.Name, null, null, "Summary",
-            Guid.NewGuid(), null, Created, Created, "Skill-Lookup", null, null], reader =>
+            Guid.NewGuid(), null, Created, Created, "Skill-Lookup", null, null, null, null], reader =>
         {
             var tool = HarnessDurableToolExecution.Read(reader, Created);
             Assert.Equal(SkillLookupTool.SummaryReceipt("Summary"), tool.ResultContent);
@@ -129,6 +145,7 @@ public sealed class DurableTranscriptRowTests
 
     private static void WithRow(object?[] values, Action<DbDataReader> inspect)
     {
+        Assert.True(values.Length is 8 or 17);
         using var table = new DataTable();
         for (var index = 0; index < values.Length; index++) table.Columns.Add($"c{index}", typeof(object));
         table.Rows.Add(values.Select(value => value ?? DBNull.Value).ToArray());

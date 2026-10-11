@@ -52,9 +52,9 @@ public sealed class MemoryCuratorWorkerTests
                 }
             };
         });
-        var contextService = new OpenAiCompatibleContextService(factory);
+        var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var statusProbe = new ProviderStatusProbe(factory);
-        var transport = new OpenAiChatTransport(factory);
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var catalog = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
@@ -319,8 +319,8 @@ public sealed class MemoryCuratorWorkerTests
             generations++;
             return Task.FromResult(Respond("generation", () => throw new InvalidOperationException("Fixture expects a failure.")));
         });
-        var contextService = new OpenAiCompatibleContextService(factory);
-        var transport = new OpenAiChatTransport(factory);
+        var contextService = new OpenAiCompatibleContextService(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
         var catalog = new ProviderAdapterCatalog([new VllmProviderAdapter(
             contextService, new ProviderStatusProbe(factory), transport, new OpenAiEmbeddingTransport(factory))]);
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Curator", ProviderTypes.Vllm,

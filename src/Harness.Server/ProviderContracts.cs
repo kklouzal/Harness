@@ -1,6 +1,22 @@
 using System.Text.Json.Serialization;
 using System.Text;
 
+internal enum ProviderReasoningReplayPolicy
+{
+    Unknown,
+    CurrentUserTurn,
+    ToolTurns,
+    Preserve
+}
+
+internal sealed record HarnessProviderModelSupport(bool Images, bool Videos,
+    ProviderReasoningReplayPolicy ReplayPolicy = ProviderReasoningReplayPolicy.Unknown)
+{
+    internal static HarnessProviderModelSupport Validate(HarnessProviderModelSupport? support) =>
+        support is not null && Enum.IsDefined(support.ReplayPolicy) ? support
+            : throw new ProviderProtocolException("Provider returned invalid model support.");
+}
+
 internal interface IProviderTurnExecutor
 {
     string ProviderType { get; }
@@ -9,6 +25,15 @@ internal interface IProviderTurnExecutor
     bool SupportsImageToolResults => false;
     bool SupportsVideoToolResults => false;
     bool SupportsGoalGuidance => false;
+
+    // Resolve once for the immutable run/model snapshot, before media tool
+    // execution. Transport support alone does not establish model modalities.
+    Task<HarnessProviderModelSupport> GetModelSupportAsync(
+        ProviderConfig provider, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        return Task.FromResult(new HarnessProviderModelSupport(SupportsImageToolResults, SupportsVideoToolResults));
+    }
 
     Task<HarnessTurnResult> ExecuteTurnAsync(
         ProviderConfig provider,

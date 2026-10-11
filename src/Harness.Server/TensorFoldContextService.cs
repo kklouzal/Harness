@@ -18,10 +18,15 @@ internal sealed class TensorFoldContextService(
         if (selected is null) return result;
         using var health = await SendAsync(provider, "health", null, cancellationToken);
         var context = ReadContext(health.RootElement);
-        var efforts = await thinkingDiscovery.ResolveReasoningEffortsAsync(
+        var profile = await thinkingDiscovery.ResolveProfileAsync(
             provider with { Model = selected.Id }, cancellationToken);
         return result.Select(model => model.Id == selected.Id
-            ? model with { ContextMaximum = context, SupportedReasoningEfforts = efforts }
+            ? model with
+            {
+                ContextMaximum = context,
+                SupportedReasoningEfforts = profile.ToolChatSelections,
+                ReasoningEffortAliases = profile.ToolChatReasoningEffortAliases
+            }
             : model).ToArray();
     }
 
@@ -68,11 +73,11 @@ internal sealed class TensorFoldContextService(
     internal async Task<int> CountPromptTokensAsync(
         ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice toolChoice, IReadOnlyList<HarnessToolDefinition> tools,
-        CancellationToken cancellationToken, string? reasoningEffort = null)
+        CancellationToken cancellationToken, string? reasoningEffort = null, int? thinkingTokenBudget = null)
     {
-        var control = reasoningEffort is null
-            ? await thinkingDiscovery.ResolveAsync(provider, cancellationToken)
-            : ThinkingControl.ReasoningEffort(reasoningEffort);
+        if (thinkingTokenBudget is < -1) throw new ArgumentOutOfRangeException(nameof(thinkingTokenBudget));
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
         var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             provider.Model, messages, stream: false, maxCompletionTokens: 1,
             toolChoice: toolChoice switch
@@ -81,7 +86,8 @@ internal sealed class TensorFoldContextService(
                 HarnessToolChoice.Required => "required",
                 _ => throw new ArgumentOutOfRangeException(nameof(toolChoice))
             }, tools: tools, thinkingControl: control,
-            thinkingTokenBudgetFieldName: "thinking_budget");
+            thinkingTokenBudget: thinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
+            thinkingProfile: profile, providerType: provider.Type);
         return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasVisualInput));
     }
 
@@ -89,13 +95,15 @@ internal sealed class TensorFoldContextService(
         ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessTextCompletionOptions? options, CancellationToken cancellationToken)
     {
-        var control = options?.EnableThinking is null ? null
-            : (await thinkingDiscovery.ResolveAsync(provider, cancellationToken)).ForRequest(options.EnableThinking);
+        if (options is not null) ProviderCompletionOptionsContract.ValidateMeasurement(options);
+        var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
+        var control = profile.Toggle.ForRequest(options?.EnableThinking);
         var payload = OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
             provider.Model, messages, 1, enableThinking: options?.EnableThinking,
             jsonSchema: options?.JsonSchema, function: options?.Function,
             thinkingControl: control, additionalFunction: options?.AdditionalFunction,
-            thinkingTokenBudget: options?.ThinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget");
+            thinkingTokenBudget: options?.ThinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
+            thinkingProfile: profile, providerType: provider.Type);
         return await CountAsync(provider, payload, cancellationToken);
     }
 
