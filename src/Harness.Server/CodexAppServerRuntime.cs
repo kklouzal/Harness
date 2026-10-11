@@ -194,9 +194,7 @@ internal sealed class CodexAppServerRuntime(
                         || model.SupportedReasoningEfforts.Any(option => option is null
                             || !ValidDefaultMetadataText(option.ReasoningEffort, 100))
                         || model.SupportedReasoningEfforts.Select(option => option.ReasoningEffort)
-                            .Distinct(StringComparer.Ordinal).Count() != model.SupportedReasoningEfforts.Count
-                        || !model.SupportedReasoningEfforts.Any(option => string.Equals(
-                            option.ReasoningEffort, model.DefaultReasoningEffort, StringComparison.Ordinal)))
+                            .Distinct(StringComparer.Ordinal).Count() != model.SupportedReasoningEfforts.Count)
                         throw new CodexAppServerProtocolException(
                             "Codex app-server returned invalid or duplicate model reasoning metadata.");
                     if (string.Equals(model.Id, selectedModel, StringComparison.Ordinal)

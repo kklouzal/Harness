@@ -223,6 +223,45 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Theory]
+    [InlineData("none", true)]
+    [InlineData("future", false)]
+    public async Task NativeCatalogDefaultDoesNotRequireMembershipInSelectableEfforts(string effort, bool emptyEfforts)
+    {
+        var factory = RuntimeFactory(async process =>
+        {
+            using var thread = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, thread, new
+            {
+                thread = new { id = "thread-native-default" },
+                model = "model-a",
+                cwd = "/workspace"
+            });
+            using var policy = await process.ReadClientMessageAsync();
+            Assert.Equal("config/read", policy.RootElement.GetProperty("method").GetString());
+            await ReplyAsync(process, policy, new { config = new { } });
+            using var catalog = await process.ReadClientMessageAsync();
+            Assert.Equal("model/list", catalog.RootElement.GetProperty("method").GetString());
+            var model = DefaultModel("model-a", effort);
+            if (emptyEfforts) model = model with { SupportedReasoningEfforts = [] };
+            // ModelPreset independently projects None as the default and its
+            // supported vector. The pinned open-string schema adds no relation.
+            await ReplyAsync(process, catalog, new { data = new[] { model }, nextCursor = (string?)null });
+            using var turn = await process.ReadClientMessageAsync();
+            Assert.Equal("turn/start", turn.RootElement.GetProperty("method").GetString());
+            Assert.Equal(effort, turn.RootElement.GetProperty("params").GetProperty("effort").GetString());
+            await ReplyAsync(process, turn, new
+            {
+                turn = new { id = "turn-native-default", status = "inProgress", items = Array.Empty<object>() }
+            });
+            await CompleteDefaultTurnAsync(process, "thread-native-default", "turn-native-default");
+            await process.ServerLifetime;
+        }, automaticDefaults: false);
+        await using var runtime = new CodexAppServerRuntime(new CodexAppServerClient(factory));
+        await runtime.ExecuteAsync(CodexAppServerLaunchOptions.Default, ClientInfo,
+            new CodexAppServerExecution("default", Model: "model-a"), timeout: TimeSpan.FromSeconds(5));
+    }
+
+    [Theory]
     [InlineData("none")]
     [InlineData("high")]
     [InlineData("ultra")]
@@ -256,7 +295,7 @@ public sealed partial class CodexAppServerClientTests
     [InlineData("blank-effort")]
     [InlineData("missing-model")]
     [InlineData("missing-default")]
-    [InlineData("wrong-default")]
+    [InlineData("blank-default")]
     [InlineData("duplicate-model")]
     [InlineData("ambiguous-alias")]
     [InlineData("bad-cursor")]
@@ -296,7 +335,7 @@ public sealed partial class CodexAppServerClientTests
                     {
                         "missing-model" or "bad-cursor" or "duplicate-cursor" or "page-limit" => [],
                         "missing-default" => [new { id = "selected", model = "selected", supportedReasoningEfforts = new[] { new { reasoningEffort = "low" } } }],
-                        "wrong-default" => [DefaultModel("selected", "unknown")],
+                        "blank-default" => [DefaultModel("selected", " ")],
                         "duplicate-model" => [DefaultModel("selected"), DefaultModel("selected")],
                         "ambiguous-alias" => [DefaultModel("one", name: "selected"), DefaultModel("two", name: "selected")],
                         "model-limit" => Enumerable.Range(0, 1_001).Select(value => (object)DefaultModel($"model-{value}")).ToArray(),
