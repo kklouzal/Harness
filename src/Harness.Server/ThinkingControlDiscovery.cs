@@ -93,7 +93,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         internal ProviderThinkingProfile? Profile;
     }
     private readonly object cacheLock = new();
-    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config), CacheEntry> cache = new();
+    private readonly Dictionary<(Guid Id, string Type, Uri? Url, string Model, string Config, TimeSpan DiscoveryBudget), CacheEntry> cache = new();
     private sealed class CacheEntry
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
@@ -221,7 +221,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         var configured = ReadConfiguredControl(provider);
         if (provider.Type is not (ProviderTypes.Vllm or ProviderTypes.LlamaCpp or ProviderTypes.TensorFold))
             return configured is null ? ProviderThinkingProfile.Unknown : ProviderThinkingProfiles.Configured(configured);
-        var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson);
+        var discoveryBudget = provider.RequestTimeout < ProbeTimeout ? provider.RequestTimeout : ProbeTimeout;
+        var key = (provider.Id, provider.Type, provider.BaseUrl, provider.Model, provider.ConfigurationJson, discoveryBudget);
         CacheEntry entry;
         lock (cacheLock)
         {
@@ -252,7 +253,7 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             {
                 if (entry.Initialized && clock.GetElapsedTime(entry.Timestamp) < entry.Lifetime) return entry.Profile;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-                timeout.CancelAfter(provider.RequestTimeout < ProbeTimeout ? provider.RequestTimeout : ProbeTimeout);
+                timeout.CancelAfter(discoveryBudget);
                 ProviderThinkingProfile profile;
                 try { profile = await DiscoverAsync(provider, timeout.Token); }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException

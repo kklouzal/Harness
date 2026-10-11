@@ -339,6 +339,45 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Null((await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
     }
 
+    [Fact]
+    public async Task IncreasedRequestTimeoutDoesNotReuseTimeoutDerivedUnknown()
+    {
+        var shortProbeEntered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var blocked = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var metadataRequests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, token) =>
+        {
+            if (request.Method == HttpMethod.Get)
+            {
+                if (Interlocked.Increment(ref metadataRequests) == 1)
+                {
+                    shortProbeEntered.TrySetResult();
+                    await blocked.Task.WaitAsync(token);
+                }
+                return Response(JsonSerializer.Serialize(new { chat_template = ProviderThinkingFixtures.Qwen3Template }));
+            }
+            return Response("{\"tokens\":[1]}");
+        }));
+        var shortDeadline = Provider(ProviderTypes.Vllm) with { RequestTimeout = TimeSpan.FromMilliseconds(10) };
+        var first = discovery.ResolveProfileAsync(shortDeadline, CancellationToken.None);
+        await shortProbeEntered.Task.WaitAsync(TimeSpan.FromSeconds(3));
+        Assert.Empty((await first).SupportedSelections);
+        Assert.Empty((await discovery.ResolveProfileAsync(shortDeadline with { }, CancellationToken.None)).SupportedSelections);
+        Assert.Equal(1, Volatile.Read(ref metadataRequests));
+
+        var longerDeadline = shortDeadline with { RequestTimeout = TimeSpan.FromSeconds(10) };
+        Assert.Equal(["off", "on"],
+            (await discovery.ResolveProfileAsync(longerDeadline, CancellationToken.None)).SupportedSelections);
+        Assert.Equal(2, Volatile.Read(ref metadataRequests));
+        Assert.Empty((await discovery.ResolveProfileAsync(shortDeadline, CancellationToken.None)).SupportedSelections);
+        Assert.Equal(["off", "on"],
+            (await discovery.ResolveProfileAsync(longerDeadline with { }, CancellationToken.None)).SupportedSelections);
+        Assert.Equal(["off", "on"],
+            (await discovery.ResolveProfileAsync(longerDeadline with { RequestTimeout = TimeSpan.FromSeconds(20) },
+                CancellationToken.None)).SupportedSelections);
+        Assert.Equal(2, Volatile.Read(ref metadataRequests));
+    }
+
     [Theory]
     [InlineData(-365)]
     [InlineData(365)]
