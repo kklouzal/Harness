@@ -119,6 +119,7 @@ internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpCl
                 "Embedding provider returned an invalid embedding response.");
         var results = new float[expectedCount][];
         var seen = new bool[expectedCount];
+        var actualDimensions = 0;
         foreach (var item in data.EnumerateArray())
         {
             if (item.ValueKind != JsonValueKind.Object
@@ -130,10 +131,13 @@ internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpCl
                 || embeddingValue.ValueKind != JsonValueKind.Array)
                 throw new ProviderProtocolException(
                     "Embedding provider returned an invalid embedding response.");
-            var actualDimensions = embeddingValue.GetArrayLength();
-            if (actualDimensions != expectedDimensions)
-                throw new EmbeddingDimensionMismatchException(actualDimensions, expectedDimensions);
-            var embedding = new float[expectedDimensions];
+            var dimensions = embeddingValue.GetArrayLength();
+            ProviderResultContract.ValidateEmbeddingDimensions(dimensions);
+            if (actualDimensions != 0 && dimensions != actualDimensions)
+                throw new ProviderProtocolException(
+                    "Embedding provider returned inconsistent embedding dimensions.");
+            actualDimensions = dimensions;
+            var embedding = new float[dimensions];
             var offset = 0;
             foreach (var value in embeddingValue.EnumerateArray())
             {
@@ -144,12 +148,16 @@ internal sealed partial class OpenAiEmbeddingTransport(IHttpClientFactory httpCl
                         "Embedding provider returned an invalid embedding component.");
                 embedding[offset++] = component;
             }
-            results[indexValue] = ProviderResultContract.ValidateEmbedding(embedding, expectedDimensions);
+            results[indexValue] = ProviderResultContract.ValidateEmbedding(embedding, dimensions);
             seen[indexValue] = true;
         }
         if (seen.Any(value => !value))
             throw new ProviderProtocolException(
                 "Embedding provider returned an incomplete embedding response.");
+        // A width observation can change durable provider/index configuration.
+        // Expose it only after the entire batch is valid with one usable width.
+        if (actualDimensions != expectedDimensions)
+            throw new EmbeddingDimensionMismatchException(actualDimensions, expectedDimensions);
         return results;
     }
 }

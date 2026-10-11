@@ -105,6 +105,38 @@ public sealed partial class MemoryStorePostgreSqlTests
         Assert.Equal((1, 2, "2"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
     }
 
+    [PostgreSqlTheory]
+    [InlineData(false, "[\"bad\",\"bad\"]")]
+    [InlineData(true, "[\"bad\",\"bad\"]")]
+    [InlineData(false, "[0,0]")]
+    [InlineData(true, "[0,0]")]
+    [InlineData(false, "[1e40,0]")]
+    [InlineData(true, "[1e40,0]")]
+    public async Task MalformedWidthChangeCannotAlterProviderOrInvalidateUsableVectors(
+        bool indexed, string vectorJson)
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var store = fixture.Store(new EmbeddingHandler(_ => [1, 0, 0]));
+        var source = await fixture.InsertMessageAsync(fixture.AgentA, fixture.ConversationA,
+            "user", "preserved embedding source");
+        if (indexed) await IndexAsync(fixture, store, source);
+        var handler = new ResponseHandler((_, _) => Task.FromResult(JsonResponse(
+            "{\"data\":[{\"index\":0,\"embedding\":" + vectorJson + "}]}")));
+
+        Assert.Equal(0, await SpaceGuard(handler).VerifyAsync(CancellationToken.None, fixture.OwnerA));
+
+        Assert.Equal((0, 3, "3"), await ReadEmbeddingSpaceAsync(fixture.OwnerA));
+        await store.EnqueueBackfillAsync(CancellationToken.None);
+        Assert.Equal(!indexed, await fixture.JobExistsAsync(source));
+        if (indexed)
+        {
+            Assert.Equal(3, (await fixture.ReadMemoryMetadataAsync(source)).Dimensions);
+            Assert.Equal(await fixture.ReadMemoryIdAsync(source),
+                Assert.Single(await store.SearchAsync(fixture.OwnerA, fixture.AgentA,
+                    "preserved", 10, CancellationToken.None)).Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task OwnerWithNothingIndexedOrQueuedIsNeitherProbedNorChanged()
     {
