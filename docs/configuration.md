@@ -27,7 +27,7 @@
 | `Compaction:BaseUrl` | `HARNESS_COMPACTION_BASE_URL` | optional one-time compaction-default import; absent/equivalent settings reuse chat, while a distinct endpoint/model/timeout creates a second record |
 | `Compaction:Model` | `HARNESS_COMPACTION_MODEL` | optional one-time compaction-default import model |
 | `Compaction:RequestTimeoutSeconds` | `HARNESS_COMPACTION_TIMEOUT_SECONDS` | optional one-time compaction-default import timeout, integer 1–600 |
-| `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair and whole-conversation maintenance trigger, integer 1–100 (default 70) |
+| `Compaction:TriggerPercentage` | `HARNESS_COMPACTION_TRIGGER_PERCENTAGE` | tool-pair and whole-conversation maintenance trigger, integer 1–100 (default 70); applied to measured tokens of the provider window, and to the separate UTF-8 transport safety net of the 8 MiB conversation text limit |
 | `Compaction:ProtectedSuffixTokens` | `HARNESS_COMPACTION_PROTECTED_SUFFIX_TOKENS` | recent transcript suffix protected from tool-pair and whole-conversation summarization, capped at 25% of live measured capacity, integer 1–1048576 (default 32768) |
 | `Compaction:ReservedCompletionTokens` | `HARNESS_COMPACTION_RESERVED_COMPLETION_TOKENS` | short tool-pair summary output bound, integer 1–131072 (default 1024); capped at 4096 for upgrade compatibility. Conversation summaries derive their separate output allowance from the runtime character targets |
 | `Compaction:ArchiveSummaryTargetCharacters` | `HARNESS_COMPACTION_ARCHIVE_SUMMARY_TARGET_CHARACTERS` | initial durable archive-summary target, integer 512–32768 (default 4096); later Settings saves persist in PostgreSQL |

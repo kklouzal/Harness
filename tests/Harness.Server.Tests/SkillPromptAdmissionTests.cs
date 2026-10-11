@@ -67,7 +67,7 @@ public sealed class SkillPromptAdmissionTests
     [Fact]
     public async Task RequiredGoalProjectionDropsOptionalGuidanceBeforeTransportOverflow()
     {
-        var user = HarnessMessage.User(new string('u', HarnessProviderLimits.MaxAggregateContextContentBytes - 6000));
+        var user = HarnessMessage.User(new string('u', HarnessProviderLimits.MaxConversationContextContentBytes - 6000));
         var optional = Guidance(4000, true);
         var goals = new GoalLedgerProjection(new string('g', 4000), 1);
         var prepared = await RunWorker.PreparePromptAsync(Provider(), [optional, user], HarnessToolChoice.Auto,
@@ -81,16 +81,21 @@ public sealed class SkillPromptAdmissionTests
         Assert.Equal(goals.Content, goal.Content);
         var projected = Assert.Single(GoalGuidance.ForProvider(prepared.Messages));
         Assert.Equal(goals.Content + "\n\n" + user.Content, projected.Content);
-        Assert.True(HarnessTranscript.MeasureUtf8(prepared.Messages) <= HarnessProviderLimits.MaxAggregateContextContentBytes);
+        Assert.True(HarnessTranscript.MeasureUtf8(prepared.Messages) <= HarnessProviderLimits.MaxConversationContextContentBytes);
     }
 
-    [Fact]
-    public void NativeTransportAdmissionAccountsForGuidanceCarrierSeparators()
+    // Deferred providers use the conversation text bound; native continuation
+    // keeps its 1 MiB history-injection bound.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void NativeTransportAdmissionAccountsForGuidanceCarrierSeparators(bool nativeContinuation)
     {
-        var user = HarnessMessage.User(new string('u', HarnessProviderLimits.MaxAggregateContextContentBytes - 10));
+        var limit = HarnessProviderLimits.ConversationContextContentBytes(nativeContinuation);
+        var user = HarnessMessage.User(new string('u', limit - 10));
         var optional = Guidance(10, true);
         List<HarnessMessage> messages = [optional, user];
-        RunWorker.DropOptionalSkillsForTransport(messages);
+        RunWorker.DropOptionalSkillsForTransport(messages, limit);
         Assert.Same(user, Assert.Single(messages));
     }
 

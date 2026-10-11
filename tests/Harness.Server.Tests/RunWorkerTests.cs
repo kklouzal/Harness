@@ -1196,22 +1196,26 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
-    [Fact]
-    public void AggregateContextLimit_AcceptsExactBytes_AndRejectsOneMoreMultibyteByte()
+    // The conversation transport bound is 8 MiB (sized for a 1,048,576-token
+    // window); native continuation keeps its 1 MiB history-injection bound.
+    [Theory]
+    [InlineData(HarnessProviderLimits.MaxConversationContextContentBytes, "8 MiB")]
+    [InlineData(HarnessProviderLimits.MaxNativeContextContentBytes, "1 MiB")]
+    public void AggregateContextLimit_AcceptsExactBytes_AndRejectsOneMoreMultibyteByte(int limit, string label)
     {
         var aggregateBytes = 0;
         HarnessTranscript.AddContextContentBytes(
             ref aggregateBytes,
-            new string('a', RunWorker.MaxAggregateContextContentBytes - 2));
-        HarnessTranscript.AddContextContentBytes(ref aggregateBytes, "¢");
-        Assert.Equal(RunWorker.MaxAggregateContextContentBytes, aggregateBytes);
+            new string('a', limit - 2), limit);
+        HarnessTranscript.AddContextContentBytes(ref aggregateBytes, "¢", limit);
+        Assert.Equal(limit, aggregateBytes);
 
         var exception = Assert.Throws<InvalidOperationException>(() =>
-            HarnessTranscript.AddContextContentBytes(ref aggregateBytes, "b"));
+            HarnessTranscript.AddContextContentBytes(ref aggregateBytes, "b", limit));
         Assert.Equal(
-            "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.",
+            $"Provider context exceeded the {label} aggregate UTF-8 content limit.",
             exception.Message);
-        Assert.Equal(RunWorker.MaxAggregateContextContentBytes, aggregateBytes);
+        Assert.Equal(limit, aggregateBytes);
     }
 
     [PostgreSqlFact]
@@ -5725,7 +5729,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         var fixture = await CreateFixture();
         try
         {
-            await AddOversizeContext(fixture.ConnectionString, fixture.ConversationId);
+            await AddOversizeContext(fixture.ConnectionString, fixture.ConversationId,
+                HarnessProviderLimits.MaxConversationContextContentBytes);
             var providerCalls = 0;
             using var client = new HttpClient(new StubHandler(_ =>
             {
@@ -5750,8 +5755,46 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(1, state.AssistantCount);
             Assert.DoesNotContain("unexpected", state.Messages);
             Assert.Equal(
-                "Provider context exceeded the 1 MiB aggregate UTF-8 content limit.",
+                "Provider context exceeded the 8 MiB aggregate UTF-8 content limit.",
                 await ReadRunError(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    // Native continuation injects rebuilt history in one 1 MiB app-server message;
+    // its transcript bound is unchanged by the larger deferred conversation bound.
+    [PostgreSqlFact]
+    public async Task NativeOversizeContextKeepsItsOneMebibyteBoundWithoutProviderCall()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            await AddOversizeContext(fixture.ConnectionString, fixture.ConversationId,
+                HarnessProviderLimits.MaxNativeContextContentBytes);
+            var providerCalls = 0;
+            var executor = new DelegateTurnExecutor((_, _, _) =>
+            {
+                providerCalls++;
+                throw new InvalidOperationException("The oversized native context reached the provider.");
+            });
+            using var client = new HttpClient(new StubHandler(_ =>
+                throw new InvalidOperationException("Codex run used the legacy HTTP transport.")));
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ExecuteClaimedRunAsync(
+                    fixture.ConnectionString,
+                    new LlamaCppSettings(new Uri("http://unused.invalid/"), "unused", TimeSpan.FromSeconds(30)),
+                    Workspace(fixture), client, claim,
+                    providerTurnExecutor: executor,
+                    providerCapabilities: ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution));
+
+            Assert.Equal(0, providerCalls);
+            Assert.Equal("Provider context exceeded the 1 MiB aggregate UTF-8 content limit.", exception.Message);
         }
         finally
         {
@@ -6464,7 +6507,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             cacheWritePromptTokens);
     }
 
-    private static async Task AddOversizeContext(string connectionString, Guid conversationId)
+    // Adds 20,000-byte messages until the transcript exceeds the given text bound.
+    private static async Task AddOversizeContext(string connectionString, Guid conversationId, int boundBytes)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync();
@@ -6474,7 +6518,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         var ownerUserId = (Guid)(await ownerCommand.ExecuteScalarAsync())!;
         await using var importer = await connection.BeginBinaryImportAsync(
             "COPY messages (id, owner_user_id, conversation_id, role, content, created_at) FROM STDIN (FORMAT BINARY)");
-        for (var index = 0; index < 53; index++)
+        for (var index = 0; index <= boundBytes / 20_000; index++)
         {
             await importer.StartRowAsync();
             await importer.WriteAsync(Guid.NewGuid());

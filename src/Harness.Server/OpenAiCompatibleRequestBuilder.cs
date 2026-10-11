@@ -52,7 +52,8 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["cache_prompt"] = cachePrompt;
         if (requestOptions.SlotId is int slotId)
             payload["id_slot"] = slotId;
-        return SerializeAndBound(payload, messages.Any(message => message.HasVisualInput));
+        return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
+            messages.Any(message => message.HasVisualInput));
     }
 
     internal static byte[] SerializeApplyTemplateRequest(
@@ -68,7 +69,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["tool_choice"] = ValidateToolChoice(toolChoice)
         };
         thinkingControl?.Apply(payload, true);
-        return SerializeAndBound(payload);
+        return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes);
     }
 
     internal static byte[] SerializeVllmTokenizeRequest(
@@ -88,13 +89,14 @@ internal static class OpenAiCompatibleRequestBuilder
             ["add_special_tokens"] = false
         };
         thinkingControl?.Apply(payload, true);
-        return SerializeAndBound(payload, messages.Any(message => message.HasVisualInput));
+        return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
+            messages.Any(message => message.HasVisualInput));
     }
 
     internal static byte[] SerializeVllmDetokenizeRequest(
         string model,
         IReadOnlyList<long> tokens) =>
-        SerializeAndBound(new { model, tokens });
+        SerializeAndBound(new { model, tokens }, HarnessProviderLimits.MaxProviderRequestBytes);
 
     internal static byte[] SerializePlainChatRequest(
         string model,
@@ -145,7 +147,7 @@ internal static class OpenAiCompatibleRequestBuilder
             };
         }
         AddPrivateFunction(payload, function, additionalFunction);
-        return SerializeAndBound(payload);
+        return SerializeAndBound(payload, HarnessProviderLimits.MaxProviderRequestBytes);
     }
 
     private static void AddThinkingTokenBudget(
@@ -234,10 +236,13 @@ internal static class OpenAiCompatibleRequestBuilder
         Encoder = System.Text.Encodings.Web.JavaScriptEncoder.UnsafeRelaxedJsonEscaping
     };
 
-    private static byte[] SerializeAndBound(object payload, bool images = false)
+    // Main-conversation requests carry the full transcript and use the conversation
+    // request bound (plus the visual allowance); private/auxiliary requests keep
+    // the ordinary provider request bound.
+    private static byte[] SerializeAndBound(object payload, int textMaximum, bool images = false)
     {
         var bytes = JsonSerializer.SerializeToUtf8Bytes(payload, images ? ImageJsonOptions : null);
-        var maximum = images ? HarnessProviderLimits.MaxVisualRequestBytes : HarnessProviderLimits.MaxProviderRequestBytes;
+        var maximum = images ? HarnessProviderLimits.MaxVisualRequestBytes : textMaximum;
         if (bytes.Length > maximum)
         {
             throw new InvalidOperationException($"Harness provider request exceeded the {maximum}-byte transport safety limit.");

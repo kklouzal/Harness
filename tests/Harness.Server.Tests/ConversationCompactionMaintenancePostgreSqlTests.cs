@@ -896,6 +896,10 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
     public Task BytePressureRejectsAnIndivisibleOversizedContentBatchWithoutSummarizing()
         => VerifyBytePressureBatchAsync(oversizedContent: true);
 
+    // Sized against the 8 MiB conversation text bound: the protected batch's tool
+    // arguments alone exceed it, while its content does so only when oversized.
+    private const int BytePressureCalls = 160;
+
     private static async Task VerifyBytePressureBatchAsync(bool oversizedContent)
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -933,9 +937,10 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                            repeat('r', @result_length),
                            'inspect', 'succeeded', '', '', 0,
                            clock_timestamp(), clock_timestamp(), clock_timestamp()
-                    FROM conversations c CROSS JOIN generate_series(1, 20) n
+                    FROM conversations c CROSS JOIN generate_series(1, @calls) n
                     WHERE c.id=@conversation;
                     """, connection);
+                insert.Parameters.AddWithValue("calls", BytePressureCalls);
                 insert.Parameters.AddWithValue("provider", provider.Id);
                 insert.Parameters.AddWithValue("model", provider.Model);
                 insert.Parameters.AddWithValue("owner", owner.Id);
@@ -943,11 +948,11 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 insert.Parameters.AddWithValue("run", runId);
                 insert.Parameters.AddWithValue("turn", Guid.NewGuid());
                 insert.Parameters.AddWithValue("result_length", oversizedContent ? 55_000 : 20_000);
-                Assert.Equal(21, await insert.ExecuteNonQueryAsync());
+                Assert.Equal(BytePressureCalls + 1, await insert.ExecuteNonQueryAsync());
             }
             var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
-                new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 2_000_000,
-                    HarnessProviderLimits.MaxAggregateContextContentBytes, "utf8_bytes", null, false),
+                new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 12_000_000,
+                    HarnessProviderLimits.MaxConversationContextContentBytes, "utf8_bytes", null, false),
                 CancellationToken.None);
             Assert.Empty(plugin.PromptCounts);
             if (oversizedContent)
@@ -970,32 +975,221 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 Assert.True(reader.IsDBNull(0));
                 Assert.Equal("old-thread", reader.GetString(1));
                 Assert.Equal(0, reader.GetInt64(2));
-                Assert.Equal(20, reader.GetInt64(3));
-                Assert.Equal(1_100_000, reader.GetInt64(4));
+                Assert.Equal(BytePressureCalls, reader.GetInt64(3));
+                Assert.Equal(BytePressureCalls * 55_000L, reader.GetInt64(4));
                 Assert.Equal(7, reader.GetInt64(5));
             }
             else
             {
                 Assert.Equal("compacted", result.Status);
                 Assert.Equal("utf8_bytes", result.UsageUnit);
-                Assert.True(result.UsageAfter > HarnessProviderLimits.MaxAggregateContextContentBytes);
+                Assert.True(result.UsageAfter > HarnessProviderLimits.MaxConversationContextContentBytes);
                 Assert.True(result.UsageAfter < result.UsageBefore);
                 Assert.Single(plugin.CompletionSources);
+                // The byte path records the transport bound it was measured against.
+                await using (var connection = new NpgsqlConnection(connectionString))
+                {
+                    await connection.OpenAsync();
+                    await using var record = new NpgsqlCommand("""
+                        SELECT context_usage_unit, context_maximum_tokens FROM conversation_compactions
+                        WHERE conversation_id=@conversation AND status='succeeded'
+                        """, connection);
+                    record.Parameters.AddWithValue("conversation", conversationId);
+                    await using var reader = await record.ExecuteReaderAsync();
+                    Assert.True(await reader.ReadAsync());
+                    Assert.Equal("utf8_bytes", reader.GetString(0));
+                    Assert.Equal(HarnessProviderLimits.MaxConversationContextContentBytes, Convert.ToInt64(reader.GetValue(1)));
+                    Assert.False(await reader.ReadAsync());
+                }
                 var contextService = new ConversationContextService(
                     configuration, adapters, new ProviderPluginDescriptorCatalog(adapters));
                 Assert.NotNull(await contextService.EstimateAsync(
                     conversationId, owner.Id, null, CancellationToken.None));
                 var transcript = plugin.LastCountedMessages!;
-                Assert.True(HarnessTranscript.MeasureUtf8(transcript) > HarnessProviderLimits.MaxAggregateContextContentBytes);
+                Assert.True(HarnessTranscript.MeasureUtf8(transcript) > HarnessProviderLimits.MaxConversationContextContentBytes);
                 Assert.True(transcript.Sum(message => Encoding.UTF8.GetByteCount(message.Content ?? ""))
-                    < HarnessProviderLimits.MaxAggregateContextContentBytes);
+                    < HarnessProviderLimits.MaxConversationContextContentBytes);
                 var calls = transcript.SelectMany(message => message.ToolCalls).ToArray();
-                Assert.Equal(20, calls.Length);
+                Assert.Equal(BytePressureCalls, calls.Length);
                 Assert.All(calls, call => Assert.InRange(Encoding.UTF8.GetByteCount(call.ArgumentsJson), 50_000, 65_535));
-                Assert.Equal(20, transcript.Count(message => message.Kind == HarnessMessageKind.ToolResult));
+                Assert.Equal(BytePressureCalls, transcript.Count(message => message.Kind == HarnessMessageKind.ToolResult));
             }
         }
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    // A 1,048,576-token window at a realistic 4 bytes per token: about 3 MiB of
+    // history crosses the 70% token trigger. Maintenance must measure it in
+    // tokens, summarize the eligible prefix in admissible fragments, keep the
+    // protected suffix, and leave usage well below the trigger without rework.
+    [PostgreSqlFact]
+    public async Task LargeTranscriptTokenCompactionChunksAdmissibleSummariesAndConverges()
+    {
+        const int window = 1_048_576;
+        const int exchanges = 64;
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = CompactionConfiguration(
+            connectionString, $"large-token-{Guid.NewGuid():N}", "Large token owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: window, bytesPerToken: 4);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings();
+            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance);
+            var conversationId = Guid.NewGuid();
+            var runId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO agents (id, owner_user_id, name, system_prompt)
+                    VALUES (@agent, @owner, 'Large history agent', 'Follow the durable requirements.');
+                    INSERT INTO conversations (id, owner_user_id, agent_id, title, provider_id, selected_model)
+                    VALUES (@conversation, @owner, @agent, 'Large history', @provider, @model);
+                    INSERT INTO messages (id, owner_user_id, conversation_id, role, content, created_at)
+                    SELECT gen_random_uuid(), @owner, @conversation, role,
+                           CASE WHEN role = 'user'
+                               THEN 'REQUEST_' || lpad(n::text, 3, '0') || ' ' || repeat('Update the parser and keep the tests passing. ', 20)
+                               ELSE 'EXCHANGE_' || lpad(n::text, 3, '0') || ' ' || repeat('The build output and edited file contents follow for review. ', 790)
+                           END,
+                           clock_timestamp() - make_interval(secs => (@exchanges - n) * 2 + CASE WHEN role = 'user' THEN 2 ELSE 1 END)
+                    FROM generate_series(1, @exchanges) n CROSS JOIN (VALUES ('user'), ('assistant')) AS roles(role);
+                    INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at)
+                    VALUES (@run, @owner, @conversation, 'running', clock_timestamp());
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
+                    VALUES (gen_random_uuid(), @owner, @conversation, @run, 0, 'user',
+                            'Continue with the newest verbatim request.');
+                    """, connection);
+                command.Parameters.AddWithValue("agent", Guid.NewGuid());
+                command.Parameters.AddWithValue("owner", owner.Id);
+                command.Parameters.AddWithValue("conversation", conversationId);
+                command.Parameters.AddWithValue("provider", provider.Id);
+                command.Parameters.AddWithValue("model", provider.Model);
+                command.Parameters.AddWithValue("run", runId);
+                command.Parameters.AddWithValue("exchanges", exchanges);
+                await command.ExecuteNonQueryAsync();
+            }
+            var trigger = ConversationCompactionPlanner.TriggerTokens(window, policy.TriggerPercentage);
+
+            var result = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                new ContextRequestMeasurement(1, DateTimeOffset.UtcNow, 800_000, window, "tokens", 16, true),
+                CancellationToken.None);
+
+            Assert.Equal("compacted", result.Status);
+            Assert.Equal("tokens", result.UsageUnit);
+            Assert.True(result.UsageBefore >= trigger, $"Compaction began at {result.UsageBefore} tokens.");
+            Assert.True(result.UsageAfter < trigger / 4, $"Compaction left {result.UsageAfter} tokens.");
+            Assert.True(result.ProtectedSuffixUsage >= policy.ProtectedSuffixTokens);
+            // The multi-MiB prefix exceeds the summarizer's 1 MiB source bound, so
+            // it is summarized in independently admitted chronological fragments.
+            Assert.True(plugin.CompletionSources.Count > 1);
+            Assert.All(plugin.CompletionSources, source => Assert.True(
+                Encoding.UTF8.GetByteCount(source) <= ProviderCompactionService.MaxSourceTranscriptBytes + 4096));
+            Assert.Contains(plugin.CompletionSources, source => source.Contains("EXCHANGE_001 ", StringComparison.Ordinal));
+            var projected = plugin.LastCountedMessages!;
+            Assert.DoesNotContain(projected, message => message.Content?.Contains("EXCHANGE_001 ", StringComparison.Ordinal) == true);
+            Assert.Contains(projected, message => message.Content?.StartsWith($"EXCHANGE_{exchanges:D3} ", StringComparison.Ordinal) == true);
+            Assert.Contains(projected, message => message.Content == "Continue with the newest verbatim request.");
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                await using var record = new NpgsqlCommand("""
+                    SELECT context_usage_unit, context_maximum_tokens FROM conversation_compactions
+                    WHERE conversation_id=@conversation AND status='succeeded'
+                    """, connection);
+                record.Parameters.AddWithValue("conversation", conversationId);
+                await using var reader = await record.ExecuteReaderAsync();
+                Assert.True(await reader.ReadAsync());
+                Assert.Equal("tokens", reader.GetString(0));
+                Assert.Equal(window, Convert.ToInt64(reader.GetValue(1)));
+                Assert.False(await reader.ReadAsync());
+            }
+
+            // The next boundary measures the compacted request below the trigger and
+            // does not plan or summarize again.
+            var completions = plugin.CompletionSources.Count;
+            var again = await maintenance.MaintainAtBoundaryAsync(owner.Id, conversationId, runId, provider,
+                new ContextRequestMeasurement(2, DateTimeOffset.UtcNow, result.UsageAfter!.Value, window, "tokens", 16, true),
+                CancellationToken.None);
+            Assert.Equal("not_needed", again.Status);
+            Assert.Equal(completions, plugin.CompletionSources.Count);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    // Native continuation has no tokenizer: its maintenance keeps the labeled UTF-8
+    // storage-pressure maximum of 1 MiB, unaffected by the deferred text bound.
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeStoragePressureKeepsItsOneMebibyteByteMaximum(bool aboveTrigger)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = CompactionConfiguration(
+            connectionString, $"native-pressure-{Guid.NewGuid():N}", "Native pressure owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 1_048_576, summaryContextMaximum: 1_048_576);
+            var native = provider with { Type = NativePressurePlugin.Type };
+            var adapters = new ProviderAdapterCatalog([plugin, new NativePressurePlugin()]);
+            var policy = new CompactionPolicySettings();
+            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance);
+            // 70% of 1 MiB is 734,004 bytes.
+            var historyBytes = aboveTrigger ? 800_000 : 600_000;
+            var (conversationId, runId) = await InsertConversationHistoryAsync(connectionString, owner.Id,
+                historyRepetitions: historyBytes / (6 * OlderRequirement.Length));
+
+            await maintenance.TryMaintainConversationAsync(owner.Id, conversationId, runId, native, CancellationToken.None);
+
+            Assert.Empty(plugin.PromptCounts);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var record = new NpgsqlCommand("""
+                SELECT context_usage_unit, context_tokens_before, context_maximum_tokens FROM conversation_compactions
+                WHERE conversation_id=@conversation AND status='succeeded'
+                """, connection);
+            record.Parameters.AddWithValue("conversation", conversationId);
+            await using var reader = await record.ExecuteReaderAsync();
+            Assert.Equal(aboveTrigger, await reader.ReadAsync());
+            if (!aboveTrigger)
+            {
+                Assert.Empty(plugin.CompletionSources);
+                return;
+            }
+            Assert.Equal("utf8_bytes", reader.GetString(0));
+            Assert.True(Convert.ToInt64(reader.GetValue(1)) >= 734_004);
+            Assert.Equal(HarnessProviderLimits.MaxNativeContextContentBytes, Convert.ToInt64(reader.GetValue(2)));
+            Assert.Equal(1_048_576, HarnessProviderLimits.MaxNativeContextContentBytes);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
+    private sealed class NativePressurePlugin : IProviderPlugin, IProviderNativeContinuationCapability,
+        IProviderInlineToolExecutionCapability, IProviderChatCapability, IProviderTurnExecutor
+    {
+        internal const string Type = "native-pressure";
+        public ProviderPluginDescriptor Descriptor { get; } = new(Type, "Native pressure",
+            ProviderCapabilities.Chat | ProviderCapabilities.NativeContinuation | ProviderCapabilities.Tools | ProviderCapabilities.InlineToolExecution, []);
+        public string ProviderType => Type;
+        public IProviderTurnExecutor TurnExecutor => this;
+        public Task<HarnessTurnResult> ExecuteTurnAsync(ProviderConfig provider, HarnessTurnRequest request,
+            CancellationToken cancellationToken) => throw new InvalidOperationException("Maintenance must not execute chat turns.");
+        public Task<string> GetContinuationScopeAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
+            Task.FromResult("scope");
     }
 
     [PostgreSqlFact]
@@ -1234,7 +1428,8 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         int limitedContextMaximum = 200,
         int contextMaximum = 200,
         int? measurementLimit = null,
-        int? summaryContextMaximum = null) :
+        int? summaryContextMaximum = null,
+        int bytesPerToken = 10) :
         IProviderPlugin,
         IProviderPromptMetricsCapability,
         IProviderTextCompletionCapability
@@ -1287,7 +1482,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 throw new ProviderContextDiagnosticException("Native template rejected a request without a user query.");
             BeforePromptCount?.Invoke(messages);
             LastCountedMessages = messages.ToArray();
-            var count = Count(messages);
+            var count = Count(messages, bytesPerToken);
             PromptCounts.Add(count);
             return Task.FromResult(count);
         }
@@ -1311,9 +1506,9 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             CancellationToken cancellationToken)
         {
             HarnessTranscript.Validate(messages);
-            if (MeasurementLimit is int limit && Count(messages) > limit)
+            if (MeasurementLimit is int limit && Count(messages, bytesPerToken) > limit)
                 throw new ProviderPromptMeasurementTooLargeException("Test measurement response exceeded its limit.");
-            return Task.FromResult(Count(messages));
+            return Task.FromResult(Count(messages, bytesPerToken));
         }
 
         public async Task<HarnessTextCompletion> CompleteNonStreamingAsync(
@@ -1325,7 +1520,7 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
             HarnessPromptCaching promptCaching,
             CancellationToken cancellationToken)
         {
-            var prompt = Count(messages);
+            var prompt = Count(messages, bytesPerToken);
             CompletionBudgets.Add((prompt, maxCompletionTokens));
             LastCompletionSource = messages.Last().Content;
             CompletionSources.Add(LastCompletionSource!);
@@ -1337,14 +1532,14 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
                 new HarnessTextUsage(prompt, completion, prompt + completion));
         }
 
-        internal static int Count(IReadOnlyList<HarnessMessage> messages)
+        internal static int Count(IReadOnlyList<HarnessMessage> messages, int bytesPerToken = 10)
         {
             var bytes = messages.Sum(message =>
                 Encoding.UTF8.GetByteCount(message.Content ?? "")
                 + Encoding.UTF8.GetByteCount(message.ToolCallId ?? "")
                 + message.ToolCalls.Sum(call => Encoding.UTF8.GetByteCount(
                     call.CallId + call.Name + call.ArgumentsJson)));
-            return 1 + (bytes + 9) / 10;
+            return 1 + (bytes + bytesPerToken - 1) / bytesPerToken;
         }
     }
 }

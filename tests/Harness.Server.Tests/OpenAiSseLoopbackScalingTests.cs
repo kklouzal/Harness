@@ -142,7 +142,7 @@ public sealed class OpenAiSseLoopbackScalingTests(ITestOutputHelper output)
                 Assert.StartsWith("POST /v1/chat/completions HTTP/1.1\r\n", text, StringComparison.Ordinal);
                 var lengthHeader = Assert.Single(text.Split("\r\n"), line => line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase));
                 var length = int.Parse(lengthHeader[(lengthHeader.IndexOf(':') + 1)..], System.Globalization.CultureInfo.InvariantCulture);
-                Assert.InRange(length, 1, HarnessProviderLimits.MaxProviderRequestBytes);
+                Assert.InRange(length, 1, HarnessProviderLimits.MaxConversationRequestBytes);
                 var request = new byte[length];
                 await stream.ReadExactlyAsync(request, stop.Token);
                 using var document = JsonDocument.Parse(request);

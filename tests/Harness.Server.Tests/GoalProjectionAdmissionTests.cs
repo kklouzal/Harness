@@ -57,7 +57,7 @@ public sealed class GoalProjectionAdmissionTests
     [Fact]
     public async Task NativeGoalTransportOverflowOmitsOnlyGoalEnvelope()
     {
-        var user = HarnessMessage.User(new string('u', HarnessProviderLimits.MaxAggregateContextContentBytes - 10));
+        var user = HarnessMessage.User(new string('u', HarnessProviderLimits.MaxConversationContextContentBytes - 10));
         var warnings = 0;
         var prepared = await RunWorker.ProjectGoalLedgerForPromptAsync([user],
             new(new string('g', 100), 1), _ => { warnings++; return Task.CompletedTask; });
@@ -70,7 +70,7 @@ public sealed class GoalProjectionAdmissionTests
     {
         var warnings = 0;
         await Assert.ThrowsAsync<InvalidOperationException>(() => RunWorker.ProjectGoalLedgerForPromptAsync(
-            [HarnessMessage.User(new string('u', HarnessProviderLimits.MaxAggregateContextContentBytes + 1))],
+            [HarnessMessage.User(new string('u', HarnessProviderLimits.MaxConversationContextContentBytes + 1))],
             new("goal", 1), _ => { warnings++; return Task.CompletedTask; }));
         Assert.Equal(0, warnings);
     }

@@ -27,9 +27,11 @@ internal sealed class OpenAiCompatibleContextService
     internal const int MaxMetadataResponseBytes = 262_144;
     internal const int MaxTemplateResponseBytes = HarnessProviderLimits.MaxProviderResponseBytes;
     // Whole-context measurement precedes chunk selection. Token-ID arrays can be
-    // substantially larger than the bounded transcript; summary admission retains
-    // the smaller budget so it can select smaller chunks instead.
-    internal const int MaxContextMeasurementResponseBytes = 8 * MaxTemplateResponseBytes;
+    // substantially larger than the bounded transcript (about 4.5 response bytes
+    // per Qwen token were measured), so this admits any conversation transcript
+    // within its text bound down to about 1.1 bytes per token. Summary admission
+    // retains the smaller budget so it can select smaller chunks instead.
+    internal const int MaxContextMeasurementResponseBytes = 4 * HarnessProviderLimits.MaxConversationContextContentBytes;
     private static readonly TimeSpan CapabilityTimeout = TimeSpan.FromSeconds(2);
     private const string RuntimeProbeBaseInstruction =
         "Harness runtime-system-message capability probe base instruction.";
@@ -527,7 +529,7 @@ internal sealed class OpenAiCompatibleContextService
             templateTimeout.CancelAfter(provider.RequestTimeout);
             var rendered = await ApplyTemplateAsync(provider, messages, toolChoice, templateTimeout.Token, tools, thinkingControl);
             return await TokenizeAsync(provider, rendered, templateTimeout.Token,
-                MaxContextMeasurementResponseBytes);
+                HarnessProviderLimits.MaxConversationRequestBytes, MaxContextMeasurementResponseBytes);
         }
         catch (ProviderContextUnavailableException)
         {
@@ -566,6 +568,9 @@ internal sealed class OpenAiCompatibleContextService
             (thinkingControl ?? ThinkingControl.Legacy).Apply(payload, enableThinking);
             OpenAiCompatibleRequestBuilder.AddPrivateFunction(payload, function, additionalFunction);
             var requestBytes = JsonSerializer.SerializeToUtf8Bytes(payload);
+            if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
+                throw new ProviderPromptMeasurementTooLargeException(
+                    "llama.cpp prompt-measurement request exceeded the provider request limit.");
             using var applied = await SendJsonAsync(
                 provider,
                 HttpMethod.Post,
@@ -581,7 +586,8 @@ internal sealed class OpenAiCompatibleContextService
                     "llama.cpp template rendering was unavailable.");
             }
 
-            return await TokenizeAsync(provider, ReadText(prompt), templateTimeout.Token);
+            return await TokenizeAsync(provider, ReadText(prompt), templateTimeout.Token,
+                HarnessProviderLimits.MaxProviderRequestBytes);
         }
         catch (ProviderContextUnavailableException)
         {
@@ -774,10 +780,10 @@ internal sealed class OpenAiCompatibleContextService
     }
 
     private async Task<int> TokenizeAsync(OpenAiCompatibleEndpoint provider, string content,
-        CancellationToken cancellationToken, int maxResponseBytes = MaxTemplateResponseBytes)
+        CancellationToken cancellationToken, int maxRequestBytes, int maxResponseBytes = MaxTemplateResponseBytes)
     {
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new { content, add_special = true });
-        if (requestBytes.Length > HarnessProviderLimits.MaxProviderRequestBytes)
+        if (requestBytes.Length > maxRequestBytes)
         {
             throw new ProviderPromptMeasurementTooLargeException("llama.cpp token-count request exceeded the provider request limit.");
         }
@@ -832,7 +838,9 @@ internal sealed class OpenAiCompatibleContextService
         using var request = new HttpRequestMessage(method, new Uri(provider.BaseUrl, endpoint));
         if (requestBytes is not null)
         {
-            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxVisualRequestBytes : HarnessProviderLimits.MaxProviderRequestBytes;
+            // Backstop only: each request kind is first bounded where it is built
+            // (main-conversation or private/auxiliary request bound).
+            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxVisualRequestBytes : HarnessProviderLimits.MaxConversationRequestBytes;
             if (promptMeasurement && requestBytes.Length > maximumRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
                     $"{providerLabel} prompt-measurement request exceeded the provider request limit.");

@@ -61,7 +61,8 @@ image URLs; Harness's data URL input does not require it. Model/API support stil
 available input modalities. The audited Flash-Next CUDA frontend accepts at most two video clips,
 64 MiB per clip and 96 MiB total, sampling at 2 fps up to 256 frames. Video decoding requires
 PyAV. These native limits apply during both exact counting and generation.
-Harness also applies its existing 32 MiB serialized visual-request limit, including data URL encoding.
+Harness also applies its 60 MiB serialized visual-request limit (the 32 MiB conversation request limit plus
+28 MiB of encoded media, including data URL encoding), below the handler's 96 MiB request-body limit.
 
 Stock TensorFold 0.6.1 has **no tool-aware tokenization or template API**: `/tokenize` and
 `/v1/tokenize` are absent. No launch flag adds exact prompt counting. Harness supplies a

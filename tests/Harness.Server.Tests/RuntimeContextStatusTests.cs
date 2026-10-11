@@ -99,7 +99,7 @@ public sealed class RuntimeContextStatusTests
         IReadOnlyList<HarnessMessage> messages =
         [
             HarnessMessage.Instruction(new string(
-                'a', HarnessProviderLimits.MaxAggregateContextContentBytes - user.Length)),
+                'a', HarnessProviderLimits.MaxConversationContextContentBytes - user.Length)),
             HarnessMessage.User(user)
         ];
 
