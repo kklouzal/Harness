@@ -7,7 +7,7 @@ using System.Text.Json;
 internal static class FeatureEndpoints
 {
     private const int MaxAgentNameLength = 100;
-    private const int MaxSystemPromptBytes = 32 * 1024;
+    internal const int MaxSystemPromptBytes = 48 * 1024;
     private const int MaxConversationTitleLength = 200;
     private const int MaxMessageLength = 20_000;
     private const int MaxTurnRequestIdLength = 200;
@@ -963,7 +963,7 @@ internal static class FeatureEndpoints
 
         if (request.SystemPrompt is null || !TextBounds.IsPersistable(request.SystemPrompt) || System.Text.Encoding.UTF8.GetByteCount(request.SystemPrompt) > MaxSystemPromptBytes)
         {
-            return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes (32 KiB).");
+            return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes ({MaxSystemPromptBytes / 1024} KiB).");
         }
 
         const string sql = """
@@ -1005,7 +1005,7 @@ internal static class FeatureEndpoints
 
         if (request.SystemPrompt is null || !TextBounds.IsPersistable(request.SystemPrompt) || System.Text.Encoding.UTF8.GetByteCount(request.SystemPrompt) > MaxSystemPromptBytes)
         {
-            return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes (32 KiB).");
+            return Invalid($"System prompt is required and must not exceed {MaxSystemPromptBytes} UTF-8 bytes ({MaxSystemPromptBytes / 1024} KiB).");
         }
 
         const string sql = """

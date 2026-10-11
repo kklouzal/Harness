@@ -22,7 +22,7 @@ test('agent draft dirtiness compares both persisted editable fields exactly', ()
 
 
 test('agent prompt limit counts UTF-8 bytes rather than characters or UTF-16 units', () => {
-  assert.equal(AGENT_SYSTEM_PROMPT_MAX_BYTES, 32768)
+  assert.equal(AGENT_SYSTEM_PROMPT_MAX_BYTES, 49152)
   assert.equal(agentSystemPromptBytes(''), 0)
   for (const [character, bytes] of [['a', 1], ['é', 2], ['界', 3], ['😀', 4]] as const) {
     const count = Math.floor(AGENT_SYSTEM_PROMPT_MAX_BYTES / bytes)
