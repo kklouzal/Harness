@@ -24,6 +24,7 @@ import {
   WorkspaceRail,
   WorkspaceSurfaceHeader,
   ConfirmButton,
+  CountBadge,
   compactByteCount,
 } from './AppPrimitives.tsx'
 import type { SettingsController } from './SettingsWorkspace.tsx'
@@ -62,9 +63,10 @@ function SettingsRail({ settings, channelSettings }: { settings: SettingsControl
   return (
       <WorkspaceRail label="Settings navigation">
     <WorkspaceHeader
-      actions={<span className="count-badge" aria-label={settingsRegistry === 'providers'
-        ? `${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`
-        : `${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`}>{settingsRegistry === 'providers' ? providers.length : channelSettings.accountCount}</span>}
+      actions={settingsRegistry === 'providers'
+        ? <CountBadge count={providers.length} label={`${providers.length} ${providers.length === 1 ? 'provider' : 'providers'}`} />
+        : <CountBadge count={channelSettings.accountCount}
+          label={`${channelSettings.accountCount} channel ${channelSettings.accountCount === 1 ? 'account' : 'accounts'}`} />}
       eyebrow="Configure"
       title="Settings"
       titleId="settings-title"

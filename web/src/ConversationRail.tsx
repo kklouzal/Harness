@@ -2,7 +2,7 @@ import { memo, type FormEvent } from 'react'
 import type { Agent, Conversation } from './appTypes.ts'
 import type { PendingUserQuestion } from './notifications.ts'
 import { workspaceClasses, type WorkspaceViewId } from './viewArchitecture.ts'
-import { WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
+import { CountBadge, WorkspaceEmptyState, WorkspaceHeader, WorkspaceRail } from './AppPrimitives.tsx'
 
 type ConversationRailProps = {
   agents: Agent[]
@@ -50,7 +50,7 @@ export const ConversationRail = memo(function ConversationRail({
   return (
     <WorkspaceRail labelledBy="conversations-title">
       <WorkspaceHeader
-        actions={<span className="count-badge" aria-label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`}>{conversations.length}</span>}
+        actions={<CountBadge count={conversations.length} label={`${conversations.length} ${conversations.length === 1 ? 'conversation' : 'conversations'}`} />}
         title="Conversations"
         titleId="conversations-title"
       />

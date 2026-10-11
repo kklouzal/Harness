@@ -12,6 +12,7 @@ import { workspaceClasses } from './viewArchitecture.ts'
 import { api } from './appApi.ts'
 import type { Agent, MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
 import {
+  CountBadge,
   WorkspaceBody,
   WorkspaceContent,
   WorkspaceEmptyState,
@@ -66,7 +67,7 @@ export function MemoryWikiPanel({
           <WorkspaceHeader
             actions={<>
               {selectedAgent && <button disabled={wikiLoading} onClick={() => setWikiRefresh((value) => value + 1)} type="button">Refresh pages</button>}
-              <span className="count-badge" aria-label={`${wikiPages.length} loaded wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`}>{wikiPages.length}</span>
+              <CountBadge count={wikiPages.length} label={`${wikiPages.length} loaded wiki ${wikiPages.length === 1 ? 'page' : 'pages'}`} />
             </>}
             eyebrow={selectedAgent ? `Agent · ${selectedAgent.name}` : 'No agent selected'}
             title="Memory Wiki"

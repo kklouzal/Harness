@@ -21,6 +21,7 @@ import {
   WorkspaceRail,
   WorkspaceSurfaceHeader,
   ConfirmButton,
+  CountBadge,
 } from './AppPrimitives.tsx'
 import type { WorkspaceControls } from './workspaceControls.ts'
 
@@ -205,7 +206,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       rail={(
       <WorkspaceRail label="Agent directory">
         <WorkspaceHeader
-          actions={<span className="count-badge" aria-label={`${agents.length} ${agents.length === 1 ? 'agent' : 'agents'}`}>{agents.length}</span>}
+          actions={<CountBadge count={agents.length} label={`${agents.length} ${agents.length === 1 ? 'agent' : 'agents'}`} />}
           eyebrow="Workspace"
           title="Agents"
           titleId="agents-title"

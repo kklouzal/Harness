@@ -216,6 +216,12 @@ try {
       }
     })
 
+    await check('count badges read their full label, not a bare number', async () => {
+      const badge = page.locator('[data-view="chat"] .workspace-rail .count-badge')
+      assert.equal(await badge.locator('.visually-hidden').textContent(), '2 conversations')
+      assert.equal(await badge.locator('[aria-hidden="true"]').textContent(), '2')
+    })
+
     await check('historical run failures are rendered without live alert roles', async () => {
       await page.locator('.run-failure').first().waitFor()
       assert.equal(await page.locator('[data-transcript-history] [role="alert"]').count(), 0)
