@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { reconcileReadMembership, reconcileToolExecutions, retainCoveredMembership } from './appState.ts'
+import { reconcileReadMembership, reconcileToolExecutions, retainCoveredMembership, snapshotNeedsHistoryReconciliation } from './appState.ts'
 import { mergeOrdered } from './appApi.ts'
 import type { ConversationCompaction, ReasoningMessage } from './appTypes.ts'
 import { mergeHistoricalCompactions, reconcileCompactionSnapshot } from './compactionHistory.ts'
@@ -102,4 +102,31 @@ test('changed tool versions still advance to terminal output while newly acknowl
   const returned = [terminal]
   assert.deepEqual(reconcileReadMembership(reconcileToolExecutions(current, returned), current, returned,
     new Map([[initial.id, initial]])), [accepted, terminal])
+})
+
+test('a full read cannot resurrect a baseline row removed while its older response was pending', () => {
+  const removed = { id: 'removed', createdAt: stamp, content: 'old buffered row' }
+  const fresh = { id: 'fresh', createdAt: stamp, content: 'new server row' }
+  const current: typeof removed[] = [], returned = [removed, fresh]
+  assert.deepEqual(reconcileReadMembership(mergeOrdered(current, returned), current, returned,
+    new Map([[removed.id, removed]])), [fresh])
+})
+
+test('a complete old stream window requests a canonical read instead of proving a local acknowledgement deleted', () => {
+  const snapshot: Parameters<typeof snapshotNeedsHistoryReconciliation>[1] = {
+    conversationId: 'conversation', agentId: 'agent', messages: [], reasoningMessages: [], runs: [], toolExecutions: [],
+    execJobs: [], interactiveSessions: [], compactions: [], goalLedger: null,
+    coverage: { messagesComplete: true, reasoningComplete: true, runsComplete: true,
+      toolsComplete: true, compactionsComplete: true, historyComplete: true },
+  }
+  const acknowledged = { id: 'acknowledged', conversationId: 'conversation', runId: null, runSequence: null,
+    role: 'user' as const, content: 'accepted while a stream frame was pending', createdAt: stamp }
+  const current = { messages: [acknowledged], reasoningMessages: [], runs: [], toolExecutions: [] }
+  assert.equal(snapshotNeedsHistoryReconciliation(current, snapshot), true)
+  assert.equal(snapshotNeedsHistoryReconciliation(current, { ...snapshot, messages: [acknowledged] }), false)
+  assert.equal(snapshotNeedsHistoryReconciliation(current, { ...snapshot, coverage: {
+    ...snapshot.coverage!, messagesComplete: false, historyComplete: false,
+  } }), false)
+  const { coverage: _coverage, ...legacy } = snapshot
+  assert.equal(snapshotNeedsHistoryReconciliation(current, legacy), false)
 })
