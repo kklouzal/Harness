@@ -54,7 +54,7 @@ Each entry links the concrete registration. Request/response descriptions summar
 
 | Method and path | Input | Behavior | Source |
 |---|---|---|---|
-| `PUT /api/conversations/{conversationId}/provider-selection` | { providerId, model, reasoningEffort } | Validate and replace the owned idle conversation selection; use actual discovered/allowed values. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L70) |
+| `PUT /api/conversations/{conversationId}/provider-selection` | `{ providerId, model, reasoningEffort }` | Validate the requested model's thinking choices and replace the owned idle conversation selection; advertised aliases are saved as their canonical effort. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L80) |
 | `PUT /api/conversations/{conversationId}/provider/{providerId}` | empty | switches to an enabled owned provider (`204`); missing conversation/provider or not-owned resources return `404`; disabled providers or queued/running conversation work return `409` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L69) |
 | `GET /api/provider-plugins` | — | installed runtime-plugin descriptors `[{ type, displayName, capabilities, configurationFields, capabilityNames, supportedPurposes }]`; drives provider configuration and workflow eligibility without a duplicated browser-side provider table | [handler](../src/Harness.Server/Program.cs#L295) |
 | `GET /api/provider-plugins/{providerType}/authentication` | — | capability-driven plugin authentication status; authenticated reads reconcile managed provider records | [handler](../src/Harness.Server/ProviderAuthenticationEndpoints.cs#L9) |
@@ -85,8 +85,22 @@ Each entry links the concrete registration. Request/response descriptions summar
 | `GET /api/providers/{providerId}/authentication` | — | `{ authenticated, accountType, displayIdentifier, planType }` for providers advertising authentication; missing/not owned is `404`, unsupported or unavailable capability is `503` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L67) |
 | `GET /api/providers/{providerId}/capabilities` | — | numeric declared/verified/unavailable/unverified flags plus corresponding `*CapabilityNames` arrays and notes; generation and embedding are never probed merely to claim availability | [handler](../src/Harness.Server/FeatureEndpoints.cs#L68) |
 | `GET /api/providers/{providerId}/deletion-preview` | — | Affected idle selections and current removal preconditions; confirm against this state before deletion. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L46) |
-| `GET /api/providers/{providerId}/models` | — | Provider-backed bounded model discovery; capability/unavailable errors remain explicit. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L66) |
+| `GET /api/providers/{providerId}/models` | optional `model` query | Bounded model catalog with capabilities probed for the requested model, or the saved provider model when omitted; discovery does not change provider configuration. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L75) |
+| `POST /api/providers/model-catalog` | provider configuration form body | Discover models before saving a provider; probes the supplied model when present and uses the initial discovery placeholder only for an absent/empty model. | [handler](../src/Harness.Server/FeatureEndpoints.cs#L76) |
 | `GET /api/providers/{providerId}/status` | — | `{ providerId, status, metadata }`, where metadata is nullable and, when the plugin advertises prompt metrics, contains `{ capability: { status, contextMaximum }, compatibility: { status, detail } }`; missing/not owned is `404` | [handler](../src/Harness.Server/FeatureEndpoints.cs#L65) |
+
+The model-catalog `model` query must occur once and contain 1–500 UTF-16 code units,
+with no leading/trailing whitespace, NUL, or malformed Unicode. Invalid owned-provider
+queries return `400`; absent/foreign providers return `404`. The query changes only the
+capability-discovery snapshot, preserving the saved provider and the rest of the catalog.
+
+Each model's nullable `supportedReasoningEfforts` lists its canonical selectable levels.
+The optional nullable `reasoningEffortAliases` maps explicitly supported earlier values to
+those levels; it does not add dropdown choices. Conversation, channel-binding, and cron
+selection validate against the requested model and normalize advertised aliases before
+saving. A null `reasoningEffort` selects the provider/model default. See
+[thinking controls](providers.md#thinking-controls) for provider-specific discovery and
+request behavior.
 
 ### Agents, conversations and runs
 

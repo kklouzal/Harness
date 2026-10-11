@@ -114,7 +114,10 @@ internal sealed class ChannelCommandService(
             return Completed("command_provider_unavailable",
                 $"The selected Harness provider \"{discovered.Provider.Name}\" is disabled.");
 
-        var models = await TryListModelsAsync(discovered.Provider, cancellationToken);
+        var models = await TryListModelsAsync(discovered.Provider with
+        {
+            Model = receipt.Content ?? discovered.SelectedModel
+        }, cancellationToken);
         if (models is null)
             return Completed("command_provider_unavailable",
                 $"Current model: \"{discovered.SelectedModel}\". The provider model catalog is temporarily unavailable.");
@@ -129,11 +132,11 @@ internal sealed class ChannelCommandService(
                 $"Unknown model \"{receipt.Content}\". Available: {DisplayValues(models.Select(model => model.Id))}.");
 
         var outcome = await UpdateSelectionAsync(receipt, discovered, selected.Id,
-            selected.DefaultReasoningEffort, cancellationToken);
+            null, cancellationToken);
         return outcome switch
         {
             SelectionUpdateStatus.Updated => Completed("command_model_selected",
-                $"Harness model set to \"{selected.Id}\"; thinking {DisplayReasoning(selected.DefaultReasoningEffort)}."),
+                $"Harness model set to \"{selected.Id}\"; thinking {DisplayReasoning(null)}."),
             SelectionUpdateStatus.Busy => Completed("command_conversation_busy",
                 "The Harness conversation is still running. Stop it or wait before changing models."),
             SelectionUpdateStatus.Changed => Completed("command_selection_changed",
@@ -151,7 +154,8 @@ internal sealed class ChannelCommandService(
         if (!discovered.Provider.Enabled)
             return Completed("command_provider_unavailable",
                 $"The selected Harness provider \"{discovered.Provider.Name}\" is disabled.");
-        var models = await TryListModelsAsync(discovered.Provider, cancellationToken);
+        var models = await TryListModelsAsync(
+            discovered.Provider with { Model = discovered.SelectedModel }, cancellationToken);
         if (models is null)
             return Completed("command_provider_unavailable",
                 $"Current thinking: {DisplayReasoning(discovered.ReasoningEffort)}. The provider model catalog is temporarily unavailable.");
@@ -163,13 +167,14 @@ internal sealed class ChannelCommandService(
         var supported = model.SupportedReasoningEfforts ?? [];
         if (receipt.Content is null)
             return Completed("command_thinking_listed",
-                $"Current thinking: {DisplayReasoning(discovered.ReasoningEffort)}. " +
+                $"Current thinking: {DisplayReasoning(model.CanonicalReasoningEffort(discovered.ReasoningEffort))}. " +
                 $"Available: {(supported.Count == 0 ? "default only" : DisplayValues(supported.Append("default")))}.");
 
+        var requestedReasoning = model.CanonicalReasoningEffort(receipt.Content);
         var reasoning = string.Equals(receipt.Content, "default", StringComparison.OrdinalIgnoreCase)
-            ? model.DefaultReasoningEffort
+            ? null
             : supported.SingleOrDefault(value => string.Equals(
-                value, receipt.Content, StringComparison.Ordinal));
+                value, requestedReasoning, StringComparison.Ordinal));
         if (reasoning is null
             && !string.Equals(receipt.Content, "default", StringComparison.OrdinalIgnoreCase))
             return Completed("command_thinking_rejected",

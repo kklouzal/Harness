@@ -49,6 +49,14 @@ Text bindings use `single` or `subconversation` routing. A discovered thread/for
 
 `/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. Other commands use the installed command table and shared Core turn/state paths; registering a command must not also admit its message as ordinary text. No history import or remote administrative privilege is implied.
 
+`/model` lists models using the conversation's current selection; `/model exact-model-id`
+checks the requested model and resets thinking to **Provider default**. `/think` lists the
+current model's canonical levels, and `/think level` accepts only its advertised levels or
+explicitly advertised aliases. `/think default` clears the saved effort so the provider/model
+controls its default; it does not pin the catalog's current default level. These commands
+retain the original provider snapshot for race checks and reject selection changes while
+the authorized conversation has queued/running work.
+
 ## Replies, questions and semantic presentation
 
 Canonical text remains the fallback. Rich adapters can project bounded `ChannelMessagePresentation` sections rather than use provider-specific cards in Core. Tool output and full reasoning are not mirrored indiscriminately. Question controls refer to the exact pending question and are revalidated server-side; a stale card cannot answer a newer question.

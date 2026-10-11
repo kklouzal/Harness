@@ -181,7 +181,8 @@ internal static class CronJobEndpoints
         IReadOnlyList<ProviderModel> models;
         try
         {
-            models = await providerAdapters.ListModelsAsync(provider, cancellationToken);
+            models = await providerAdapters.ListModelsAsync(
+                provider with { Model = request.Model! }, cancellationToken);
         }
         catch (Exception exception) when (
             exception is UnsupportedProviderCapabilityException
@@ -200,16 +201,17 @@ internal static class CronJobEndpoints
             string.Equals(item.Id, request.Model, StringComparison.Ordinal));
         if (model is null)
             return Invalid("The selected model is not present in the provider model catalog.");
-        if (request.ReasoningEffort is not null
+        var reasoningEffort = model.CanonicalReasoningEffort(request.ReasoningEffort);
+        if (reasoningEffort is not null
             && (model.SupportedReasoningEfforts is null
                 || !model.SupportedReasoningEfforts.Contains(
-                    request.ReasoningEffort, StringComparer.Ordinal)))
+                    reasoningEffort, StringComparer.Ordinal)))
             return Invalid("The selected thinking level is not supported by the selected model.");
 
         return new(new CronJobInput(
             request.Prompt, request.IntervalSeconds, request.MaxRunDurationSeconds,
             request.Isolated, request.OneShot,
-            provider, request.Model!, request.ReasoningEffort), null);
+            provider, request.Model!, reasoningEffort), null);
     }
 
     private static CronValidationResult Invalid(string error, bool conflict = false) =>

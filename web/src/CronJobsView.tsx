@@ -15,6 +15,7 @@ import {
   type DurationParts,
 } from './cronJobs.ts'
 import {
+  canonicalReasoningEffort,
   decodeProviderModelCatalog,
   deriveProviderSelection,
   providerModelLabel,
@@ -241,18 +242,28 @@ export function CronJobsView({
     setCatalogLoading(false)
     setCatalogError(null)
     if (formMode === 'closed' || !selection?.providerId) return
+    const providerId = selection.providerId
+    const model = selection.model
     const controller = new AbortController()
     setCatalogLoading(true)
-    void request<unknown>(`/api/providers/${encodeURIComponent(selection.providerId)}/models`, {
+    void request<unknown>(`/api/providers/${encodeURIComponent(providerId)}/models?model=${encodeURIComponent(model)}`, {
       signal: controller.signal,
     }).then((value) => {
       if (controller.signal.aborted || generation !== catalogGeneration.current) return
       const loaded = decodeProviderModelCatalog(value)
+      if (loaded.providerId !== providerId) throw new Error('Provider model catalog returned for an unexpected provider.')
       setCatalog(loaded)
       if (loaded.availability !== 'available') return
       if (defaultSelectionOnCatalog.current) {
         setSelection(deriveProviderSelection(loaded, null))
         defaultSelectionOnCatalog.current = false
+      } else {
+        setSelection((current) => {
+          if (!current || current.providerId !== providerId || current.model !== model) return current
+          const reasoningEffort = canonicalReasoningEffort(
+            loaded.models.find((item) => item.id === model), current.reasoningEffort)
+          return reasoningEffort === current.reasoningEffort ? current : { ...current, reasoningEffort }
+        })
       }
     }).catch((reason) => {
       if (!controller.signal.aborted && generation === catalogGeneration.current) {
@@ -264,7 +275,7 @@ export function CronJobsView({
       }
     })
     return () => controller.abort()
-  }, [formMode, request, selection?.providerId])
+  }, [formMode, request, selection?.providerId, selection?.model])
 
   function openCreate() {
     editorGenerationRef.current += 1
@@ -325,7 +336,7 @@ export function CronJobsView({
     setSelection({
       providerId: selection.providerId,
       model: model.id,
-      reasoningEffort: model.defaultReasoningEffort ?? null,
+      reasoningEffort: null,
     })
     setError(null)
   }

@@ -475,6 +475,7 @@ internal static class FeatureEndpoints
 
     private static async Task<IResult> GetProviderModelsAsync(
         Guid providerId,
+        HttpRequest request,
         IProviderRegistryReader store,
         ProviderAdapterCatalog providerAdapters,
         CurrentIdentity currentIdentity,
@@ -483,9 +484,21 @@ internal static class FeatureEndpoints
         var provider = await store.GetAsync(currentIdentity.User.Id, providerId, cancellationToken);
         if (provider is null) return Results.NotFound();
 
+        var discoveryProvider = provider;
+        if (request.Query.TryGetValue("model", out var requestedModels))
+        {
+            if (requestedModels.Count != 1
+                || string.IsNullOrWhiteSpace(requestedModels[0])
+                || !TextBounds.IsPersistable(requestedModels[0]!)
+                || requestedModels[0]!.Length > ProviderConfig.MaxModelLength
+                || requestedModels[0] != requestedModels[0]!.Trim())
+                return Invalid("Model must contain 1 to 500 characters without leading or trailing whitespace.");
+            discoveryProvider = provider with { Model = requestedModels[0]! };
+        }
+
         try
         {
-            var models = (await providerAdapters.ListModelsAsync(provider, cancellationToken))
+            var models = (await providerAdapters.ListModelsAsync(discoveryProvider, cancellationToken))
                 .Select(ProviderModelResponse.FromProviderModel)
                 .ToArray();
 
@@ -506,7 +519,13 @@ internal static class FeatureEndpoints
         CancellationToken cancellationToken)
     {
         if (!providerPlugins.TryGet(request.Type, out var descriptor)) return Invalid("Provider type is not installed.");
-        var discoveryRequest = request with { Name = "Model discovery", Model = "model-discovery", Enabled = true, DisplayOrder = 0 };
+        var discoveryRequest = request with
+        {
+            Name = "Model discovery",
+            Model = string.IsNullOrEmpty(request.Model) ? "model-discovery" : request.Model,
+            Enabled = true,
+            DisplayOrder = 0
+        };
         if (!TryNormalizeProviderRequest(discoveryRequest, descriptor, out var input, out var error)) return Invalid(error!);
         var provider = new ProviderConfig(Guid.Empty, currentIdentity.User.Id, input!.Name, input.Type,
             input.BaseUrl is null ? null : new Uri(input.BaseUrl), input.Model,
@@ -781,13 +800,11 @@ internal static class FeatureEndpoints
             && !descriptor.Supports(ProviderCapabilities.ReasoningEffortSelection))
             return Invalid("This provider does not support reasoning-effort selection.");
 
-        IReadOnlyList<ProviderModelResponse> models;
+        IReadOnlyList<ProviderModel> models;
         try
         {
-            models = (await providerAdapters.ListModelsAsync(
-                    discoveredProvider, cancellationToken))
-                .Select(ProviderModelResponse.FromProviderModel)
-                .ToArray();
+            models = await providerAdapters.ListModelsAsync(
+                discoveredProvider with { Model = request.Model }, cancellationToken);
         }
         catch (Exception exception) when (ProviderCapabilityFailures.IsExpected(exception, cancellationToken))
         {
@@ -800,10 +817,11 @@ internal static class FeatureEndpoints
             string.Equals(model.Id, request.Model, StringComparison.Ordinal));
         if (selectedModel is null)
             return Invalid("The selected model is not present in the provider model catalog.");
-        if (request.ReasoningEffort is not null
+        var reasoningEffort = selectedModel.CanonicalReasoningEffort(request.ReasoningEffort);
+        if (reasoningEffort is not null
             && (selectedModel.SupportedReasoningEfforts is null
                 || !selectedModel.SupportedReasoningEfforts.Contains(
-                    request.ReasoningEffort, StringComparer.Ordinal)))
+                    reasoningEffort, StringComparer.Ordinal)))
             return Invalid("The selected reasoning effort is not supported by the selected model.");
 
         await using var connection = new NpgsqlConnection(configuration.GetConnectionString("Postgres"));
@@ -864,7 +882,7 @@ internal static class FeatureEndpoints
             command.Parameters.AddWithValue("provider", request.ProviderId);
             command.Parameters.AddWithValue("model", request.Model!);
             command.Parameters.Add("reasoning_effort", NpgsqlDbType.Text).Value =
-                (object?)request.ReasoningEffort ?? DBNull.Value;
+                (object?)reasoningEffort ?? DBNull.Value;
             command.Parameters.AddWithValue("owner", currentIdentity.User.Id);
             await using var reader = await command.ExecuteReaderAsync(cancellationToken);
             if (!await reader.ReadAsync(cancellationToken)) return Results.NotFound();
@@ -2574,7 +2592,8 @@ internal static class FeatureEndpoints
         IReadOnlyList<string>? SupportedReasoningEfforts,
         string? DefaultReasoningEffort,
         IReadOnlyList<string>? InputModalities,
-        bool? IsDefault)
+        bool? IsDefault,
+        IReadOnlyDictionary<string, string>? ReasoningEffortAliases)
     {
         internal static ProviderModelResponse FromProviderModel(ProviderModel model) =>
             new(
@@ -2586,7 +2605,8 @@ internal static class FeatureEndpoints
                 model.SupportedReasoningEfforts,
                 model.DefaultReasoningEffort,
                 model.InputModalities,
-                model.IsDefault);
+                model.IsDefault,
+                model.ReasoningEffortAliases);
     }
     private sealed record AgentResponse(Guid Id, Guid OwnerUserId, string Name, string SystemPrompt);
     private sealed record ConversationResponse(

@@ -396,12 +396,13 @@ export function ChannelSettings({
       return
     }
     const providerId = bindingDraft.providerId
+    const model = bindingDraft.model
     const controller = new AbortController()
     setProviderCatalog(null)
     setProviderCatalogLoading(true)
     setProviderCatalogError(null)
     void request<unknown>(
-      `/api/providers/${encodeURIComponent(providerId)}/models`,
+      `/api/providers/${encodeURIComponent(providerId)}/models${model ? `?model=${encodeURIComponent(model)}` : ''}`,
       { signal: controller.signal },
     ).then(decodeProviderModelCatalog).then((catalog) => {
       if (controller.signal.aborted || catalog.providerId !== providerId) return
@@ -411,7 +412,7 @@ export function ChannelSettings({
         return
       }
       setBindingDraft((current) => {
-        if (current.providerId !== providerId) return current
+        if (current.providerId !== providerId || current.model !== model) return current
         const selection = deriveProviderSelection(catalog, {
           providerId,
           model: current.model,
@@ -429,7 +430,7 @@ export function ChannelSettings({
       if (!controller.signal.aborted) setProviderCatalogLoading(false)
     })
     return () => controller.abort()
-  }, [showBindingForm, bindingDraft.providerId, request])
+  }, [showBindingForm, bindingDraft.providerId, bindingDraft.model, request])
 
   useEffect(() => {
     if (!active || !selectedAccountId) return

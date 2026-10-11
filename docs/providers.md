@@ -98,12 +98,14 @@ Build and verify that image before replacing a running container. No launch flag
 Required private-function submissions and ordinary tools use the native tool API and do not
 depend on JSON-schema grammar support.
 
-Harness discovers reasoning controls and selectable effort by comparing stable native token
-renderings through the launcher's endpoint. The template can map several protocol names to the
-same level; Harness advertises only distinct renderings instead of manufacturing choices.
-Counting and generation receive the same selected top-level `reasoning_effort`. Harness sends
-positive budgets as native `thinking_budget`, maps its unrestricted `-1` to native `0`, and
-disables thinking when Harness requests a zero budget.
+The launcher advertises the loaded template fingerprint, native thinking controls, canonical
+efforts, and reasoning replay facts. Harness validates those model-specific capabilities
+rather than treating arbitrary distinct template output as proof of a supported effort.
+For the pinned Qwen3.8 Flash-Next contract, earlier `minimal`, `high`, and `max` values map to
+canonical `low`, `xhigh`, and `xhigh`; the dropdown lists the canonical choices. Counting and
+generation apply the same selected mode. Harness sends positive budgets as native
+`thinking_budget`, maps its unrestricted `-1` to native `0`, and disables thinking when
+Harness requests a zero budget.
 
 TensorFold's prefix cache is engine-owned. Its API has no per-request reuse toggle, so Harness's
 background reuse switches do not disable it. Native
@@ -214,37 +216,41 @@ occupancy remains unknown.
 
 ## Thinking controls
 
-vLLM and llama.cpp discover thinking controls without generating responses. Harness can read
-`/tokenizer_info` when vLLM explicitly enables that optional metadata endpoint, and reads `/props`
-from llama.cpp. Discovery does not require vLLM's tokenizer-info endpoint: Harness also compares
-short `/tokenize` or `/apply-template` renders directly. Both on and off
-renders must repeat identically before a difference is accepted. Discovery tries known boolean
-controls, metadata-supported effort controls, and the server's top-level `reasoning_effort`
-control. An accepted probe establishes a rendering effect, not guaranteed model compliance.
+Thinking choices belong to the effective provider/model configuration. Chat, channel
+bindings, and scheduled jobs request the model catalog with their selected model and refresh
+it when that model changes. Catalog reads do not change the provider's saved default model.
+Selection validation checks that model's advertised choices before saving.
 
-For providers that accept request-level effort, model discovery separately probes `none`,
-`minimal`, `low`, `medium`, `high`, `xhigh`, and `max`. Harness advertises only stable renderings
-that differ from disabled mode and from already-advertised levels. The selected top-level
-`reasoning_effort` is included in both exact prompt measurement and generation. Unsupported or
-indistinguishable levels remain absent instead of being inferred from a protocol enum.
+Local discovery uses explicit native capability metadata, exact fingerprints of supported
+pinned official templates, or a configured operator control. vLLM's optional
+`/tokenizer_info`, llama.cpp's `/props`, and the TensorFold launcher's metadata supply the
+effective template and server facts. Generation-free `/tokenize` or `/apply-template`
+checks validate declared controls; distinct output alone does not establish an effort
+contract. Unknown templates do not acquire guessed controls from a model name or a
+protocol-wide enum.
 
-Discovery has a four-second total request budget, at most 256 cached provider/model/config
-entries, and independent coordination across providers. Successful results are cached for
-ten minutes and unknown results for one minute. An immutable provider snapshot pins its
-result so counting and generation cannot change modes halfway through an operation;
-new snapshots can refresh expired results. No generation probes or per-tool-iteration
-metadata polling are used. Logs identify the discovered control and its source.
+A supported binary toggle advertises `off` and `on`. Graded models advertise only their
+verified canonical efforts, with `off` only when disabling reasoning is supported.
+The nullable catalog field `reasoningEffortAliases` records supported earlier spellings;
+those aliases normalize to canonical values before a new selection is saved and are not
+extra dropdown choices. Alias mappings are model/profile-specific: clients must read the
+catalog rather than assume that `none`, `high`, or `max` has the same meaning everywhere.
+Codex uses its native model catalog and effort controls through the pinned app-server
+protocol.
 
-Effort-level discovery uses an independent cache with the same entry, timeout, and expiry
-bounds. Selected effort is persisted with the conversation, so generation does not repeat
-capability discovery on each turn.
+A null thinking selection means **Provider default**: Harness omits an explicit thinking
+control. Explicit selections use the model's declared wire control in both generation and
+exact prompt measurement. The vLLM tokenizer receives the matching chat-template kwargs
+rather than an ignored generation-only top-level field. Hidden completion requests likewise
+use their requested supported on/off mode; an unknown explicit control fails rather than
+sending an unverified best-effort `enable_thinking` field.
 
-Normal conversation generation and exact counting explicitly request on when a control
-was discovered or configured. Hidden completion requests use their requested on/off value.
-Unknown capability preserves the main provider default; explicit hidden requests retain
-`enable_thinking` as an **unverified best-effort** request. Unknown never means unsupported,
-and the absence of selectable effort levels does not establish that thinking cannot toggle.
-Codex continues to use its model-advertised effort controls through its native protocol.
+Discovery retains its four-second probe budget and at most 256 cached provider/model/config
+entries. Results with known controls are cached for ten minutes and unknown results for one
+minute; an immutable provider snapshot pins its resolved profile for the operation. No
+model generation is used to discover capabilities. A metadata or template check establishes
+the request contract, not a guarantee that a generated response will follow a selected
+thinking level.
 
 Settings exposes optional provider-wide overrides: `thinkingKeyword`, `thinkingOnValue`,
 `thinkingOffValue`, and `thinkingTopLevel`. Values are JSON scalars entered as text: for

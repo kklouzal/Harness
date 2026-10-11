@@ -59,8 +59,10 @@ try {
   let messages = Array.from({ length: 8 }, (_, i) => ({ id: 'message-' + i, conversationId, runId: null,
     runSequence: null, role: 'user', content: 'Durable message ' + i, createdAt: new Date(Date.parse(stamp) + i * 1000).toISOString() }))
   const agent = { id: agentId, ownerUserId: owner, name: 'Fixture agent', systemPrompt: '' }
+  let selectedModel = 'fixture-model', selectedReasoningEffort = null
+  const modelCatalogQueries = []
   const conversation = id => ({ id, ownerUserId: owner, agentId, title: id === conversationId ? 'Live fixture' : 'Other fixture',
-    providerId: 'provider-a', providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null })
+    providerId: 'provider-a', providerName: 'Fixture provider', selectedModel, reasoningEffort: selectedReasoningEffort })
   const settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
     interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000,
     goalLedgerMaxTokens: 16384, goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false,
@@ -91,6 +93,12 @@ try {
     if (!pathname.startsWith('/api/')) return route.continue()
     if (pathname === '/api/agents') return route.fulfill({ json: [agent] })
     if (pathname === `/api/agents/${agentId}/conversations`) return route.fulfill({ json: [conversation(conversationId), conversation(otherId)] })
+    if (pathname === `/api/conversations/${conversationId}/provider-selection` && route.request().method() === 'PUT') {
+      const body = route.request().postDataJSON()
+      assert.equal(body.providerId, 'provider-a')
+      selectedModel = body.model; selectedReasoningEffort = body.reasoningEffort
+      return route.fulfill({ json: conversation(conversationId) })
+    }
     if (pathname === `/api/conversations/${conversationId}/messages`) {
       reads++
       if (hold) { hold = false; held = route; return }
@@ -145,14 +153,40 @@ try {
     if (pathname === '/api/me') return route.fulfill({ json: { id: owner, displayName: 'Fixture user' } })
     if (pathname.endsWith('/execution-scopes')) return route.fulfill({ json: { selectionRequired: false, scopes: [] } })
     if (pathname.endsWith('/context-estimate')) return route.fulfill({ status: 503, json: { error: 'No selected provider' } })
-    if (pathname === '/api/providers/provider-a/models') return route.fulfill({ json: { providerId: 'provider-a', providerType: 'tensorfold', availability: 'available', error: null,
-      connectionStatus: 'reachable', models: [{ id: 'fixture-model', contextMaximum: 8192, supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] } })
+    if (pathname === '/api/providers/provider-a/models') {
+      const requestedModel = url.searchParams.get('model')
+      modelCatalogQueries.push(requestedModel)
+      return route.fulfill({ json: { providerId: 'provider-a', providerType: 'tensorfold', availability: 'available', error: null,
+        models: ['fixture-model', 'secondary/model'].map(id => ({ id, name: null, displayName: null, description: null,
+          contextMaximum: 8192, supportedReasoningEfforts: id === 'secondary/model' ? ['low', 'high'] : null,
+          defaultReasoningEffort: id === 'secondary/model' ? 'low' : null,
+          inputModalities: ['text'], isDefault: id === 'fixture-model' })) } })
+    }
     return route.fulfill({ json: [] })
   })
   await page.goto(origin)
   await page.getByText('Durable message 0', { exact: true }).waitFor()
   await emit('conversation-state', snapshot(false))
   assert.ok((await page.evaluate(() => window.__liveFixture.urls())).some(url => url.includes('liveWindow=true')))
+  await idle()
+  assert.equal(modelCatalogQueries.at(-1), 'fixture-model')
+  assert.equal(await page.locator('#conversation-thinking').isDisabled(), true)
+  await page.locator('#conversation-model').selectOption('secondary/model')
+  await page.waitForFunction(() => !document.querySelector('#conversation-thinking').disabled)
+  await eventually(() => modelCatalogQueries.at(-1) === 'secondary/model')
+  await idle()
+  assert.equal(modelCatalogQueries.at(-1), 'secondary/model')
+  assert.equal(selectedReasoningEffort, null)
+  assert.equal(await page.locator('#conversation-thinking').inputValue(), '')
+  await page.locator('#conversation-thinking').selectOption('high')
+  await eventually(() => selectedReasoningEffort === 'high')
+  await page.locator('#conversation-model').selectOption('fixture-model')
+  await page.waitForFunction(() => document.querySelector('#conversation-model').value === 'fixture-model'
+    && !document.querySelector('#conversation-model').disabled && document.querySelector('#conversation-thinking').disabled)
+  await eventually(() => modelCatalogQueries.at(-1) === 'fixture-model')
+  await idle()
+  assert.equal(modelCatalogQueries.at(-1), 'fixture-model')
+  checks.push('Chat model switches refresh model-specific thinking capabilities and save the selected level')
   await idle()
   const initialReads = reads
   messages = messages.filter(row => row.id !== 'message-1').map(row => row.id === 'message-0' ? { ...row, content: 'Edited historical message' } : row)

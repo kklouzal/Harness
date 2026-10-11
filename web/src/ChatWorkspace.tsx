@@ -83,6 +83,7 @@ import {
 } from './execJobs.ts'
 import { providerSupportsPurpose, type ProviderPluginDescriptor, type ProviderRecord } from './providerRegistry.ts'
 import {
+  canonicalReasoningEffort,
   decodeProviderModelCatalog,
   deriveProviderSelection,
   providerModelLabel,
@@ -332,6 +333,8 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     ? conversationModelCatalog.models.find((model) => model.id === selectedConversation.selectedModel) ?? null
     : null
   const selectedReasoningEfforts = selectedConversationModel?.supportedReasoningEfforts ?? null
+  const selectedReasoningEffort = canonicalReasoningEffort(
+    selectedConversationModel, selectedConversation?.reasoningEffort ?? null)
   const visibleExecJobs = execJobsConversationId === selectedConversationId
     ? execJobs
     : EMPTY_EXEC_JOBS
@@ -607,13 +610,14 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       generation: ++conversationCatalogGenerationRef.current,
       conversationId: selectedConversationId,
       providerId: selectedConversation.providerId,
+      model: selectedConversation.selectedModel,
     }
     const controller = new AbortController()
     conversationCatalogRequestRef.current = request
     conversationCatalogAbortRef.current = controller
     setConversationModelCatalogLoading(true)
     setConversationProviderError(null)
-    void api<unknown>(`/api/providers/${encodeURIComponent(request.providerId)}/models`, { signal: controller.signal })
+    void api<unknown>(`/api/providers/${encodeURIComponent(request.providerId)}/models?model=${encodeURIComponent(request.model)}`, { signal: controller.signal })
       .then((value) => {
         if (!providerSelectionRequestIsCurrent(
           request,
@@ -655,7 +659,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
       }
       if (conversationCatalogAbortRef.current === controller) conversationCatalogAbortRef.current = null
     }
-  }, [selectedConversationId, selectedConversation?.providerId, conversationLoadEnabled])
+  }, [selectedConversationId, selectedConversation?.providerId, selectedConversation?.selectedModel, conversationLoadEnabled])
 
   useEffect(() => {
     setConversationDeletionConfirmation(null)
@@ -1943,7 +1947,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationProviderError(null)
     try {
       const catalog = decodeProviderModelCatalog(await api<unknown>(
-        `/api/providers/${encodeURIComponent(providerId)}/models`,
+        `/api/providers/${encodeURIComponent(providerId)}/models?model=${encodeURIComponent(provider.model)}`,
         { signal: controller.signal },
       ))
       if (catalog.providerId !== providerId) {
@@ -2203,7 +2207,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
               <span>Thinking</span>
               <select
                 aria-describedby={conversationProviderError ? 'conversation-provider-error' : undefined}
-                aria-label={`Thinking: ${selectedConversation.reasoningEffort ?? 'provider default'}`}
+                aria-label={`Thinking: ${selectedReasoningEffort ?? 'provider default'}`}
                 disabled={conversationSelectionLocked
                   || conversationModelCatalogLoading
                   || !selectedConversationModel
@@ -2211,15 +2215,15 @@ export const ChatWorkspace = memo(function ChatWorkspace({
                   || selectedReasoningEfforts.length === 0}
                 id="conversation-thinking"
                 onChange={(event) => switchConversationReasoning(event.target.value)}
-                title={selectedConversation.reasoningEffort ?? 'Provider default'}
-                value={selectedConversation.reasoningEffort ?? ''}
+                title={selectedReasoningEffort ?? 'Provider default'}
+                value={selectedReasoningEffort ?? ''}
               >
                 {selectedReasoningEfforts === null
                   ? <option value="">Effort selection unavailable</option>
                   : <option value="">Provider default</option>}
-                {selectedConversation.reasoningEffort !== null
-                  && !selectedReasoningEfforts?.includes(selectedConversation.reasoningEffort)
-                  && <option value={selectedConversation.reasoningEffort}>{selectedConversation.reasoningEffort} (unavailable)</option>}
+                {selectedReasoningEffort !== null
+                  && !selectedReasoningEfforts?.includes(selectedReasoningEffort)
+                  && <option value={selectedReasoningEffort}>{selectedReasoningEffort} (unavailable)</option>}
                 {selectedReasoningEfforts?.map((effort) => <option key={effort} value={effort}>{effort}</option>)}
               </select>
             </label>

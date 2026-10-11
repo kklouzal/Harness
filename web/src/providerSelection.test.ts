@@ -127,7 +127,7 @@ test('provider changes preserve a still-valid persisted selection, else use cata
   }), {
     providerId: 'provider-a',
     model: 'model-a',
-    reasoningEffort: 'high',
+    reasoningEffort: null,
   })
 
   const withoutDefault = decodeProviderModelCatalog(rawCatalog({
@@ -143,7 +143,7 @@ test('unavailable and empty catalogs produce no selectable fallback', () => {
   assert.equal(deriveProviderSelection(decodeProviderModelCatalog(rawCatalog({ models: [] })), null), null)
 })
 
-test('model changes use only the advertised default reasoning effort', () => {
+test('model changes preserve provider default even when a catalog advertises a default effort', () => {
   const catalog = decodeProviderModelCatalog(rawCatalog({
     models: [
       rawModel({ id: 'reasoning', defaultReasoningEffort: 'low' }),
@@ -156,7 +156,7 @@ test('model changes use only the advertised default reasoning effort', () => {
     ],
   }))
   assert.deepEqual(selectionForModel(catalog, 'reasoning'), {
-    providerId: 'provider-a', model: 'reasoning', reasoningEffort: 'low',
+    providerId: 'provider-a', model: 'reasoning', reasoningEffort: null,
   })
   assert.deepEqual(selectionForModel(catalog, 'plain'), {
     providerId: 'provider-a', model: 'plain', reasoningEffort: null,
@@ -187,4 +187,64 @@ test('model catalog text uses the server trim definition', () => {
   assert.equal(catalog.models[0].id, '﻿model-a')
   assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ id: 'model-a\u0085' })] })), /model ID is invalid/)
   assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ displayName: ' Model A' })] })), /display name is invalid/)
+})
+
+
+test('profile-backed aliases preserve persisted selection through canonical model efforts', () => {
+  const catalog = decodeProviderModelCatalog(rawCatalog({ models: [rawModel({
+    supportedReasoningEfforts: ['off', 'low', 'xhigh'], defaultReasoningEffort: 'xhigh',
+    reasoningEffortAliases: { none: 'off', high: 'xhigh' },
+  })] }))
+  assert.deepEqual(deriveProviderSelection(catalog, {
+    providerId: 'provider-a', model: catalog.models[0].id, reasoningEffort: 'high',
+  }), { providerId: 'provider-a', model: catalog.models[0].id, reasoningEffort: 'xhigh' })
+  assert.deepEqual(catalog.models[0].supportedReasoningEfforts, ['off', 'low', 'xhigh'])
+  const noAliases = decodeProviderModelCatalog(rawCatalog({ models: [rawModel({
+    supportedReasoningEfforts: ['off', 'low', 'xhigh'], defaultReasoningEffort: 'low',
+  })] }))
+  assert.equal(deriveProviderSelection(noAliases, {
+    providerId: 'provider-a', model: noAliases.models[0].id, reasoningEffort: 'high',
+  })?.reasoningEffort, null)
+})
+
+test('model reasoning aliases reject invented values, ambiguous names and unbounded metadata', () => {
+  for (const reasoningEffortAliases of [
+    [], 'invalid', { alias: 'invented' }, { low: 'high' }, { ' alias': 'high' },
+    { ['a'.repeat(101)]: 'high' }, { ['bad\0alias']: 'high' }, { ['bad\ud800alias']: 'high' },
+    Object.fromEntries(Array.from({ length: 101 }, (_, index) => [`alias-${index}`, 'high'])),
+  ]) {
+    assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ reasoningEffortAliases })] })),
+      /reasoning aliases are invalid/)
+  }
+  assert.equal(decodeProviderModelCatalog(rawCatalog()).models[0].reasoningEffortAliases, null)
+  assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({
+    supportedReasoningEfforts: null, defaultReasoningEffort: null, reasoningEffortAliases: {},
+  })] })), /reasoning aliases are invalid/)
+})
+
+
+test('durable catalog controls reject malformed text while retaining complete Unicode scalars', () => {
+  for (const invalid of ['invalid\0text', 'invalid\ud800text', 'invalid\udc00text']) {
+    assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ id: invalid })] })), /model ID is invalid/)
+    assert.throws(() => decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ supportedReasoningEfforts: [invalid] })] })), /reasoning efforts is invalid/)
+  }
+  const id = 'valid-😀'
+  assert.equal(decodeProviderModelCatalog(rawCatalog({ models: [rawModel({ id })] })).models[0].id, id)
+})
+
+
+test('catalog model defaults do not override provider policy on a new selection', () => {
+  const catalog = decodeProviderModelCatalog(rawCatalog({ models: [rawModel({
+    defaultReasoningEffort: 'high', supportedReasoningEfforts: ['low', 'high'],
+  })] }))
+  assert.equal(catalog.models[0].defaultReasoningEffort, 'high')
+  assert.deepEqual(deriveProviderSelection(catalog, null), {
+    providerId: catalog.providerId, model: catalog.models[0].id, reasoningEffort: null,
+  })
+  assert.equal(deriveProviderSelection(catalog, {
+    providerId: catalog.providerId, model: catalog.models[0].id, reasoningEffort: 'low',
+  })?.reasoningEffort, 'low')
+  assert.equal(deriveProviderSelection(catalog, {
+    providerId: catalog.providerId, model: 'missing-model', reasoningEffort: 'low',
+  })?.reasoningEffort, null)
 })

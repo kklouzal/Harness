@@ -6,6 +6,7 @@ type ProviderModel = {
   description: string | null
   contextMaximum: number | null
   supportedReasoningEfforts: string[] | null
+  reasoningEffortAliases: Readonly<Record<string, string>> | null
   defaultReasoningEffort: string | null
   inputModalities: string[] | null
   isDefault: boolean | null
@@ -31,18 +32,22 @@ export type ProviderSelectionRequestIdentity = {
   providerId: string
 }
 
+// Catalog identifiers and controls can become durable selection fields. Match
+// the server's UTF-16 and NUL boundary without requiring newer String methods.
+const validProviderText = (value: string, maximum: number): boolean =>
+  value.length > 0 && value.length <= maximum && isServerTrimmed(value)
+  && !value.includes('\0') && !/[\uD800-\uDFFF]/u.test(value)
+
 const nullableString = (value: unknown, field: string, maximum = 500): string | null => {
   if (value === null) return null
-  if (typeof value !== 'string' || value.length === 0 || value.length > maximum
-      || !isServerTrimmed(value)) throw new Error(`Provider model ${field} is invalid.`)
+  if (typeof value !== 'string' || !validProviderText(value, maximum)) throw new Error(`Provider model ${field} is invalid.`)
   return value
 }
 
 const nullableStringArray = (value: unknown, field: string): string[] | null => {
   if (value === null) return null
   if (!Array.isArray(value) || value.length > 100
-      || value.some((item) => typeof item !== 'string' || item.length === 0
-        || item.length > 100 || !isServerTrimmed(item))
+      || value.some((item) => typeof item !== 'string' || !validProviderText(item, 100))
       || new Set(value).size !== value.length) {
     throw new Error(`Provider model ${field} is invalid.`)
   }
@@ -72,8 +77,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
   const models = record.models.map((item): ProviderModel => {
     if (!item || typeof item !== 'object') throw new Error('Provider model catalog returned an invalid model.')
     const model = item as Record<string, unknown>
-    if (typeof model.id !== 'string' || model.id.length === 0
-        || model.id.length > 500 || !isServerTrimmed(model.id) || ids.has(model.id)) {
+    if (typeof model.id !== 'string' || !validProviderText(model.id, 500) || ids.has(model.id)) {
       throw new Error('Provider model catalog model ID is invalid.')
     }
     ids.add(model.id)
@@ -89,6 +93,22 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
       model.supportedReasoningEfforts,
       'reasoning efforts',
     )
+    const rawAliases = model.reasoningEffortAliases
+    let reasoningEffortAliases: Record<string, string> | null = null
+    if (rawAliases !== undefined && rawAliases !== null) {
+      if (typeof rawAliases !== 'object' || Array.isArray(rawAliases) || supportedReasoningEfforts === null) {
+        throw new Error('Provider model reasoning aliases are invalid.')
+      }
+      const entries = Object.entries(rawAliases)
+      if (entries.length > 100 || entries.some(([alias, canonical]) =>
+        !validProviderText(alias, 100)
+        || supportedReasoningEfforts?.includes(alias)
+        || typeof canonical !== 'string' || !validProviderText(canonical, 100)
+        || !supportedReasoningEfforts?.includes(canonical))) {
+        throw new Error('Provider model reasoning aliases are invalid.')
+      }
+      reasoningEffortAliases = Object.fromEntries(entries)
+    }
     const defaultReasoningEffort = nullableString(model.defaultReasoningEffort, 'default reasoning effort')
     if (defaultReasoningEffort !== null
         && !supportedReasoningEfforts?.includes(defaultReasoningEffort)) {
@@ -101,6 +121,7 @@ export function decodeProviderModelCatalog(value: unknown): ProviderModelCatalog
       description: nullableString(model.description, 'description', 10_000),
       contextMaximum: contextMaximum as number | null,
       supportedReasoningEfforts,
+      reasoningEffortAliases,
       defaultReasoningEffort,
       inputModalities: nullableStringArray(model.inputModalities, 'input modalities'),
       isDefault: isDefault as boolean | null,
@@ -132,11 +153,20 @@ export function deriveProviderSelection(
     ?? catalog.models[0]
   if (!model) return null
   const efforts = model.supportedReasoningEfforts
+  const currentEffort = canonicalReasoningEffort(currentModel, current?.reasoningEffort ?? null)
   const reasoningEffort = currentModel && current
-    && (current.reasoningEffort === null || efforts?.includes(current.reasoningEffort))
-    ? current.reasoningEffort
-    : model.defaultReasoningEffort ?? null
+    && (currentEffort === null || efforts?.includes(currentEffort))
+    ? currentEffort
+    : null
   return { providerId: catalog.providerId, model: model.id, reasoningEffort }
+}
+
+export function canonicalReasoningEffort(
+  model: ProviderModel | null | undefined,
+  effort: string | null,
+): string | null {
+  const aliases = model?.reasoningEffortAliases
+  return effort !== null && aliases && Object.hasOwn(aliases, effort) ? aliases[effort]! : effort
 }
 
 export function selectionForModel(
@@ -148,7 +178,7 @@ export function selectionForModel(
   return {
     providerId: catalog.providerId,
     model: model.id,
-    reasoningEffort: model.defaultReasoningEffort ?? null,
+    reasoningEffort: null,
   }
 }
 

@@ -560,7 +560,13 @@ internal sealed record ProviderModel(
     IReadOnlyList<string>? InputModalities = null,
     IReadOnlyList<string>? SupportedReasoningEfforts = null,
     string? DefaultReasoningEffort = null,
-    bool? IsDefault = null);
+    bool? IsDefault = null,
+    IReadOnlyDictionary<string, string>? ReasoningEffortAliases = null)
+{
+    internal string? CanonicalReasoningEffort(string? effort) =>
+        effort is not null && ReasoningEffortAliases?.TryGetValue(effort, out var canonical) == true
+            ? canonical : effort;
+}
 
 internal interface IProviderModelCatalogCapability
 {
@@ -595,16 +601,37 @@ internal static class ProviderModelCatalogContract
                 && (reasoningEfforts is null
                     || !reasoningEfforts.Contains(
                         model.DefaultReasoningEffort, StringComparer.Ordinal))
+                || !TryNormalizeAliases(model.ReasoningEffortAliases, reasoningEfforts, out var aliases)
                 || model.IsDefault == true && defaultSeen)
                 throw new ProviderModelCatalogException();
             defaultSeen |= model.IsDefault == true;
             result.Add(model with
             {
                 InputModalities = modalities,
-                SupportedReasoningEfforts = reasoningEfforts
+                SupportedReasoningEfforts = reasoningEfforts,
+                ReasoningEffortAliases = aliases
             });
         }
         return result.AsReadOnly();
+    }
+
+    private static bool TryNormalizeAliases(IReadOnlyDictionary<string, string>? values,
+        IReadOnlyList<string>? efforts, out IReadOnlyDictionary<string, string>? normalized)
+    {
+        normalized = null;
+        if (values is null) return true;
+        if (values.Count > 100 || efforts is null) return false;
+        var copy = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (var (alias, canonical) in values)
+        {
+            if (!ProviderResultContract.ValidText(alias, 100)
+                || !ProviderResultContract.ValidText(canonical, 100)
+                || efforts.Contains(alias, StringComparer.Ordinal)
+                || !efforts.Contains(canonical, StringComparer.Ordinal)
+                || !copy.TryAdd(alias, canonical)) return false;
+        }
+        normalized = new System.Collections.ObjectModel.ReadOnlyDictionary<string, string>(copy);
+        return true;
     }
 
     private static bool TryNormalizeStrings(

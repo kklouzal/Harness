@@ -273,6 +273,62 @@ try {
     })
   })
 
+  const modelCatalog = (request) => {
+    return { ...catalog, models: ['fixture-model', 'secondary/model'].map(id => ({ ...catalog.models[0], id,
+      displayName: id, isDefault: id === 'fixture-model',
+      supportedReasoningEfforts: id === 'secondary/model' ? ['low', 'high'] : null,
+      defaultReasoningEffort: id === 'secondary/model' ? 'low' : null })) }
+  }
+  await scenario('Channel selected-model thinking', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+    if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
+    if (request.path === '/api/channel-bindings') return { json: [{ ...voiceBinding, channelMode: 'text', displayName: 'Model binding' }] }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: modelCatalog(request) }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    return null
+  }, async ({ page, requests, check }) => {
+    await check('changing a binding model queries its thinking capabilities', async () => {
+      await page.getByRole('button', { name: 'Bindings for Primary', exact: true }).click()
+      await page.getByRole('button', { name: 'Edit binding Model binding', exact: true }).click()
+      const model = page.getByLabel('Model', { exact: true }), thinking = page.getByLabel('Thinking', { exact: true })
+      await page.waitForFunction(() => !document.querySelector('[aria-label="Model"]').disabled)
+      assert.equal(await thinking.isDisabled(), true)
+      await model.selectOption('secondary/model')
+      await page.waitForFunction(() => !document.querySelector('[aria-label="Thinking"]').disabled)
+      assert.equal(new URLSearchParams(requests.filter(request => request.path.endsWith('/models')).at(-1).search).get('model'), 'secondary/model')
+      assert.equal(await thinking.inputValue(), '')
+      await thinking.selectOption('high')
+      assert.equal(await thinking.inputValue(), 'high')
+      await model.selectOption('fixture-model')
+      await page.waitForFunction(() => !document.querySelector('[aria-label="Model"]').disabled
+        && document.querySelector('[aria-label="Thinking"]').disabled)
+      assert.equal(new URLSearchParams(requests.filter(request => request.path.endsWith('/models')).at(-1).search).get('model'), 'fixture-model')
+    })
+  })
+  await scenario('Cron selected-model thinking', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+    if (request.path === `/api/agents/${agentId}/cron-jobs`) return { json: [] }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: modelCatalog(request) }
+    return null
+  }, async ({ page, requests, check }) => {
+    await check('changing a scheduled-job model queries its thinking capabilities', async () => {
+      await page.getByRole('button', { name: /Add cron job/ }).click()
+      await page.waitForFunction(() => !document.querySelector('#cron-model').disabled)
+      assert.equal(await page.locator('#cron-thinking').isDisabled(), true)
+      await page.locator('#cron-model').selectOption('secondary/model')
+      await page.waitForFunction(() => !document.querySelector('#cron-thinking').disabled)
+      assert.equal(new URLSearchParams(requests.filter(request => request.path.endsWith('/models')).at(-1).search).get('model'), 'secondary/model')
+      assert.equal(await page.locator('#cron-thinking').inputValue(), '')
+      await page.locator('#cron-thinking').selectOption('high')
+      assert.equal(await page.locator('#cron-thinking').inputValue(), 'high')
+      await page.locator('#cron-model').selectOption('fixture-model')
+      await page.waitForFunction(() => !document.querySelector('#cron-model').disabled && document.querySelector('#cron-thinking').disabled)
+      assert.equal(new URLSearchParams(requests.filter(request => request.path.endsWith('/models')).at(-1).search).get('model'), 'fixture-model')
+    })
+  })
+
   const cronState = { jobsHeld: hold(), catalogHeld: null }
   await scenario('Cron jobs', 'cron', { agent: { id: agentId, name: 'Fixture agent' }, providers: [provider], providerPlugins: [providerPlugin] }, async (request) => {
     if (request.path === `/api/agents/${agentId}/cron-jobs`) { await cronState.jobsHeld.promise; return { json: [] } }
