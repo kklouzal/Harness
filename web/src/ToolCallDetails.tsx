@@ -12,16 +12,20 @@ export function ToolCallDetails({ id }: { id: string }) {
   useEffect(() => {
     if (!open || detail !== null) return
     const controller = new AbortController()
+    let disposed = false
+    let timedOut = false
+    const timeout = window.setTimeout(() => { timedOut = true; controller.abort() }, 15_000)
     setError(null)
-    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(15_000)])
-    api<unknown>(`/api/tool-executions/${encodeURIComponent(id)}/call`, { signal })
+    api<unknown>(`/api/tool-executions/${encodeURIComponent(id)}/call`, { signal: controller.signal })
       .then((value) => {
-        if (!controller.signal.aborted) setDetail(decodeToolCallDetail(value, id))
+        if (!disposed) setDetail(decodeToolCallDetail(value, id))
       })
       .catch((reason: unknown) => {
-        if (!controller.signal.aborted) setError(reason instanceof Error ? reason.message : 'Tool call details could not be loaded.')
+        if (!disposed) setError(timedOut ? 'Tool call details timed out. Retry to load them.'
+          : reason instanceof Error ? reason.message : 'Tool call details could not be loaded.')
       })
-    return () => controller.abort()
+      .finally(() => window.clearTimeout(timeout))
+    return () => { disposed = true; window.clearTimeout(timeout); controller.abort() }
   }, [id, open, attempt, detail])
 
   const call = (label: string, name: string | null, argumentsJson: string | null) => (
