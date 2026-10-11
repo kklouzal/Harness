@@ -33,7 +33,8 @@ internal static class CronTools
         "(60..31536000), no job_id/revision; first run after one interval, repeats at that cadence. Inherits " +
         "provider/model/thinking. edit/remove: copy job_id + revision (as expected_revision) from cron_list, " +
         "re-read conflicts. edit sends changes only; remove sends nothing else. isolated separates occurrences; " +
-        "one_shot deletes job/history when done.",
+        "one_shot removes job/history after terminal work, execution cleanup, continuations and pending goal " +
+        "observations settle.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
@@ -44,9 +45,9 @@ internal static class CronTools
                 expected_revision = new { type = "integer", minimum = 0, description = "edit/remove: the job's revision from cron_list." },
                 prompt = new { type = "string", minLength = 1, maxLength = MaxPromptLength },
                 interval_seconds = new { type = "integer", minimum = CronSchedule.MinimumIntervalSeconds, maximum = CronSchedule.MaximumIntervalSeconds, description = "Seconds between runs, e.g. 3600 hourly, 86400 daily." },
-                max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds; not the schedule interval." },
-                isolated = new { type = "boolean" },
-                one_shot = new { type = "boolean" }
+                max_run_duration_seconds = new { type = "integer", description = $"Run deadline {CronSchedule.MinimumRunDurationSeconds}..{CronSchedule.MaximumRunDurationSeconds} whole seconds, not the schedule interval. create default 3600; edit omission preserves the current value." },
+                isolated = new { type = "boolean", description = "create default false; true gives each occurrence separate context. edit omission preserves the current value." },
+                one_shot = new { type = "boolean", description = "create default false; true removes job/history after terminal work, execution cleanup, continuations and pending goal observations settle. edit omission preserves the current value." }
             },
             required = new[] { "action" },
             additionalProperties = false

@@ -21,13 +21,13 @@ internal static class ExecStatusTool
         type = "object",
         properties = new
         {
-            job_id = new { type = "string", format = "uuid" },
+            job_id = new { type = "string", format = "uuid", description = "Background exec job ID from exec or exec_history; not a cron job or subagent ID." },
             wait_seconds = new
             {
                 type = "integer",
                 minimum = 0,
                 maximum = MaxWaitSeconds,
-                description = "Wait; default0."
+                description = "Seconds to wait for the requested state; default 0 returns immediately."
             },
             wait_until = new
             {
@@ -51,8 +51,10 @@ internal static class ExecStatusTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "Conversation/child status/output tails; wait_seconds, not polling. Queued: unstarted; " +
-        "running: not service-ready. Terminal read acknowledges notices, not task success.",
+        "Inspect a background exec job's status and output tails by its returned job_id, in this conversation or " +
+        "accessible child scope. Use wait_seconds instead of rapid polling. queued is unstarted; running is not " +
+        "service-ready. Inspect status, exit_code, error and settlement; a terminal read acknowledges notices, " +
+        "not task success.",
         ArgumentsSchema);
 
     internal static bool TryParseArguments(

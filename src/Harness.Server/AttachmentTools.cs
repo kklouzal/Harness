@@ -80,8 +80,9 @@ internal static class TextToSpeechTool
 
     internal static readonly HarnessToolDefinition ToolDefinition = new(
         Name,
-        "When asked for spoken output, synthesize with the configured voice and attach audio to the next assistant " +
-        "message. No attach_file or duplicate transcript needed.",
+        "When asked for spoken output, synthesize with the enabled configured TTS default and voice, then attach " +
+        "audio to the next assistant message. Returns an attachment receipt; no attach_file or duplicate " +
+        "transcript needed.",
         JsonSerializer.SerializeToElement(new
         {
             type = "object",
