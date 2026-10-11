@@ -86,29 +86,22 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
                 "Text-to-speech provider response exceeded the 25 MiB limit.");
 
         var declaredMediaType = response.Content.Headers.ContentType?.MediaType;
-        var mediaType = declaredMediaType is not null
-                        && declaredMediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase)
-            ? declaredMediaType.ToLowerInvariant()
-            : declaredMediaType is null or "application/octet-stream"
-                ? "audio/wav"
-                : throw new ProviderProtocolException(
-                    "Text-to-speech provider returned a non-audio response.");
+        if (declaredMediaType?.ToLowerInvariant() is not
+            (null or "audio/wav" or "audio/x-wav" or "audio/wave" or "audio/vnd.wave" or "application/octet-stream"))
+            throw new ProviderProtocolException(
+                "Text-to-speech provider did not return the requested WAV audio format.");
         await using var stream = await response.Content.ReadAsStreamAsync(timeout.Token);
         var buffer = new byte[16 * 1024];
-        var total = 0;
+        var wave = new WaveAudioValidation();
         while (true)
         {
             var read = await stream.ReadAsync(buffer, timeout.Token);
             if (read == 0) break;
-            if (read > ProviderSpeechContract.MaxAudioBytes - total)
-                throw new ProviderProtocolException(
-                    "Text-to-speech provider response exceeded the 25 MiB limit.");
+            wave.Consume(buffer.AsSpan(0, read));
             await destination.WriteAsync(buffer.AsMemory(0, read), timeout.Token);
-            total += read;
         }
-        if (total == 0)
-            throw new ProviderProtocolException("Text-to-speech provider returned empty audio.");
-        return ProviderSpeechContract.Validate(new ProviderSpeechAudio(mediaType));
+        wave.Complete();
+        return new ProviderSpeechAudio("audio/wav");
     }
 
     private static async Task<JsonDocument> ReadBoundedJsonAsync(

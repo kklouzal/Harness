@@ -71,7 +71,7 @@ public sealed class OpenAiSpeechProviderAdapterTests
     [Fact]
     public async Task SynthesisUsesConfiguredVoiceAndStreamsWaveAudio()
     {
-        var expected = new byte[] { 82, 73, 70, 70, 1, 2, 3, 4 };
+        var expected = WaveAudioValidationTests.Wave();
         var handler = new StubHandler(async request =>
         {
             Assert.Equal("https://speech.invalid/root/v1/audio/speech",
@@ -97,6 +97,112 @@ public sealed class OpenAiSpeechProviderAdapterTests
 
         Assert.Equal("audio/wav", result.MediaType);
         Assert.Equal(expected, output.ToArray());
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData("application/octet-stream")]
+    [InlineData("audio/wav")]
+    [InlineData("audio/x-wav")]
+    [InlineData("audio/wave")]
+    [InlineData("audio/vnd.wave")]
+    [InlineData("AUDIO/WAV")]
+    public async Task SynthesisNormalizesValidatedWaveMediaTypes(string? mediaType)
+    {
+        var expected = WaveAudioValidationTests.Wave();
+        var adapter = TextToSpeech(new StubHandler(_ => Task.FromResult(Audio(expected, mediaType))));
+        await using var output = new MemoryStream();
+        var result = await adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice"),
+            new("hello"), output, CancellationToken.None);
+        Assert.Equal("audio/wav", result.MediaType);
+        Assert.Equal(expected, output.ToArray());
+    }
+
+    [Theory]
+    [InlineData("audio/mpeg")]
+    [InlineData("audio/pcm")]
+    [InlineData("audio/ogg")]
+    [InlineData("text/html")]
+    public async Task SynthesisRejectsAResponseFormatThatDiffersFromTheWaveRequest(string mediaType)
+    {
+        var adapter = TextToSpeech(new StubHandler(_ => Task.FromResult(
+            Audio(WaveAudioValidationTests.Wave(), mediaType))));
+        await using var output = new MemoryStream();
+        await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice"),
+            new("hello"), output, CancellationToken.None));
+        Assert.Empty(output.ToArray());
+    }
+
+    [Theory]
+    [InlineData("audio/wav")]
+    [InlineData("application/octet-stream")]
+    [InlineData(null)]
+    public async Task SynthesisRejectsMalformedAudioEvenWhenItsHeaderClaimsWave(string? mediaType)
+    {
+        foreach (var malformed in new[]
+                 {
+                     Array.Empty<byte>(), new byte[] { 82, 73, 70, 70, 1, 2, 3, 4 }, new byte[] { 1, 2, 3 },
+                     "{\"error\":\"provider failed\"}"u8.ToArray(),
+                     WaveAudioValidationTests.Wave()[..^1]
+                 })
+        {
+            var adapter = TextToSpeech(new StubHandler(_ => Task.FromResult(Audio(malformed, mediaType))));
+            await using var output = new MemoryStream();
+            var failure = await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.SynthesizeAsync(
+                SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice"),
+                new("hello"), output, CancellationToken.None));
+            Assert.DoesNotContain("provider failed", failure.Message, StringComparison.Ordinal);
+        }
+    }
+
+    [Fact]
+    public async Task SynthesisKeepsCancellationAndProviderResponseOwnership()
+    {
+        using var cancellation = new CancellationTokenSource();
+        var stream = new CancellingReadStream(cancellation);
+        var adapter = TextToSpeech(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(stream)
+        })));
+        await using var output = new MemoryStream();
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice"),
+            new("hello"), output, cancellation.Token));
+        Assert.True(stream.Disposed);
+        Assert.True(output.CanWrite);
+    }
+
+    [Fact]
+    public async Task SynthesisEnforcesTheByteLimitWithoutAContentLengthHeader()
+    {
+        using var stream = new GeneratedWaveReadStream(ProviderSpeechContract.MaxAudioBytes + 1);
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new StreamContent(stream) };
+        Assert.Null(response.Content.Headers.ContentLength);
+        var adapter = TextToSpeech(new StubHandler(_ => Task.FromResult(response)));
+        var failure = await Assert.ThrowsAsync<ProviderProtocolException>(() => adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice"),
+            new("hello"), Stream.Null, CancellationToken.None));
+        Assert.Contains("25 MiB", failure.Message, StringComparison.Ordinal);
+        Assert.True(stream.Disposed);
+    }
+
+    [Fact]
+    public async Task SynthesisHandlesNonseekableOneByteReads()
+    {
+        var expected = WaveAudioValidationTests.Wave();
+        using var stream = new GeneratedWaveReadStream(expected.Length, maximumRead: 1, streamingLengths: false);
+        var adapter = TextToSpeech(new StubHandler(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamContent(stream)
+        })));
+        await using var output = new MemoryStream();
+        await adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "voice"),
+            new("hello"), output, CancellationToken.None);
+        Assert.Equal(expected, output.ToArray());
+        Assert.True(stream.Disposed);
     }
 
     [Fact]
@@ -241,7 +347,7 @@ public sealed class OpenAiSpeechProviderAdapterTests
             _ = await request.Content!.ReadAsByteArrayAsync();
             var response = new HttpResponseMessage(HttpStatusCode.OK)
             {
-                Content = new ByteArrayContent([1, 2, 3])
+                Content = new ByteArrayContent(WaveAudioValidationTests.Wave())
             };
             response.Content.Headers.ContentType = new MediaTypeHeaderValue("audio/wav");
             return response;
@@ -263,7 +369,7 @@ public sealed class OpenAiSpeechProviderAdapterTests
 
         Assert.Equal("heard", transcription.Text);
         Assert.Equal("audio/wav", audio.MediaType);
-        Assert.Equal([1, 2, 3], output.ToArray());
+        Assert.Equal(WaveAudioValidationTests.Wave(), output.ToArray());
         await Assert.ThrowsAsync<ProviderUnavailableException>(() => service.TranscribeAsync(
             Guid.NewGuid(), new(new MemoryStream([1]), "audio/wav"), CancellationToken.None));
     }
@@ -299,6 +405,95 @@ public sealed class OpenAiSpeechProviderAdapterTests
     {
         Content = new StringContent(content, Encoding.UTF8, "application/json")
     };
+
+    private static HttpResponseMessage Audio(byte[] content, string? mediaType)
+    {
+        var response = new HttpResponseMessage(HttpStatusCode.OK) { Content = new ByteArrayContent(content) };
+        if (mediaType is not null) response.Content.Headers.ContentType = new MediaTypeHeaderValue(mediaType);
+        return response;
+    }
+
+    private sealed class CancellingReadStream(CancellationTokenSource cancellation) : Stream
+    {
+        internal bool Disposed { get; private set; }
+        public override bool CanRead => !Disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellation.Cancel();
+            cancellationToken.ThrowIfCancellationRequested();
+            throw new InvalidOperationException("The linked provider token must be cancelled.");
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
+
+    private sealed class GeneratedWaveReadStream : Stream
+    {
+        private readonly byte[] _header = WaveAudioValidationTests.Wave()[..44];
+        private readonly int _length;
+        private readonly int _maximumRead;
+        private int _position;
+        internal bool Disposed { get; private set; }
+
+        internal GeneratedWaveReadStream(int length, int maximumRead = 16 * 1024, bool streamingLengths = true)
+        {
+            _length = length;
+            _maximumRead = maximumRead;
+            if (streamingLengths)
+            {
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(_header.AsSpan(4), uint.MaxValue);
+                System.Buffers.Binary.BinaryPrimitives.WriteUInt32LittleEndian(_header.AsSpan(40), uint.MaxValue);
+            }
+        }
+        public override bool CanRead => !Disposed;
+        public override bool CanSeek => false;
+        public override bool CanWrite => false;
+        public override long Length => throw new NotSupportedException();
+        public override long Position
+        {
+            get => throw new NotSupportedException();
+            set => throw new NotSupportedException();
+        }
+        public override void Flush() => throw new NotSupportedException();
+        public override int Read(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override long Seek(long offset, SeekOrigin origin) => throw new NotSupportedException();
+        public override void SetLength(long value) => throw new NotSupportedException();
+        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
+        public override ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            var read = Math.Min(Math.Min(buffer.Length, _maximumRead), _length - _position);
+            buffer.Span[..read].Clear();
+            if (_position < _header.Length)
+            {
+                var fromHeader = Math.Min(read, _header.Length - _position);
+                _header.AsSpan(_position, fromHeader).CopyTo(buffer.Span);
+            }
+            _position += read;
+            return ValueTask.FromResult(read);
+        }
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing) Disposed = true;
+            base.Dispose(disposing);
+        }
+    }
 
     private sealed class StubFactory(HttpMessageHandler handler) : IHttpClientFactory
     {
