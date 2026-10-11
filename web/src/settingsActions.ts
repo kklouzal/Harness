@@ -6,6 +6,7 @@ import { decodeProviderDeletionPreview, providerDeletionBlocker, providerDeletio
 import { captureProviderDiscoverySource, providerDiscoveryRequestIsCurrent, providerDiscoverySourceMatches, type ProviderDiscoverySource } from './providerDiscovery.ts'
 import {
   decodeProviders,
+  decodeProviderStatus,
   providerDraft,
   providerRequest,
   providerSupports,
@@ -17,7 +18,9 @@ import {
   type ProviderRecord,
 } from './providerRegistry.ts'
 import { decodeProviderModelCatalog, type ProviderModelCatalog } from './providerSelection.ts'
-import { reservePercentage } from './runtimeSettings.ts'
+import { decodeRuntimeSettings, reservePercentage } from './runtimeSettings.ts'
+import { decodeGoalLedgerDeploymentStatus } from './goalLedgerStatus.ts'
+import { decodeConversations } from './workspaceContracts.ts'
 import type { SettingsRegistryId } from './workspaceNavigation.ts'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
@@ -114,6 +117,7 @@ export type ProviderRegistryEnvironment = SettingsDom & {
   setRegistryProviderStatus: Setter<RegistryProviderStatus | null>
   setRegistryStatusLoading: Setter<boolean>
   setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
+  setGoalLedgerDeploymentError: Setter<string | null>
   setProviderStatus: Setter<ProviderStatus | null>
   setProviderRemovalReview: Setter<ProviderDeletionPreview | null>
   setConversations: Setter<Conversation[]>
@@ -133,7 +137,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
-    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
+    setRegistryStatusLoading, setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setProviderRemovalReview, setConversations, setContextEstimate,
     acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   } = environment
@@ -318,7 +322,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       if (method === 'PUT' && operation.startsWith('default-chat:')) {
         try {
-          setProviderStatus(await api<ProviderStatus>('/api/provider/status'))
+          setProviderStatus(decodeProviderStatus(await api<unknown>('/api/provider/status')))
         } catch {
           // The registry change succeeded; the global status summary is informational.
         }
@@ -336,9 +340,11 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
 
   async function refreshGoalLedgerDeployment() {
     try {
-      setGoalLedgerDeployment(await api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'))
-    } catch {
+      setGoalLedgerDeployment(decodeGoalLedgerDeploymentStatus(await api<unknown>('/api/goal-ledger/status')))
+      setGoalLedgerDeploymentError(null)
+    } catch (error) {
       setGoalLedgerDeployment(null)
+      setGoalLedgerDeploymentError(error instanceof Error ? error.message : 'Goal-ledger status is unavailable.')
     }
   }
 
@@ -390,7 +396,7 @@ export function createProviderRegistryActions(environment: ProviderRegistryEnvir
       await Promise.all([loadProviders(), refreshGoalLedgerDeployment()])
       const agentId = selectedAgentIdRef.current
       if (agentId) {
-        const updated = await api<Conversation[]>(`/api/agents/${encodeURIComponent(agentId)}/conversations`)
+        const updated = decodeConversations(await api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`), agentId)
         if (selectedAgentIdRef.current === agentId) {
           const byId = new Map(updated.map((conversation) => [conversation.id, conversation]))
           setConversations((current) => current.map((conversation) => conversation.providerId === provider.id
@@ -463,6 +469,8 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsWritePendingRef: Ref<boolean>
   setRuntimeSettings: Setter<RuntimeSettings | null>
   setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
+  /** Why the effective goal-ledger status is unknown (shown with the form). */
+  setGoalLedgerDeploymentError: Setter<string | null>
   setProviderStatus: Setter<ProviderStatus | null>
   setSettingsLoading: Setter<boolean>
   setSettingsSaving: Setter<boolean>
@@ -495,7 +503,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
     settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
     settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, setRuntimeSettings,
-    setGoalLedgerDeployment, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
+    setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
     setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsGoalLedgerMode,
@@ -510,14 +518,16 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     setSettingsError(null)
     try {
       const [settingsResult, ledgerResult] = await Promise.allSettled([
-        api<RuntimeSettings>('/api/settings'),
-        api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
+        api<unknown>('/api/settings').then(decodeRuntimeSettings),
+        api<unknown>('/api/goal-ledger/status').then(decodeGoalLedgerDeploymentStatus),
       ])
       if (generation !== settingsRequestGenerationRef.current) return
       if (settingsResult.status === 'rejected') throw settingsResult.reason
       const loaded = settingsResult.value
       setRuntimeSettings(loaded)
       setGoalLedgerDeployment(ledgerResult.status === 'fulfilled' ? ledgerResult.value : null)
+      setGoalLedgerDeploymentError(ledgerResult.status === 'fulfilled' ? null : ledgerResult.reason instanceof Error
+        ? ledgerResult.reason.message : 'Goal-ledger status is unavailable.')
       setSettingsTokens(String(loaded.reservedCompletionTokens))
       setSettingsForegroundExecSeconds(String(loaded.foregroundExecTimeoutSeconds))
       setSettingsBackgroundExecSeconds(String(loaded.backgroundExecTimeoutSeconds))
@@ -559,8 +569,9 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     setSettingsSaving(true)
     setSettingsError(null)
     setSettingsStatus(null)
+    let acknowledged = false
     try {
-      const saved = await api<RuntimeSettings>('/api/settings', jsonRequest({
+      const saved = decodeRuntimeSettings(await api<unknown>('/api/settings', jsonRequest({
         reservedCompletionTokens: tokens,
         foregroundExecTimeoutSeconds: Number(settingsForegroundExecSeconds),
         backgroundExecTimeoutSeconds: Number(settingsBackgroundExecSeconds),
@@ -576,7 +587,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
         memoryPromptCaching: settingsMemoryPromptCaching,
         skillLearningPromptCaching: settingsSkillLearningPromptCaching,
         expectedRevision: runtimeSettings.revision,
-      }, 'PUT'))
+      }, 'PUT'), () => { acknowledged = true }))
       acknowledgeContextControlChange()
       setRuntimeSettings(saved)
       setSettingsTokens(String(saved.reservedCompletionTokens))
@@ -598,15 +609,21 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       // endpoint resolves the effective mode, canary policy and provider state.
       setGoalLedgerDeployment(null)
       const refreshed = await Promise.allSettled([
-        api<ProviderStatus>('/api/provider/status'),
-        api<GoalLedgerDeploymentStatus>('/api/goal-ledger/status'),
+        api<unknown>('/api/provider/status').then(decodeProviderStatus),
+        api<unknown>('/api/goal-ledger/status').then(decodeGoalLedgerDeploymentStatus),
       ])
       if (refreshed[0].status === 'fulfilled') setProviderStatus(refreshed[0].value)
       if (refreshed[1].status === 'fulfilled') setGoalLedgerDeployment(refreshed[1].value)
+      setGoalLedgerDeploymentError(refreshed[1].status === 'fulfilled' ? null : refreshed[1].reason instanceof Error
+        ? refreshed[1].reason.message : 'Goal-ledger status is unavailable.')
       if (refreshed.some((result) => result.status === 'rejected'))
         setSettingsStatus('Settings saved. Live provider or goal-ledger status could not be refreshed; reopen Settings to retry.')
     } catch (error) {
-      setSettingsError(error instanceof Error ? error.message : 'Settings could not be saved.')
+      // A 2xx whose body is invalid was still saved: never report it as unsaved.
+      if (acknowledged) acknowledgeContextControlChange()
+      setSettingsError(acknowledged
+        ? 'Runtime settings were saved, but the server returned invalid values. Reopen Settings to reload them; do not save again automatically.'
+        : error instanceof Error ? error.message : 'Settings could not be saved.')
     } finally {
       settingsWritePendingRef.current = false
       setSettingsSaving(false)

@@ -427,7 +427,7 @@ function DesktopNotificationsCard({ settings }: { settings: SettingsController }
 }
 
 function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
-  const { acknowledgeContextControlChange, goalLedgerDeployment, providerStatus, runtimeSettings,
+  const { acknowledgeContextControlChange, goalLedgerDeployment, goalLedgerDeploymentError, providerStatus, runtimeSettings,
     saveRuntimeSettings, setSettingsArchiveSummaryCharacters, setSettingsBackgroundExecSeconds,
     setSettingsCompactionEnableThinking, setSettingsCompactionPromptCaching, setSettingsError,
     setSettingsForegroundExecSeconds, setSettingsGoalLedgerEnableThinking, setSettingsGoalLedgerMaxTokens,
@@ -445,6 +445,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
   return (
     <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
+    {!goalLedgerDeployment && goalLedgerDeploymentError && <p className="muted" role="status">Goal-ledger deployment status is unavailable: {goalLedgerDeploymentError}</p>}
     {goalLedgerDeployment && <section className="goal-ledger-deployment" aria-labelledby="goal-ledger-deployment-title">
       <div>
         <strong id="goal-ledger-deployment-title">Goal ledger</strong>

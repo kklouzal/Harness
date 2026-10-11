@@ -272,3 +272,20 @@ test('a repeated directory cursor is rejected before Next can enter a requestles
   assert.equal(f.state.wikiLoading, false)
   cleanup!()
 })
+
+test('malformed maintenance and page responses are visible read failures, never shown as data', async () => {
+  const maintenance = fixture()
+  const maintenanceCleanup = effect('maintenance')(maintenance.environment)
+  maintenance.pending[0].resolve({ pageCount: -1 })
+  await flush()
+  assert.equal(maintenance.state.wikiMaintenance, null)
+  assert.equal(maintenance.state.wikiMaintenanceUnavailable, true)
+  maintenanceCleanup!()
+  const page = fixture(); page.environment.selectedWikiPageId = validPage.id
+  const pageCleanup = effect('page')(page.environment)
+  page.pending[0].resolve({ ...validPage, id: '22345678-1234-1234-1234-1234567890ab', markdown: 'another page' })
+  await flush()
+  assert.equal(page.state.selectedWikiPage, null)
+  assert.match(page.state.wikiError as string, /Invalid Wiki page response/)
+  pageCleanup!()
+})

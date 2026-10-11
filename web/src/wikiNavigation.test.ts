@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { decodeWikiDirectory, decodeWikiLinks, wikiLinkPath, wikiPageEndpoint, wikiPath, wikiTopics } from './wikiNavigation.ts'
+import { decodeWikiDirectory, decodeWikiLinks, decodeWikiPage, wikiLinkPath, wikiPageEndpoint, wikiPath, wikiTopics } from './wikiNavigation.ts'
 const page = (path: string, id = '12345678-1234-1234-1234-1234567890ab') => ({ id, path, title: path,
   createdAt: '2026-01-01T00:00:00Z', updatedAt: '2026-01-01T00:00:00Z' })
 for (const input of ['wiki:../secrets', 'wiki:Systems/x', 'wiki:a//b', 'wiki:a?x=1', 'wiki:a#title',
@@ -35,4 +35,14 @@ test('link inspection remains bounded and reports incompleteness without inventi
   assert.throws(() => decodeWikiLinks({ ...result, backlinks: Array.from({ length: 26 }, () => page('a')) }))
   assert.throws(() => decodeWikiLinks({ ...result, missingTargets: ['../../escape'] }))
   assert.throws(() => decodeWikiLinks({ ...result, lint: [{ code: 'x', path: 'a', message: 'Advice', error: 'yes' }] }))
+})
+
+test('a wiki page response must be the page selected by id or by path', () => {
+  const article = { ...page('systems/database'), markdown: '# Database' }
+  assert.deepEqual(decodeWikiPage(article, article.id.toUpperCase()), article)
+  assert.deepEqual(decodeWikiPage(article, 'wiki:systems/database'), article)
+  assert.throws(() => decodeWikiPage(article, 'wiki:systems/other'), /Invalid Wiki page response/)
+  assert.throws(() => decodeWikiPage({ ...article, id: 'not-a-uuid' }, 'not-a-uuid'), /Invalid Wiki page response/)
+  assert.throws(() => decodeWikiPage({ ...article, markdown: null }, article.id), /Invalid Wiki page response/)
+  assert.throws(() => decodeWikiPage({ ...article, updatedAt: 'later' }, article.id), /Invalid Wiki page response/)
 })

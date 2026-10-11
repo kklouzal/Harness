@@ -37,6 +37,7 @@ import {
 import { prepareTranscript } from './transcriptView.ts'
 import { hasRunDiagnostic } from './transcript.ts'
 import type { ComposerSessionState } from './composerSession.ts'
+import { decodeConversation } from './workspaceContracts.ts'
 import { dispatchQueuedHead } from './queuedTurnDispatch.ts'
 import {
   canDeleteConversation,
@@ -1116,13 +1117,17 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setCreatingConversation(true)
     setChannelError('mutation', null)
     try {
-      const created = await api<Conversation>(
+      const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}/conversations`,
         jsonRequest({ title: conversationTitle }),
       )
-      if (created.agentId !== agentId)
-        throw new Error('Created conversation returned an unexpected agent owner.')
       setConversationTitle('')
+      let created: Conversation
+      try { created = decodeConversation(response, agentId) } catch {
+        // Created (2xx), so the form is cleared to prevent a duplicate.
+        setChannelError('mutation', 'The conversation was created, but the server returned invalid conversation data. Reload Harness to open it; do not create it again.')
+        return
+      }
       const navigation = createdConversationNavigation(
         request,
         selectedAgentIdRef.current,
@@ -1165,10 +1170,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationEditStatus(null)
     setChannelError('mutation', null)
     try {
-      const updated = await api<Conversation>(
+      const updated = decodeAcceptedConversation(await api<unknown>(
         `/api/conversations/${encodeURIComponent(conversationId)}`,
         jsonRequest({ title: editConversationTitle }, 'PUT'),
-      )
+      ), conversationId, 'The title was saved')
       setConversations((current) => reconcileConversationResource(
         current,
         updated,
@@ -1683,6 +1688,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     }
   }
 
+  // A 2xx write whose returned conversation is malformed was still applied;
+  // the error says so instead of reporting the write as failed.
+  function decodeAcceptedConversation(value: unknown, conversationId: string, saved: string): Conversation {
+    try {
+      const conversation = decodeConversation(value)
+      if (conversation.id === conversationId) return conversation
+    } catch { /* reported below */ }
+    throw new Error(`${saved}, but the server returned invalid conversation data. Reload Harness to verify it.`)
+  }
+
   function applyConversationProviderSelection(conversationId: string, updated: Conversation) {
     setConversations((current) => current.map((conversation) => conversation.id === conversationId
       ? updated
@@ -1705,10 +1720,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setSwitchingProvider(true)
     setConversationProviderError(null)
     try {
-      const updated = await api<Conversation>(
+      const updated = decodeAcceptedConversation(await api<unknown>(
         `/api/conversations/${encodeURIComponent(conversationId)}/provider-selection`,
         { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
-      )
+      ), conversationId, 'The selection was saved')
       if (!providerSelectionRequestIsCurrent(
         request,
         conversationSelectionRequestRef.current,
@@ -1770,10 +1785,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
           ? 'Provider model catalog is unavailable.'
           : 'Provider returned no selectable models.'))
       }
-      const updated = await api<Conversation>(
+      const updated = decodeAcceptedConversation(await api<unknown>(
         `/api/conversations/${encodeURIComponent(conversationId)}/provider-selection`,
         { ...jsonRequest(providerSelectionRequest(selection), 'PUT'), signal: controller.signal },
-      )
+      ), conversationId, 'The selection was saved')
       if (!providerSelectionRequestIsCurrent(
         request,
         conversationSelectionRequestRef.current,

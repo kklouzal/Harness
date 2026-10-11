@@ -173,15 +173,15 @@ try {
       if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
       if (p === '/api/provider/status') return json({ provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
-        contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'supported' })
+        contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' })
       if (p === '/api/settings') return json({ reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600,
         interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384,
         goalLedgerMode: 'disabled', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true,
         compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
       if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
-        canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerName: 'Observer', providerModel: 'fixture-model' })
+        canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
       if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(p)) return json([])
-      if (p === '/api/push/configuration') return json({ enabled: false, publicKey: null })
+      if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
       if (p === '/api/https') return json({ supported: false, configured: false, state: 'unavailable', hostname: null })
       if (p === '/api/storage') return json({ error: 'Outside this fixture.' }, 503)
@@ -321,7 +321,7 @@ try {
     await check('a curation requeue acknowledgement survives a failing status refresh', async () => {
       await page.getByRole('button', { name: 'Requeue failed curation requests (2)' }).click()
       await page.getByText(/Requeue acknowledged for 2 requests/).waitFor()
-      await page.getByText('Unavailable').waitFor() // the refresh after settling failed
+      await page.getByRole('group', { name: 'Memory maintenance status' }).getByText('Unavailable', { exact: true }).waitFor() // the refresh after settling failed
       assert.equal(state.requeued, 1)
       assert.equal(await page.getByText(/Requeue acknowledged for 2 requests/).count(), 1)
     })

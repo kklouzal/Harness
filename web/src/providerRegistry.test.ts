@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  decodeProviderStatus,
+  decodeRegistryProviderStatus,
   defaultProviderPath,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
@@ -498,4 +500,27 @@ test('default-role routes come from one builder for every registered role', asyn
     assert.equal(defaultProviderPath(role), `/api/providers/default-${role}`)
     assert.equal(defaultProviderPath(role, 'a/b?c'), `/api/providers/default-${role}/a%2Fb%3Fc`)
   }
+})
+
+const globalStatus = { provider: 'llama.cpp', model: 'model.gguf', status: 'reachable', contextMaximum: 32768,
+  contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096,
+  exactPromptCountingStatus: 'not_probed' }
+
+test('the default provider status keeps the server context invariant', () => {
+  assert.deepEqual(decodeProviderStatus(globalStatus), globalStatus)
+  assert.deepEqual(decodeProviderStatus({ ...globalStatus, contextMaximum: null, contextCapabilityStatus: 'unavailable',
+    compatibilityStatus: 'unavailable' }).contextMaximum, null)
+  for (const invalid of [{ ...globalStatus, status: 'ok' }, { ...globalStatus, contextMaximum: null },
+    { ...globalStatus, contextCapabilityStatus: 'supported' }, { ...globalStatus, reservedCompletionTokens: 0 },
+    { ...globalStatus, compatibilityStatus: 'fine' }, { ...globalStatus, contextMaximum: 1.5 }])
+    assert.throws(() => decodeProviderStatus(invalid), /Provider status returned an invalid response/)
+})
+
+test('a registry provider status must name the requested provider and carry valid metadata', () => {
+  const metadata = { capability: { status: 'inconsistent', contextMaximum: null }, compatibility: { status: 'incompatible', detail: 'old server' } }
+  assert.deepEqual(decodeRegistryProviderStatus({ providerId: 'p1', status: 'unavailable', metadata: null }, 'p1').metadata, null)
+  assert.deepEqual(decodeRegistryProviderStatus({ providerId: 'p1', status: 'reachable', metadata }, 'p1').metadata, metadata)
+  assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p2', status: 'reachable', metadata: null }, 'p1'), /invalid response/)
+  assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p1', status: 'reachable',
+    metadata: { ...metadata, capability: { status: 'available', contextMaximum: null } } }, 'p1'), /invalid context metadata/)
 })

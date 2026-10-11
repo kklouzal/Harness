@@ -3,6 +3,7 @@ import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, a
 import { api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
 import type { Agent, Conversation } from './appTypes.ts'
+import { decodeAgent } from './workspaceContracts.ts'
 import type { ComposerSessionState } from './composerSession.ts'
 import {
   describeLocalUnsentWork,
@@ -87,7 +88,15 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setCreatingAgent(true)
     setChannelError('mutation', null)
     try {
-      const created = await api<Agent>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
+      const response = await api<unknown>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
+      let created: Agent
+      try { created = decodeAgent(response) } catch {
+        // The 2xx means the agent exists; clearing the form prevents a duplicate.
+        setAgentName('')
+        setSystemPrompt('')
+        setChannelError('mutation', 'The agent was created, but the server returned invalid agent data. Reload Harness to see it; do not create it again.')
+        return
+      }
       setAgents((current) => [...current, created]
         .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)))
       setAgentName('')
@@ -114,11 +123,20 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     setAgentEditStatus(null)
     setChannelError('mutation', null)
     try {
-      const updated = await api<Agent>(
+      const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
         jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
       )
       acknowledgeContextControlChange()
+      let updated: Agent
+      try {
+        updated = decodeAgent(response)
+        if (updated.id !== agentId) throw new Error('Agent update returned another agent.')
+      } catch {
+        if (selectedAgentIdRef.current === agentId)
+          setChannelError('mutation', 'The agent was saved, but the server returned invalid agent data. Reload Harness to verify it.', { agentId })
+        return
+      }
       setAgents((current) =>
         current.map((agent) => agent.id === updated.id ? updated : agent)
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),

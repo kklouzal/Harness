@@ -3,6 +3,7 @@ import test from 'node:test'
 import type { ToolExecution } from './appTypes.ts'
 import {
   acquireRequest,
+  decodeAcceptedTurn,
   captureEditRevision,
   latestRequestGuard,
   adjacentConversationIdAfterDelete,
@@ -1039,4 +1040,20 @@ test('REST history reads use the same row contracts as the live snapshot', async
     [() => decodeConversationToolExecutions([{ ...state.toolExecutions[0], status: 'done' }], 'conversation-a'), 'tool executions'],
     [() => decodeStagedAttachments([{ ...attachment, sha256: 'not-a-digest' }]), 'attachments'],
   ] as const) assert.throws(decode, new RegExp(`Conversation ${value} returned an invalid response`))
+})
+
+test('an accepted turn decodes its message and run separately and names the malformed part', () => {
+  const state = representativeConversationState()
+  const message = { ...state.messages[0], role: 'user', runId: null, runSequence: null }
+  const run = state.runs[0]
+  assert.deepEqual(decodeAcceptedTurn({ message, run }, 'conversation-a'), { message, run, problem: null })
+  assert.deepEqual(decodeAcceptedTurn({ message, run: { ...run, providerMetrics: {} } }, 'conversation-a'),
+    { message, run: null, problem: 'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.' })
+  assert.deepEqual(decodeAcceptedTurn({ message, run: { ...run, conversationId: 'conversation-b' } }, 'conversation-a'),
+    { message, run: null, problem: 'Turn accepted, but the returned run is invalid; awaiting refreshed run state.' })
+  // The created message is the user's own; an assistant row is not this turn's receipt.
+  assert.deepEqual(decodeAcceptedTurn({ message: state.messages[0], run }, 'conversation-a'),
+    { message: null, run, problem: 'Turn accepted, but the returned message is invalid; awaiting refreshed conversation state.' })
+  assert.equal(decodeAcceptedTurn(null, 'conversation-a').problem,
+    'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.')
 })

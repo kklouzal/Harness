@@ -26,7 +26,7 @@ import {
   type HarnessNotification,
   type PendingUserQuestion,
 } from './notifications.ts'
-import { decodeProviderPlugins, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
+import { decodeProviderPlugins, decodeProviderStatus, type ProviderRecord, type ProviderPluginDescriptor } from './providerRegistry.ts'
 import { createProviderListLoader } from './settingsActions.ts'
 import { renderWorkspaceView, type WorkspaceViewId } from './viewArchitecture.ts'
 import { viewFromRouteHash, viewRouteHash } from './viewRoute.ts'
@@ -38,6 +38,8 @@ import {
   type WorkspaceNavigation,
 } from './workspaceNavigation.ts'
 import { api } from './appApi.ts'
+import { decodeAgents, decodeConversations, decodeCurrentUser } from './workspaceContracts.ts'
+import { decodeRuntimeSettings } from './runtimeSettings.ts'
 import type {
   Agent,
   Conversation,
@@ -307,8 +309,8 @@ export function App() {
       )
       .catch(() => !controller.signal.aborted && setDatabaseStatus('unavailable'))
 
-    api<ProviderStatus>('/api/provider/status', { signal: controller.signal })
-      .then(setProviderStatus)
+    api<unknown>('/api/provider/status', { signal: controller.signal })
+      .then((value) => setProviderStatus(decodeProviderStatus(value)))
       .catch(() =>
         !controller.signal.aborted &&
         setProviderStatus({
@@ -323,8 +325,8 @@ export function App() {
         }),
       )
 
-    api<CurrentUser>('/api/me', { signal: controller.signal })
-      .then(setCurrentUser)
+    api<unknown>('/api/me', { signal: controller.signal })
+      .then((value) => setCurrentUser(decodeCurrentUser(value)))
       .catch(() => !controller.signal.aborted &&
         setChannelError('bootstrap', 'Current user is unavailable.'))
 
@@ -332,12 +334,16 @@ export function App() {
     // from the start means opening Settings (which reloads them) re-measures
     // context only if they actually changed. A later Settings load or save wins;
     // a failure here is reported when Settings is opened.
-    api<RuntimeSettings>('/api/settings', { signal: controller.signal })
-      .then((loaded) => setRuntimeSettings((current) => current ?? loaded))
+    api<unknown>('/api/settings', { signal: controller.signal })
+      .then((value) => {
+        const loaded = decodeRuntimeSettings(value)
+        setRuntimeSettings((current) => current ?? loaded)
+      })
       .catch(() => undefined)
 
-    api<Agent[]>('/api/agents', { signal: controller.signal })
-      .then((items) => {
+    api<unknown>('/api/agents', { signal: controller.signal })
+      .then((value) => {
+        const items = decodeAgents(value)
         setAgents(items)
         const requestedAgent = initialNotificationRouteRef.current?.agentId
         const requestedMatch = items.find((agent) => agent.id === requestedAgent)
@@ -463,11 +469,13 @@ export function App() {
     const controller = new AbortController()
     setLoadingConversations(true)
     setChannelError('conversation', null)
-    api<Conversation[]>(`/api/agents/${encodeURIComponent(selectedAgentId)}/conversations`, {
+    const agentId = selectedAgentId
+    api<unknown>(`/api/agents/${encodeURIComponent(agentId)}/conversations`, {
       signal: controller.signal,
     })
-      .then((items) => {
+      .then((value) => {
         if (conversationListGenerationRef.current !== loadGeneration) return
+        const items = decodeConversations(value, agentId)
         setConversations(items)
         setReconciledConversationAgentId(selectedAgentId)
         const target = resolveUnsentNavigation(

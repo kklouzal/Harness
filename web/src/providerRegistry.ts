@@ -1,3 +1,4 @@
+import type { ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
 import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
 export type ProviderRecord = {
   id: string
@@ -485,4 +486,54 @@ export function reorderedProviderIds(providers: ProviderRecord[], providerId: st
   ids[index] = adjacent
   ids[destination] = selected
   return ids
+}
+
+const contextStatuses = new Set(['available', 'unavailable', 'inconsistent'])
+const compatibilityStatuses = new Set(['compatible', 'incompatible', 'unavailable'])
+const healthStatuses = new Set(['reachable', 'unavailable'])
+const positiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
+
+/** Default chat provider summary (GET /api/provider/status): plugin type, model,
+ * health and the validated context metadata (or "unavailable" when absent). */
+export function decodeProviderStatus(value: unknown): ProviderStatus {
+  if (!isRecord(value) || typeof value.provider !== 'string' || !value.provider || typeof value.model !== 'string'
+      || !healthStatuses.has(value.status as string)
+      || !(value.contextMaximum === null || positiveInteger(value.contextMaximum))
+      || typeof value.contextCapabilityStatus !== 'string' || !(value.contextCapabilityStatus === 'unavailable'
+        || contextStatuses.has(value.contextCapabilityStatus))
+      || (value.contextCapabilityStatus === 'available') !== (value.contextMaximum !== null)
+      || typeof value.compatibilityStatus !== 'string' || !compatibilityStatuses.has(value.compatibilityStatus)
+      || !positiveInteger(value.reservedCompletionTokens)
+      || typeof value.exactPromptCountingStatus !== 'string' || !value.exactPromptCountingStatus)
+    throw new Error('Provider status returned an invalid response.')
+  return {
+    provider: value.provider, model: value.model, status: value.status as ProviderStatus['status'],
+    contextMaximum: value.contextMaximum, contextCapabilityStatus: value.contextCapabilityStatus,
+    compatibilityStatus: value.compatibilityStatus, reservedCompletionTokens: value.reservedCompletionTokens,
+    exactPromptCountingStatus: value.exactPromptCountingStatus,
+  }
+}
+
+/** One registered provider's health (GET /api/providers/{id}/status); the
+ * response must name the provider that was asked about. */
+export function decodeRegistryProviderStatus(value: unknown, providerId: string): RegistryProviderStatus {
+  if (!isRecord(value) || value.providerId !== providerId || !healthStatuses.has(value.status as string))
+    throw new Error('Provider status returned an invalid response.')
+  const metadata = value.metadata
+  if (metadata === null) return { providerId, status: value.status as RegistryProviderStatus['status'], metadata: null }
+  const capability = isRecord(metadata) ? metadata.capability : null
+  const compatibility = isRecord(metadata) ? metadata.compatibility : null
+  if (!isRecord(capability) || !contextStatuses.has(capability.status as string)
+      || !(capability.contextMaximum === null || positiveInteger(capability.contextMaximum))
+      || (capability.status === 'available') !== (capability.contextMaximum !== null)
+      || !isRecord(compatibility) || !compatibilityStatuses.has(compatibility.status as string)
+      || !(compatibility.detail === null || typeof compatibility.detail === 'string'))
+    throw new Error('Provider status returned invalid context metadata.')
+  return {
+    providerId, status: value.status as RegistryProviderStatus['status'],
+    metadata: {
+      capability: { status: capability.status as string, contextMaximum: capability.contextMaximum },
+      compatibility: { status: compatibility.status as string, detail: compatibility.detail },
+    },
+  }
 }

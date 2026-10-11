@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  decodeRuntimeSettings,
   reservePercentage,
   tokensFromPercentage,
   validateExecTimeoutSeconds,
@@ -50,4 +51,17 @@ test('goal ledger token budget accepts only bounded whole tokens', () => {
   for (const value of [0, -1, 131073, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.match(validateGoalLedgerMaxTokens(value)!, /whole number/)
   }
+})
+
+const storedSettings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600,
+  interactiveSessionLimit: 3, archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, revision: 7,
+  goalLedgerMaxTokens: 16384, goalLedgerMode: 'activeCanary', goalLedgerEnableThinking: false, compactionEnableThinking: true,
+  goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: false, skillLearningPromptCaching: true }
+
+test('runtime settings decode the resolved wire mode and values within the server write bounds', () => {
+  assert.deepEqual(decodeRuntimeSettings({ ...storedSettings, extra: 1 }), storedSettings)
+  for (const invalid of [{ goalLedgerMode: null }, { goalLedgerMode: 'active-canary' }, { interactiveSessionLimit: 9 },
+    { reservedCompletionTokens: 0 }, { archiveSummaryTargetCharacters: 511 }, { revision: -1 }, { revision: 2 ** 53 },
+    { memoryPromptCaching: 'true' }, { backgroundExecTimeoutSeconds: 604_801 }, { goalLedgerMaxTokens: 131_073 }])
+    assert.throws(() => decodeRuntimeSettings({ ...storedSettings, ...invalid }), /Runtime settings returned an invalid response/, JSON.stringify(invalid))
 })

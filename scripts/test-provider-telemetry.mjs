@@ -166,18 +166,18 @@ try {
     if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: {
       mode: 'disabled', observes: false, activeForAll: false,
       canaryConversationCount: 0, canaryOwnerCount: 0, providerConfigured: false,
-      providerEligible: false, providerName: null, providerModel: null,
+      providerEligible: false, providerId: null, providerName: null, providerModel: null,
     } })
     if (pathname === '/api/provider/status') return route.fulfill({ json: {
       provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 262144,
-      contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible',
-      reservedCompletionTokens: 4096, exactPromptCountingStatus: 'supported',
+      contextCapabilityStatus: 'available', compatibilityStatus: 'compatible',
+      reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed',
     } })
     if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
     if (pathname === '/api/me') return route.fulfill({ json: { id: 'fixture-user', displayName: 'Fixture user' } })
     if (['/api/providers', '/api/provider-plugins', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
-    if (pathname === '/api/push/configuration') return route.fulfill({ json: { enabled: false, publicKey: null } })
+    if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
     if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
     if (pathname === '/api/notifications/events') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })

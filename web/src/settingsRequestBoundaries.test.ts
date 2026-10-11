@@ -63,7 +63,7 @@ function fixture(editing: string | null = idA) {
     settingsGoalLedgerMode: null, settingsGoalLedgerEnableThinking: false, settingsCompactionEnableThinking: false,
     settingsGoalLedgerPromptCaching: false, settingsCompactionPromptCaching: false,
     settingsMemoryPromptCaching: false, settingsSkillLearningPromptCaching: false,
-    runtimeSettings: { revision: 1 }, providerRemovalReview: null,
+    runtimeSettings: { revision: 1 }, providerRemovalReview: null, goalLedgerDeploymentError: null,
   }
   if (editing === null) state.providerForm = { ...state.providerForm, name: 'New provider', model: 'test-model' }
   const shared: Record<string, any> = {
@@ -71,8 +71,9 @@ function fixture(editing: string | null = idA) {
     providerRequest, jsonRequest, reorderedProviderIds, reservePercentage,
     acknowledgeContextControlChange: () => { state.contextControlRevision++ },
     refreshRegistryProviderStatus: (id: string) => { refs.selectedSettingsProviderIdRef.current = id; state.selectedSettingsProviderId = id },
-    api: (path: string, init?: RequestInit) => new Promise((resolve, reject) => {
-      const call = { path, init, done: false, resolve(value: any) { call.done = true; resolve(value) },
+    // Like the real api: resolving is a 2xx, which acknowledges before the body is read.
+    api: (path: string, init?: RequestInit, onAcknowledged?: () => void) => new Promise((resolve, reject) => {
+      const call = { path, init, done: false, resolve(value: any) { call.done = true; onAcknowledged?.(); resolve(value) },
         reject(error: Error) { call.done = true; reject(error) } }
       pending.push(call)
     }),
@@ -87,7 +88,7 @@ function fixture(editing: string | null = idA) {
   const finishReads = async (failure = false) => {
     for (const call of pending.filter(call => !call.done && !call.init?.method)) {
       if (failure) call.reject(new Error('Registry read failed'))
-      else call.resolve(call.path === '/api/providers' ? state.providers : { mode: 'shadow', observes: true, activeForAll: false })
+      else call.resolve(call.path === '/api/providers' ? state.providers : deployment())
     }
     await flush()
   }
@@ -209,10 +210,16 @@ test('rejected provider update leaves its form available and does not claim save
 
 // Draft controls disabled during an admitted mutation: scripts/test-app-shell.mjs.
 
+// GET /api/goal-ledger/status as the server shapes it.
+const deployment = (overrides: Record<string, unknown> = {}) => ({ mode: 'shadow', observes: true, activeForAll: false,
+  canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false,
+  providerId: null, providerName: null, providerModel: null, ...overrides })
+// PUT/GET /api/settings return the resolved wire mode for any saved override (null: deployment default).
+const wireMode = (mode: string | null) => mode === null ? 'shadow' : mode === 'active-canary' ? 'activeCanary' : mode
 const savedRuntime = (mode: string | null) => ({ revision: 2, reservedCompletionTokens: 4096,
   foregroundExecTimeoutSeconds: 900, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 3,
   archiveSummaryTargetCharacters: 4096, recentSummaryTargetCharacters: 8192, goalLedgerMaxTokens: 16384,
-  goalLedgerMode: mode, goalLedgerEnableThinking: false, compactionEnableThinking: false,
+  goalLedgerMode: wireMode(mode), goalLedgerEnableThinking: false, compactionEnableThinking: false,
   goalLedgerPromptCaching: false, compactionPromptCaching: false,
   memoryPromptCaching: false, skillLearningPromptCaching: false })
 for (const mode of [null, 'disabled', 'shadow', 'active-canary', 'active']) {
@@ -241,12 +248,13 @@ test('successful status read, not the nullable override, supplies the effective 
   const work = f.render().saveRuntimeSettings(event)
   f.pending[0].resolve(savedRuntime(null))
   await flush()
-  const effective = { mode: 'active-canary', observes: true, activeForAll: false, canaryOwnerCount: 2 }
+  const effective = deployment({ mode: 'activeCanary', canaryOwnerCount: 2 })
   f.pending[1].reject(new Error('chat status unavailable'))
   f.pending[2].resolve(effective)
   await work
   assert.deepEqual(f.state.goalLedgerDeployment, effective)
-  assert.equal(f.state.settingsGoalLedgerMode, null)
+  // The settings response carries the resolved wire mode, never the null override.
+  assert.equal(f.state.settingsGoalLedgerMode, 'shadow')
   assert.equal(f.state.settingsError, null)
 })
 
@@ -272,11 +280,11 @@ test('an older runtime load cannot replace a confirmed newer settings write', as
   f.pending[2].resolve(accepted)
   await flush()
   f.pending[3].resolve({ available: true })
-  const latestStatus = { mode: 'shadow', observes: true, activeForAll: false }
+  const latestStatus = deployment()
   f.pending[4].resolve(latestStatus)
   await save
   f.pending[0].resolve({ ...savedRuntime('active'), revision: 1 })
-  f.pending[1].resolve({ mode: 'active', observes: true, activeForAll: true })
+  f.pending[1].resolve(deployment({ mode: 'active', activeForAll: true }))
   await oldRead
   assert.deepEqual(f.state.runtimeSettings, accepted)
   assert.deepEqual(f.state.goalLedgerDeployment, latestStatus)
@@ -292,7 +300,7 @@ for (const rejectOld of [true, false]) {
     const fresh = h.loadRuntimeSettings()
     const newer = { ...savedRuntime('disabled'), revision: 9 }
     f.pending[2].resolve(newer)
-    f.pending[3].resolve({ mode: 'disabled', observes: false, activeForAll: false })
+    f.pending[3].resolve(deployment({ mode: 'disabled', observes: false }))
     await fresh
     if (rejectOld) f.pending[0].reject(new Error('stale failure'))
     else f.pending[0].resolve(savedRuntime('active'))
@@ -300,7 +308,7 @@ for (const rejectOld of [true, false]) {
     await old
     assert.deepEqual(f.state.runtimeSettings, newer)
     assert.equal(f.state.settingsError, null)
-    assert.deepEqual(f.state.goalLedgerDeployment, { mode: 'disabled', observes: false, activeForAll: false })
+    assert.deepEqual(f.state.goalLedgerDeployment, deployment({ mode: 'disabled', observes: false }))
     assert.equal(f.state.settingsLoading, false)
   })
 }
@@ -321,7 +329,7 @@ test('runtime save serializes writes and prevents a reload from superseding its 
   const fresh = f.render().loadRuntimeSettings()
   assert.equal(f.pending.length, 3)
   f.pending[1].resolve(savedRuntime(null))
-  f.pending[2].resolve({ mode: 'shadow', observes: true, activeForAll: false })
+  f.pending[2].resolve(deployment())
   await fresh
   assert.equal(f.state.settingsError, null)
 })
@@ -400,4 +408,26 @@ test('a blocked, foreign or deselected removal review never deletes', async () =
   await review
   assert.equal(f.state.providerRemovalReview, null)
   assert.match(f.state.providerError, /preview is invalid/)
+})
+
+test('an accepted settings write with an invalid body is reported as saved, never as unsaved', async () => {
+  const f = fixture()
+  const work = f.render().saveRuntimeSettings(event)
+  f.pending[0].resolve({ ...savedRuntime('shadow'), interactiveSessionLimit: 99 })
+  await work
+  assert.equal(f.state.contextControlRevision, 1)
+  assert.match(f.state.settingsError, /were saved, but the server returned invalid values/)
+  assert.equal(f.pending.filter((call) => call.init?.method === 'PUT').length, 1)
+  assert.equal(f.refs.settingsWritePendingRef.current, false)
+})
+
+test('a malformed goal-ledger status read is visible and never shown as a deployment', async () => {
+  const f = fixture()
+  const load = f.render().loadRuntimeSettings()
+  f.pending[0].resolve(savedRuntime('shadow'))
+  f.pending[1].resolve({ mode: 'shadow', observes: true, activeForAll: false })
+  await load
+  assert.equal(f.state.goalLedgerDeployment, null)
+  assert.match(f.state.goalLedgerDeploymentError, /Goal-ledger status returned an invalid response/)
+  assert.equal(f.state.settingsError, null)
 })

@@ -62,7 +62,8 @@ test(`accepted turn with invalid run telemetry retains its receipt without repla
   let messages: { id: string; createdAt: string; content: string }[] = []
   const notices: (string | null)[] = []
   let runUpdates = 0
-  const acceptedMessage = { id: 'message-accepted', createdAt: '2026-10-06T00:00:00Z', content: 'request' }
+  const acceptedMessage = { id: 'message-accepted', conversationId: 'conversation', runId: null, runSequence: null,
+    role: 'user', createdAt: '2026-10-06T00:00:00Z', content: 'request' }
   const bindings = {
     useEffect: (run: () => void) => run(), selectedConversationId: 'conversation', loadingMessages: false,
     dispatchingConversationIdsRef: { current: guards }, activeRun: false, latestRun: null, runs: [], queuedTurns: queue,
@@ -98,4 +99,35 @@ test(`accepted turn with invalid run telemetry retains its receipt without repla
   execute()
   await flush()
   assert.equal(requestCount, 1)
+})
+
+test('an accepted turn with a malformed message keeps its valid run and reports, without replay', async () => {
+  const guards = new Set<string>()
+  const queue = [{ id: 'q', content: 'request', phase: 'pending' as const }]
+  let state = { conversation: queue }
+  let requests = 0
+  const notices: (string | null)[] = []
+  const runs: unknown[] = []
+  let merged = 0
+  const run = { id: 'run-accepted', ownerUserId: 'owner', conversationId: 'conversation', status: 'queued',
+    createdAt: '2026-10-06T00:00:00Z', startedAt: null, completedAt: null, error: null, promptTokens: null,
+    completionTokens: null, totalTokens: null, cachedPromptTokens: null, cacheWritePromptTokens: null, providerMetrics: null,
+    providerId: 'provider', providerName: 'Provider', providerModel: 'model', providerReasoningEffort: null }
+  dispatchQueuedHead({
+    selectedConversationId: 'conversation', loadingMessages: false, activeRun: null, latestRun: null, runs: [],
+    queuedTurns: queue, dispatchingConversationIdsRef: { current: guards }, selectedConversationIdRef: { current: 'conversation' },
+    api: (async () => { requests++; return { message: { id: 'message-accepted', content: 'no conversation' }, run } }) as never,
+    forceMessagesScrollToBottom: () => {},
+    setQueuedTurnsByConversation: ((update: (current: typeof state) => typeof state) => { state = update(state) }) as never,
+    setMessages: (() => { merged++ }) as never, setRuns: ((update: (current: unknown[]) => unknown[]) => { runs.push(...update([])) }) as never,
+    setPartialAssistant: (() => {}) as never, setPartialReasoning: (() => {}) as never, setToolCallStarts: (() => {}) as never,
+    setProviderProgress: (() => {}) as never, setChannelError: (_channel: string, message: string | null) => { notices.push(message) },
+  })
+  await flush()
+  assert.equal(requests, 1)
+  assert.deepEqual(state.conversation, [])
+  assert.equal(merged, 0)
+  assert.deepEqual(runs.map((item) => (item as { id: string }).id), ['run-accepted'])
+  assert.deepEqual(notices, ['Turn accepted, but the returned message is invalid; awaiting refreshed conversation state.'])
+  assert.equal(guards.size, 0)
 })

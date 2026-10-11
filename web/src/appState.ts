@@ -633,6 +633,31 @@ export const decodeConversationToolExecutions = (value: unknown, conversationId:
 export const decodeStagedAttachments = (value: unknown): SnapshotAttachment[] =>
   decodeRows(value, isAttachment, 'attachments')
 
+/** POST .../turns after a 2xx: the turn is accepted, so each part is decoded on
+ * its own and a malformed part is reported (never thrown into the send-failure
+ * path, which would invite a retry). Run metrics are checked first so invalid
+ * telemetry keeps its specific notice. */
+export function decodeAcceptedTurn(value: unknown, conversationId: string): {
+  message: SnapshotMessage | null
+  run: SnapshotRun | null
+  problem: string | null
+} {
+  const turn = isRecord(value) ? value : {}
+  const message = isMessage(turn.message, conversationId) && turn.message.role === 'user' ? turn.message : null
+  let run: SnapshotRun | null = null
+  let problem: string | null = null
+  try {
+    const decoded = decodeRunProviderMetrics(turn.run)
+    if (isRun(decoded, conversationId)) run = decoded
+    else problem = 'Turn accepted, but the returned run is invalid; awaiting refreshed run state.'
+  } catch (reason) {
+    if (!(reason instanceof RunProviderMetricsDecodeError)) throw reason
+    problem = 'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.'
+  }
+  if (!message) problem ??= 'Turn accepted, but the returned message is invalid; awaiting refreshed conversation state.'
+  return { message, run, problem }
+}
+
 export function isConversationState(
   value: unknown,
   conversationId: string,

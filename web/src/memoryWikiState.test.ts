@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { MemoryWikiPageSummary } from './appTypes.ts'
-import { normalizeMemoryWikiQuery, reconcileMemoryWikiSelection } from './memoryWikiState.ts'
+import { decodeMemoryMaintenanceStatus, normalizeMemoryWikiQuery, reconcileMemoryWikiSelection } from './memoryWikiState.ts'
 
 const page = (id: string): MemoryWikiPageSummary => ({
   id,
@@ -33,4 +33,32 @@ test('query truncation follows the API scalar bound without splitting a surrogat
 test('supplementary characters receive the same 200-character query allowance', () => {
   assert.equal(normalizeMemoryWikiQuery(`  ${'😀'.repeat(201)}  `), '😀'.repeat(200))
   assert.equal(normalizeMemoryWikiQuery('  😀 exact  '), '😀 exact')
+})
+
+const routine = { status: 'failed', cutoffAt: '2026-10-01T00:00:00Z', conversationId: null, providerCalls: 1, callLimit: null,
+  processedCount: 0, skippedCount: 0, targetRevision: null, targetPageCount: 0, databasePages: 0, databasePageLimit: null,
+  candidateCount: 0, ambiguousCount: 0, chunkCount: 0, consolidationComplete: false, embeddingUnavailable: false, attempts: 1,
+  lastError: 'context_unavailable', createdAt: '2026-10-01T00:00:00Z', updatedAt: '2026-10-01T00:00:01Z',
+  completedAt: '2026-10-01T00:00:01Z', lastSucceededAt: null, nextDueAt: '2026-10-02T00:00:00Z' }
+const maintenance = { curation: { readyExplicit: 0, readyDream: 1, delayed: 0, processing: 0, failed: 2, oldestReadyAt: null,
+  nextRetryAt: null, state: 'idle', completed: 3, applied: 2, alreadyRepresented: 1, notRetained: 0, headLastError: null,
+  failedErrors: [{ error: null, count: 2 }] }, pageCount: 4, dreamBacklog: 0, pendingDreamPages: 0, delayedDreamPages: 0,
+  stageOnePages: 0, stageTwoPages: 0, stageThreePages: 0, activeDreamTranscripts: 0, idleTailHours: 6, stageDelayHours: 12,
+  consolidationAssuranceDays: 30, consolidationTargetCatchUpDays: 7, consolidationHardCallLimit: 64,
+  consolidationProgress: { currentRevision: 9, lastConsolidatedRevision: 8, lastFullSweepAt: null, dirtyIndexPages: 1,
+    pendingReviewPages: 2, embeddedPages: 3, activeChunkPages: 0, oldestUnreviewedAt: null, wikiChangesLastSevenDays: 4,
+    pagesReviewedLastSevenDays: 1, estimatedCatchUpDays: 1, throughputWarning: true },
+  transcripts: [{ conversationId: 'c1', title: 'Plan', backlogMessages: 3, openPages: 1, stageOnePages: 1, stageTwoPages: 0,
+    stageThreePages: 0, nextEligibleAt: null, lastDreamedAt: null, activeStatus: 'pending' }],
+  dream: routine, consolidation: null }
+
+test('memory maintenance status decodes the server DTO and rejects malformed parts', () => {
+  assert.equal(decodeMemoryMaintenanceStatus(maintenance), maintenance)
+  const { curation: _curation, ...olderServer } = maintenance
+  assert.equal(decodeMemoryMaintenanceStatus(olderServer).pageCount, 4)
+  for (const invalid of [{ pageCount: -1 }, { transcripts: null }, { dream: { ...routine, status: 'cancelled' } },
+    { consolidation: { ...routine, nextDueAt: 'soon' } }, { consolidationProgress: { ...maintenance.consolidationProgress, throughputWarning: 1 } },
+    { curation: { ...maintenance.curation, failedErrors: [{ error: null, count: -2 }] } },
+    { transcripts: [{ ...maintenance.transcripts[0], activeStatus: 'done' }] }])
+    assert.throws(() => decodeMemoryMaintenanceStatus({ ...maintenance, ...invalid }), /Memory maintenance status is invalid/, JSON.stringify(invalid))
 })

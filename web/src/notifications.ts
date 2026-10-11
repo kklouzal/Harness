@@ -322,3 +322,16 @@ export async function disablePush(): Promise<void> {
   const subscription = await registration?.pushManager.getSubscription()
   await removeSavedSubscription(subscription)
 }
+
+/** GET /api/push/configuration: whether Web Push is configured, its VAPID
+ * public key (absent when unconfigured) and the reminder delay. */
+export function decodePushConfiguration(value: unknown): PushConfiguration {
+  if (!isRecord(value) || typeof value.available !== 'boolean'
+      || !(value.publicKey === null || typeof value.publicKey === 'string' && value.publicKey.length > 0)
+      || value.available !== (value.publicKey !== null)
+      || typeof value.reminderSeconds !== 'number' || !Number.isSafeInteger(value.reminderSeconds) || value.reminderSeconds <= 0
+      || typeof value.secureContextRequired !== 'boolean')
+    throw new Error('Desktop notification configuration is invalid.')
+  return { available: value.available, publicKey: value.publicKey, reminderSeconds: value.reminderSeconds,
+    secureContextRequired: value.secureContextRequired }
+}

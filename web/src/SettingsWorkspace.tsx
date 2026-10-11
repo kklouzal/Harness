@@ -10,6 +10,7 @@ import {
   readPushPreferences,
   updatePushPreferences,
   writePushPreferences,
+  decodePushConfiguration,
   type PushConfiguration,
   type PushPreferences,
   type PushUiState,
@@ -24,6 +25,7 @@ import {
 } from './runtimeSettings.ts'
 import {
   providerDraft,
+  decodeRegistryProviderStatus,
   providerStatusRequestIsCurrent,
   providerSupports,
   validateProviderDraft,
@@ -205,6 +207,7 @@ function useSettingsController({
   const activeRef = useRef(active)
   const [providerMutation, setProviderMutation] = useState<string | null>(null)
   const [providerRemovalReview, setProviderRemovalReview] = useState<ProviderDeletionPreview | null>(null)
+  const [goalLedgerDeploymentError, setGoalLedgerDeploymentError] = useState<string | null>(null)
   const providerMutationPendingRef = useRef(false)
   const providerEditorGenerationRef = useRef(0)
   const [providerNotice, setProviderNotice] = useState<string | null>(null)
@@ -314,9 +317,17 @@ function useSettingsController({
 
   useEffect(() => {
     let stopped = false
-    api<PushConfiguration>('/api/push/configuration')
-      .then(async (configuration) => {
+    api<unknown>('/api/push/configuration')
+      .then(async (value) => {
         if (stopped) return
+        let configuration: PushConfiguration
+        try {
+          configuration = decodePushConfiguration(value)
+        } catch (error) {
+          setPushState('error')
+          setPushStatus(error instanceof Error ? error.message : 'Desktop notification configuration is invalid.')
+          return
+        }
         setPushConfiguration(configuration)
         try {
           const state = await inspectPushState(configuration, pushPreferences)
@@ -351,18 +362,15 @@ function useSettingsController({
     setRegistryStatusLoading(true)
     setRegistryProviderStatus(null)
     setProviderError(null)
-    api<RegistryProviderStatus>(`/api/providers/${encodeURIComponent(selectedSettingsProviderId)}/status`, { signal: controller.signal })
-      .then((status) => {
+    api<unknown>(`/api/providers/${encodeURIComponent(selectedSettingsProviderId)}/status`, { signal: controller.signal })
+      .then((value) => {
         if (!providerStatusRequestIsCurrent(
           request,
           registryStatusRequestRef.current,
           selectedSettingsProviderIdRef.current,
         )) return
-        if (status.providerId !== request.providerId) {
-          setProviderError('Provider status returned for an unexpected provider.')
-          return
-        }
-        setRegistryProviderStatus(status)
+        // Rejects a response for another provider as well as a malformed one.
+        setRegistryProviderStatus(decodeRegistryProviderStatus(value, request.providerId))
       })
       .catch((error) => {
         if (controller.signal.aborted || !providerStatusRequestIsCurrent(
@@ -737,7 +745,7 @@ function useSettingsController({
     setSettingsRecentSummaryCharacters, setSettingsGoalLedgerMaxTokens, setSettingsGoalLedgerMode,
     setSettingsGoalLedgerEnableThinking, setSettingsCompactionEnableThinking, setSettingsGoalLedgerPromptCaching,
     setSettingsCompactionPromptCaching, setSettingsMemoryPromptCaching, setSettingsSkillLearningPromptCaching,
-    acknowledgeContextControlChange, api, window, document,
+    setGoalLedgerDeploymentError, acknowledgeContextControlChange, api, window, document,
   })
   const {
     openProviderForm, closeProviderForm, saveProvider, discoverProviderModels, mutateProvider,
@@ -750,7 +758,8 @@ function useSettingsController({
     setProviderMutation, setProviderForm, setProviderFormErrors, setProviderFormMode, setEditingProviderId,
     setProviderModelCatalog, setProviderModelCatalogLoading, setProviderDiscoveryConnectionStatus,
     setSelectedSettingsProviderId, setSettingsRegistry, setAuthenticationPluginType, setRegistryProviderStatus,
-    setRegistryStatusLoading, setGoalLedgerDeployment, setProviderStatus, setProviderRemovalReview, setConversations,
+    setRegistryStatusLoading, setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus,
+    setProviderRemovalReview, setConversations,
     setContextEstimate, acknowledgeContextControlChange, refreshRegistryProviderStatus, loadProviders, api,
     window, document, HTMLElement,
   })
@@ -807,6 +816,7 @@ function useSettingsController({
     removeReviewedProvider,
     reviewProviderRemoval,
     providerRemovalReview,
+    goalLedgerDeploymentError,
     disableDesktopNotifications,
     disableHttps,
     discoverProviderModels,

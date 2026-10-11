@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { ConversationGoalLedger } from './appTypes.ts'
-import { goalLedgerFailureConsequence, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
+import { decodeGoalLedgerDeploymentStatus, goalLedgerFailureConsequence, goalLedgerStatusLabel } from './goalLedgerStatus.ts'
 
 const saved: ConversationGoalLedger = {
   updateId: 'update', attemptRevision: 1, status: 'succeeded', isolated: false,
@@ -34,4 +34,17 @@ test('failed refresh describes the preserved ledger as incomplete for that obser
   assert.equal(goalLedgerFailureConsequence(failed),
     'The saved ledger remains available, but does not include this failed observation.')
   assert.equal(goalLedgerFailureConsequence({ ...failed, isolated: true }), goalLedgerFailureConsequence(failed))
+})
+
+const deployment = { mode: 'activeCanary', observes: true, activeForAll: false, canaryOwnerCount: 1, canaryConversationCount: 2,
+  providerConfigured: true, providerEligible: true, providerId: 'p1', providerName: 'Observer', providerModel: 'model' }
+
+test('goal-ledger deployment status matches the server rollout DTO', () => {
+  assert.deepEqual(decodeGoalLedgerDeploymentStatus(deployment), deployment)
+  const unconfigured = { ...deployment, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null }
+  assert.deepEqual(decodeGoalLedgerDeploymentStatus(unconfigured), unconfigured)
+  assert.equal(decodeGoalLedgerDeploymentStatus({ ...deployment, providerModel: '' }).providerModel, '')
+  for (const invalid of [{ mode: 'active-canary' }, { canaryOwnerCount: -1 }, { providerId: null }, { providerConfigured: false },
+    { providerEligible: true, providerConfigured: false, providerId: null, providerName: null, providerModel: null }, { observes: 'yes' }])
+    assert.throws(() => decodeGoalLedgerDeploymentStatus({ ...deployment, ...invalid }), /invalid response/, JSON.stringify(invalid))
 })

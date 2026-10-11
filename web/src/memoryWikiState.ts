@@ -1,3 +1,6 @@
+import type { MemoryMaintenanceStatus } from './appTypes.ts'
+import { isRecord } from './jsonValues.ts'
+
 export const MEMORY_WIKI_QUERY_MAX_LENGTH = 200
 
 export function normalizeMemoryWikiQuery(input: string): string {
@@ -19,4 +22,59 @@ export function reconcileMemoryWikiSelection(
   pages: readonly { id: string }[],
 ): string | null {
   return current && pages.some((page) => page.id === current) ? current : pages[0]?.id ?? null
+}
+
+const count = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+const nullableCount = (value: unknown): value is number | null => value === null || count(value)
+const timestamp = (value: unknown): value is string => typeof value === 'string' && Number.isFinite(Date.parse(value))
+const nullableTimestamp = (value: unknown): value is string | null => value === null || timestamp(value)
+const nullableText = (value: unknown): value is string | null => value === null || typeof value === 'string'
+const routineStatuses = new Set(['pending', 'processing', 'succeeded', 'failed'])
+
+function isRoutine(value: unknown): boolean {
+  if (value === null) return true
+  return isRecord(value) && routineStatuses.has(value.status as string) && timestamp(value.cutoffAt) &&
+    nullableText(value.conversationId) && count(value.providerCalls) && nullableCount(value.callLimit) &&
+    count(value.processedCount) && count(value.skippedCount) && nullableCount(value.targetRevision) &&
+    count(value.targetPageCount) && count(value.databasePages) && nullableCount(value.databasePageLimit) &&
+    count(value.candidateCount) && count(value.ambiguousCount) && count(value.chunkCount) &&
+    typeof value.consolidationComplete === 'boolean' && typeof value.embeddingUnavailable === 'boolean' &&
+    count(value.attempts) && nullableText(value.lastError) && nullableTimestamp(value.completedAt) &&
+    nullableTimestamp(value.lastSucceededAt) && timestamp(value.nextDueAt)
+}
+
+function isCuration(value: unknown): boolean {
+  if (value === undefined) return true // Older servers omit curation status.
+  return isRecord(value) && ['readyExplicit', 'readyDream', 'delayed', 'processing', 'failed', 'completed', 'applied',
+    'alreadyRepresented', 'notRetained'].every((field) => count(value[field])) &&
+    nullableTimestamp(value.oldestReadyAt) && nullableTimestamp(value.nextRetryAt) &&
+    typeof value.state === 'string' && value.state.length > 0 &&
+    (value.headLastError === undefined || nullableText(value.headLastError)) &&
+    (value.failedErrors === undefined || Array.isArray(value.failedErrors) && value.failedErrors.every((failure) =>
+      isRecord(failure) && nullableText(failure.error) && count(failure.count)))
+}
+
+/** Memory maintenance status (GET .../memory-wiki/maintenance): counts, the
+ * dream/consolidation routines, consolidation progress and per-transcript work.
+ * Field types follow MemoryWikiEndpoints; extra server fields are ignored. */
+export function decodeMemoryMaintenanceStatus(value: unknown): MemoryMaintenanceStatus {
+  const progress = isRecord(value) ? value.consolidationProgress : undefined
+  if (!isRecord(value) || !isCuration(value.curation) ||
+    !['pageCount', 'dreamBacklog', 'pendingDreamPages', 'delayedDreamPages', 'stageOnePages', 'stageTwoPages',
+      'stageThreePages', 'activeDreamTranscripts', 'idleTailHours', 'stageDelayHours', 'consolidationAssuranceDays',
+      'consolidationTargetCatchUpDays', 'consolidationHardCallLimit'].every((field) => count(value[field])) ||
+    !(progress === null || isRecord(progress) && ['currentRevision', 'lastConsolidatedRevision', 'dirtyIndexPages',
+      'pendingReviewPages', 'embeddedPages', 'activeChunkPages', 'wikiChangesLastSevenDays', 'pagesReviewedLastSevenDays',
+      'estimatedCatchUpDays'].every((field) => count(progress[field])) &&
+      nullableTimestamp(progress.lastFullSweepAt) && nullableTimestamp(progress.oldestUnreviewedAt) &&
+      typeof progress.throughputWarning === 'boolean') ||
+    !Array.isArray(value.transcripts) || !value.transcripts.every((transcript) => isRecord(transcript) &&
+      typeof transcript.conversationId === 'string' && transcript.conversationId.length > 0 &&
+      typeof transcript.title === 'string' && ['backlogMessages', 'openPages', 'stageOnePages', 'stageTwoPages',
+        'stageThreePages'].every((field) => count(transcript[field])) &&
+      nullableTimestamp(transcript.nextEligibleAt) && nullableTimestamp(transcript.lastDreamedAt) &&
+      (transcript.activeStatus === null || transcript.activeStatus === 'pending' || transcript.activeStatus === 'processing')) ||
+    !isRoutine(value.dream) || !isRoutine(value.consolidation))
+    throw new Error('Memory maintenance status is invalid.')
+  return value as MemoryMaintenanceStatus
 }

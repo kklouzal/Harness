@@ -1,13 +1,13 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { ApiError, api as defaultApi, jsonRequest, mergeOrdered } from './appApi.ts'
 import {
-  decodeRunProviderMetrics,
+  decodeAcceptedTurn,
+  decodeConversationRuns,
   decodeRunsProviderMetrics,
   retainToolCallStartsForRun,
-  RunProviderMetricsDecodeError,
   type LiveToolCallStart,
 } from './appState.ts'
-import type { Message, Run, Turn } from './appTypes.ts'
+import type { Message, Run } from './appTypes.ts'
 import { retainPartialAssistantForRun, type PartialAssistant } from './assistantDelta.ts'
 import {
   dispatchableHead,
@@ -74,36 +74,29 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       (item) => transitionQueuedTurn(item, 'dispatching')),
   }))
 
-  void api<Turn>(
+  void api<unknown>(
     `/api/conversations/${encodeURIComponent(conversationId)}/turns`,
     jsonRequest(createTurnRequest(turn)),
-  ).then((created) => {
+  ).then((value) => {
     setQueuedTurnsByConversation((current) => ({
       ...current,
       [conversationId]: removeDispatchedHead(current[conversationId] ?? [], turn.id),
     }))
     if (selectedConversationIdRef.current === conversationId) {
       forceMessagesScrollToBottom()
-      setMessages((current) => current.some((message) => message.id === created.message.id)
-        ? current : mergeOrdered(current, [created.message]))
-      let acceptedRun: Run
-      try {
-        acceptedRun = decodeRunProviderMetrics(created.run)
-      } catch (reason) {
-        if (!(reason instanceof RunProviderMetricsDecodeError)) throw reason
-        setChannelError('mutation',
-          'Turn accepted, but returned provider metrics are invalid; awaiting refreshed run state.',
-          { conversationId })
-        return
+      const { message: acceptedMessage, run: acceptedRun, problem } = decodeAcceptedTurn(value, conversationId)
+      if (acceptedMessage) setMessages((current) => current.some((message) => message.id === acceptedMessage.id)
+        ? current : mergeOrdered(current, [acceptedMessage]))
+      if (acceptedRun) {
+        // A fast provider can stream before this creation response returns. Preserve
+        // live state for the validated run while discarding unrelated residue.
+        setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+        setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
+        setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
+        setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
+        setRuns((current) => reconcileRuns(current, [acceptedRun]))
       }
-      // A fast provider can stream before this creation response returns. Preserve
-      // live state for the validated run while discarding unrelated residue.
-      setPartialAssistant((current) => retainPartialAssistantForRun(current, acceptedRun.id))
-      setPartialReasoning((current) => retainPartialAssistantForRun(current, acceptedRun.id))
-      setToolCallStarts((current) => retainToolCallStartsForRun(current, acceptedRun.id))
-      setProviderProgress((current) => current?.runId === acceptedRun.id ? current : null)
-      setRuns((current) => reconcileRuns(current, [acceptedRun]))
-      setChannelError('mutation', null)
+      setChannelError('mutation', problem, problem === null ? undefined : { conversationId })
     }
   }).catch((reason: unknown) => {
     const conflict = reason instanceof ApiError && reason.status === 409
@@ -112,7 +105,7 @@ export function dispatchQueuedHead(environment: QueuedTurnDispatchEnvironment): 
       const wakePending = reason.code === 'conversation_wake_pending'
       const conflictedRunId = latestRun?.id ?? null
       return api<unknown>(`/api/conversations/${encodeURIComponent(conversationId)}/runs`)
-        .then(decodeRunsProviderMetrics).then((observedRuns) => {
+        .then((value) => decodeConversationRuns(decodeRunsProviderMetrics(value), conversationId)).then((observedRuns) => {
         const observedLatest = observedRuns.at(-1) ?? null
         const disposition = shouldWaitForTerminalAfterConflict(observedRuns, observedLatest)
         if (selectedConversationIdRef.current === conversationId) {

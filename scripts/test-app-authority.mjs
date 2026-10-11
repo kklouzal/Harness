@@ -168,11 +168,11 @@ try {
     }
     if (pathname === '/api/settings') return route.fulfill({ json: settings })
     if (pathname === '/api/goal-ledger/status') return route.fulfill({ json: { mode: 'disabled', observes: false, activeForAll: false, canaryOwnerCount: 0, canaryConversationCount: 0, providerConfigured: false, providerEligible: false, providerId: null, providerName: null, providerModel: null } })
-    if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'supported' } })
+    if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'fixture-model', status: 'reachable', contextMaximum: 8192, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: 4096, exactPromptCountingStatus: 'not_probed' } })
     if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
     if (pathname === '/api/me') return route.fulfill({ json: { id: owner, displayName: 'Fixture user' } })
-    if (pathname === '/api/push/configuration') return route.fulfill({ json: { enabled: false, publicKey: null } })
+    if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
     if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
     if (pathname === '/api/skills/settings') return route.fulfill({ json: { mode: 'disabled' } })
     if (pathname === '/api/storage') {

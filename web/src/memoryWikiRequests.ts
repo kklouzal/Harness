@@ -1,8 +1,8 @@
 import type { Dispatch, SetStateAction } from 'react'
 import { api as defaultApi } from './appApi.ts'
 import type { MemoryMaintenanceStatus, MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
-import { reconcileMemoryWikiSelection } from './memoryWikiState.ts'
-import { decodeWikiDirectory, decodeWikiLinks, wikiPageEndpoint, type WikiDirectoryPage, type WikiLinks } from './wikiNavigation.ts'
+import { decodeMemoryMaintenanceStatus, reconcileMemoryWikiSelection } from './memoryWikiState.ts'
+import { decodeWikiDirectory, decodeWikiLinks, decodeWikiPage, wikiPageEndpoint, type WikiDirectoryPage, type WikiLinks } from './wikiNavigation.ts'
 import type { WorkspaceNavigation } from './workspaceNavigation.ts'
 
 type Setter<T> = Dispatch<SetStateAction<T>>
@@ -49,11 +49,12 @@ export function startWikiMaintenanceRead(environment: WikiRequestEnvironment): (
   }
   const controller = new AbortController()
   setWikiMaintenanceUnavailable(false)
-  void api<MemoryMaintenanceStatus>(
+  void api<unknown>(
     `/api/agents/${encodeURIComponent(selectedAgentId)}/memory-wiki/maintenance`,
     { signal: controller.signal },
-  ).then((status) => {
-    if (!controller.signal.aborted) setWikiMaintenance(status)
+  ).then((value) => {
+    // A malformed status is reported like an unavailable one.
+    if (!controller.signal.aborted) setWikiMaintenance(decodeMemoryMaintenanceStatus(value))
   }).catch((error) => {
     if (!controller.signal.aborted && (error as Error).name !== 'AbortError') {
       setWikiMaintenance(null)
@@ -149,12 +150,13 @@ export function startWikiPageRead(environment: WikiRequestEnvironment): (() => v
   setSelectedWikiPage(null)
   setWikiLinks(null)
   setWikiError(null)
-  void api<MemoryWikiPage>(
-    wikiPageEndpoint(selectedAgentId, selectedWikiPageId),
+  const selection = selectedWikiPageId
+  void api<unknown>(
+    wikiPageEndpoint(selectedAgentId, selection),
     { signal: controller.signal },
-  ).then((page) => {
+  ).then((value) => {
     if (!controller.signal.aborted && wikiPageGenerationRef.current === generation) {
-      setSelectedWikiPage(page)
+      setSelectedWikiPage(decodeWikiPage(value, selection))
     }
   }).catch((error) => {
     if (!controller.signal.aborted && (error as Error).name !== 'AbortError' && wikiPageGenerationRef.current === generation) {

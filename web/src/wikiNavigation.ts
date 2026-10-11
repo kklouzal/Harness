@@ -1,4 +1,4 @@
-import type { MemoryWikiPageSummary } from './appTypes.ts'
+import type { MemoryWikiPage, MemoryWikiPageSummary } from './appTypes.ts'
 import { hasServerText, isRecord } from './jsonValues.ts'
 
 export type WikiDirectoryPage = { pages: MemoryWikiPageSummary[]; hasMore: boolean; nextCursor: string | null }
@@ -73,4 +73,17 @@ export function wikiTopics(pages: readonly MemoryWikiPageSummary[]): WikiTopic {
     node.pages.push(page)
   }
   return root
+}
+/** One article for a selection made by id or by `wiki:` path (MemoryWikiEndpoints
+ * GET page); the response must be the page that was asked for. */
+export function decodeWikiPage(value: unknown, selection: string): MemoryWikiPage {
+  const path = wikiLinkPath(selection)
+  if (!isRecord(value) || typeof value.id !== 'string' || !uuid.test(value.id) || !wikiPath(value.path) ||
+    (path === null ? value.id.toLowerCase() !== selection.toLowerCase() : value.path !== path) ||
+    typeof value.title !== 'string' || !hasServerText(value.title) || typeof value.markdown !== 'string' ||
+    typeof value.createdAt !== 'string' || !Number.isFinite(Date.parse(value.createdAt)) ||
+    typeof value.updatedAt !== 'string' || !Number.isFinite(Date.parse(value.updatedAt)))
+    throw new Error('Invalid Wiki page response; refresh the page.')
+  return { id: value.id, path: value.path, title: value.title, markdown: value.markdown,
+    createdAt: value.createdAt, updatedAt: value.updatedAt }
 }

@@ -23,7 +23,7 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const errors = [], puts = []
   page.on('pageerror', error => errors.push(error.message))
-  let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false, compactionEnableThinking: false, revision: 7 }
+  let settings = { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'shadow', goalLedgerEnableThinking: false, compactionEnableThinking: false, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 }
   let saveFailure = 0, failStatus = false
   await page.route('**/*', async route => {
     const request = route.request(), url = new URL(request.url()), pathname = url.pathname
@@ -41,13 +41,13 @@ try {
     }
     if (pathname === '/api/goal-ledger/status') return failStatus
       ? route.fulfill({ status: 503, json: { error: 'Controlled status refresh failure' } })
-      : route.fulfill({ json: { mode: settings.goalLedgerMode, observes: settings.goalLedgerMode !== 'disabled', activeForAll: settings.goalLedgerMode === 'active', canaryConversationCount: 1, canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerName: 'Observer', providerModel: 'Fixture model' } })
-    if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'Fixture model', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'supported', compatibilityStatus: 'compatible', reservedCompletionTokens: settings.reservedCompletionTokens, exactPromptCountingStatus: 'supported' } })
+      : route.fulfill({ json: { mode: settings.goalLedgerMode, observes: settings.goalLedgerMode !== 'disabled', activeForAll: settings.goalLedgerMode === 'active', canaryConversationCount: 1, canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'Fixture model' } })
+    if (pathname === '/api/provider/status') return route.fulfill({ json: { provider: 'Fixture', model: 'Fixture model', status: 'reachable', contextMaximum: 131072, contextCapabilityStatus: 'available', compatibilityStatus: 'compatible', reservedCompletionTokens: settings.reservedCompletionTokens, exactPromptCountingStatus: 'not_probed' } })
     if (pathname === '/api/health/live') return route.fulfill({ json: { status: 'live' } })
     if (pathname === '/api/health/ready') return route.fulfill({ json: { status: 'ready', database: 'ready' } })
     if (pathname === '/api/me') return route.fulfill({ json: { id: 'fixture-user', displayName: 'Fixture user' } })
     if (['/api/agents', '/api/providers', '/api/provider-plugins', '/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(pathname)) return route.fulfill({ json: [] })
-    if (pathname === '/api/push/configuration') return route.fulfill({ json: { enabled: false, publicKey: null } })
+    if (pathname === '/api/push/configuration') return route.fulfill({ json: { available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true } })
     if (pathname === '/api/notifications/state') return route.fulfill({ json: { pendingQuestions: [] } })
     if (pathname === '/api/notifications/events') return route.fulfill({ contentType: 'text/event-stream', body: ': isolated fixture\n\n' })
     if (pathname === '/api/https') return route.fulfill({ json: { supported: false, configured: false, state: 'unavailable', hostname: null } })
@@ -70,7 +70,7 @@ try {
   checks.push('Actual App initializes shadow mode and both thinking controls from runtime settings')
   await mode.selectOption('active'); await goalThinking.check(); await compactionThinking.check(); await save.click()
   await page.getByRole('status').filter({ hasText: 'Saved. New provider calls' }).waitFor()
-  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'active', goalLedgerEnableThinking: true, compactionEnableThinking: true, expectedRevision: 7 })
+  assert.deepEqual(puts[0], { reservedCompletionTokens: 4096, foregroundExecTimeoutSeconds: 120, backgroundExecTimeoutSeconds: 3600, interactiveSessionLimit: 4, archiveSummaryTargetCharacters: 4000, recentSummaryTargetCharacters: 8000, goalLedgerMaxTokens: 16384, goalLedgerMode: 'active', goalLedgerEnableThinking: true, compactionEnableThinking: true, goalLedgerPromptCaching: true, compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, expectedRevision: 7 })
   checks.push('Save sends selected policy, independent thinking flags, existing settings and optimistic revision')
   const reopen = async () => { await page.reload(); await page.getByRole('button', { name: 'Settings', exact: true }).click(); await page.getByRole('button', { name: 'Runtime Context and command limits', exact: true }).click(); await mode.waitFor() }
   await reopen()

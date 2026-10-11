@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test, { type TestContext } from 'node:test'
 import {
+  decodePushConfiguration,
   isHarnessNotification,
   isNotificationState,
   notificationText,
@@ -239,4 +240,13 @@ test('registered push preferences are mirrored where the service worker can rene
   assert.equal(entries.size, 0)
   await mirrorRegisteredPushPreferences(null, { async open() { throw new DOMException('blocked', 'SecurityError') } })
   await mirrorRegisteredPushPreferences(null, undefined)
+})
+
+test('push configuration follows the server contract: available exactly when a key is configured', () => {
+  const configured = { available: true, publicKey: 'BKey', reminderSeconds: 900, secureContextRequired: true }
+  assert.deepEqual(decodePushConfiguration(configured), configured)
+  assert.equal(decodePushConfiguration({ ...configured, available: false, publicKey: null }).available, false)
+  for (const invalid of [{ available: false }, { publicKey: null }, { publicKey: '' }, { reminderSeconds: 0 },
+    { secureContextRequired: undefined }, { enabled: false, available: undefined }])
+    assert.throws(() => decodePushConfiguration({ ...configured, ...invalid }), /configuration is invalid/, JSON.stringify(invalid))
 })
