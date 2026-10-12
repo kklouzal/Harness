@@ -279,8 +279,14 @@ internal static class ConversationCompactionPlanner
         int contextMaximumTokens)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(configuredProtectedSuffix);
+        return Math.Min(configuredProtectedSuffix, ProtectedSuffixCap(contextMaximumTokens));
+    }
+
+    // The protected recent suffix is capped at a quarter of measured capacity (at least one unit).
+    internal static int ProtectedSuffixCap(int contextMaximumTokens)
+    {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(contextMaximumTokens);
-        return Math.Min(configuredProtectedSuffix, Math.Max(1, contextMaximumTokens / 4));
+        return Math.Max(1, contextMaximumTokens / 4);
     }
 
     private static List<ContextUnit> BuildOrdinaryTurnUnits(IEnumerable<ContextSourceMessage> source)

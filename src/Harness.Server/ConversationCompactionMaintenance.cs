@@ -154,7 +154,10 @@ internal sealed class ConversationCompactionMaintenance(
                 loaded.Messages, loaded.Tools, loaded.ActiveCompaction);
             var groups = ConversationCompactionProjection.BuildGroups(
                 projected.Messages, projected.Tools, triggerRunId);
-            if (groups.Count < 2) return await FinishAsync(new("no_eligible_history", "No completed prefix can be removed while retaining the current task and recent history."));
+            // A lone completed run with tools can still be split at its provider turns below.
+            if (groups.Count == 0 || (groups.Count == 1
+                    && groups[0] is not { Kind: ConversationCompactionProjection.RunKind, Tools.Count: > 0 }))
+                return await FinishAsync(new("no_eligible_history", "No completed prefix can be removed while retaining the current task and recent history."));
 
             var hasExactMetrics = providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 contextProvider.Type, out var promptMetrics);
@@ -238,10 +241,6 @@ internal sealed class ConversationCompactionMaintenance(
             var byteBaseline = hasExactMetrics ? 0
                 : HarnessTranscript.MeasureUtf8(HarnessTranscript.Create("", []));
 
-            // Never summarize the newest active iteration: its results may include
-            // media awaiting consumption, or siblings of a pending checkpoint tool.
-            var protectedActiveGroup = groups.LastOrDefault(group =>
-                group.Messages.Any(message => message.RunId == triggerRunId));
             async Task<int> MeasureGroupsAsync(int start, int count)
             {
                 var selected = groups.Skip(start).Take(count).ToArray();
@@ -261,37 +260,68 @@ internal sealed class ConversationCompactionMaintenance(
                     int.MaxValue, (long)settings.ProtectedSuffixTokens * 4);
             var protectedSuffixTarget = ConversationCompactionPlanner.EffectiveProtectedSuffix(
                 configuredProtectedSuffix, contextMaximum);
-            var retainedCount = protectedActiveGroup is null
-                ? 1
-                : groups.Count - groups.TakeWhile(group =>
-                    !ReferenceEquals(group, protectedActiveGroup)).Count();
-            if (retainedCount == groups.Count)
-                return await FinishAsync(new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit));
+            // The shortest group suffix reaching the protected target, or null when the
+            // current task and recent iterations leave no eligible prefix.
+            async Task<(int Count, int Usage)?> SelectProtectedSuffixAsync()
+            {
+                // Never summarize the newest active iteration: its results may include
+                // media awaiting consumption, or siblings of a pending checkpoint tool.
+                // An idle ordinary scope has none; a null trigger must not match the
+                // null run ID of run-less messages and protect everything after them.
+                var protectedActiveGroup = triggerRunId is null ? null : groups.LastOrDefault(group =>
+                    group.Messages.Any(message => message.RunId == triggerRunId));
+                var retained = protectedActiveGroup is null
+                    ? 1
+                    : groups.Count - groups.TakeWhile(group =>
+                        !ReferenceEquals(group, protectedActiveGroup)).Count();
+                if (retained == groups.Count) return null;
 
-            // Token counts are not additive across independently rendered groups.
-            // Grow whole suffixes geometrically, then refine while preserving a
-            // measured-safe candidate; a long run needs logarithmic tokenizer calls.
-            var insufficientCount = retainedCount - 1;
-            var protectedSuffixUsage = await MeasureGroupsAsync(groups.Count - retainedCount, retainedCount);
-            while (protectedSuffixUsage < protectedSuffixTarget && retainedCount < groups.Count - 1)
-            {
-                insufficientCount = retainedCount;
-                retainedCount = (int)Math.Min(groups.Count - 1L, (long)retainedCount * 2);
-                protectedSuffixUsage = await MeasureGroupsAsync(groups.Count - retainedCount, retainedCount);
-            }
-            if (protectedSuffixUsage < protectedSuffixTarget)
-                return await FinishAsync(new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit));
-            while (retainedCount - insufficientCount > 1)
-            {
-                var candidateCount = insufficientCount + (retainedCount - insufficientCount) / 2;
-                var candidateUsage = await MeasureGroupsAsync(groups.Count - candidateCount, candidateCount);
-                if (candidateUsage >= protectedSuffixTarget)
+                // Token counts are not additive across independently rendered groups.
+                // Grow whole suffixes geometrically, then refine while preserving a
+                // measured-safe candidate; a long run needs logarithmic tokenizer calls.
+                var insufficient = retained - 1;
+                var usage = await MeasureGroupsAsync(groups.Count - retained, retained);
+                while (usage < protectedSuffixTarget && retained < groups.Count - 1)
                 {
-                    retainedCount = candidateCount;
-                    protectedSuffixUsage = candidateUsage;
+                    insufficient = retained;
+                    retained = (int)Math.Min(groups.Count - 1L, (long)retained * 2);
+                    usage = await MeasureGroupsAsync(groups.Count - retained, retained);
                 }
-                else insufficientCount = candidateCount;
+                if (usage < protectedSuffixTarget) return null;
+                while (retained - insufficient > 1)
+                {
+                    var candidateCount = insufficient + (retained - insufficient) / 2;
+                    var candidateUsage = await MeasureGroupsAsync(groups.Count - candidateCount, candidateCount);
+                    if (candidateUsage >= protectedSuffixTarget)
+                    {
+                        retained = candidateCount;
+                        usage = candidateUsage;
+                    }
+                    else insufficient = candidateCount;
+                }
+                return (retained, usage);
             }
+
+            // Completed runs are normally whole groups, so ordinary cutoffs stay at run
+            // boundaries. A completed run that would carry the protected suffix past its
+            // 25%-of-capacity cap, or that is the first group when whole groups leave no
+            // eligible prefix, is split at its provider turns like an active run so its
+            // earlier turns stay compactable.
+            // A whole run group with tools is never the active run, which is already split.
+            var suffix = await SelectProtectedSuffixAsync();
+            var boundaryGroup = suffix is { } wholeSuffix ? groups[groups.Count - wholeSuffix.Count] : groups[0];
+            Guid? boundarySplitRunId = null;
+            if ((suffix is null || suffix.Value.Usage > ConversationCompactionPlanner.ProtectedSuffixCap(contextMaximum))
+                && boundaryGroup is { Kind: ConversationCompactionProjection.RunKind, Tools.Count: > 0 })
+            {
+                boundarySplitRunId = boundaryGroup.SourceId;
+                groups = ConversationCompactionProjection.BuildGroups(
+                    projected.Messages, projected.Tools, triggerRunId, boundarySplitRunId);
+                suffix = await SelectProtectedSuffixAsync();
+            }
+            if (suffix is not { } protectedSuffix)
+                return await FinishAsync(new("no_eligible_history", "The current task and protected recent iterations leave no eligible prefix.", UsageBefore: currentUsage, UsageUnit: usageUnit));
+            var (retainedCount, protectedSuffixUsage) = protectedSuffix;
             var compactableGroups = groups.Take(groups.Count - retainedCount).ToArray();
 
             phase = "preparation";
@@ -460,6 +490,7 @@ internal sealed class ConversationCompactionMaintenance(
                 checked(archiveResult.CompletionTokens + recentResult.CompletionTokens),
                 contextUsageAfter,
                 triggerRunId,
+                boundarySplitRunId,
                 compactedGroups.Length,
                 sourceDigest,
                 contextProvider, configurationFingerprint, countedContextFingerprint,
@@ -829,6 +860,7 @@ internal sealed class ConversationCompactionMaintenance(
         int outputUsage,
         int contextUsageAfter,
         Guid? triggerRunId,
+        Guid? boundarySplitRunId,
         int sourceGroupCount,
         string expectedSourceDigest,
         ProviderConfig contextProvider, string expectedConfiguration, string expectedContext,
@@ -902,7 +934,8 @@ internal sealed class ConversationCompactionMaintenance(
             || CompactionPublicationGuard.PromptFingerprint(canonicalCurrent,
                 current.EvidenceEpoch, current.ReasoningEffort) != expectedContext)
             throw new CompactionContextChangedException();
-        var sourceGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId)
+        var sourceGroups = ConversationCompactionProjection.BuildGroups(
+                projected.Messages, projected.Tools, triggerRunId, boundarySplitRunId)
             .Take(sourceGroupCount).ToArray();
         if (sourceGroups.Length != sourceGroupCount || DigestSource(current.ActiveCompaction,
                 sourceGroups.SelectMany(group => group.Messages).DistinctBy(message => message.Id).ToArray(),

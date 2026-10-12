@@ -888,6 +888,108 @@ public sealed partial class ConversationCompactionMaintenancePostgreSqlTests
         finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
     }
 
+    // Run-less ordinary turns precede the large run when ordinaryHistory is set; later
+    // short runs follow it, the last one still running (the trigger) when activeRun is set.
+    [PostgreSqlTheory]
+    [InlineData(true, 3, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+    [InlineData(false, 3, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+    [InlineData(true, 3, false, 64, ConversationCompactionProjection.OrdinaryTurnKind)]
+    [InlineData(true, 0, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+    [InlineData(false, 0, false, 256, ConversationCompactionProjection.ProviderTurnKind)]
+    [InlineData(true, 3, true, 256, ConversationCompactionProjection.ProviderTurnKind)]
+    [InlineData(false, 1, true, 256, ConversationCompactionProjection.ProviderTurnKind)]
+    public async Task CompactionSplitsACompletedRunThatWouldOverrunTheProtectedSuffix(
+        bool ordinaryHistory, int laterRuns, bool activeRun, int iterations, string expectedCutoffKind)
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var configuration = CompactionConfiguration(
+            connectionString, $"completed-split-{Guid.NewGuid():N}", "Completed split owner");
+        var owner = await DatabaseInitializer.InitializeAsync(configuration);
+        try
+        {
+            var registry = new ProviderRegistryStore(configuration);
+            var provider = Assert.IsType<ProviderConfig>(await registry.GetDefaultChatAsync(owner.Id, CancellationToken.None));
+            // Protected target 1,000 tokens; its cap is 25% of the 20,000-token window.
+            var plugin = new ExactCompactionPlugin(provider.Type, contextMaximum: 20_000);
+            var adapters = new ProviderAdapterCatalog([plugin]);
+            var policy = new CompactionPolicySettings(70, 1000, 16);
+            var service = new ProviderCompactionService(policy, registry, new CurrentIdentity(owner), adapters);
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            var maintenance = new ConversationCompactionMaintenance(configuration, policy,
+                new StaticRuntimeSettingsAccessor(16), adapters, service, broadcaster,
+                NullLogger<ConversationCompactionMaintenance>.Instance);
+            var (conversationId, largeRunId) = await InsertConversationHistoryAsync(connectionString, owner.Id);
+            var activeRunId = Guid.NewGuid();
+            await using (var connection = new NpgsqlConnection(connectionString))
+            {
+                await connection.OpenAsync();
+                // One completed run of many provider turns, then the short later runs.
+                // Without ordinary history, whole groups leave no prefix before the large run.
+                await using var history = new NpgsqlCommand("""
+                    DELETE FROM messages WHERE conversation_id=@conversation AND run_id IS NULL AND NOT @ordinary;
+                    UPDATE runs SET status='succeeded', completed_at=clock_timestamp() WHERE id=@run;
+                    INSERT INTO tool_executions (
+                        id, owner_user_id, agent_id, conversation_id, run_id,
+                        sequence, run_sequence, provider_call_id, provider_turn_id,
+                        provider_tool_name, provider_arguments_json, provider_result_content,
+                        command, status, stdout, stderr, exit_code,
+                        requested_at, started_at, completed_at)
+                    SELECT gen_random_uuid(), @owner, c.agent_id, c.id, @run,
+                           n, n, 'iteration-' || n, gen_random_uuid(),
+                           'exec', '{}', repeat('iteration evidence ', 20),
+                           'inspect', 'succeeded', '', '', 0,
+                           clock_timestamp(), clock_timestamp(), clock_timestamp()
+                    FROM conversations c CROSS JOIN generate_series(1, @iterations) n
+                    WHERE c.id=@conversation;
+                    WITH later AS (
+                        INSERT INTO runs (id, owner_user_id, conversation_id, status, started_at, completed_at)
+                        SELECT CASE WHEN @active AND n = @later_runs THEN @active_run ELSE gen_random_uuid() END,
+                               @owner, @conversation,
+                               CASE WHEN @active AND n = @later_runs THEN 'running' ELSE 'succeeded' END,
+                               clock_timestamp() + n * interval '1 second',
+                               CASE WHEN @active AND n = @later_runs THEN NULL
+                                    ELSE clock_timestamp() + n * interval '1 second' END
+                        FROM generate_series(1, @later_runs) n
+                        RETURNING id, started_at)
+                    INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content, created_at)
+                    SELECT gen_random_uuid(), @owner, @conversation, id, 0, 'user', 'Short follow-up.', started_at
+                    FROM later;
+                    """, connection);
+                history.Parameters.AddWithValue("owner", owner.Id);
+                history.Parameters.AddWithValue("conversation", conversationId);
+                history.Parameters.AddWithValue("run", largeRunId);
+                history.Parameters.AddWithValue("ordinary", ordinaryHistory);
+                history.Parameters.AddWithValue("iterations", iterations);
+                history.Parameters.AddWithValue("later_runs", laterRuns);
+                history.Parameters.AddWithValue("active", activeRun);
+                history.Parameters.AddWithValue("active_run", activeRunId);
+                await history.ExecuteNonQueryAsync();
+            }
+            Task<ConversationCompactionOutcome> CompactOnceAsync() => activeRun
+                ? maintenance.CompactAsync(owner.Id, conversationId, activeRunId, provider, null, CancellationToken.None)
+                : maintenance.CompactOrdinaryAsync(owner.Id, conversationId, provider, CancellationToken.None);
+
+            var result = await CompactOnceAsync();
+
+            Assert.Equal("compacted", result.Status);
+            Assert.Equal(expectedCutoffKind, result.CutoffKind);
+            if (expectedCutoffKind == ConversationCompactionProjection.ProviderTurnKind)
+            {
+                Assert.InRange(result.ProtectedSuffixUsage!.Value, 1000, 20_000 / 4);
+                await using var connection = new NpgsqlConnection(connectionString);
+                await connection.OpenAsync();
+                await using var cutoffRun = new NpgsqlCommand(
+                    "SELECT DISTINCT run_id FROM tool_executions WHERE provider_turn_id=@turn", connection);
+                cutoffRun.Parameters.AddWithValue("turn", result.CutoffSourceId!.Value);
+                Assert.Equal(largeRunId, await cutoffRun.ExecuteScalarAsync());
+            }
+            // The published cutoff projects cleanly for the next maintenance pass.
+            var next = await CompactOnceAsync();
+            Assert.NotEqual("failed", next.Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+    }
+
     [PostgreSqlFact]
     public Task BytePressureAcceptsRetainedArgumentsOutsideTheContentBudget()
         => VerifyBytePressureBatchAsync(oversizedContent: false);

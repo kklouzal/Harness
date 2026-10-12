@@ -54,10 +54,14 @@ internal static class ConversationCompactionProjection
     internal const string RunKind = "run";
     internal const string ProviderTurnKind = "provider_turn";
 
+    // Runs named by either split ID are grouped by provider turn; other runs stay whole.
+    // Maintenance splits its active run and, when needed, a completed boundary run;
+    // Apply splits the run owning a provider-turn cutoff.
     internal static IReadOnlyList<ConversationHistoryGroup> BuildGroups(
         IReadOnlyList<HarnessDurableMessage> messages,
         IReadOnlyList<HarnessDurableToolExecution> tools,
-        Guid? splitRunId = null)
+        Guid? splitRunId = null,
+        Guid? boundarySplitRunId = null)
     {
         ArgumentNullException.ThrowIfNull(messages);
         ArgumentNullException.ThrowIfNull(tools);
@@ -90,7 +94,7 @@ internal static class ConversationCompactionProjection
             if (start.Role != "user")
                 throw new InvalidOperationException(
                     $"Durable run '{runId}' did not begin with a user message.");
-            if (runId == splitRunId && groupedTools.Length > 0)
+            if ((runId == splitRunId || runId == boundarySplitRunId) && groupedTools.Length > 0)
             {
                 // Each group keeps its user anchor so it is independently renderable.
                 // Consumers combining groups must deduplicate messages by durable ID.
