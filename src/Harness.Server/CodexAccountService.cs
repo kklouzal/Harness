@@ -192,7 +192,7 @@ internal sealed class CodexAccountService(
     {
         ThrowIfDisposed();
         await using var use = await authenticationScope.AcquireInspectionAsync(cancellationToken);
-        await using var lease = await connectionHost.AcquireAsync(
+        var lease = await connectionHost.AcquireAsync(
             settings.LaunchOptions(), ClientInfo, cancellationToken: cancellationToken);
         try
         {
@@ -203,11 +203,18 @@ internal sealed class CodexAccountService(
             if (!authenticated) lease.Invalidate();
             return status with { AuthenticationGeneration = use.KnownGeneration };
         }
-        catch
+        catch (Exception primary)
         {
             lease.Invalidate();
+            try { await lease.DisposeAsync(); }
+            catch (Exception cleanup)
+            {
+                throw new CodexAppServerProtocolException("Codex account read and native retirement failed.",
+                    new AggregateException(primary, cleanup));
+            }
             throw;
         }
+        finally { await lease.DisposeAsync(); }
     }
 
     public async Task<CodexDeviceCodeLogin> StartDeviceCodeLoginAsync(

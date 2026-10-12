@@ -62,7 +62,9 @@ public sealed class CodexNativeReleaseTests
             // The production thread override must take precedence.
             await File.WriteAllTextAsync(Path.Combine(fixture.Home, "config.toml"),
                 "[features]\nstable_environment_tools = true\ndeferred_executor = true\n");
-            connection = client.CreateProtectedConnection(fixture.Options(["app-server", "--stdio"]));
+            connection = client.CreateConnection(fixture.Options(["app-server", "--stdio"]));
+            Assert.True(processFactory.Process!.MayPersistCredentials);
+            Assert.True(connection.HasUnsettledCredentialWriter);
             await CodexAppServerClient.InitializeConnectionAsync(connection,
                 new("harness", "1", "Harness"), TimeSpan.FromSeconds(30), default,
                 new(ExperimentalApi: true));
@@ -229,6 +231,7 @@ public sealed class CodexNativeReleaseTests
 
     private sealed class RecordingNativeProcess(ICodexAppServerProcess process) : ICodexAppServerProcess
     {
+        public bool MayPersistCredentials => process.MayPersistCredentials;
         private int _physicalExitObserved;
         private int _disposed;
         internal bool KillCalled { get; private set; }

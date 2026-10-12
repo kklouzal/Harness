@@ -232,6 +232,7 @@ public sealed partial class CodexAppServerClientTests
 
         private sealed class DisposalFailureProcess(ICodexAppServerProcess process, DisposalFailureFactory owner) : ICodexAppServerProcess
         {
+            public bool MayPersistCredentials => process.MayPersistCredentials;
             public Stream StandardInput => process.StandardInput;
             public Stream StandardOutput => process.StandardOutput;
             public Stream StandardError => process.StandardError;
@@ -483,6 +484,427 @@ public sealed partial class CodexAppServerClientTests
             await factory.Process!.ReleaseAsync();
             await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask());
         }
+    }
+
+    [Fact]
+    public async Task NativeProcessCapabilitySurvivesManagedLoginWriterSettlement()
+    {
+        var process = new CredentialExitQuiescenceProcess(mayPersistCredentials: true);
+        var connection = new CodexAppServerConnection(process);
+        Task? disposal = null;
+        try
+        {
+            await process.Output.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await process.Error.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            connection.ReleaseCredentialWriterProtection();
+            Assert.True(connection.HasUnsettledCredentialWriter);
+            disposal = connection.DisposeAsync().AsTask();
+            await process.Input.Closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(process.KillCalled);
+            Assert.False(process.Disposed.Task.IsCompleted);
+            process.CompleteExit(0);
+            Assert.False(process.Disposed.Task.IsCompleted);
+            process.Output.Release();
+            process.Error.Release();
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(connection.IsRetirementComplete);
+            Assert.True(process.Disposed.Task.IsCompleted);
+            Assert.False(process.KillCalled);
+        }
+        finally
+        {
+            process.CompleteExit(0);
+            process.Output.Release();
+            process.Error.Release();
+            await (disposal ?? connection.DisposeAsync().AsTask());
+        }
+    }
+
+    [Fact]
+    public async Task OrdinaryUnauthenticatedStatusJoinsPossibleNativeWriterBeforeRetiringItsProcess()
+    {
+        var inner = InitializedFactory(async process =>
+        {
+            using var account = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, account, new { account = (object?)null, requiresOpenaiAuth = true });
+            await process.ServerLifetime;
+        });
+        var factory = new PossibleWriterFixtureFactory(inner);
+        await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        await using var service = new CodexAccountService(host,
+            new("/unused", "/unused", "codex-cli 0.162.1"), TimeProvider.System,
+            new TestCodexAuthenticationScopeStore());
+        try
+        {
+            var read = service.ReadAccountAsync();
+            await factory.InputClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await factory.InnerExited.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(read.IsCompleted);
+            Assert.False(factory.Process!.HasExited);
+            Assert.False(factory.Process.Disposed);
+            Assert.False(factory.Process.KillCalled);
+            factory.ReleaseWriter.TrySetResult();
+            var status = await read.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(status.IsAuthenticated());
+            Assert.True(factory.Process.HasExited);
+            Assert.Equal(0, factory.Process.ExitCode);
+            Assert.True(factory.Process.Disposed);
+            Assert.False(factory.Process.KillCalled);
+            Assert.False((await service.ReadAccountAsync()).IsAuthenticated());
+            Assert.Equal(2, factory.StartCount);
+        }
+        finally { factory.ReleaseWriter.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task NativeWarmIdleTerminalConnectionIsGracefullyDrainedBeforeAuthenticationReplacement()
+    {
+        var closeWarmOutput = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var initialized = 0;
+        var factory = new PossibleWriterFixtureFactory(InitializedFactory(async process =>
+        {
+            if (Interlocked.Increment(ref initialized) == 1)
+            {
+                await closeWarmOutput.Task;
+                await process.CloseStdoutAsync();
+            }
+            await process.ServerLifetime;
+        }));
+        await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        CodexAppServerConnectionLease? replacement = null;
+        try
+        {
+            var warm = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo);
+            var warmConnection = warm.Connection;
+            var warmProcess = factory.Process!;
+            await warm.DisposeAsync();
+            closeWarmOutput.TrySetResult();
+            await PrivateField<Task>(warmConnection, "_stdoutTask").WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(warmConnection.HasUnsettledCredentialWriter);
+            Assert.False(warmProcess.KillCalled);
+            var acquire = host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo, forAuthentication: true);
+            await factory.InputClosed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await factory.InnerExited.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(acquire.IsCompleted);
+            Assert.Equal(1, factory.StartCount);
+            Assert.False(warmProcess.Disposed);
+            factory.ReleaseWriter.TrySetResult();
+            replacement = await acquire.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(warmProcess.Disposed);
+            Assert.Equal(0, warmProcess.ExitCode);
+            Assert.False(warmProcess.KillCalled);
+            Assert.True(warmConnection.IsRetirementComplete);
+            Assert.NotSame(warmConnection, replacement.Connection);
+            Assert.Equal(2, factory.StartCount);
+        }
+        finally
+        {
+            closeWarmOutput.TrySetResult();
+            factory.ReleaseWriter.TrySetResult();
+            if (replacement is not null)
+            {
+                replacement.Invalidate();
+                await replacement.DisposeAsync();
+            }
+        }
+    }
+
+    [Fact]
+    public async Task UnprotectedTerminalSyntheticProcessCannotAcquireCredentialProtectionAfterFailure()
+    {
+        var process = new CredentialExitQuiescenceProcess();
+        var connection = new CodexAppServerConnection(process);
+        try
+        {
+            await process.Output.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            process.Output.Release();
+            await PrivateField<Task>(connection, "_stdoutTask").WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.Throws<CodexAppServerProtocolException>(() => connection.ProtectCredentialWriter());
+            Assert.False(connection.HasUnsettledCredentialWriter);
+        }
+        finally
+        {
+            process.CompleteExit(0);
+            process.Output.Release();
+            process.Error.Release();
+            await connection.DisposeAsync();
+            await connection.RetirementCompletion;
+        }
+    }
+
+    [Fact]
+    public async Task OrdinaryInitializationFailureQuarantinesPossibleWriterWithoutKillOrReplacement()
+    {
+        var inner = new FakeProcessFactory(async process =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
+            });
+            await process.ServerLifetime;
+        });
+        var factory = new PossibleWriterFixtureFactory(inner);
+        var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        try
+        {
+            var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.AcquireAsync(
+                CodexAppServerLaunchOptions.Default, ClientInfo));
+            var errors = Assert.IsType<AggregateException>(failure.InnerException).Flatten().InnerExceptions;
+            Assert.Contains(errors, error => error.Message.Contains("invalid initialize response", StringComparison.Ordinal));
+            Assert.False(factory.Process!.KillCalled);
+            Assert.False(factory.Process.HasExited);
+            Assert.False(factory.Process.Disposed);
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.AcquireAsync(
+                CodexAppServerLaunchOptions.Default, ClientInfo));
+            Assert.Equal(1, factory.StartCount);
+            factory.ReleaseWriter.TrySetResult();
+            await factory.Process.DisposalCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.AcquireAsync(
+                CodexAppServerLaunchOptions.Default, ClientInfo));
+            Assert.Equal(1, factory.StartCount);
+        }
+        finally
+        {
+            factory.ReleaseWriter.TrySetResult();
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.DisposeAsync().AsTask());
+        }
+    }
+
+    [Fact]
+    public async Task OrdinaryTransportFailureRetainsPossibleWriterAndBlocksReplacementWhileExitIsUnknown()
+    {
+        var factory = new PossibleWriterFixtureFactory(InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            var id = request.RootElement.GetProperty("id").GetInt64();
+            await process.WriteRawServerLineAsync("{\"id\":" + id + ",\"result\":{},\"error\":{\"code\":-32600,\"message\":\"private\"}}");
+            await process.ServerLifetime;
+        }));
+        var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        CodexAppServerConnectionLease? lease = null;
+        try
+        {
+            lease = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo);
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => lease.Connection.RequestAsync<JsonElement>("bad-frame"));
+            Assert.False(factory.Process!.KillCalled);
+            lease.Invalidate();
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => lease.DisposeAsync().AsTask());
+            Assert.True(factory.InputClosed.Task.IsCompleted);
+            Assert.False(factory.Process.HasExited);
+            Assert.False(factory.Process.Disposed);
+            Assert.False(factory.Process.KillCalled);
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.AcquireAsync(
+                CodexAppServerLaunchOptions.Default, ClientInfo));
+            Assert.Equal(1, factory.StartCount);
+        }
+        finally
+        {
+            factory.ReleaseWriter.TrySetResult();
+            if (factory.Process is { } process)
+                await process.DisposalCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            if (lease is not null) await lease.DisposeAsync();
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.DisposeAsync().AsTask());
+        }
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task NativeAccountReadErrorKeepsItsPrimaryWhenGracefulRetirementRemainsUncertain(bool requireAuthentication)
+    {
+        var factory = new PossibleWriterFixtureFactory(InitializedFactory(async process =>
+        {
+            using var request = await process.ReadClientMessageAsync();
+            Assert.Equal("account/read", request.RootElement.GetProperty("method").GetString());
+            await process.WriteServerMessageAsync(new
+            {
+                id = request.RootElement.GetProperty("id").GetInt64(),
+                error = new { code = -32603, message = "synthetic native account read failed" }
+            });
+            await process.ServerLifetime;
+        }));
+        var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        var service = new CodexAccountService(host,
+            new("/unused", "/unused", "codex-cli 0.162.1"), TimeProvider.System,
+            new TestCodexAuthenticationScopeStore());
+        try
+        {
+            var failure = requireAuthentication
+                ? await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => host.AcquireAsync(
+                    CodexAppServerLaunchOptions.Default, ClientInfo, requireAuthentication: true))
+                : await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.ReadAccountAsync());
+            var errors = Assert.IsType<AggregateException>(failure.InnerException).Flatten().InnerExceptions;
+            Assert.Contains(errors, error => error is CodexAppServerRemoteException
+                && error.Message.Contains("synthetic native account read failed", StringComparison.Ordinal));
+            Assert.Contains(errors, error => error.Message.Contains("retirement is uncertain", StringComparison.Ordinal));
+            Assert.False(factory.Process!.KillCalled);
+            Assert.False(factory.Process.Disposed);
+            Assert.Equal(1, factory.StartCount);
+        }
+        finally
+        {
+            factory.ReleaseWriter.TrySetResult();
+            if (factory.Process is { } process)
+                await process.DisposalCompleted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask());
+        }
+    }
+
+    [Fact]
+    public async Task NormalNativeExitKeepsPendingIoOwnedUntilActualCleanupCompletes()
+    {
+        var process = new CredentialExitQuiescenceProcess(mayPersistCredentials: true);
+        var connection = new CodexAppServerConnection(process);
+        Task? disposal = null;
+        try
+        {
+            await process.Output.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await process.Error.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            var retirement = connection.RetireCredentialWriterAsync();
+            disposal = connection.DisposeAsync().AsTask();
+            await process.Input.Closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            process.CompleteExit(0);
+            await retirement.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.False(connection.HasUnsettledCredentialWriter);
+            Assert.True(connection.HasUnsettledProcessOwnership);
+            await disposal.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(connection.HasUnsettledProcessOwnership);
+            Assert.False(connection.IsRetirementComplete);
+            Assert.False(process.Disposed.Task.IsCompleted);
+            process.Output.Release();
+            process.Error.Release();
+            await connection.RetirementCompletion.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(connection.IsRetirementComplete);
+            Assert.False(connection.HasUnsettledProcessOwnership);
+            Assert.True(process.Disposed.Task.IsCompleted);
+            Assert.False(process.KillCalled);
+        }
+        finally
+        {
+            process.CompleteExit(0);
+            process.Output.Release();
+            process.Error.Release();
+            await (disposal ?? connection.DisposeAsync().AsTask());
+            await connection.RetirementCompletion;
+        }
+    }
+
+    [Fact]
+    public async Task StandaloneInitializationFailureTransfersOwnedNativeRetirementAndBlocksOverlap()
+    {
+        var factory = new PossibleWriterFixtureFactory(new FakeProcessFactory(async process =>
+        {
+            using var initialize = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, initialize, new
+            {
+                userAgent = "",
+                platformFamily = "unix",
+                platformOs = "linux",
+                codexHome = "/tmp/codex-home"
+            });
+            await process.ServerLifetime;
+        }));
+        var client = new CodexAppServerClient(factory);
+        try
+        {
+            var failure = await Assert.ThrowsAsync<CodexAppServerProcessStartupException>(() => client.ConnectAsync(
+                CodexAppServerLaunchOptions.Default, ClientInfo));
+            Assert.Contains("invalid initialize response", failure.InnerException!.Message, StringComparison.Ordinal);
+            Assert.NotNull(failure.RetainedOwnership);
+            Assert.False(failure.Retirement.IsCompleted);
+            var retry = Assert.Throws<CodexAppServerProcessStartupException>(() =>
+                client.CreateConnection(CodexAppServerLaunchOptions.Default));
+            Assert.Same(failure.RetainedOwnership, retry.RetainedOwnership);
+            Assert.Equal(1, factory.StartCount);
+            Assert.False(factory.Process!.KillCalled);
+            factory.ReleaseWriter.TrySetResult();
+            await failure.Retirement.WaitAsync(TimeSpan.FromSeconds(5));
+            Assert.True(factory.Process.Disposed);
+            await using var successor = client.CreateConnection(CodexAppServerLaunchOptions.Default);
+            Assert.Equal(2, factory.StartCount);
+        }
+        finally { factory.ReleaseWriter.TrySetResult(); }
+    }
+
+    [Fact]
+    public async Task AuthenticationDiagnosticExportsOnlyFixedObservedCodesFromItsBoundedBuffer()
+    {
+        var factory = InitializedFactory(async process =>
+        {
+            await process.WriteStderrAsync(
+                "codex_login::auth::manager: Failed to refresh token status=401 detail=refresh_token_expired private-value-never-exported\n"
+                + "unrelated: refresh_token_invalidated\n"
+                + "codex_login::auth::manager: Failed to refresh token status=400 detail=invalid_grant\n");
+            using var ping = await process.ReadClientMessageAsync();
+            await ReplyAsync(process, ping, new { });
+            await process.ServerLifetime;
+        });
+        await using var connection = await new CodexAppServerClient(factory).ConnectAsync(
+            CodexAppServerLaunchOptions.Default, ClientInfo);
+        await connection.RequestAsync<JsonElement>("ping");
+        var stderrTask = PrivateField<Task>(connection, "_stderrTask");
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        CodexNativeAuthenticationDiagnostic diagnostic;
+        do
+        {
+            diagnostic = connection.SnapshotAuthenticationDiagnostic();
+            if (diagnostic.Codes == (CodexNativeRefreshFailureCode.Expired | CodexNativeRefreshFailureCode.InvalidGrant)) break;
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("Fixture stderr was not observed.");
+            Assert.False(stderrTask.IsFaulted);
+            await Task.Yield();
+        } while (true);
+        Assert.True(diagnostic.SawRefreshFailure);
+        Assert.False(diagnostic.Truncated);
+        Assert.DoesNotContain("private-value-never-exported", JsonSerializer.Serialize(diagnostic), StringComparison.Ordinal);
+        await factory.Process!.WriteStderrAsync(new string('x', CodexAppServerClient.MaxStderrBytes + 1));
+        do
+        {
+            diagnostic = connection.SnapshotAuthenticationDiagnostic();
+            if (diagnostic.Truncated) break;
+            if (DateTime.UtcNow >= deadline) throw new TimeoutException("Fixture stderr truncation was not observed.");
+            await Task.Yield();
+        } while (true);
+        Assert.True(diagnostic.Truncated);
+        Assert.Equal(CodexNativeRefreshFailureCode.Expired | CodexNativeRefreshFailureCode.InvalidGrant, diagnostic.Codes);
+    }
+
+    [Fact]
+    public async Task NativeTransportFailureNeverExportsPrivateStderrThroughItsException()
+    {
+        const string privateMarker = "synthetic-private-auth-marker-never-exported";
+        var factory = new PossibleWriterFixtureFactory(InitializedFactory(async process =>
+        {
+            await process.WriteStderrAsync("codex_login::auth::manager: Failed to refresh token status=401 detail=refresh_token_reused "
+                + privateMarker + "\n");
+            using var request = await process.ReadClientMessageAsync();
+            await process.CloseStdoutAsync();
+            await process.ServerLifetime;
+        }));
+        await using var host = new CodexAppServerConnectionHost(new CodexAppServerClient(factory));
+        await using var lease = await host.AcquireAsync(CodexAppServerLaunchOptions.Default, ClientInfo);
+        try
+        {
+            var deadline = DateTime.UtcNow.AddSeconds(5);
+            while (!lease.Connection.SnapshotAuthenticationDiagnostic().SawRefreshFailure)
+            {
+                if (DateTime.UtcNow >= deadline) throw new TimeoutException("Fixture private stderr was not observed.");
+                await Task.Yield();
+            }
+            Assert.Contains(privateMarker,
+                System.Text.Encoding.UTF8.GetString(PrivateField<byte[]>(lease.Connection, "_stderr")), StringComparison.Ordinal);
+            var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+                lease.Connection.RequestAsync<JsonElement>("privacy-probe"));
+            Assert.DoesNotContain(privateMarker, failure.ToString(), StringComparison.Ordinal);
+            Assert.DoesNotContain("detail=", failure.ToString(), StringComparison.Ordinal);
+            Assert.Contains("codes=Reused", failure.Message, StringComparison.Ordinal);
+            Assert.False(factory.Process!.KillCalled);
+            lease.Invalidate();
+        }
+        finally { factory.ReleaseWriter.TrySetResult(); }
     }
 
     [Theory]
@@ -871,8 +1293,59 @@ public sealed partial class CodexAppServerClientTests
     private static T PrivateField<T>(object owner, string name) =>
         (T)owner.GetType().GetField(name, BindingFlags.Instance | BindingFlags.NonPublic)!.GetValue(owner)!;
 
-    private sealed class CredentialExitQuiescenceProcess : ICodexAppServerProcess
+    private sealed class PossibleWriterFixtureFactory(ICodexAppServerProcessFactory inner) : ICodexAppServerProcessFactory
     {
+        internal TaskCompletionSource ReleaseWriter { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource InputClosed { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal TaskCompletionSource InnerExited { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal PossibleWriterFixtureProcess? Process { get; private set; }
+        internal int StartCount { get; private set; }
+        public ICodexAppServerProcess Start(CodexAppServerLaunchOptions options)
+        {
+            StartCount++;
+            var process = (FakeProcess)inner.Start(options);
+            process.AuthenticationGracefulClosure = true;
+            return Process = new(process, this);
+        }
+    }
+
+    private sealed class PossibleWriterFixtureProcess(FakeProcess inner, PossibleWriterFixtureFactory owner) : ICodexAppServerProcess
+    {
+        public bool MayPersistCredentials => true;
+        public Stream StandardInput => inner.StandardInput;
+        public Stream StandardOutput => inner.StandardOutput;
+        public Stream StandardError => inner.StandardError;
+        public bool HasExited => inner.HasExited && owner.ReleaseWriter.Task.IsCompletedSuccessfully;
+        public int? ExitCode => HasExited ? inner.ExitCode : null;
+        internal bool Disposed { get; private set; }
+        internal bool KillCalled { get; private set; }
+        internal TaskCompletionSource DisposalCompleted { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        public async Task WaitForExitAsync(CancellationToken cancellationToken)
+        {
+            await inner.WaitForExitAsync(cancellationToken);
+            owner.InnerExited.TrySetResult();
+            // This represents a detached, nonabortable native persistence writer
+            // joined by runtime drop only after stdio has already closed.
+            await owner.ReleaseWriter.Task.WaitAsync(cancellationToken);
+        }
+        public void CloseStandardInput()
+        {
+            ((ICodexAppServerProcess)inner).CloseStandardInput();
+            owner.InputClosed.TrySetResult();
+        }
+        public void Kill() { KillCalled = true; inner.Kill(); }
+        public async ValueTask DisposeAsync()
+        {
+            Assert.True(HasExited);
+            await inner.DisposeAsync();
+            Disposed = true;
+            DisposalCompleted.TrySetResult();
+        }
+    }
+
+    private sealed class CredentialExitQuiescenceProcess(bool mayPersistCredentials = false) : ICodexAppServerProcess
+    {
+        public bool MayPersistCredentials => mayPersistCredentials;
         private readonly TaskCompletionSource<int> _exit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         internal ClosedInputStream Input { get; } = new();
         internal GatedEofStream Output { get; } = new();

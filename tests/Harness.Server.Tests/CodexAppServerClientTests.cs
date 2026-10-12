@@ -3388,6 +3388,7 @@ public sealed partial class CodexAppServerClientTests
 
     private sealed class HangingProcess : ICodexAppServerProcess
     {
+        public bool MayPersistCredentials => false;
         private readonly Stream _neverReading = new NeverCompletingReadStream();
         private readonly TaskCompletionSource _neverExits = new(TaskCreationOptions.RunContinuationsAsynchronously);
 
@@ -3404,6 +3405,7 @@ public sealed partial class CodexAppServerClientTests
 
     private sealed class CancellationIgnoringWriteProcess : ICodexAppServerProcess
     {
+        public bool MayPersistCredentials => false;
         private readonly CancellationIgnoringWriteStream _input;
         private readonly CancellationAwareReadStream _output = new();
         private readonly TaskCompletionSource<int> _exit =
@@ -3571,6 +3573,7 @@ public sealed partial class CodexAppServerClientTests
     // disposal stay pending until the fixture explicitly releases this writer.
     private sealed class UnsettledFakeProcess(FakeProcess inner) : ICodexAppServerProcess
     {
+        public bool MayPersistCredentials => inner.MayPersistCredentials;
         private readonly TaskCompletionSource _release = new(TaskCreationOptions.RunContinuationsAsynchronously);
         private readonly TaskCompletionSource _disposed = new(TaskCreationOptions.RunContinuationsAsynchronously);
         public Stream StandardInput => inner.StandardInput;
@@ -3614,6 +3617,7 @@ public sealed partial class CodexAppServerClientTests
 
     private sealed partial class FakeProcess : ICodexAppServerProcess
     {
+        public bool MayPersistCredentials => false;
         private readonly Pipe _clientInput = new();
         private readonly Pipe _serverOutput = new();
         private readonly Pipe _serverError = new();

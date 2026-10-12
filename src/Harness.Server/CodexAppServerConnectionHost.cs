@@ -101,33 +101,29 @@ internal sealed class CodexAppServerConnectionHost(
 
             if (_connection is null)
             {
+                CodexAppServerClient.ValidateClientInfo(clientInfo);
+                if (initializeTimeout is { } timeout && timeout <= TimeSpan.Zero)
+                    throw new ArgumentOutOfRangeException(nameof(initializeTimeout));
                 if (startupAdmission is not null)
                     await startupAdmission.AdmitAsync(linked.Token);
-                if (forAuthentication)
+                // Publish ownership before initialization on every native
+                // acquisition. Even metadata startup can begin auth refreshes.
+                _connection = client.CreateConnection(launchOptions, forAuthentication);
+                try
                 {
-                    // Publish process ownership before initialization can fail.
-                    // The connection gate excludes warmup/metadata replacement
-                    // across prior drain and this new protected initialization.
-                    _connection = client.CreateProtectedConnection(launchOptions);
-                    try
-                    {
-                        await CodexAppServerClient.InitializeConnectionAsync(
-                            _connection, clientInfo, initializeTimeout, linked.Token, Capabilities);
-                    }
-                    catch (Exception primary)
-                    {
-                        try { await CloseConnectionAsync(); }
-                        catch (Exception cleanup)
-                        {
-                            throw new CodexAppServerProtocolException("Codex protected startup and retirement failed.",
-                                new AggregateException(primary, cleanup));
-                        }
-                        throw;
-                    }
+                    await CodexAppServerClient.InitializeConnectionAsync(
+                        _connection, clientInfo, initializeTimeout, linked.Token, Capabilities);
                 }
-                else
-                    _connection = await client.ConnectAsync(
-                        launchOptions, clientInfo, initializeTimeout, linked.Token, Capabilities);
+                catch (Exception primary)
+                {
+                    try { await CloseConnectionAsync(); }
+                    catch (Exception cleanup)
+                    {
+                        throw new CodexAppServerProtocolException("Codex startup and retirement failed.",
+                            new AggregateException(primary, cleanup));
+                    }
+                    throw;
+                }
                 _launchOptions = launchOptions;
                 _clientInfo = clientInfo;
                 var authentication = new ConnectionAuthentication(_connection);
@@ -152,11 +148,16 @@ internal sealed class CodexAppServerConnectionHost(
                         throw new CodexAuthenticationRequiredException();
                     }
                 }
-                catch
+                catch (Exception primary)
                 {
                     lease.Invalidate();
-                    await ReleaseLockedAsync(_connection, retain: false);
-                    lease.MarkReleased();
+                    try { await ReleaseLockedAsync(_connection, retain: false); }
+                    catch (Exception cleanup)
+                    {
+                        throw new CodexAppServerProtocolException("Codex authentication read and native retirement failed.",
+                            new AggregateException(primary, cleanup));
+                    }
+                    finally { lease.MarkReleased(); }
                     throw;
                 }
             }

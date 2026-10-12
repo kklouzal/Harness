@@ -17,6 +17,10 @@ internal interface ICodexAppServerProcessFactory
 
 internal interface ICodexAppServerProcess : IAsyncDisposable
 {
+    // Native app-server startup can refresh and persist credentials before
+    // initialization or a caller's first request. Synthetic protocol processes
+    // must declare their own capability explicitly.
+    bool MayPersistCredentials { get; }
     Stream StandardInput { get; }
     Stream StandardOutput { get; }
     Stream StandardError { get; }
@@ -237,6 +241,7 @@ internal sealed class CodexAppServerProcessFactory : ICodexAppServerProcessFacto
 
     private sealed class SystemCodexAppServerProcess(Process process) : ICodexAppServerProcess
     {
+        public bool MayPersistCredentials => true;
         private StreamWriter? _input;
         private StreamReader? _output;
         private StreamReader? _error;

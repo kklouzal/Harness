@@ -3,8 +3,16 @@ using System.Text;
 using System.Text.Json;
 using System.Threading.Channels;
 
+[Flags]
+internal enum CodexNativeRefreshFailureCode { None = 0, Expired = 1, Reused = 2, Revoked = 4, InvalidGrant = 8 }
+
+internal sealed record CodexNativeAuthenticationDiagnostic(
+    bool SawRefreshFailure, CodexNativeRefreshFailureCode Codes, bool Truncated);
+
 internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory processFactory)
 {
+    private readonly object _creationGate = new();
+    private CodexAppServerConnection? _failedConnection;
     internal static readonly TimeSpan DefaultRequestTimeout = TimeSpan.FromSeconds(30);
     // Visual tool data has a separate encoded-frame allowance. The attachment
     // file ceiling does not imply every raw file fits its Base64/frame envelope.
@@ -27,23 +35,48 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
         if (initializeTimeout is { } timeout && timeout <= TimeSpan.Zero)
             throw new ArgumentOutOfRangeException(nameof(initializeTimeout));
 
-        var connection = new CodexAppServerConnection(processFactory.Start(options));
+        var connection = CreateConnection(options);
         try
         {
             await InitializeConnectionAsync(connection, clientInfo, initializeTimeout, cancellationToken, capabilities);
             return connection;
         }
-        catch
+        catch (Exception primary)
         {
-            await connection.DisposeAsync();
+            Exception? cleanup = null;
+            try { await connection.DisposeAsync(); }
+            catch (Exception failure) { cleanup = failure; }
+            if (!connection.IsRetirementComplete)
+            {
+                lock (_creationGate) _failedConnection ??= connection;
+                throw new CodexAppServerProcessStartupException(
+                    "Codex initialization failed; its native process remains owned until qualified retirement.",
+                    cleanup is null ? primary : new AggregateException(primary, cleanup),
+                    connection.RetirementCompletion, connection);
+            }
+            if (cleanup is not null)
+                throw new CodexAppServerProtocolException("Codex initialization and cleanup failed.",
+                    new AggregateException(primary, cleanup));
             throw;
         }
     }
 
-    internal CodexAppServerConnection CreateProtectedConnection(CodexAppServerLaunchOptions options)
+    internal CodexAppServerConnection CreateConnection(
+        CodexAppServerLaunchOptions options, bool protectCredentialWriter = false)
     {
         ArgumentNullException.ThrowIfNull(options);
-        return new CodexAppServerConnection(processFactory.Start(options), protectCredentialWriter: true);
+        lock (_creationGate)
+        {
+            if (_failedConnection is { } failed)
+            {
+                if (!failed.IsRetirementComplete)
+                    throw new CodexAppServerProcessStartupException(
+                        "Codex earlier initialization remains quarantined; replacement is blocked.",
+                        retirement: failed.RetirementCompletion, ownership: failed);
+                _failedConnection = null;
+            }
+            return new CodexAppServerConnection(processFactory.Start(options), protectCredentialWriter);
+        }
     }
 
     internal static async Task InitializeConnectionAsync(
@@ -68,7 +101,7 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
         connection.InitializeResponse = response;
     }
 
-    private static void ValidateClientInfo(CodexAppServerProtocol.ClientInfo clientInfo)
+    internal static void ValidateClientInfo(CodexAppServerProtocol.ClientInfo clientInfo)
     {
         ArgumentNullException.ThrowIfNull(clientInfo);
         if (string.IsNullOrWhiteSpace(clientInfo.Name) || string.IsNullOrWhiteSpace(clientInfo.Version))
@@ -107,6 +140,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal const int ServerRequestQueueCapacity = 64;
 
     private readonly ICodexAppServerProcess _process;
+    private readonly bool _nativeCredentialWritersPossible;
     private readonly ConcurrentDictionary<long, TaskCompletionSource<JsonElement>> _pending = new();
     private readonly SemaphoreSlim _writeLock = new(1, 1);
     private readonly OwnedCancellationSignal _lifetime = new();
@@ -162,7 +196,8 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     internal CodexAppServerConnection(ICodexAppServerProcess process, bool protectCredentialWriter = false)
     {
         _process = process;
-        _credentialWriterProtected = protectCredentialWriter;
+        _nativeCredentialWritersPossible = process.MayPersistCredentials;
+        _credentialWriterProtected = protectCredentialWriter || _nativeCredentialWritersPossible;
         _lifetimeToken = _lifetime.Token;
         _observerTask = DispatchObserversAsync();
         _stdoutTask = ReadStdoutAsync();
@@ -180,6 +215,10 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     {
         lock (_stateLock)
         {
+            // A terminal native transport still owns its permanently protected
+            // process. Reauthentication must be able to drain that process; it
+            // does not revive the transport or add protection after a kill.
+            if (_nativeCredentialWritersPossible && _credentialWriterProtected) return;
             ThrowIfTerminalLocked();
             _credentialWriterProtected = true;
         }
@@ -187,7 +226,11 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     internal void ReleaseCredentialWriterProtection()
     {
-        lock (_stateLock) _credentialWriterProtected = false;
+        // A successful login joins that login's producer, but native startup,
+        // routing and execution can still refresh the same account afterwards.
+        // Only verified normal process exit settles those possible writers.
+        lock (_stateLock)
+            _credentialWriterProtected = _nativeCredentialWritersPossible && !_credentialExitVerified;
     }
 
     internal bool HasUnsettledCredentialWriter
@@ -200,8 +243,63 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         }
     }
 
-    internal bool HasUnsettledProcessOwnership => HasUnsettledCredentialWriter
-        || Volatile.Read(ref _processCleanupFailed);
+    internal bool HasUnsettledProcessOwnership
+    {
+        get
+        {
+            lock (_stateLock)
+                return _credentialWriterProtected
+                    || _credentialRetirementTask is not null && !_credentialExitVerified
+                    || Volatile.Read(ref _processCleanupFailed)
+                    || _nativeCredentialWritersPossible && _disposed != 0
+                        && (_cleanupTask?.IsCompletedSuccessfully != true || Volatile.Read(ref _shutdownFailure) is not null);
+        }
+    }
+
+    internal bool IsRetirementComplete
+    {
+        get
+        {
+            lock (_stateLock)
+                return _cleanupTask?.IsCompletedSuccessfully == true
+                    && Volatile.Read(ref _shutdownFailure) is null
+                    && !_credentialWriterProtected
+                    && (_credentialRetirementTask is null || _credentialExitVerified)
+                    && !Volatile.Read(ref _processCleanupFailed);
+        }
+    }
+
+    internal Task RetirementCompletion
+    {
+        get { lock (_stateLock) return _cleanupTask ?? _disposeTask ?? Task.CompletedTask; }
+    }
+
+    // Observations only: never use vendor stderr as account or continuation
+    // authority. Only fixed classifications leave this bounded private buffer.
+    internal CodexNativeAuthenticationDiagnostic SnapshotAuthenticationDiagnostic()
+    {
+        lock (_stderrLock)
+        {
+            var text = Encoding.UTF8.GetString(_stderr, 0, _stderrLength);
+            var codes = CodexNativeRefreshFailureCode.None;
+            var sawRefreshFailure = false;
+            foreach (var line in text.Split('\n'))
+            {
+                if (!line.Contains("codex_login::auth::manager", StringComparison.Ordinal)
+                    || !line.Contains("Failed to refresh token", StringComparison.Ordinal)) continue;
+                sawRefreshFailure = true;
+                if (line.Contains("refresh_token_expired", StringComparison.Ordinal))
+                    codes |= CodexNativeRefreshFailureCode.Expired;
+                if (line.Contains("refresh_token_reused", StringComparison.Ordinal))
+                    codes |= CodexNativeRefreshFailureCode.Reused;
+                if (line.Contains("refresh_token_invalidated", StringComparison.Ordinal))
+                    codes |= CodexNativeRefreshFailureCode.Revoked;
+                if (line.Contains("invalid_grant", StringComparison.Ordinal))
+                    codes |= CodexNativeRefreshFailureCode.InvalidGrant;
+            }
+            return new(sawRefreshFailure, codes, _stderrTruncated);
+        }
+    }
 
     internal Task RetireCredentialWriterAsync()
     {
@@ -838,6 +936,12 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
 
     private CodexAppServerProtocolException ConnectionFailure(string message, Exception? inner = null)
     {
+        if (_nativeCredentialWritersPossible)
+        {
+            var diagnostic = SnapshotAuthenticationDiagnostic();
+            return new CodexAppServerProtocolException(Bound(message
+                + $" Native authentication diagnostic: observed={diagnostic.SawRefreshFailure}, codes={diagnostic.Codes}, truncated={diagnostic.Truncated}."), inner);
+        }
         string stderr;
         bool truncated;
         lock (_stderrLock)
