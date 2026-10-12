@@ -7,6 +7,7 @@ internal sealed class TestCodexAuthenticationScopeStore : ICodexAuthenticationSc
     private Guid? _pending;
     private Guid? _active;
     private int _users;
+    private bool _diagnosticInspection;
     public async Task<long> ReadGenerationAsync(CancellationToken cancellationToken = default)
     {
         await using var lease = await AcquireUseAsync(cancellationToken);
@@ -19,10 +20,33 @@ internal sealed class TestCodexAuthenticationScopeStore : ICodexAuthenticationSc
         cancellationToken.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            if (_diagnosticInspection) throw new CodexDiagnosticCapacityException();
             _users++;
             return Task.FromResult(new CodexAuthenticationInspectionLease(_pending is null ? _generation : null, () =>
             {
                 lock (_gate) _users--;
+                return ValueTask.CompletedTask;
+            }));
+        }
+    }
+    public Task<CodexAuthenticationInspectionLease> AcquireDiagnosticInspectionAsync(CancellationToken cancellationToken = default)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        lock (_gate)
+        {
+            if (_users != 0 || _active is not null || _diagnosticInspection)
+                throw new CodexDiagnosticCapacityException();
+            _diagnosticInspection = true;
+            _users = 1;
+            return Task.FromResult(new CodexAuthenticationInspectionLease(null, () =>
+            {
+                lock (_gate)
+                {
+                    if (!_diagnosticInspection || _users != 1)
+                        throw new InvalidOperationException("Test diagnostic inspection ownership was lost.");
+                    _users = 0;
+                    _diagnosticInspection = false;
+                }
                 return ValueTask.CompletedTask;
             }));
         }
@@ -32,6 +56,7 @@ internal sealed class TestCodexAuthenticationScopeStore : ICodexAuthenticationSc
         token.ThrowIfCancellationRequested();
         lock (_gate)
         {
+            if (_diagnosticInspection) throw new CodexDiagnosticCapacityException();
             if (!inspection && _pending is not null) throw new CodexAppServerProtocolException("Test account scope is unresolved.");
             _users++;
             return Task.FromResult(new CodexAuthenticationUseLease(_generation, () =>

@@ -91,6 +91,7 @@ builder.Services.AddSingleton(sp => new CodexAppServerRuntime(
 builder.Services.AddSingleton<ICodexAppServerRuntime>(sp => sp.GetRequiredService<CodexAppServerRuntime>());
 builder.Services.AddSingleton<CodexAccountService>();
 builder.Services.AddSingleton<ICodexAccountService>(sp => sp.GetRequiredService<CodexAccountService>());
+builder.Services.AddSingleton<CodexAuthenticationDiagnosticService>();
 builder.Services.AddHostedService<CodexAppServerWarmupService>();
 builder.Services.AddSingleton(sp => ClaudeCodeSettings.FromConfiguration(sp.GetRequiredService<IConfiguration>()));
 builder.Services.AddSingleton<ClaudeCodeAccountAdmission>();
@@ -460,6 +461,7 @@ app.MapCronJobs();
 app.MapMemoryWiki();
 app.MapStorageGovernance();
 app.MapProviderAuthentication();
+app.MapCodexAuthenticationDiagnostics();
 app.MapChannelManagement();
 app.MapUserNotifications();
 app.MapHttpsAutomation();

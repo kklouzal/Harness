@@ -176,6 +176,7 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
     private readonly byte[] _stderr = new byte[CodexAppServerClient.MaxStderrBytes];
     private int _stderrLength;
     private bool _stderrTruncated;
+    private bool _stderrReachedEof;
     private long _nextRequestId;
     private int _droppedObserverMessageCount;
     private Exception? _terminalFailure;
@@ -336,6 +337,16 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
         lock (_stateLock) _credentialPhysicalExitVerified = true;
         if (_process.ExitCode is not 0)
             throw new CodexAppServerProtocolException("Codex credential retirement did not establish normal native runtime exit.");
+        if (_nativeCredentialWritersPossible)
+        {
+            // Physical exit closes the native pipe, but its buffered tail can
+            // still be pending. Keep protection until actual stderr EOF; a
+            // bounded caller can leave this owned drain quarantined.
+            await _stderrTask;
+            lock (_stderrLock)
+                if (!_stderrReachedEof)
+                    throw new CodexAppServerProtocolException("Codex native stderr capture ended without proven EOF.");
+        }
         lock (_stateLock)
         {
             _credentialExitVerified = true;
@@ -900,7 +911,11 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
             while (true)
             {
                 var read = await _process.StandardError.ReadAsync(buffer, _lifetimeToken);
-                if (read == 0) return;
+                if (read == 0)
+                {
+                    lock (_stderrLock) _stderrReachedEof = true;
+                    return;
+                }
                 lock (_stderrLock)
                 {
                     var copy = Math.Min(read, _stderr.Length - _stderrLength);
@@ -913,8 +928,16 @@ internal sealed class CodexAppServerConnection : IAsyncDisposable
                 }
             }
         }
-        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested) { }
-        catch (Exception exception) when (exception is IOException or ObjectDisposedException) { }
+        catch (OperationCanceledException) when (_lifetimeToken.IsCancellationRequested)
+        {
+            if (_nativeCredentialWritersPossible)
+                lock (_stderrLock) _stderrTruncated = true;
+        }
+        catch (Exception exception) when (exception is IOException or ObjectDisposedException)
+        {
+            if (_nativeCredentialWritersPossible)
+                lock (_stderrLock) _stderrTruncated = true;
+        }
     }
 
     private async Task WatchExitAsync()

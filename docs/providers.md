@@ -234,6 +234,20 @@ account status and the model catalog remain readable. The metadata journal uses 
 publication, file flush and Linux directory sync; it does not make the vendor's non-atomic
 credential file safe against host loss. No native credential bytes are copied or restored.
 
+The explicit Codex authentication diagnostic endpoint reserves the existing idle native
+host and authentication inspection fence. It reads account metadata with `refreshToken:
+false` before and after an owned 11-second interval, then closes input and joins normal
+exit zero, actual native stderr EOF and all IO. Native stderr read failure marks capture
+incomplete and keeps retirement unavailable; bounded diagnostic flags do not expose raw
+stderr. Busy admission has no native effects; caller disconnects stop only
+their wait. Uncertain retirement keeps the host quarantined. Ordinary status reads do not
+add the 11-second observation interval and still require native stderr EOF on retirement.
+The diagnostic performs no sign-in or model inference. Native startup can perform
+its own automatic token refresh. The response contains account presence, authentication
+requirement, whitelisted account type and fixed error/refresh classifications only. Null
+account presence and absent diagnostic flags do not establish expired credentials or the
+cause of a failure; native SQLite logging has no qualified shutdown-flush guarantee.
+
 Native model defaults and selectable effort lists are independent. A visible text model can
 have no selectable efforts while its native policy defaults to `none`, or use a default
 outside its advertised choices. Harness keeps that model and exposes the catalog's

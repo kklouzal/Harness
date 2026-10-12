@@ -21,6 +21,8 @@ internal sealed class CodexAppServerConnectionHost(
     private CodexAppServerProtocol.ClientInfo? _clientInfo;
     private int _activeLeases;
     private bool _retireRequested;
+    private bool _diagnosticLeaseActive;
+    private TaskCompletionSource? _diagnosticLeaseDrained;
     private ConnectionAuthentication? _authentication;
     private Task? _disposeTask;
     private readonly HashSet<Task> _pendingRevocations = [];
@@ -37,7 +39,8 @@ internal sealed class CodexAppServerConnectionHost(
         bool requireAuthentication = false,
         CancellationToken cancellationToken = default,
         bool forAuthentication = false,
-        TimeSpan? credentialRetirementTimeout = null)
+        TimeSpan? credentialRetirementTimeout = null,
+        bool exclusiveDiagnostic = false)
     {
         ArgumentNullException.ThrowIfNull(launchOptions);
         ArgumentNullException.ThrowIfNull(clientInfo);
@@ -58,6 +61,8 @@ internal sealed class CodexAppServerConnectionHost(
             // Recheck the owner state after taking the connection gate, before
             // any replacement startup or authentication IO.
             lock (_disposeGate) ThrowIfUnavailable();
+            if (_diagnosticLeaseActive || exclusiveDiagnostic && _activeLeases != 0)
+                throw new CodexDiagnosticCapacityException();
             if (forAuthentication && _connection is not null)
             {
                 if (_activeLeases != 0) throw new CodexLoginCapacityException();
@@ -108,7 +113,7 @@ internal sealed class CodexAppServerConnectionHost(
                     await startupAdmission.AdmitAsync(linked.Token);
                 // Publish ownership before initialization on every native
                 // acquisition. Even metadata startup can begin auth refreshes.
-                _connection = client.CreateConnection(launchOptions, forAuthentication);
+                _connection = client.CreateConnection(launchOptions, forAuthentication || exclusiveDiagnostic);
                 try
                 {
                     await CodexAppServerClient.InitializeConnectionAsync(
@@ -133,7 +138,10 @@ internal sealed class CodexAppServerConnectionHost(
                 _connection.NotificationReceived += authentication.NotificationHandler;
             }
 
-            var lease = new CodexAppServerConnectionLease(this, _connection);
+            var lease = new CodexAppServerConnectionLease(this, _connection, _lifetime.Token);
+            _diagnosticLeaseActive = exclusiveDiagnostic;
+            if (exclusiveDiagnostic)
+                _diagnosticLeaseDrained = new(TaskCreationOptions.RunContinuationsAsynchronously);
             _activeLeases++;
             if (requireAuthentication && Volatile.Read(ref _authentication)?.IsAuthenticated != true)
             {
@@ -194,6 +202,7 @@ internal sealed class CodexAppServerConnectionHost(
         if (!ReferenceEquals(_connection, connection)) return;
         if (_activeLeases <= 0)
             throw new InvalidOperationException("Codex app-server lease accounting underflowed.");
+        if (_diagnosticLeaseActive) retain = false;
         _activeLeases--;
         if (!retain || connection.HasExited) _retireRequested = true;
         if (_activeLeases == 0 && (_retireRequested || _disposed || connection.HasExited))
@@ -223,6 +232,13 @@ internal sealed class CodexAppServerConnectionHost(
         // the remaining current connection is closed below.
         await Task.WhenAll(revocations);
         await _connectionGate.WaitAsync();
+        if (_diagnosticLeaseActive)
+        {
+            var drained = _diagnosticLeaseDrained!.Task;
+            _connectionGate.Release();
+            await drained;
+            await _connectionGate.WaitAsync();
+        }
         Exception? cleanupFailure = null;
         try { await CloseConnectionAsync(); }
         catch (Exception exception) { cleanupFailure = exception; }
@@ -322,7 +338,10 @@ internal sealed class CodexAppServerConnectionHost(
                 try
                 {
                     if (ReferenceEquals(Volatile.Read(ref _authentication), state) && state.IsUnauthenticated)
-                        await CloseConnectionAsync(state.Connection);
+                    {
+                        if (_diagnosticLeaseActive) _retireRequested = true;
+                        else await CloseConnectionAsync(state.Connection);
+                    }
                 }
                 catch (Exception exception)
                 {
@@ -360,6 +379,7 @@ internal sealed class CodexAppServerConnectionHost(
         var connection = _connection;
         if (connection is null || expected is not null && !ReferenceEquals(connection, expected))
             return;
+        var diagnosticDrained = _diagnosticLeaseActive ? _diagnosticLeaseDrained : null;
         var authentication = Volatile.Read(ref _authentication);
         if (authentication is not null && ReferenceEquals(authentication.Connection, connection))
             connection.NotificationReceived -= authentication.NotificationHandler;
@@ -369,6 +389,7 @@ internal sealed class CodexAppServerConnectionHost(
         _clientInfo = null;
         _activeLeases = 0;
         _retireRequested = false;
+        _diagnosticLeaseActive = false;
         try { await connection.DisposeAsync(); }
         finally
         {
@@ -381,6 +402,7 @@ internal sealed class CodexAppServerConnectionHost(
                         "Codex credential writer retirement is uncertain; the shared host is unavailable.");
                 }
             }
+            diagnosticDrained?.TrySetResult();
         }
         if (connection.HasUnsettledProcessOwnership)
             throw new CodexAppServerProtocolException("Codex credential writer retirement is uncertain; the shared host is unavailable.");
@@ -448,13 +470,16 @@ internal sealed class CodexAppServerConnectionLease : IAsyncDisposable
 
     internal CodexAppServerConnectionLease(
         CodexAppServerConnectionHost host,
-        CodexAppServerConnection connection)
+        CodexAppServerConnection connection,
+        CancellationToken hostStoppingToken)
     {
         _host = host;
         Connection = connection;
+        HostStoppingToken = hostStoppingToken;
     }
 
     internal CodexAppServerConnection Connection { get; }
+    internal CancellationToken HostStoppingToken { get; }
 
     internal void SetAuthenticationState(bool authenticated)
     {

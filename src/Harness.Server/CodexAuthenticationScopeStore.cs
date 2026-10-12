@@ -13,6 +13,7 @@ internal interface ICodexAuthenticationScopeStore
     Task CompleteLoginAsync(CodexAuthenticationAttempt attempt, CodexAuthenticationOutcome outcome);
     Task<CodexAuthenticationUseLease> AcquireUseAsync(CancellationToken cancellationToken = default);
     Task<CodexAuthenticationInspectionLease> AcquireInspectionAsync(CancellationToken cancellationToken = default);
+    Task<CodexAuthenticationInspectionLease> AcquireDiagnosticInspectionAsync(CancellationToken cancellationToken = default);
 }
 
 // The private, single-server Codex home has one Harness metadata owner. No CLI
@@ -27,6 +28,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
     private State? _state;
     private Guid? _activeAttempt;
     private int _users;
+    private bool _diagnosticInspection;
     private Exception? _failure;
     internal string FilePath => Path.Combine(_directory, "authentication-scope.json");
 
@@ -44,6 +46,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            if (_diagnosticInspection) throw new CodexDiagnosticCapacityException();
             // Account presence remains inspectable even if our own journal is
             // corrupt or a prior credential outcome is unresolved. No invented
             // continuation generation accompanies that independent observation.
@@ -55,11 +58,41 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
         finally { _gate.Release(); }
     }
 
+    public async Task<CodexAuthenticationInspectionLease> AcquireDiagnosticInspectionAsync(CancellationToken cancellationToken = default)
+    {
+        await _gate.WaitAsync(cancellationToken);
+        try
+        {
+            // Inspection remains available without a usable continuation journal,
+            // but cannot overlap accepted execution or a managed login attempt.
+            if (_users != 0 || _activeAttempt is not null || _diagnosticInspection)
+                throw new CodexDiagnosticCapacityException();
+            _diagnosticInspection = true;
+            _users = 1;
+            return new(null, ReleaseDiagnosticInspectionAsync);
+        }
+        finally { _gate.Release(); }
+    }
+
+    private async ValueTask ReleaseDiagnosticInspectionAsync()
+    {
+        await _gate.WaitAsync();
+        try
+        {
+            if (!_diagnosticInspection || _users != 1)
+                throw new InvalidOperationException("Codex diagnostic inspection ownership was lost.");
+            _users = 0;
+            _diagnosticInspection = false;
+        }
+        finally { _gate.Release(); }
+    }
+
     private async Task<CodexAuthenticationUseLease> AcquireAsync(CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            if (_diagnosticInspection) throw new CodexDiagnosticCapacityException();
             var state = await LoadAsync(cancellationToken);
             if (state.Pending is not null || _activeAttempt is not null)
                 throw new CodexAppServerProtocolException("Codex authentication scope is unsettled; complete a new sign-in before native execution.");

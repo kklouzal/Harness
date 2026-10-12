@@ -9,6 +9,31 @@ namespace Harness.Server.Tests;
 public sealed class CodexAuthenticationScopeStoreTests
 {
     [Fact]
+    public async Task DiagnosticInspectionIsExclusiveWithoutChangingAnUnresolvedJournal()
+    {
+        using var home = new ScopeHome();
+        var store = home.Store();
+        await using (var use = await store.AcquireUseAsync())
+            await Assert.ThrowsAsync<CodexDiagnosticCapacityException>(() => store.AcquireDiagnosticInspectionAsync());
+        var attempt = await store.BeginLoginAsync();
+        await Assert.ThrowsAsync<CodexDiagnosticCapacityException>(() => store.AcquireDiagnosticInspectionAsync());
+        await store.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unresolved);
+        var before = await File.ReadAllBytesAsync(store.FilePath);
+        await using (var diagnostic = await store.AcquireDiagnosticInspectionAsync())
+        {
+            Assert.Null(diagnostic.KnownGeneration);
+            await Assert.ThrowsAsync<CodexDiagnosticCapacityException>(() => store.AcquireInspectionAsync());
+            await Assert.ThrowsAsync<CodexDiagnosticCapacityException>(() => store.AcquireUseAsync());
+            await Assert.ThrowsAsync<CodexLoginCapacityException>(() => store.BeginLoginAsync());
+        }
+        Assert.Equal(before, await File.ReadAllBytesAsync(store.FilePath));
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => store.AcquireUseAsync());
+        await using var status = await store.AcquireInspectionAsync();
+        Assert.Null(status.KnownGeneration);
+        Assert.False(File.Exists(Path.Combine(home.Path, "auth.json")));
+    }
+
+    [Fact]
     public async Task SuccessfulGenerationAndPendingMarkerPersistAcrossOrdinaryRestart()
     {
         using var home = new ScopeHome();

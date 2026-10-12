@@ -768,6 +768,9 @@ public sealed partial class CodexAppServerClientTests
             disposal = connection.DisposeAsync().AsTask();
             await process.Input.Closed.Task.WaitAsync(TimeSpan.FromSeconds(5));
             process.CompleteExit(0);
+            Assert.False(retirement.IsCompleted);
+            Assert.True(connection.HasUnsettledCredentialWriter);
+            process.Error.Release();
             await retirement.WaitAsync(TimeSpan.FromSeconds(5));
             Assert.False(connection.HasUnsettledCredentialWriter);
             Assert.True(connection.HasUnsettledProcessOwnership);

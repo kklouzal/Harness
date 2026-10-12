@@ -157,7 +157,7 @@ internal sealed class CodexAccountService(
         PropertyNameCaseInsensitive = false,
         NumberHandling = System.Text.Json.Serialization.JsonNumberHandling.Strict
     };
-    private static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
+    internal static readonly CodexAppServerProtocol.ClientInfo ClientInfo =
         new("harness", "1", "Harness");
     private static readonly TimeSpan LoginSessionLifetime = TimeSpan.FromMinutes(15);
     // Production uses the existing native request deadline. The optional
