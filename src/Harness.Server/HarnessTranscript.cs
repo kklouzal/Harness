@@ -105,6 +105,12 @@ internal static class HarnessProviderLimits
     internal const int MaxVisualInputBytes = 29_360_128;
     internal const int MaxVisualRequestBytes = MaxConversationRequestBytes + MaxVisualInputBytes;
     internal const int MaxProviderStreamBytes = 67_108_864;
+    // Upper bound for every configurable provider request timeout and for the
+    // provider snapshots retained with runs, compactions and goal accounting.
+    // The operator-requested 900 s exceeds the earlier ten minutes because a cold
+    // prefill can stream nothing for that long. It is not a prefill guarantee: a
+    // 774,970-token prompt stayed silent for about 925 s on the GB10 TensorFold service.
+    internal const int MaxRequestTimeoutSeconds = 900;
 
     internal static int ConversationContextContentBytes(bool nativeContinuation) => nativeContinuation
         ? MaxNativeContextContentBytes

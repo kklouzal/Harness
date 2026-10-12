@@ -3,7 +3,7 @@ internal static class AccountingTupleSchema
     // Current tuple definitions live here once. NULL means wholly unknown,
     // not a zero counter or a partially known identity. The initializer applies
     // this inside its existing transaction before readiness/publication.
-    internal const string Sql = """
+    internal static readonly string Sql = $$"""
         CREATE TEMPORARY TABLE expected_run_accounting_checks (
             prompt_tokens bigint, completion_tokens bigint, total_tokens bigint,
             provider_context_tokens bigint, provider_context_maximum_tokens bigint,
@@ -33,7 +33,7 @@ internal static class AccountingTupleSchema
                 OR (provider_id IS NOT NULL AND provider_name IS NOT NULL
                     AND provider_type IS NOT NULL AND provider_model IS NOT NULL
                     AND provider_request_timeout_seconds IS NOT NULL
-                    AND provider_request_timeout_seconds BETWEEN 1 AND 600))
+                    AND provider_request_timeout_seconds BETWEEN 1 AND {{DatabaseInitializer.MaxRequestTimeoutSecondsSql}}))
         ) ON COMMIT DROP;
         CREATE TEMPORARY TABLE expected_wiki_tuple_checks (
             embedding public.vector, embedding_provider text, embedding_model text,

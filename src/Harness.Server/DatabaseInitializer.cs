@@ -28,6 +28,10 @@ internal sealed class DatabaseInitializer(
     private static readonly string AgentPromptBytesSql =
         FeatureEndpoints.MaxSystemPromptBytes.ToString(System.Globalization.CultureInfo.InvariantCulture);
 
+    // Shares the provider validators' timeout bound with stored providers and provider snapshots.
+    internal static readonly string MaxRequestTimeoutSecondsSql =
+        HarnessProviderLimits.MaxRequestTimeoutSeconds.ToString(System.Globalization.CultureInfo.InvariantCulture);
+
     // Shares the API validator's agent prompt bound, so the two cannot drift apart.
     private static readonly string BootstrapSql = $$"""
         CREATE TABLE IF NOT EXISTS users (
@@ -157,7 +161,8 @@ internal sealed class DatabaseInitializer(
                 type = btrim(type) AND char_length(type) BETWEEN 1 AND 100),
             base_url text,
             model text NOT NULL CHECK (model = btrim(model) AND char_length(model) BETWEEN 1 AND 500),
-            request_timeout_seconds integer NOT NULL CHECK (request_timeout_seconds BETWEEN 1 AND 600),
+            request_timeout_seconds integer NOT NULL CONSTRAINT providers_request_timeout_seconds_check CHECK (
+                request_timeout_seconds BETWEEN 1 AND {{MaxRequestTimeoutSecondsSql}}),
             enabled boolean NOT NULL DEFAULT TRUE,
             display_order integer NOT NULL CHECK (display_order >= 0),
             embedding_dimensions integer CHECK (embedding_dimensions BETWEEN 1 AND 4096),
@@ -178,6 +183,52 @@ internal sealed class DatabaseInitializer(
             'embeddingDimensions', embedding_dimensions))
         WHERE configuration = '{}'::jsonb
           AND (base_url IS NOT NULL OR embedding_dimensions IS NOT NULL);
+        DO $migration$
+        DECLARE
+            actual record;
+            expected record;
+        BEGIN
+            -- An older timeout bound is replaced; widening keeps every row valid.
+            IF EXISTS (
+                SELECT 1 FROM pg_constraint
+                WHERE conrelid = 'providers'::regclass
+                  AND conname = '__harness_expected_providers_request_timeout_seconds_check'
+            ) THEN
+                RAISE EXCEPTION 'reserved migration constraint already exists on providers';
+            END IF;
+
+            ALTER TABLE providers
+                ADD CONSTRAINT __harness_expected_providers_request_timeout_seconds_check
+                CHECK (request_timeout_seconds BETWEEN 1 AND {{MaxRequestTimeoutSecondsSql}})
+                NOT VALID;
+            SELECT oid, contype, conkey, conbin, convalidated
+            INTO actual FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND conname = 'providers_request_timeout_seconds_check';
+            SELECT contype, conkey, conbin
+            INTO STRICT expected FROM pg_constraint
+            WHERE conrelid = 'providers'::regclass
+              AND conname = '__harness_expected_providers_request_timeout_seconds_check';
+
+            IF actual.oid IS NOT NULL
+               AND actual.contype = expected.contype
+               AND actual.conkey = expected.conkey
+               AND actual.conbin = expected.conbin THEN
+                ALTER TABLE providers DROP CONSTRAINT __harness_expected_providers_request_timeout_seconds_check;
+                IF NOT actual.convalidated THEN
+                    ALTER TABLE providers VALIDATE CONSTRAINT providers_request_timeout_seconds_check;
+                END IF;
+            ELSE
+                IF actual.oid IS NOT NULL THEN
+                    ALTER TABLE providers DROP CONSTRAINT providers_request_timeout_seconds_check;
+                END IF;
+                ALTER TABLE providers
+                    RENAME CONSTRAINT __harness_expected_providers_request_timeout_seconds_check
+                    TO providers_request_timeout_seconds_check;
+                ALTER TABLE providers VALIDATE CONSTRAINT providers_request_timeout_seconds_check;
+            END IF;
+        END
+        $migration$;
         DO $$ BEGIN
             ALTER TABLE providers ADD CONSTRAINT providers_configuration_check CHECK (
                 jsonb_typeof(configuration) = 'object'
@@ -1257,7 +1308,7 @@ internal sealed class DatabaseInitializer(
                     (provider_reasoning_effort IS NULL OR
                         (provider_reasoning_effort = btrim(provider_reasoning_effort)
                          AND char_length(provider_reasoning_effort) BETWEEN 1 AND 100)) AND
-                    provider_request_timeout_seconds BETWEEN 1 AND 600
+                    provider_request_timeout_seconds BETWEEN 1 AND {{MaxRequestTimeoutSecondsSql}}
                 ) NOT VALID;
 
             SELECT oid, contype, conkey, conbin, convalidated
@@ -3229,7 +3280,7 @@ internal sealed class DatabaseInitializer(
                     (provider_configuration IS NULL OR (
                         jsonb_typeof(provider_configuration) = 'object' AND
                         octet_length(provider_configuration::text) <= 65536)) AND
-                    provider_request_timeout_seconds BETWEEN 1 AND 600
+                    provider_request_timeout_seconds BETWEEN 1 AND {{MaxRequestTimeoutSecondsSql}}
                 ) NOT VALID;
 
             SELECT oid, contype, conkey, conbin, convalidated

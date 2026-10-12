@@ -86,9 +86,9 @@ internal sealed record ProviderConfig(
         {
             input = null; error = "Model must contain 1 to 500 characters after trimming."; return false;
         }
-        if (requestTimeoutSeconds is < 1 or > 600)
+        if (requestTimeoutSeconds is < 1 or > HarnessProviderLimits.MaxRequestTimeoutSeconds)
         {
-            input = null; error = "Request timeout seconds must be from 1 to 600."; return false;
+            input = null; error = $"Request timeout seconds must be from 1 to {HarnessProviderLimits.MaxRequestTimeoutSeconds}."; return false;
         }
         if (displayOrder < 0)
         {

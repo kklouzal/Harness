@@ -328,6 +328,111 @@ public sealed class ProviderRegistryTests
     }
 
     [PostgreSqlFact]
+    public async Task InitializeAsync_WidensLegacyRequestTimeoutBounds_AndIsStructurallyIdempotent()
+    {
+        var administrativeConnectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"provider_timeout_migration_{Guid.NewGuid():N}";
+        var schemaConnectionString = new NpgsqlConnectionStringBuilder(administrativeConnectionString)
+        {
+            SearchPath = schema
+        }.ConnectionString;
+        var configuration = Configuration(
+            schemaConnectionString,
+            "provider-timeout-migration",
+            "Provider timeout migration",
+            ("LlamaCpp:BaseUrl", "https://provider-timeout-migration.invalid/root"),
+            ("LlamaCpp:Model", "provider-timeout-migration-model"),
+            ("LlamaCpp:RequestTimeoutSeconds", "30"));
+        const string currentBound = "timeout_seconds <= 900";
+        const string legacyBound = "timeout_seconds <= 600";
+
+        await using var administrativeConnection = await OpenAsync(administrativeConnectionString);
+        try
+        {
+            await using (var createSchema = new NpgsqlCommand($"CREATE SCHEMA {schema}", administrativeConnection))
+                await createSchema.ExecuteNonQueryAsync();
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var connection = await OpenAsync(schemaConnectionString);
+            async Task<(string Table, string Name, bool Validated, string Definition)[]> ReadBoundedChecksAsync()
+            {
+                await using var command = new NpgsqlCommand("""
+                    SELECT conrelid::regclass::text, conname, convalidated, pg_get_constraintdef(oid)
+                    FROM pg_constraint
+                    WHERE connamespace = current_schema()::regnamespace
+                      AND conname IN ('providers_request_timeout_seconds_check', 'runs_provider_snapshot_check',
+                                      'conversation_compactions_provider_snapshot_check',
+                                      'conversation_goal_ledger_updates_provider_snapshot_check')
+                    ORDER BY conname
+                    """, connection);
+                await using var reader = await command.ExecuteReaderAsync();
+                var checks = new List<(string, string, bool, string)>();
+                while (await reader.ReadAsync())
+                    checks.Add((reader.GetString(0), reader.GetString(1), reader.GetBoolean(2), reader.GetString(3)));
+                return checks.ToArray();
+            }
+
+            // Reinstall each check exactly as the earlier 600-second schema defined it.
+            var current = await ReadBoundedChecksAsync();
+            Assert.Equal(4, current.Length);
+            foreach (var check in current)
+            {
+                Assert.Equal(1, check.Definition.Split(currentBound).Length - 1);
+                await using var legacy = new NpgsqlCommand(
+                    $"ALTER TABLE {check.Table} DROP CONSTRAINT {check.Name}; " +
+                    $"ALTER TABLE {check.Table} ADD CONSTRAINT {check.Name} " +
+                    check.Definition.Replace(currentBound, legacyBound, StringComparison.Ordinal),
+                    connection);
+                await legacy.ExecuteNonQueryAsync();
+            }
+            Assert.All(await ReadBoundedChecksAsync(), check =>
+                Assert.Contains(legacyBound, check.Definition, StringComparison.Ordinal));
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            var afterMigration = await ReadBoundedChecksAsync();
+            var providerChecksAfterMigration = await ReadProviderCheckStructureAsync(connection);
+            Assert.Equal(current, afterMigration);
+            Assert.All(afterMigration, check => Assert.True(check.Validated));
+            Assert.DoesNotContain(providerChecksAfterMigration,
+                check => check.Name.StartsWith("__harness_expected", StringComparison.Ordinal));
+
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal(afterMigration, await ReadBoundedChecksAsync());
+            Assert.Equal(providerChecksAfterMigration, await ReadProviderCheckStructureAsync(connection));
+
+            var ownerId = await ScalarGuidAsync(connection, """
+                SELECT id FROM users
+                WHERE trusted_lan_identity_key = 'provider-timeout-migration'
+                """);
+            async Task InsertProvider(int timeoutSeconds)
+            {
+                await using var command = new NpgsqlCommand("""
+                    INSERT INTO providers (
+                        id, owner_user_id, name, type, base_url, model,
+                        request_timeout_seconds, enabled, display_order)
+                    VALUES (gen_random_uuid(), @owner, @name, 'vllm', 'https://timeout.invalid/', 'm', @timeout, TRUE, 10)
+                    """, connection);
+                command.Parameters.AddWithValue("owner", ownerId);
+                command.Parameters.AddWithValue("name", $"timeout {timeoutSeconds}");
+                command.Parameters.AddWithValue("timeout", timeoutSeconds);
+                await command.ExecuteNonQueryAsync();
+            }
+
+            await InsertProvider(HarnessProviderLimits.MaxRequestTimeoutSeconds);
+            var tooLong = await Assert.ThrowsAsync<PostgresException>(
+                () => InsertProvider(HarnessProviderLimits.MaxRequestTimeoutSeconds + 1));
+            Assert.Equal(PostgresErrorCodes.CheckViolation, tooLong.SqlState);
+            Assert.Equal("providers_request_timeout_seconds_check", tooLong.ConstraintName);
+        }
+        finally
+        {
+            await using var dropSchema = new NpgsqlCommand(
+                $"DROP SCHEMA IF EXISTS {schema} CASCADE", administrativeConnection);
+            await dropSchema.ExecuteNonQueryAsync();
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task ProviderTransportAndSnapshotConstraints_AreProviderNeutralAndBounded()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -885,7 +990,7 @@ public sealed class ProviderRegistryTests
                 type = "llama.cpp",
                 baseUrl = " HTTPS://Example.INVALID/api ",
                 model = "  model-b  ",
-                requestTimeoutSeconds = 600,
+                requestTimeoutSeconds = HarnessProviderLimits.MaxRequestTimeoutSeconds,
                 enabled = false,
                 displayOrder = 0
             });
@@ -894,7 +999,7 @@ public sealed class ProviderRegistryTests
             Assert.Equal("Secondary", created.Name);
             Assert.Equal("https://example.invalid/api/", created.BaseUrl);
             Assert.Equal("model-b", created.Model);
-            Assert.Equal(600, created.RequestTimeoutSeconds);
+            Assert.Equal(900, created.RequestTimeoutSeconds);
             Assert.False(created.Enabled);
             Assert.Equal(0, created.DisplayOrder);
 
@@ -967,7 +1072,7 @@ public sealed class ProviderRegistryTests
                 new { name = "x", type = "llama.cpp", baseUrl = "https://user@valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = " ", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 0, enabled = true, displayOrder = 0 },
-                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 601, enabled = true, displayOrder = 0 },
+                new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = HarnessProviderLimits.MaxRequestTimeoutSeconds + 1, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "llama.cpp", baseUrl = "https://valid.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = -1 },
                 new { name = "x", type = "codex", baseUrl = "https://sentinel.invalid", model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0 },
                 new { name = "x", type = "codex", baseUrl = (string?)null, model = "m", requestTimeoutSeconds = 1, enabled = true, displayOrder = 0, embeddingDimensions = 3 },

@@ -144,9 +144,9 @@ internal sealed record GoalLedgerProviderBootstrapSettings(
         if (string.IsNullOrEmpty(model) || model.Length > ProviderConfig.MaxModelLength)
             throw new InvalidOperationException(
                 "Configuration 'GoalLedger:Model' must contain 1 to 500 characters after trimming.");
-        if (!int.TryParse(timeoutValue, out var seconds) || seconds is < 1 or > 600)
+        if (!int.TryParse(timeoutValue, out var seconds) || seconds is < 1 or > HarnessProviderLimits.MaxRequestTimeoutSeconds)
             throw new InvalidOperationException(
-                "Configuration 'GoalLedger:RequestTimeoutSeconds' must be an integer from 1 to 600.");
+                $"Configuration 'GoalLedger:RequestTimeoutSeconds' must be an integer from 1 to {HarnessProviderLimits.MaxRequestTimeoutSeconds}.");
         if (type is not ProviderTypes.LlamaCpp and not ProviderTypes.Vllm and not ProviderTypes.TensorFold)
             throw new InvalidOperationException(
                 "Configuration 'GoalLedger:ProviderType' must be llama.cpp, vllm, or tensorfold.");

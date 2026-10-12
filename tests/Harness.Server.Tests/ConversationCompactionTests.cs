@@ -26,14 +26,16 @@ public sealed class CompactionSettingsTests
         Assert.Equal(new Uri("http://compactor.internal:8082/base/"), settings.BaseUrl);
         Assert.Equal("summary-model", settings.Model);
         Assert.Equal(TimeSpan.FromSeconds(90), settings.RequestTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(900), CompactionSettings.FromConfiguration(
+            Configuration("http://compactor/", "summary-model", "900")).RequestTimeout);
     }
 
     [Theory]
     [InlineData("Compaction:BaseUrl", "not-a-url", "absolute HTTP or HTTPS")]
     [InlineData("Compaction:BaseUrl", "ftp://compactor/", "absolute HTTP or HTTPS")]
     [InlineData("Compaction:BaseUrl", "http://compactor/?key=secret", "query or fragment")]
-    [InlineData("Compaction:RequestTimeoutSeconds", "0", "1 to 600")]
-    [InlineData("Compaction:RequestTimeoutSeconds", "601", "1 to 600")]
+    [InlineData("Compaction:RequestTimeoutSeconds", "0", "1 to 900")]
+    [InlineData("Compaction:RequestTimeoutSeconds", "901", "1 to 900")]
     public void FromConfiguration_StrictlyValidatesValues(string key, string value, string expected)
     {
         var values = Values("http://compactor/", "summary-model", "120");

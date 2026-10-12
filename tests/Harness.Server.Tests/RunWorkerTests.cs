@@ -23,7 +23,10 @@ public sealed class LlamaCppSettingsTests
 
         var invalidTimeout = Assert.Throws<InvalidOperationException>(() =>
             LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081", "model", "0")));
-        Assert.Contains("1 to 600", invalidTimeout.Message, StringComparison.Ordinal);
+        Assert.Contains("1 to 900", invalidTimeout.Message, StringComparison.Ordinal);
+        var longTimeout = Assert.Throws<InvalidOperationException>(() =>
+            LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081", "model", "901")));
+        Assert.Contains("1 to 900", longTimeout.Message, StringComparison.Ordinal);
 
         var query = Assert.Throws<InvalidOperationException>(() =>
             LlamaCppSettings.FromConfiguration(Configuration("http://localhost:8081/?key=value", "model", "30")));
@@ -48,6 +51,8 @@ public sealed class LlamaCppSettingsTests
         Assert.Equal(new Uri("http://localhost:8081/base/"), settings.BaseUrl);
         Assert.Equal("local-model", settings.Model);
         Assert.Equal(TimeSpan.FromSeconds(45), settings.RequestTimeout);
+        Assert.Equal(TimeSpan.FromSeconds(900), LlamaCppSettings.FromConfiguration(
+            Configuration("http://localhost:8081/base", "local-model", "900")).RequestTimeout);
     }
 
     [Fact]

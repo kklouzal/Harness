@@ -1,5 +1,7 @@
 import type { ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
 import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
+// Mirrors the server's HarnessProviderLimits.MaxRequestTimeoutSeconds.
+export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 900
 export type ProviderRecord = {
   id: string
   name: string
@@ -271,7 +273,7 @@ export function decodeProviders(
     const requestTimeoutSeconds = record.requestTimeoutSeconds
     const displayOrder = record.displayOrder
     if (!Number.isInteger(requestTimeoutSeconds) || (requestTimeoutSeconds as number) < 1
-        || (requestTimeoutSeconds as number) > 600) {
+        || (requestTimeoutSeconds as number) > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) {
       throw new Error('Provider timeout is invalid.')
     }
     if (!Number.isInteger(displayOrder) || (displayOrder as number) < 0) {
@@ -380,8 +382,8 @@ export function validateProviderDraft(
   const model = providerModelValue(draft.type, draft.model)
   if (model.length < 1 || model.length > 500) errors.model = 'Enter 1–500 characters.'
   const timeout = Number(draft.requestTimeoutSeconds)
-  if (!Number.isInteger(timeout) || timeout < 1 || timeout > 600) {
-    errors.requestTimeoutSeconds = 'Enter a whole number from 1 to 600.'
+  if (!Number.isInteger(timeout) || timeout < 1 || timeout > MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS) {
+    errors.requestTimeoutSeconds = `Enter a whole number from 1 to ${MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS}.`
   }
   if (plugin) {
     const configurationErrors: Record<string, string> = {}

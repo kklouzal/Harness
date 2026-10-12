@@ -20,10 +20,11 @@ internal sealed record LlamaCppSettings(
         var timeoutValue = ConfigurationValue.Required(
             configuration["LlamaCpp:RequestTimeoutSeconds"],
             "LlamaCpp:RequestTimeoutSeconds");
-        if (!int.TryParse(timeoutValue, out var timeoutSeconds) || timeoutSeconds is < 1 or > 600)
+        if (!int.TryParse(timeoutValue, out var timeoutSeconds)
+            || timeoutSeconds is < 1 or > HarnessProviderLimits.MaxRequestTimeoutSeconds)
         {
             throw new InvalidOperationException(
-                "Required configuration 'LlamaCpp:RequestTimeoutSeconds' must be an integer from 1 to 600.");
+                $"Required configuration 'LlamaCpp:RequestTimeoutSeconds' must be an integer from 1 to {HarnessProviderLimits.MaxRequestTimeoutSeconds}.");
         }
 
         var reservedCompletionTokens = RuntimeSettingsDefaults.FromConfiguration(configuration).ReservedCompletionTokens;

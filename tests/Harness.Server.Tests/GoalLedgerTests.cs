@@ -32,6 +32,32 @@ public sealed class GoalLedgerTests
     }
 
     [Theory]
+    [InlineData("1", 1)]
+    [InlineData("900", 900)]
+    [InlineData("0", null)]
+    [InlineData("901", null)]
+    public void BootstrapConfigurationBoundsTheRequestTimeout(string value, int? expectedSeconds)
+    {
+        var configuration = new ConfigurationBuilder().AddInMemoryCollection(
+            new Dictionary<string, string?>
+            {
+                ["GoalLedger:BaseUrl"] = "http://192.168.1.50:8888/v1",
+                ["GoalLedger:Model"] = "model",
+                ["GoalLedger:RequestTimeoutSeconds"] = value
+            }).Build();
+
+        if (expectedSeconds is int seconds)
+        {
+            Assert.Equal(TimeSpan.FromSeconds(seconds),
+                GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration)!.RequestTimeout);
+            return;
+        }
+        var error = Assert.Throws<InvalidOperationException>(() =>
+            GoalLedgerProviderBootstrapSettings.TryFromConfiguration(configuration));
+        Assert.Equal("Configuration 'GoalLedger:RequestTimeoutSeconds' must be an integer from 1 to 900.", error.Message);
+    }
+
+    [Theory]
     [InlineData("openai")]
     [InlineData("TensorFold")]
     [InlineData(ProviderTypes.Codex)]

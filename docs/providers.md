@@ -134,7 +134,7 @@ The provider request timeout is an inactivity deadline: every streamed byte rese
 audited TensorFold stream sends its role frame at once, then nothing while the request waits
 for a lane or prefills its uncached prompt suffix, and nothing while it withholds reasoning
 written after a `<tool_call>` opener inside a still-open think block. A silent phase longer
-than the configured timeout (at most 600 seconds) fails the turn with its streamed partial
+than the configured timeout (at most 900 seconds) fails the turn with its streamed partial
 output saved; TensorFold does not log individual requests.
 
 TensorFold parses tool calls from the model's text and keeps an envelope it cannot parse, or one

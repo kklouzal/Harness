@@ -93,6 +93,11 @@ public sealed class MemoryToolsTests
             Configuration("http://provider.invalid", "embed", "0", "30")));
         Assert.Throws<InvalidOperationException>(() => EmbeddingSettings.FromConfiguration(
             Configuration("http://provider.invalid", "embed", "3", "0")));
+        Assert.Equal(TimeSpan.FromSeconds(900), EmbeddingSettings.FromConfiguration(
+            Configuration("http://provider.invalid", "embed", "3", "900")).RequestTimeout);
+        var longTimeout = Assert.Throws<InvalidOperationException>(() => EmbeddingSettings.FromConfiguration(
+            Configuration("http://provider.invalid", "embed", "3", "901")));
+        Assert.Contains("1 to 900", longTimeout.Message, StringComparison.Ordinal);
     }
 
     [Fact]

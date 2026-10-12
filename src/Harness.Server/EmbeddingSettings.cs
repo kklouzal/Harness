@@ -29,10 +29,10 @@ internal sealed record EmbeddingSettings(
         }
 
         if (!int.TryParse(configuration["Embeddings:RequestTimeoutSeconds"], out var timeoutSeconds)
-            || timeoutSeconds is < 1 or > 600)
+            || timeoutSeconds is < 1 or > HarnessProviderLimits.MaxRequestTimeoutSeconds)
         {
             throw new InvalidOperationException(
-                "Required configuration 'Embeddings:RequestTimeoutSeconds' must be an integer from 1 to 600.");
+                $"Required configuration 'Embeddings:RequestTimeoutSeconds' must be an integer from 1 to {HarnessProviderLimits.MaxRequestTimeoutSeconds}.");
         }
 
         return new EmbeddingSettings(baseUrl!, model, dimensions, TimeSpan.FromSeconds(timeoutSeconds));

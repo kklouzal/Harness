@@ -6,6 +6,7 @@ import {
   defaultProviderPath,
   decodeProviderPlugins,
   decodeProviders as decodeProviderRecords,
+  MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS,
   providerDraft as makeProviderDraft,
   providerModelValue,
   providerRequest as makeProviderRequest,
@@ -236,6 +237,17 @@ test('TensorFold records round-trip through descriptor-driven configuration and 
   assert.ok(validateProviderDraft({ ...draft, configuration: { baseUrl: '' } }).configuration?.baseUrl)
 })
 
+test('provider timeouts accept the shared 900-second maximum and refuse longer values', () => {
+  assert.equal(MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS, 900)
+  const [provider] = decodeProviders([rawProvider({ requestTimeoutSeconds: 900 })])
+  assert.equal(provider.requestTimeoutSeconds, 900)
+  const draft = providerDraft(provider)
+  assert.deepEqual(validateProviderDraft(draft), {})
+  assert.equal(providerRequest(draft, 0).requestTimeoutSeconds, 900)
+  assert.equal(validateProviderDraft({ ...draft, requestTimeoutSeconds: '901' }).requestTimeoutSeconds,
+    'Enter a whole number from 1 to 900.')
+})
+
 test('provider decoding enforces plugin-specific URL bounds', () => {
   const boundedPlugins = decodeProviderPlugins([{
     type: 'custom', displayName: 'Custom', capabilities: 0,
@@ -271,7 +283,7 @@ test('provider decoding rejects unsupported and malformed records', () => {
   assert.throws(() => decodeProviders([rawProvider({ enabled: 'yes' })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ isDefaultMemoryCurator: undefined })]), /state is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ id: '' })]), /id is invalid/)
-  assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 601 })]), /timeout is invalid/)
+  assert.throws(() => decodeProviders([rawProvider({ requestTimeoutSeconds: 901 })]), /timeout is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: 'https://invalid.example/', configuration: {} })]), /base URL is invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'codex', baseUrl: null, embeddingDimensions: 3, configuration: {} })]), /embedding dimensions are invalid/)
   assert.throws(() => decodeProviders([rawProvider({ type: 'vllm', baseUrl: null, configuration: {} })]), /required/)

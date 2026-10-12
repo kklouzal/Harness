@@ -20,7 +20,7 @@ internal sealed record CompactionSettings(
             ConfigurationValue.Required(configuration["Compaction:RequestTimeoutSeconds"], "Compaction:RequestTimeoutSeconds"),
             "Compaction:RequestTimeoutSeconds",
             1,
-            600);
+            HarnessProviderLimits.MaxRequestTimeoutSeconds);
         return new CompactionSettings(
             baseUrl!,
             model,
