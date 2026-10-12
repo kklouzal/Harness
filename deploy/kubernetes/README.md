@@ -2,11 +2,11 @@
 
 > **Site-specific runbook.** Addresses, namespace, PVC/node choices, secret names and image tags below describe this checked-in deployment configuration. Confirm them against the intended environment before applying changes; this document is not a live rollout record. For portable setup and current feature contracts, start with the [documentation index](../../docs/README.md). Historical records are in the [documentation archive](../../review/documentation-history/README.md).
 
-The manifests define one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. Their recorded image tag is `efbd26e24004`; verify the intended source/image identity before deployment. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
+The manifests define one Harness server Pod with its execution sidecar and one web replica in namespace `harness`. Their recorded image tag is `94b3236d0e86`; verify the intended source/image identity before deployment. The default kustomization intentionally does not deploy PostgreSQL, DNS, cert-manager, ingress-nginx, or secret values. Harness creates its fixed-name private-CA, leaf Certificate, and Ingress resources only after a hostname is saved in Settings.
 
 ## Assumptions
 
-- Images `harness-server:efbd26e24004`, `harness-exec-runtime:efbd26e24004`, and `harness-web:efbd26e24004` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- Images `harness-server:94b3236d0e86`, `harness-exec-runtime:94b3236d0e86`, and `harness-web:94b3236d0e86` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
@@ -19,10 +19,25 @@ The manifests define one Harness server Pod with its execution sidecar and one w
 - The web image's NGINX config resolves the Compose hostname `server:8080`; the internal Service intentionally keeps that name. `publishNotReadyAddresses` lets NGINX start before the database readiness check succeeds.
 - Web Push is optional and disabled when the `harness-web-push` Secret is absent. Native browser notifications require a secure origin; the retained plain-HTTP LoadBalancer remains useful for health/recovery but does not satisfy that browser requirement.
 - cert-manager and the `nginx` IngressClass must already exist. Only the server container receives a short-lived projected service-account token. Its namespaced Role can create Issuer, Certificate, and Ingress objects because Kubernetes cannot name-scope `create`; all reads, patches, and deletions are restricted to Harness's fixed resource names. The execution sidecar receives neither that token nor any Kubernetes API permission.
-- This site's manifest explicitly selects the current administrative API origin, `https://172.16.0.10:6443/`, for managed HTTPS. The October 6 audit verified that the server Pod could make a CA-verified, service-account-authorized Certificate read there, while `kubernetes.default.svc` / `10.96.0.1:443` timed out even without a proxy. This is an explicit existing configuration setting, not an automatic fallback or disabled TLS check. Other deployments retain the generic in-cluster default unless they configure their own verified HTTPS API origin. Update the site value if the administrative endpoint changes; the underlying service-VIP routing issue still requires cluster-network investigation. Current rollout receipts are in the [release report](../../review/end-to-end-release-20261006/REPORT.md).
+- This site's manifest explicitly selects the current administrative API origin, `https://172.16.0.10:6443/`, for managed HTTPS. The October 6 audit verified that the server Pod could make a CA-verified, service-account-authorized Certificate read there, while `kubernetes.default.svc` / `10.96.0.1:443` timed out even without a proxy. This is an explicit existing configuration setting, not an automatic fallback or disabled TLS check. Other deployments retain the generic in-cluster default unless they configure their own verified HTTPS API origin. Update the site value if the administrative endpoint changes; the underlying service-VIP routing issue still requires cluster-network investigation. Historical October 6 evidence is in the [release report](../../review/end-to-end-release-20261006/REPORT.md). Current rollout receipts are in the [subscription release receipt](../../review/subscription-provider-auth-20261011/release-receipt.json).
 - The interactive server container mounts `/tmp` from its own `1Gi` memory-backed `emptyDir`. The execution sidecar separately mounts two `1Gi` memory-backed `emptyDir` volumes at `/tmp` and `/dev/shm`; the init container makes all three sticky and world-writable, while Kubernetes may also apply the setgid bit for Pod `fsGroup` inheritance. The server retains its `2Gi` memory limit and the execution sidecar has a `3Gi` limit, preserving command headroom because memory-backed volume use counts against the writing container. These volumes survive a restart of their respective container within the same Pod, but Kubernetes removes them when the Pod is removed or replaced. Agent commands cannot access the server's `/tmp`; execution `/tmp` is volatile and shared by commands in that sidecar, so `TMPDIR` and `TMUX_TMPDIR` remain the private, persistent `<workspace>/.tmp` defaults (`<workspace>` is documentation notation, not an exported variable). Native exec output beyond each 65,536-byte inline stream preview is preserved beneath that workspace PVC. The static NGINX web container has no command-execution surface or interactive tooling, so it does not carry the added tools or a separate `/tmp` mount.
 
 ## Native Claude Code state
+
+The verified `94b3236d0e86` release retains .NET 10 LTS (runtime/ASP.NET
+10.0.12, SDK 10.0.401). Its host and packaged suites both passed 5,406 tests,
+with zero failures and 14 unchanged optional/live skips. Release evidence is
+recorded in `review/subscription-provider-auth-20261011/release-receipt.json`.
+
+The current Codex account requires a fresh sign-in: the native runtime reported
+its generic permanent refresh-failure message. Open Harness provider
+authentication and use Codex **Connect/Reconnect**. Removing a saved provider
+does not reset the shared native account. The exact expired/reused/revoked
+subtype and OAuth status were not emitted; do not infer them. The explicit
+read-only `/api/provider-plugins/codex/authentication/diagnostics` operation uses
+the real idle/exclusive native fence and completes only after qualified
+retirement, or reports unavailable/quarantine. Never run a competing app-server
+against that credential volume for diagnosis.
 
 The server also contains the unmodified official Claude Code CLI `2.1.296`, checked
 against pinned archive and binary SHA-256 hashes during the image build. Its native
@@ -206,7 +221,7 @@ browser push-registration rejection is not mistaken for a Harness server failure
 
 ## Build, distribute, and deploy
 
-The checked-in manifests reference `harness-server:efbd26e24004`, `harness-exec-runtime:efbd26e24004`, and `harness-web:efbd26e24004`. These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all three images from that same checkout, and update every manifest reference consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
+The checked-in manifests reference `harness-server:94b3236d0e86`, `harness-exec-runtime:94b3236d0e86`, and `harness-web:94b3236d0e86`. These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all three images from that same checkout, and update every manifest reference consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
 
 Use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` target for the sidecar, and `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this site uses local image distribution rather than a registry. Verify imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
 
@@ -240,10 +255,12 @@ canonical Harness Service. A different owner is a hard stop:
 )
 ```
 
-Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, and `install -d -m 0700 /srv/harness/web-search`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments apply the new Claude PV/PVC and the two updated Deployments while preserving the original four PV/PVC specs and bindings. Then deploy and verify:
+Create the host directories on `k8s-cp-01` as root (`install -d -m 0750 /srv/harness/workspaces`, `install -d -m 0700 /srv/harness/codex`, `install -d -m 0700 /srv/harness/claude`, `install -d -m 0700 /srv/harness/channels`, and `install -d -m 0700 /srv/harness/web-search`); the deployment's bounded init container assigns UID/GID `1654`, matching the .NET runtime image. Keep the Codex, Claude, channel-state and web-search directories private and back them up as credential-bearing state. Existing deployments that already have the Claude volume apply only the two updated Deployments and preserve all five PV/PVC specs, identities and bindings. Add the Claude PV/PVC only when that claim is absent. For an existing five-volume deployment, prepare and review the two Deployment objects before applying:
 
 ```bash
-kubectl apply -k deploy/kubernetes
+# Use the reviewed release file containing exactly the server and web Deployments.
+# Verify its frozen source/image identity; it must contain no storage objects.
+kubectl apply -f /path/to/verified-deployments-only.yaml
 kubectl -n harness rollout status deployment/harness-server --timeout=5m
 kubectl -n harness rollout status deployment/harness-web --timeout=5m
 kubectl -n harness get pods,pvc,svc
@@ -251,6 +268,10 @@ curl --fail http://172.16.8.18/api/health/live
 curl --fail http://172.16.8.18/api/health/ready
 curl --fail http://172.16.8.18/api/provider/status
 ```
+
+For initial installation with absent namespace/storage, after the prerequisites
+are satisfied, `kubectl apply -k deploy/kubernetes` creates the full resource set.
+Do not use that full-set command to update existing storage.
 
 Open <http://172.16.8.18/> from a LAN workstation. The server uses `Recreate`, so an update never runs two database run workers concurrently and causes a brief outage.
 
