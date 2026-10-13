@@ -1,0 +1,194 @@
+using System.Text;
+using Npgsql;
+
+// A run's admission-time runtime status notice, persisted so every later canonical
+// rebuild in the same window renders the exact bytes the provider already
+// processed. The window is the retained-skill window (active compaction, provider
+// configuration and reasoning effort): adopting a compaction or switching provider
+// or effort already rebuilds the prefix, and it retires every frame. Frames are
+// never message content, so compaction summarizer sources (durable rows) cannot
+// contain them.
+internal sealed record RuntimeStatusFrame(Guid AnchorMessageId, bool SystemRole, string Content);
+
+internal static class RuntimeStatusFrames
+{
+    // UTF-16 code units; never more than PostgreSQL's char_length bound below.
+    internal const int MaximumContentLength = 8192;
+
+    internal const string SchemaSql = """
+        CREATE TABLE IF NOT EXISTS runtime_status_frames (
+            scope_id uuid NOT NULL REFERENCES execution_scopes(id) ON DELETE CASCADE,
+            window_key text NOT NULL,
+            anchor_message_id uuid NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+            run_id uuid NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+            system_role boolean NOT NULL,
+            content text NOT NULL CHECK(char_length(content) BETWEEN 1 AND 8192),
+            created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+            PRIMARY KEY(scope_id,window_key,anchor_message_id)
+        );
+        CREATE INDEX IF NOT EXISTS ix_runtime_status_frames_anchor ON runtime_status_frames(anchor_message_id);
+        CREATE INDEX IF NOT EXISTS ix_runtime_status_frames_run ON runtime_status_frames(run_id);
+        """;
+
+    // A frame renders only at its own run's sequence-0 user message in that scope.
+    internal const string RenderableJoin = """
+        JOIN messages anchor ON anchor.id=f.anchor_message_id AND anchor.execution_scope_id=f.scope_id
+            AND anchor.run_id=f.run_id AND anchor.run_sequence=0 AND anchor.role='user'
+        """;
+
+    internal static RuntimeStatusFrame Read(NpgsqlDataReader reader, int offset) =>
+        new(reader.GetGuid(offset), reader.GetBoolean(offset + 1), reader.GetString(offset + 2));
+
+    internal static async Task<IReadOnlyList<RuntimeStatusFrame>> LoadAsync(NpgsqlConnection connection,
+        NpgsqlTransaction? transaction, Guid scopeId, string windowKey, CancellationToken cancellationToken)
+    {
+        await using var command = new NpgsqlCommand($"""
+            SELECT f.anchor_message_id,f.system_role,f.content FROM runtime_status_frames f
+            {RenderableJoin}
+            WHERE f.scope_id=@scope AND f.window_key=@window
+            ORDER BY f.created_at,f.anchor_message_id;
+            """, connection, transaction);
+        command.Parameters.AddWithValue("scope", scopeId);
+        command.Parameters.AddWithValue("window", windowKey);
+        var frames = new List<RuntimeStatusFrame>();
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken)) frames.Add(Read(reader, 0));
+        return frames;
+    }
+
+    // Runs right after the canonical transcript is created and before goal/skill
+    // projection, which place "before" guidance ahead of a preceding runtime
+    // instruction. A user-carrier frame is the exact prefix sent when late system
+    // messages were unsupported (the same form TryProject creates).
+    internal static List<HarnessMessage> Project(IReadOnlyList<HarnessMessage> messages,
+        IReadOnlyList<RuntimeStatusFrame> frames)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentNullException.ThrowIfNull(frames);
+        if (frames.Count == 0) return messages.ToList();
+        var byAnchor = frames.ToDictionary(frame => frame.AnchorMessageId);
+        var result = new List<HarnessMessage>(messages.Count + frames.Count);
+        foreach (var message in messages)
+        {
+            if (message.Kind == HarnessMessageKind.User && message.SourceMessageId is { } source
+                && byAnchor.TryGetValue(source, out var frame))
+            {
+                if (!frame.SystemRole)
+                {
+                    result.Add(message.WithContent(frame.Content + "\n\n" + message.Content));
+                    continue;
+                }
+                result.Add(HarnessMessage.PersistedRuntimeStatus(frame.Content));
+            }
+            result.Add(message);
+        }
+        HarnessTranscript.Validate(result);
+        return result;
+    }
+
+    // Projects a new run's status at its durable input (never at a later live
+    // wake/correction, which a reload would not reproduce), in the same carrier
+    // form Project renders. False means the optional status would exceed the
+    // aggregate conversation content bound.
+    internal static bool TryProject(IReadOnlyList<HarnessMessage> messages, string status, bool systemRole,
+        Guid anchorMessageId, out List<HarnessMessage> projected,
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
+    {
+        ArgumentNullException.ThrowIfNull(messages);
+        ArgumentException.ThrowIfNullOrWhiteSpace(status);
+        projected = messages.ToList();
+        var userIndex = projected.FindIndex(message =>
+            message.Kind == HarnessMessageKind.User && message.SourceMessageId == anchorMessageId);
+        if (userIndex < 0)
+            throw new InvalidOperationException("A Harness runtime status requires its run's durable input message.");
+        if (systemRole) projected.Insert(userIndex, HarnessMessage.PersistedRuntimeStatus(status));
+        else projected[userIndex] = projected[userIndex].WithContent(status + "\n\n" + projected[userIndex].Content);
+
+        var aggregateBytes = 0;
+        var boundary = HarnessReasoningReplay.LastUserBoundary(projected);
+        for (var index = 0; index < projected.Count; index++)
+        {
+            var message = projected[index];
+            if (message.Content is not null
+                && !HarnessTranscript.TryAddContextContentBytes(ref aggregateBytes, message.Content))
+                return false;
+            if (HarnessReasoningReplay.Includes(projected, index, replayPolicy, boundary))
+            {
+                var reasoningBytes = message.ReasoningSource?.Utf8Bytes
+                    ?? (message.ReasoningContent is null ? 0 : Encoding.UTF8.GetByteCount(message.ReasoningContent));
+                if (reasoningBytes > HarnessProviderLimits.MaxConversationContextContentBytes - aggregateBytes) return false;
+                aggregateBytes += reasoningBytes;
+            }
+        }
+        HarnessTranscript.Validate(projected);
+        return true;
+    }
+
+    // Recording is part of request admission. Frames of other windows can no longer
+    // render (their window changed), so they are retired like skill deliveries.
+    // Returns false only when the run lost execution authority; the caller then
+    // sends no status and provider admission rejects the request.
+    internal static async Task<bool> RecordAsync(string connectionString, RunWorker.RunClaim claim,
+        Guid scopeId, string windowKey, Guid anchorMessageId, bool systemRole, string content,
+        CancellationToken cancellationToken)
+    {
+        ArgumentException.ThrowIfNullOrWhiteSpace(content);
+        if (content.Length > MaximumContentLength)
+            throw new InvalidOperationException("Runtime status exceeded its persisted frame bound.");
+        await using var connection = new NpgsqlConnection(connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand($"""
+            WITH authority AS MATERIALIZED (
+                SELECT run.id FROM runs run
+                WHERE run.id=@run AND run.owner_user_id=@owner AND run.conversation_id=@conversation
+                  AND run.execution_scope_id=@scope AND {RunWorker.ExecutionAuthoritySql}
+            ), anchor AS MATERIALIZED (
+                SELECT m.id FROM messages m JOIN authority ON authority.id=m.run_id
+                WHERE m.id=@anchor AND m.run_sequence=0 AND m.role='user' AND m.execution_scope_id=@scope
+            ), retired AS (
+                DELETE FROM runtime_status_frames f USING anchor
+                WHERE f.scope_id=@scope AND f.window_key<>@window
+            ), recorded AS (
+                INSERT INTO runtime_status_frames(scope_id,window_key,anchor_message_id,run_id,system_role,content)
+                SELECT @scope,@window,anchor.id,@run,@system_role,@content FROM anchor
+                ON CONFLICT (scope_id,window_key,anchor_message_id) DO UPDATE
+                    SET system_role=EXCLUDED.system_role,content=EXCLUDED.content
+                RETURNING 1
+            )
+            SELECT EXISTS(SELECT 1 FROM authority),EXISTS(SELECT 1 FROM recorded);
+            """, connection);
+        command.Parameters.AddWithValue("run", claim.Id);
+        command.Parameters.AddWithValue("owner", claim.OwnerUserId);
+        command.Parameters.AddWithValue("conversation", claim.ConversationId);
+        command.Parameters.AddWithValue("scope", scopeId);
+        command.Parameters.AddWithValue("window", windowKey);
+        command.Parameters.AddWithValue("anchor", anchorMessageId);
+        command.Parameters.AddWithValue("system_role", systemRole);
+        command.Parameters.AddWithValue("content", content);
+        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
+        if (!await reader.ReadAsync(cancellationToken))
+            throw new InvalidOperationException("Runtime status recording returned no result.");
+        var authorized = reader.GetBoolean(0);
+        var recorded = reader.GetBoolean(1);
+        if (authorized && !recorded)
+            throw new InvalidOperationException("Runtime status anchor was not the run's durable input.");
+        return recorded;
+    }
+}
+
+// One run's recorder for the window its context was loaded in. Recorded means the
+// run's input already carries a frame there (reload, checkpoint, restart): the
+// rendered frame is reused and no new status is created or counted.
+internal sealed class RuntimeStatusSink(Guid anchorMessageId, bool recorded,
+    Func<bool, string, CancellationToken, Task<bool>> record)
+{
+    internal Guid AnchorMessageId { get; } = anchorMessageId;
+    internal bool Recorded { get; private set; } = recorded;
+
+    internal async Task<bool> TryRecordAsync(bool systemRole, string content, CancellationToken cancellationToken)
+    {
+        if (Recorded) throw new InvalidOperationException("This run already recorded its runtime status.");
+        Recorded = await record(systemRole, content, cancellationToken);
+        return Recorded;
+    }
+}

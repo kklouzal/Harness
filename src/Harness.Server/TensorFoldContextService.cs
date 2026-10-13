@@ -126,8 +126,20 @@ internal sealed class TensorFoldContextService(
             provider.Model, messages, false, 1);
         var payload = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(serialized)!;
         payload["return_prompt"] = JsonSerializer.SerializeToElement(true);
-        using var document = await SendAsync(provider, "v1/tokenize", JsonSerializer.SerializeToUtf8Bytes(payload),
-            cancellationToken, promptMeasurement: true);
+        JsonDocument document;
+        try
+        {
+            document = await SendAsync(provider, "v1/tokenize", JsonSerializer.SerializeToUtf8Bytes(payload),
+                cancellationToken, promptMeasurement: true);
+        }
+        catch (ProviderContextDiagnosticException exception) when (exception.StatusCode is { } status
+            && OpenAiCompatibleContextService.IsDefinitiveTemplateRejection(status))
+        {
+            // As for llama.cpp/vLLM: a template that rejects the late placement is a
+            // definitive (cacheable) "unsupported", not a transient probe failure.
+            return false;
+        }
+        using var owned = document;
         if (!document.RootElement.TryGetProperty("prompt", out var value) || value.ValueKind != JsonValueKind.String)
             return false;
         var prompt = ReadText(value);

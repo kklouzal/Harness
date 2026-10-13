@@ -47,11 +47,12 @@ internal sealed class ConversationContextService(
             loaded.Provider, providerAdapters, roleSupport, cancellationToken);
         var retainedGoals = GoalGuidance.Retained(loaded.GoalState, loaded.Provider,
             loaded.ReasoningEffort, loaded.SystemPrompt, loaded.Compaction?.Id);
-        var currentMessages = HarnessTranscript.CreateConversation(
+        // Retained status frames are real context; the next run adds its own.
+        var currentMessages = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
             loaded.SystemPrompt,
             loaded.Compaction,
             loaded.Messages,
-            loaded.Tools, replayPolicy: loaded.ReplayPolicy);
+            loaded.Tools, replayPolicy: loaded.ReplayPolicy), loaded.StatusFrames);
         currentMessages = GoalGuidance.Current(currentMessages, retainedGoals, loaded.GoalLedger, useSystem);
         currentMessages = SkillContextSession.Project(currentMessages, retainedSkills);
         await HarnessReasoningReplay.MaterializeAsync(currentMessages, loaded.ReplayPolicy,
@@ -63,12 +64,12 @@ internal sealed class ConversationContextService(
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
-            var candidateMessages = HarnessTranscript.CreateConversation(
+            var candidateMessages = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
                 loaded.SystemPrompt,
                 loaded.Compaction,
                 loaded.Messages,
                 loaded.Tools,
-                candidateUserMessage, replayPolicy: loaded.ReplayPolicy);
+                candidateUserMessage, replayPolicy: loaded.ReplayPolicy), loaded.StatusFrames);
             candidateMessages = GoalGuidance.Current(candidateMessages, retainedGoals, loaded.GoalLedger, useSystem);
             candidateMessages = SkillContextSession.Project(candidateMessages, retainedSkills);
             await HarnessReasoningReplay.MaterializeAsync(candidateMessages, loaded.ReplayPolicy,
@@ -214,10 +215,12 @@ internal sealed class ConversationContextService(
 
         await reader.DisposeAsync();
         var goals = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
+        var window = SkillContextSession.WindowKey(compaction?.Id, provider, reasoningEffort);
         var skills = await SkillContextSession.LoadRetainedAsync(configuration.GetConnectionString("Postgres")!,
-            ownerUserId, agentId, scopeId, SkillContextSession.WindowKey(compaction?.Id, provider, reasoningEffort),
+            ownerUserId, agentId, scopeId, window,
             cancellationToken, connection, transaction,
             providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation));
+        var statusFrames = await RuntimeStatusFrames.LoadAsync(connection, transaction, scopeId, window, cancellationToken);
         var replayPolicy = ProviderReasoningReplayPolicy.Unknown;
         if (!providerAdapters.GetDescriptor(provider.Type).Supports(ProviderCapabilities.NativeContinuation)
             && providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(provider.Type, out var metrics))
@@ -226,7 +229,7 @@ internal sealed class ConversationContextService(
         var projected = ConversationCompactionProjection.Apply(replayHistory.Messages, replayHistory.Tools, compaction);
         await transaction.CommitAsync(cancellationToken);
         return new(systemPrompt, provider, compaction, projected.Messages, projected.Tools,
-            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy);
+            goalLedger, scopeId, agentId, reasoningEffort, isSubagent, goals, skills, replayPolicy, statusFrames);
     }
 
     private sealed record LoadedConversation(
@@ -237,7 +240,7 @@ internal sealed class ConversationContextService(
         IReadOnlyList<HarnessDurableToolExecution> Tools,
         GoalLedgerProjection? GoalLedger, Guid ScopeId, Guid AgentId, string? ReasoningEffort, bool IsSubagent,
         GoalGuidanceState? GoalState, IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
-        ProviderReasoningReplayPolicy ReplayPolicy);
+        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames);
 }
 
 internal sealed record ConversationContextEstimate(

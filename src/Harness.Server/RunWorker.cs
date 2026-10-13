@@ -397,10 +397,11 @@ internal sealed class RunWorker(
             : null;
     }
 
-    // Shared by provider admission and the pending -> running tool transition.
-    // Parent success is allowed: a parent may have yielded while children finish.
-    // Each check is an admission boundary, not a claim to undo admitted effects.
-    private const string ExecutionAuthoritySql = """
+    // Shared by provider admission, runtime status frame recording and the
+    // pending -> running tool transition. Parent success is allowed: a parent
+    // may have yielded while children finish. Each check is an admission
+    // boundary, not a claim to undo admitted effects.
+    internal const string ExecutionAuthoritySql = """
         run.status='running'
         AND NOT EXISTS(SELECT 1 FROM subagent_tasks child JOIN runs parent ON parent.id=child.parent_run_id
             JOIN execution_scopes authority ON authority.id=child.parent_execution_scope_id
@@ -646,7 +647,8 @@ internal sealed class RunWorker(
             cancellationToken,
             claim.ProviderReasoningEffort,
             null,
-            contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
+            contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
+            statusSink: context.StatusSink(connectionString, claim));
         messages = preparedPrompt.Messages;
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
@@ -688,7 +690,8 @@ internal sealed class RunWorker(
             var refreshed = await PreparePromptAsync(provider, context.Messages, HarnessToolChoice.Auto,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
-                null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync);
+                null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: replayPolicy, prepareReasoning: PrepareReasoningAsync,
+                statusSink: context.StatusSink(connectionString, claim));
             messages = refreshed.Messages;
             return refreshed;
         }
@@ -1124,7 +1127,8 @@ internal sealed class RunWorker(
                 var refreshed = await PreparePromptAsync(provider, context.Messages,
                     HarnessToolChoice.Auto, promptMetrics, runtimeSettingsAccessor,
                     runtimeContextStatusService, providerRuntimeSystemMessage, cancellationToken,
-                    claim.ProviderReasoningEffort, null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync);
+                    claim.ProviderReasoningEffort, null, contextTools.RecordMeasurement, MaintainRequestAsync, OmitGoalProjectionAsync, replayPolicy, PrepareReasoningAsync,
+                    context.StatusSink(connectionString, claim));
                 messages = refreshed.Messages;
                 preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
             }
@@ -1259,7 +1263,8 @@ internal sealed class RunWorker(
                 cancellationToken,
                 claim.ProviderReasoningEffort,
                 null,
-                contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync);
+                contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync,
+                statusSink: context.StatusSink(connectionString, claim));
             messages = preparedPrompt.Messages;
             preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         }
@@ -1810,7 +1815,8 @@ internal sealed class RunWorker(
                     var refreshed = await PreparePromptAsync(provider, messages, HarnessToolChoice.Auto,
                         providerPromptMetrics!, runtimeSettingsAccessor, runtimeContextStatusService,
                         providerRuntimeSystemMessage, cancellationToken, claim.ProviderReasoningEffort,
-                        null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync);
+                        null, contextTools.RecordMeasurement, omitGoalProjection: OmitGoalProjectionAsync, replayPolicy: context.ReplayPolicy, prepareReasoning: PrepareReasoningAsync,
+                        statusSink: context.StatusSink(connectionString, claim));
                     messages = refreshed.Messages;
                     preparedMaxCompletionTokens = refreshed.MaxCompletionTokens;
                 }
@@ -3547,24 +3553,43 @@ internal sealed class RunWorker(
         error is GoalGuidanceChangedException or NpgsqlException or TimeoutException or System.Text.Json.JsonException
         || error is OperationCanceledException && !parent.IsCancellationRequested;
 
+    private static readonly TimeSpan[] GoalSessionBudgets = [TimeSpan.FromSeconds(3), TimeSpan.FromSeconds(7)];
+
     private static async Task<GoalGuidanceSession?> CreateGoalSessionAsync(string cs, RunClaim claim, ProviderConfig provider,
         IProviderPromptMetricsCapability? metrics, RunContext context, bool native, string? continuation,
         string? continuationScope, bool reset, ILogger<RunWorker>? logger, TimeProvider? time, CancellationToken token)
     {
-        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
-        deadline.CancelAfter(TimeSpan.FromSeconds(3));
-        try
-        {
-            return await GoalGuidanceSession.CreateAsync(cs, claim.OwnerUserId, claim.Id, provider, metrics,
+        // Without a session the run also loses every retained goal frame, which
+        // rewrites the prompt from the first frame onward (here and in the next
+        // run). One bounded retry, at the preparation budget, absorbs a transient
+        // slow or changed read before guidance is omitted for the whole run.
+        return await AttemptGoalPreparationAsync(GoalSessionBudgets, deadline => GoalGuidanceSession.CreateAsync(
+                cs, claim.OwnerUserId, claim.Id, provider, metrics,
                 context.Messages.FirstOrDefault(m => m.Kind == HarnessMessageKind.Instruction)?.Content ?? "",
                 claim.ProviderReasoningEffort, context.Compaction?.Id, native, continuation, continuationScope, reset,
-                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<RunWorker>.Instance, deadline.Token, time, context.ReplayPolicy);
-        }
-        catch (Exception error) when (GoalAuxiliaryFailure(error, token))
+                logger ?? Microsoft.Extensions.Logging.Abstractions.NullLogger<RunWorker>.Instance, deadline, time, context.ReplayPolicy),
+            (budget, error) =>
+            {
+                if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Goal guidance unavailable for run {RunId} within {Budget}: {FailureType}", claim.Id, budget, error.GetType().Name);
+            }, token);
+    }
+
+    // Each attempt has its own deadline. Only expected goal auxiliary failures
+    // (including an attempt deadline) are retried; after the last budget the
+    // caller omits the optional guidance (null). Other failures and caller
+    // cancellation propagate.
+    internal static async Task<T?> AttemptGoalPreparationAsync<T>(IReadOnlyList<TimeSpan> budgets,
+        Func<CancellationToken, Task<T>> attempt, Action<TimeSpan, Exception> unavailable,
+        CancellationToken token) where T : class
+    {
+        foreach (var budget in budgets)
         {
-            if (logger?.IsEnabled(LogLevel.Warning) == true) logger.LogWarning("Goal guidance unavailable for run {RunId}: {FailureType}", claim.Id, error.GetType().Name);
-            return null;
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
+            deadline.CancelAfter(budget);
+            try { return await attempt(deadline.Token); }
+            catch (Exception error) when (GoalAuxiliaryFailure(error, token)) { unavailable(budget, error); }
         }
+        return null;
     }
 
     private static async Task<List<HarnessMessage>> PrepareGoalInputAsync(GoalGuidanceSession? session,
@@ -3717,7 +3742,8 @@ internal sealed class RunWorker(
         Func<IReadOnlyList<HarnessMessage>, ContextRequestMeasurement, Task<PreparedPrompt?>>? maintainContext = null,
         Func<string, Task>? omitGoalProjection = null,
         ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
-        Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null)
+        Func<List<HarnessMessage>, CancellationToken, Task>? prepareReasoning = null,
+        RuntimeStatusSink? statusSink = null)
     {
         HarnessReasoningReplay.ProjectMessages(messages, replayPolicy);
         DropOptionalSkillsForTransport(messages, replayPolicy: replayPolicy);
@@ -3803,7 +3829,8 @@ internal sealed class RunWorker(
             var withoutGoals = await PreparePromptAsync(provider, unprojectedMessages, toolChoice,
                 promptMetrics, runtimeSettingsAccessor, runtimeContextStatusService,
                 providerRuntimeSystemMessage, cancellationToken, reasoningEffort,
-                recordMeasurement: recordMeasurement, maintainContext: maintainContext, replayPolicy: replayPolicy, prepareReasoning: prepareReasoning);
+                recordMeasurement: recordMeasurement, maintainContext: maintainContext, replayPolicy: replayPolicy, prepareReasoning: prepareReasoning,
+                statusSink: statusSink);
             return withoutGoals;
         }
         var maintenanceMessages = messages;
@@ -3820,21 +3847,27 @@ internal sealed class RunWorker(
             return compacted;
         var maxCompletionTokens = CalculateCompletionAdmission(
             contextMaximum, promptTokenCount, reservedHeadroom);
+        // Status is always a recorded frame at its run's input; there is no
+        // unrecorded form. A run whose input already carries its frame in this
+        // window (reload, checkpoint, restart) reuses it: no new text or counts.
         if (runtimeContextStatusService is not null
-            && providerRuntimeSystemMessage is not null)
+            && providerRuntimeSystemMessage is not null
+            && !(statusSink ?? throw new InvalidOperationException(
+                "Runtime status requires its run's frame recorder.")).Recorded)
         {
             var useSystemRole = await runtimeContextStatusService.IsSupportedAsync(
                 provider, providerRuntimeSystemMessage, cancellationToken);
-            if (TransientPromptEnvelope.TryProject(
-                    messages,
-                    [await runtimeContextStatusService.CreateAsync(
-                        provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken)],
-                    useSystemRole,
-                    out var projected, replayPolicy))
+            var status = await runtimeContextStatusService.CreateAsync(
+                provider, reasoningEffort, promptTokenCount, contextMaximum, cancellationToken);
+            if (RuntimeStatusFrames.TryProject(
+                    messages, status, useSystemRole, statusSink.AnchorMessageId, out var projected, replayPolicy))
             {
                 var projectedPromptTokenCount = ProviderResultContract.ValidatePromptTokenCount(
                     await CountPromptAsync(projected));
-                if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1)
+                // Record before sending, so later rebuilds render exactly what was
+                // admitted. Lost run authority sends no status; admission then rejects.
+                if ((long)contextMaximum - projectedPromptTokenCount - reservedHeadroom >= 1
+                    && await statusSink.TryRecordAsync(useSystemRole, status, cancellationToken))
                 {
                     messages = projected;
                     promptTokenCount = projectedPromptTokenCount;
@@ -4126,6 +4159,15 @@ internal sealed class RunWorker(
               AND (te.provider_result_content IS NOT NULL OR te.provider_pair_summary IS NOT NULL)
               AND te.provider_turn_id IS NOT NULL
             ORDER BY te.requested_at, te.id;
+
+            SELECT f.window_key, f.anchor_message_id, f.system_role, f.content
+            FROM runtime_status_frames f
+            {RuntimeStatusFrames.RenderableJoin}
+            INNER JOIN runs active_run ON active_run.execution_scope_id = f.scope_id
+            WHERE active_run.id = @run_id
+              AND active_run.owner_user_id = @owner_user_id
+              AND active_run.status = 'running'
+            ORDER BY f.created_at, f.anchor_message_id;
             """;
 
         await using var connection = new NpgsqlConnection(connectionString);
@@ -4168,6 +4210,19 @@ internal sealed class RunWorker(
             durableTools.Add(HarnessDurableToolExecution.Read(reader, compactedAt));
         }
 
+        // Other windows are retired when this run records; the scope holds few rows.
+        var statusWindow = SkillContextSession.WindowKey(compaction?.Id, claim.ProviderId,
+            claim.ProviderModel, claim.ProviderConfigurationJson, claim.ProviderReasoningEffort);
+        var statusFrames = new List<RuntimeStatusFrame>();
+        await reader.NextResultAsync(cancellationToken);
+        while (await reader.ReadAsync(cancellationToken))
+        {
+            if (reader.GetString(0) == statusWindow) statusFrames.Add(RuntimeStatusFrames.Read(reader, 1));
+        }
+
+        var statusAnchor = durableMessages.SingleOrDefault(message =>
+                message.RunId == claim.Id && message.RunSequence == 0 && message.Role == "user")?.Id
+            ?? throw new InvalidOperationException("Claimed run did not contain its durable user input.");
         var replayHistory = HarnessReasoningReplay.Project(durableMessages, durableTools, replayPolicy);
         durableMessages = replayHistory.Messages.ToList();
         durableTools = replayHistory.Tools.ToList();
@@ -4175,16 +4230,18 @@ internal sealed class RunWorker(
             durableMessages, durableTools, compaction);
         return new RunContext(
             agentId,
-            HarnessTranscript.CreateConversation(
+            RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
                 systemPrompt, compaction,
                 projected.Messages, projected.Tools, maximumContentBytes: maximumContentBytes, replayPolicy: replayPolicy),
+                statusFrames),
             durableMessages
                 .Where(message => message.RunId == claim.Id)
                 .Select(message => HarnessMessage.FromStoredText(message.Role, message.Content, message.ReasoningContent).WithSource(message.Id))
                 .ToList(),
             providerContinuationId,
             providerContinuationFingerprint,
-            compaction, projected.Messages, projected.Tools, replayPolicy, scopeId);
+            compaction, projected.Messages, projected.Tools, replayPolicy, scopeId,
+            statusWindow, statusAnchor, statusFrames.Any(frame => frame.AnchorMessageId == statusAnchor));
     }
 
     internal static async Task PersistToolStartedAsync(
@@ -5233,7 +5290,13 @@ internal sealed class RunWorker(
         ActiveConversationCompaction? Compaction,
         IReadOnlyList<HarnessDurableMessage> DurableMessages,
         IReadOnlyList<HarnessDurableToolExecution> DurableTools,
-        ProviderReasoningReplayPolicy ReplayPolicy, Guid ScopeId);
+        ProviderReasoningReplayPolicy ReplayPolicy, Guid ScopeId,
+        string StatusWindow, Guid StatusAnchor, bool StatusRecorded)
+    {
+        internal RuntimeStatusSink StatusSink(string connectionString, RunClaim claim) =>
+            new(StatusAnchor, StatusRecorded, (systemRole, content, token) => RuntimeStatusFrames.RecordAsync(
+                connectionString, claim, ScopeId, StatusWindow, StatusAnchor, systemRole, content, token));
+    }
     internal sealed record PreparedPrompt(
         List<HarnessMessage> Messages,
         int MaxCompletionTokens);

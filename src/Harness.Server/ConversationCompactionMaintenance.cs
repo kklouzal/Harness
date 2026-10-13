@@ -183,12 +183,15 @@ internal sealed class ConversationCompactionMaintenance(
             var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
             var configurationFingerprint = await CompactionPublicationGuard.ConfigurationAsync(
                 _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
+            // Retained status frames are current context (and fingerprinted); every
+            // post-compaction measurement omits them because adoption retires them.
             var canonicalBefore = byteAnalysis
                 ? CreateMaintenanceTranscript(
                     HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []),
-                    groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy)
+                    groups, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy, loaded.StatusFrames)
                 : CreateProjectedTranscript(loaded.SystemPrompt, loaded.ActiveCompaction,
-                    projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy);
+                    projected.Messages, projected.Tools, loaded.GoalLedger, goalFrames, goalSystemRole, loaded.Skills, loaded.ReplayPolicy,
+                    loaded.StatusFrames);
             var countedContextFingerprint = CompactionPublicationGuard.PromptFingerprint(
                 canonicalBefore, loaded.EvidenceEpoch, loaded.ReasoningEffort);
             async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
@@ -682,12 +685,20 @@ internal sealed class ConversationCompactionMaintenance(
         tools = replayHistory.Tools.ToList();
         await reader.DisposeAsync();
         var goalState = await GoalGuidanceStore.ReadAsync(connection, snapshot, ownerUserId, scopeId, cancellationToken);
-        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills = contextProvider is null ? [] : await SkillContextSession.LoadRetainedAsync(_connectionString,
-            ownerUserId, agentId, scopeId, SkillContextSession.WindowKey(active?.Id, contextProvider, effort),
-            cancellationToken, connection, snapshot,
-            providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
+        IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> skills = [];
+        IReadOnlyList<RuntimeStatusFrame> statusFrames = [];
+        if (contextProvider is not null)
+        {
+            var window = SkillContextSession.WindowKey(active?.Id, contextProvider, effort);
+            skills = await SkillContextSession.LoadRetainedAsync(_connectionString,
+                ownerUserId, agentId, scopeId, window,
+                cancellationToken, connection, snapshot,
+                providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
+            statusFrames = await RuntimeStatusFrames.LoadAsync(connection, snapshot, scopeId, window, cancellationToken);
+        }
         if (ownedTransaction is not null) await ownedTransaction.CommitAsync(cancellationToken);
-        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch, replayPolicy);
+        return new LoadedConversation(systemPrompt, active, messages, tools, goalLedger, isSubagent, goalState, effort, skills, scopeId, evidenceEpoch, replayPolicy,
+            statusFrames);
     }
 
     // Analysis only: validate each indivisible group with the normal builder,
@@ -700,7 +711,8 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<ConversationHistoryGroup> groups,
         GoalLedgerProjection? goalLedger = null, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
-        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
+        IReadOnlyList<RuntimeStatusFrame>? statusFrames = null)
     {
         var result = prefix.ToList();
         var bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
@@ -730,6 +742,7 @@ internal sealed class ConversationCompactionMaintenance(
             RequireBounded();
             result.AddRange(fragment);
         }
+        result = RuntimeStatusFrames.Project(result, statusFrames ?? []);
         result = SkillContextSession.Project(result, skills ?? []);
         result = GoalGuidance.Current(result, frames ?? [], goalLedger, systemRole);
         bytes = HarnessTranscript.MeasureUtf8(result, replayPolicy);
@@ -744,10 +757,11 @@ internal sealed class ConversationCompactionMaintenance(
         IReadOnlyList<HarnessDurableToolExecution> tools,
         GoalLedgerProjection? goalLedger, IReadOnlyList<GoalGuidanceFrame>? frames = null, bool systemRole = false,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)>? skills = null,
-        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown)
+        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Unknown,
+        IReadOnlyList<RuntimeStatusFrame>? statusFrames = null)
     {
-        var transcript = HarnessTranscript.CreateConversation(
-            systemPrompt, compaction, messages, tools, replayPolicy: replayPolicy);
+        var transcript = RuntimeStatusFrames.Project(HarnessTranscript.CreateConversation(
+            systemPrompt, compaction, messages, tools, replayPolicy: replayPolicy), statusFrames ?? []);
         var projected = GoalGuidance.Current(SkillContextSession.Project(transcript, skills ?? []), frames ?? [], goalLedger, systemRole);
         if (HarnessTranscript.MeasureUtf8(projected, replayPolicy) > HarnessProviderLimits.MaxConversationContextContentBytes)
             throw new ProviderContextUnavailableException("Goal guidance exceeded the provider transcript limit.");
@@ -926,9 +940,11 @@ internal sealed class ConversationCompactionMaintenance(
         var currentGroups = ConversationCompactionProjection.BuildGroups(projected.Messages, projected.Tools, triggerRunId);
         var canonicalCurrent = byteAnalysis
             ? CreateMaintenanceTranscript(HarnessTranscript.CreateConversation(current.SystemPrompt,
-                current.ActiveCompaction, [], []), currentGroups, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy)
+                current.ActiveCompaction, [], []), currentGroups, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy,
+                current.StatusFrames)
             : CreateProjectedTranscript(current.SystemPrompt, current.ActiveCompaction,
-                projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy);
+                projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy,
+                current.StatusFrames);
         if (configuration != expectedConfiguration
             || CompactionPublicationGuard.SettingsFingerprint(settings) != expectedSettings
             || CompactionPublicationGuard.PromptFingerprint(canonicalCurrent,
@@ -1083,7 +1099,7 @@ internal sealed class ConversationCompactionMaintenance(
         GoalLedgerProjection? GoalLedger,
         bool IsSubagent, GoalGuidanceState? GoalState, string? ReasoningEffort,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills, Guid ScopeId, long EvidenceEpoch,
-        ProviderReasoningReplayPolicy ReplayPolicy);
+        ProviderReasoningReplayPolicy ReplayPolicy, IReadOnlyList<RuntimeStatusFrame> StatusFrames);
 
     private sealed record PreparedPrefix(
         int GroupCount,

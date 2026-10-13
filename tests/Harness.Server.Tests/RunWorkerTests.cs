@@ -1721,7 +1721,7 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     [PostgreSqlFact]
-    public async Task RuntimeContextStatusIsInjectedOnceForTheRunAndNeverPersisted()
+    public async Task RuntimeContextStatusIsInjectedOnceForTheRunAndNeverStoredAsMessageContent()
     {
         var fixture = await CreateFixture();
         try
@@ -6749,7 +6749,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken) => throw new NotSupportedException();
     }
 
-    private sealed class RuntimeStatusCapability : IProviderRuntimeSystemMessageCapability
+    private sealed class RuntimeStatusCapability(bool supported = true) : IProviderRuntimeSystemMessageCapability
     {
         public int CallCount { get; private set; }
 
@@ -6758,7 +6758,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             CancellationToken cancellationToken)
         {
             CallCount++;
-            return Task.FromResult(true);
+            return Task.FromResult(supported);
         }
     }
 

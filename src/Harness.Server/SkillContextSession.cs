@@ -276,8 +276,13 @@ internal sealed partial class SkillContextSession
     }
 
     internal static string WindowKey(Guid? compactionId, ProviderConfig provider, string? reasoningEffort) =>
+        WindowKey(compactionId, provider.Id, provider.Model, provider.ConfigurationJson, reasoningEffort);
+
+    // Also the runtime status frame window (RuntimeStatusFrames).
+    internal static string WindowKey(Guid? compactionId, Guid providerId, string model, string configurationJson,
+        string? reasoningEffort) =>
         Convert.ToHexString(SHA256.HashData(JsonSerializer.SerializeToUtf8Bytes(new
-        { compactionId, provider.Id, provider.Model, provider.ConfigurationJson, reasoningEffort })));
+        { compactionId, Id = providerId, Model = model, ConfigurationJson = configurationJson, reasoningEffort })));
 
     internal static async Task<List<(SkillGuidanceReference Reference, StoredSkill Skill)>> LoadRetainedAsync(
         string connectionString, Guid owner, Guid agent, Guid scope, string window, CancellationToken token,

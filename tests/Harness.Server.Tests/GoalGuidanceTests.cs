@@ -385,6 +385,58 @@ public sealed class GoalGuidanceTests
         Assert.DoesNotContain(oldRestriction.Text, change.Content);
     }
 
+    [Fact]
+    public async Task GoalPreparationRetriesAnUnavailableAttemptOnceWithinItsOwnBudget()
+    {
+        var token = TestContext.Current.CancellationToken;
+        TimeSpan[] budgets = [TimeSpan.FromMilliseconds(50), TimeSpan.FromSeconds(30)];
+        var attempts = 0;
+        var unavailable = new List<(TimeSpan Budget, Exception Error)>();
+        void Unavailable(TimeSpan budget, Exception error) => unavailable.Add((budget, error));
+
+        // The first attempt outlives its own deadline; the retry answers.
+        var session = await RunWorker.AttemptGoalPreparationAsync(budgets, async deadline =>
+        {
+            if (++attempts == 1) await Task.Delay(Timeout.Infinite, deadline);
+            return "session";
+        }, Unavailable, token);
+        Assert.Equal("session", session);
+        Assert.Equal(2, attempts);
+        var timedOut = Assert.Single(unavailable);
+        Assert.Equal(budgets[0], timedOut.Budget);
+        Assert.IsAssignableFrom<OperationCanceledException>(timedOut.Error);
+
+        // Every budget unavailable: the optional guidance is omitted.
+        attempts = 0;
+        unavailable.Clear();
+        Assert.Null(await RunWorker.AttemptGoalPreparationAsync<string>(budgets, _ =>
+        {
+            attempts++;
+            return Task.FromException<string>(new TimeoutException());
+        }, Unavailable, token));
+        Assert.Equal(2, attempts);
+        Assert.Equal(budgets, unavailable.Select(item => item.Budget));
+
+        // Unexpected failures and caller cancellation propagate without a retry.
+        attempts = 0;
+        await Assert.ThrowsAsync<InvalidOperationException>(() => RunWorker.AttemptGoalPreparationAsync<string>(budgets, _ =>
+        {
+            attempts++;
+            return Task.FromException<string>(new InvalidOperationException("defect"));
+        }, Unavailable, token));
+        Assert.Equal(1, attempts);
+        using var cancelled = new CancellationTokenSource();
+        await cancelled.CancelAsync();
+        attempts = 0;
+        await Assert.ThrowsAnyAsync<OperationCanceledException>(() => RunWorker.AttemptGoalPreparationAsync<string>(budgets, deadline =>
+        {
+            attempts++;
+            return Task.FromCanceled<string>(deadline);
+        }, Unavailable, cancelled.Token));
+        Assert.Equal(1, attempts);
+        Assert.Equal(2, unavailable.Count);
+    }
+
     internal static GoalGuidanceFrame Frame(Guid anchor, string text) =>
         new(Guid.NewGuid(), anchor, false, text, false, false, 1, "tokens", 1, DateTimeOffset.UtcNow);
 }

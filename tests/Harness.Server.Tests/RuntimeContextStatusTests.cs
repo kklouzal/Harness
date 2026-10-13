@@ -38,44 +38,19 @@ public sealed class RuntimeContextStatusTests
     }
 
     [Fact]
-    public void SystemProjectionReplacesAnyPriorStatusImmediatelyBeforeTheActiveUser()
-    {
-        IReadOnlyList<HarnessMessage> original =
-        [
-            HarnessMessage.Instruction("policy"),
-            HarnessMessage.User("old question"),
-            HarnessMessage.Assistant("old answer"),
-            HarnessMessage.User("current question")
-        ];
-
-        Assert.True(RuntimeContextStatusService.TryProject(
-            original, "old status", useSystemRole: true, out var first));
-        Assert.True(RuntimeContextStatusService.TryProject(
-            first, "new status", useSystemRole: true, out var second));
-
-        Assert.DoesNotContain(original, message =>
-            message.Kind == HarnessMessageKind.RuntimeInstruction);
-        var runtime = Assert.Single(second, message =>
-            message.Kind == HarnessMessageKind.RuntimeInstruction);
-        Assert.Equal("new status", runtime.Content);
-        var runtimeIndex = second.IndexOf(runtime);
-        Assert.Equal(HarnessMessageKind.User, second[runtimeIndex + 1].Kind);
-        Assert.Equal("current question", second[runtimeIndex + 1].Content);
-    }
-
-    [Fact]
     public void UserFallbackPrependsStatusToTheActiveTurnWithoutAddingASecondUserRole()
     {
+        var input = Guid.NewGuid();
         IReadOnlyList<HarnessMessage> original =
         [
             HarnessMessage.Instruction("policy"),
             HarnessMessage.User("old question"),
             HarnessMessage.Assistant("old answer"),
-            HarnessMessage.User("current question")
+            HarnessMessage.User("current question").WithSource(input)
         ];
 
-        Assert.True(RuntimeContextStatusService.TryProject(
-            original, "new status", useSystemRole: false, out var projected));
+        Assert.True(RuntimeStatusFrames.TryProject(
+            original, "new status", false, input, out var projected));
 
         Assert.Equal(original.Count, projected.Count);
         Assert.DoesNotContain(projected, message =>
@@ -96,15 +71,16 @@ public sealed class RuntimeContextStatusTests
         bool useSystemRole)
     {
         var user = "current question";
+        var input = Guid.NewGuid();
         IReadOnlyList<HarnessMessage> messages =
         [
             HarnessMessage.Instruction(new string(
                 'a', HarnessProviderLimits.MaxConversationContextContentBytes - user.Length)),
-            HarnessMessage.User(user)
+            HarnessMessage.User(user).WithSource(input)
         ];
 
-        Assert.False(RuntimeContextStatusService.TryProject(
-            messages, "status", useSystemRole, out _));
+        Assert.False(RuntimeStatusFrames.TryProject(
+            messages, "status", useSystemRole, input, out _));
         Assert.DoesNotContain(messages, message =>
             message.Kind == HarnessMessageKind.RuntimeInstruction);
     }
@@ -131,6 +107,168 @@ public sealed class RuntimeContextStatusTests
             HarnessMessage.RuntimeInstruction("status"),
             HarnessMessage.User("question")
         ], resumedThread: false));
+        // Persisted frames repeat once per run input beside one transient envelope.
+        HarnessTranscript.Validate(
+        [
+            HarnessMessage.PersistedRuntimeStatus("first"),
+            HarnessMessage.User("first user"),
+            HarnessMessage.PersistedRuntimeStatus("second"),
+            HarnessMessage.User("second user"),
+            HarnessMessage.RuntimeInstruction("transient"),
+            HarnessMessage.User("live user")
+        ]);
+        Assert.Throws<InvalidOperationException>(() => HarnessTranscript.Validate(
+        [
+            HarnessMessage.PersistedRuntimeStatus("first"),
+            HarnessMessage.PersistedRuntimeStatus("second"),
+            HarnessMessage.User("user")
+        ]));
+        Assert.Throws<InvalidOperationException>(() => HarnessTranscript.Validate(
+        [
+            HarnessMessage.User("user"),
+            HarnessMessage.PersistedRuntimeStatus("trailing")
+        ]));
+    }
+
+    [Fact]
+    public void PersistedFramesRenderAtTheirRunInputsInBothCarriers()
+    {
+        var first = Guid.NewGuid();
+        var second = Guid.NewGuid();
+        IReadOnlyList<HarnessMessage> messages =
+        [
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("first input").WithSource(first),
+            HarnessMessage.Assistant("first answer"),
+            HarnessMessage.User("second input").WithSource(second),
+            HarnessMessage.User("live wake")
+        ];
+
+        var projected = RuntimeStatusFrames.Project(messages,
+            [new(first, true, "first status"), new(second, false, "second status"), new(Guid.NewGuid(), true, "absent")]);
+
+        Assert.Equal(
+            ["policy", "first status", "first input", "first answer", "second status\n\nsecond input", "live wake"],
+            projected.Select(message => message.Content));
+        Assert.True(projected[1].RuntimeStatusFrame);
+        Assert.Equal(second, projected[4].SourceMessageId);
+        Assert.Equal(
+            ["system", "system", "user", "assistant", "user", "user"],
+            OpenAiChatMessageTranslator.Translate(projected)
+                .Select(message => ((Dictionary<string, object?>)message)["role"]));
+        Assert.Equal("second input", messages[3].Content);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public void StatusProjectionKeepsPersistedFramesAndTargetsTheRunInput(bool useSystemRole)
+    {
+        var earlier = Guid.NewGuid();
+        var current = Guid.NewGuid();
+        IReadOnlyList<HarnessMessage> messages =
+        [
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.PersistedRuntimeStatus("earlier status"),
+            HarnessMessage.User("earlier input").WithSource(earlier),
+            HarnessMessage.Assistant("earlier answer"),
+            HarnessMessage.User("current input").WithSource(current),
+            HarnessMessage.Assistant("working"),
+            HarnessMessage.User("live correction")
+        ];
+
+        Assert.True(RuntimeStatusFrames.TryProject(messages, "current status", useSystemRole, current, out var projected));
+
+        Assert.Equal("earlier status", projected[1].Content);
+        Assert.True(projected[1].RuntimeStatusFrame);
+        Assert.Equal("live correction", projected[^1].Content);
+        if (useSystemRole)
+        {
+            var status = projected[4];
+            Assert.Equal("current status", status.Content);
+            Assert.True(status.RuntimeStatusFrame);
+            Assert.Equal("current input", projected[5].Content);
+        }
+        else
+        {
+            Assert.Equal(messages.Count, projected.Count);
+            Assert.Equal("current status\n\ncurrent input", projected[4].Content);
+        }
+        Assert.Throws<InvalidOperationException>(() => RuntimeStatusFrames.TryProject(
+            messages, "status", useSystemRole, Guid.NewGuid(), out _));
+    }
+
+    [Fact]
+    public async Task RunAdmissionRecordsTheStatusBeforeSendingAndThenReusesTheFrame()
+    {
+        var status = new RuntimeContextStatusService();
+        var capability = new RecordingCapability(_ => Task.FromResult(true));
+        var metrics = new RecordingMetrics();
+        var input = Guid.NewGuid();
+        var recorded = new List<(bool SystemRole, string Content, int CountsBeforeRecord)>();
+        var sink = new RuntimeStatusSink(input, false, (systemRole, content, _) =>
+        {
+            recorded.Add((systemRole, content, metrics.CountCalls));
+            return Task.FromResult(true);
+        });
+        var messages = new List<HarnessMessage>
+        {
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("run input").WithSource(input),
+            HarnessMessage.User("live wake")
+        };
+
+        var first = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, metrics,
+            new StaticRuntimeSettingsAccessor(50), status, capability,
+            CancellationToken.None, statusSink: sink);
+
+        var frame = Assert.Single(first.Messages, message => message.Kind == HarnessMessageKind.RuntimeInstruction);
+        Assert.True(frame.RuntimeStatusFrame);
+        Assert.Equal("run input", first.Messages[first.Messages.IndexOf(frame) + 1].Content);
+        var record = Assert.Single(recorded);
+        Assert.True(record.SystemRole);
+        Assert.Equal(frame.Content, record.Content);
+        Assert.Equal(2, record.CountsBeforeRecord); // Snapshot and exact projected admission.
+        Assert.True(sink.Recorded);
+        Assert.Equal(830, first.MaxCompletionTokens);
+
+        var reused = await RunWorker.PreparePromptAsync(
+            Provider(), first.Messages.ToList(), HarnessToolChoice.Auto, metrics,
+            new StaticRuntimeSettingsAccessor(50), status, capability,
+            CancellationToken.None, statusSink: sink);
+
+        Assert.Equal(first.Messages.Select(message => message.Content), reused.Messages.Select(message => message.Content));
+        Assert.Single(recorded);
+        Assert.Equal(3, metrics.CountCalls);
+        Assert.Equal(1, capability.CallCount);
+        Assert.Equal(830, reused.MaxCompletionTokens);
+    }
+
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task RunAdmissionSendsNoStatusWhenItsFrameCannotBeRecorded(bool supportsSystemRole)
+    {
+        var status = new RuntimeContextStatusService();
+        var capability = new RecordingCapability(_ => Task.FromResult(supportsSystemRole));
+        var metrics = new RecordingMetrics();
+        var input = Guid.NewGuid();
+        var sink = new RuntimeStatusSink(input, false, (_, _, _) => Task.FromResult(false));
+        var messages = new List<HarnessMessage>
+        {
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("run input").WithSource(input)
+        };
+
+        var prepared = await RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, metrics,
+            new StaticRuntimeSettingsAccessor(50), status, capability,
+            CancellationToken.None, statusSink: sink);
+
+        Assert.False(sink.Recorded);
+        Assert.Equal(["policy", "run input"], prepared.Messages.Select(message => message.Content));
+        Assert.Equal(850, prepared.MaxCompletionTokens);
     }
 
     [Fact]
@@ -253,17 +391,17 @@ public sealed class RuntimeContextStatusTests
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.Instruction("policy"),
-            HarnessMessage.User("current question")
+            HarnessMessage.User("current question").WithSource(Guid.NewGuid())
         };
 
         var first = await RunWorker.PreparePromptAsync(
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
-            CancellationToken.None);
+            CancellationToken.None, statusSink: Sink(messages));
         var second = await RunWorker.PreparePromptAsync(
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
-            CancellationToken.None);
+            CancellationToken.None, statusSink: Sink(messages));
 
         Assert.Equal(830, first.MaxCompletionTokens);
         Assert.Equal(830, second.MaxCompletionTokens);
@@ -284,17 +422,17 @@ public sealed class RuntimeContextStatusTests
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.Instruction("policy"),
-            HarnessMessage.User("current question")
+            HarnessMessage.User("current question").WithSource(Guid.NewGuid())
         };
 
         var first = await RunWorker.PreparePromptAsync(
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
-            CancellationToken.None);
+            CancellationToken.None, statusSink: Sink(messages));
         var second = await RunWorker.PreparePromptAsync(
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
-            CancellationToken.None);
+            CancellationToken.None, statusSink: Sink(messages));
 
         Assert.Equal(830, first.MaxCompletionTokens);
         Assert.Equal(830, second.MaxCompletionTokens);
@@ -321,7 +459,7 @@ public sealed class RuntimeContextStatusTests
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.Instruction("policy"),
-            HarnessMessage.User("current question")
+            HarnessMessage.User("current question").WithSource(Guid.NewGuid())
         };
 
         var metrics = new RecordingMetrics();
@@ -329,6 +467,7 @@ public sealed class RuntimeContextStatusTests
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
             CancellationToken.None,
+            statusSink: Sink(messages),
             goalLedgerProjection: new GoalLedgerProjection(
                 "[Harness goal ledger revision 3]\nCurrent focus: finish",
                 3));
@@ -365,14 +504,17 @@ public sealed class RuntimeContextStatusTests
         var messages = new List<HarnessMessage>
         {
             HarnessMessage.Instruction("policy"),
-            HarnessMessage.User("current question")
+            HarnessMessage.User("current question").WithSource(Guid.NewGuid())
         };
+        var sink = Sink(messages);
 
         var prepared = await RunWorker.PreparePromptAsync(
             Provider(), messages, HarnessToolChoice.Auto, metrics,
             new StaticRuntimeSettingsAccessor(50), status, capability,
-            CancellationToken.None);
+            CancellationToken.None, statusSink: sink);
 
+        // An omitted status is not recorded, so a later rebuild cannot render it.
+        Assert.False(sink.Recorded);
         Assert.Equal(10, prepared.MaxCompletionTokens);
         Assert.DoesNotContain(prepared.Messages, message =>
             message.Kind == HarnessMessageKind.RuntimeInstruction
@@ -381,6 +523,27 @@ public sealed class RuntimeContextStatusTests
         Assert.Equal(2, metrics.CountCalls);
         Assert.Equal(1, capability.CallCount);
     }
+
+    [Fact]
+    public async Task RunAdmissionRejectsRuntimeStatusWithoutItsRunsFrameRecorder()
+    {
+        var messages = new List<HarnessMessage>
+        {
+            HarnessMessage.Instruction("policy"),
+            HarnessMessage.User("current question").WithSource(Guid.NewGuid())
+        };
+
+        // An unrecorded status could not be replayed by later rebuilds.
+        await Assert.ThrowsAsync<InvalidOperationException>(() => RunWorker.PreparePromptAsync(
+            Provider(), messages, HarnessToolChoice.Auto, new RecordingMetrics(),
+            new StaticRuntimeSettingsAccessor(50), new RuntimeContextStatusService(),
+            new RecordingCapability(_ => Task.FromResult(true)), CancellationToken.None));
+    }
+
+    // A run admission whose input has no frame yet; recording succeeds.
+    private static RuntimeStatusSink Sink(IReadOnlyList<HarnessMessage> messages) =>
+        new(messages.Single(message => message.Kind == HarnessMessageKind.User).SourceMessageId!.Value,
+            false, (_, _, _) => Task.FromResult(true));
 
     private static ProviderConfig Provider() => new(
         Guid.Parse("11111111-1111-4111-8111-111111111111"),

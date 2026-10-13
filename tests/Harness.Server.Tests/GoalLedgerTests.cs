@@ -325,16 +325,17 @@ public sealed class GoalLedgerTests
     [Theory]
     [InlineData(true)]
     [InlineData(false)]
-    public void TransientEnvelopeCombinesSectionsWithoutMutatingDurableInput(bool systemRole)
+    public void StatusFrameProjectionDoesNotMutateDurableInput(bool systemRole)
     {
+        var input = Guid.NewGuid();
         IReadOnlyList<HarnessMessage> durable =
         [
             HarnessMessage.Instruction("policy"),
-            HarnessMessage.User("current request")
+            HarnessMessage.User("current request").WithSource(input)
         ];
 
-        Assert.True(TransientPromptEnvelope.TryProject(
-            durable, ["ledger", "runtime status"], systemRole, out var projected));
+        Assert.True(RuntimeStatusFrames.TryProject(
+            durable, "ledger\n\nruntime status", systemRole, input, out var projected));
 
         Assert.Equal("current request", durable[^1].Content);
         if (systemRole)

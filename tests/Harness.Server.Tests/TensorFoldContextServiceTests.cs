@@ -155,6 +155,41 @@ public sealed class TensorFoldContextServiceTests
     }
 
     [Theory]
+    [InlineData(HttpStatusCode.BadRequest, true)]
+    [InlineData(HttpStatusCode.UnprocessableEntity, true)]
+    [InlineData(HttpStatusCode.ServiceUnavailable, false)]
+    public async Task RuntimeSystemRoleProbeTreatsTemplateRejectionAsDefinitiveAndOutagesAsUnavailable(
+        HttpStatusCode status, bool definitive)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(new HttpResponseMessage(status)));
+        var service = CreateService(factory);
+        if (definitive)
+            Assert.False(await service.ProbeRuntimeSystemMessageAsync(Provider(), TestContext.Current.CancellationToken));
+        else
+            await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+                service.ProbeRuntimeSystemMessageAsync(Provider(), TestContext.Current.CancellationToken));
+
+        // A definitive answer is cached by identity; an outage is retried.
+        var cache = new RuntimeContextStatusService();
+        var capability = new ProbeCapability(service);
+        var provider = Provider();
+        Assert.False(await cache.IsSupportedAsync(provider, capability, TestContext.Current.CancellationToken));
+        Assert.False(await cache.IsSupportedAsync(provider, capability, TestContext.Current.CancellationToken));
+        Assert.Equal(definitive ? 1 : 2, capability.CallCount);
+    }
+
+    private sealed class ProbeCapability(TensorFoldContextService service) : IProviderRuntimeSystemMessageCapability
+    {
+        public int CallCount { get; private set; }
+
+        public Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken cancellationToken)
+        {
+            CallCount++;
+            return service.ProbeRuntimeSystemMessageAsync(provider, cancellationToken);
+        }
+    }
+
+    [Theory]
     [InlineData("health", """{"ok":true,"backend":"\uD800","context_length":8192}""")]
     [InlineData("models", """{"data":[{"id":"\uD800"}]}""")]
     [InlineData("count", """{"count":12,"model":"\uD800","context_length":8192,"harness_tokenizer_version":1}""")]

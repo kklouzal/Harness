@@ -527,12 +527,14 @@ internal sealed class ToolPairCompactionMaintenance(
         await reader.DisposeAsync();
         var state = await GoalGuidanceStore.ReadAsync(connection, transaction, ownerUserId, scopeId, cancellationToken);
         var frames = GoalGuidance.Retained(state, contextProvider, effort, systemPrompt, activeCompaction?.Id);
+        var window = SkillContextSession.WindowKey(activeCompaction?.Id, contextProvider, effort);
         var skills = await SkillContextSession.LoadRetainedAsync(_connectionString, ownerUserId, agentId, scopeId,
-            SkillContextSession.WindowKey(activeCompaction?.Id, contextProvider, effort), cancellationToken, connection, transaction,
+            window, cancellationToken, connection, transaction,
             providerAdapters.GetDescriptor(contextProvider.Type).Supports(ProviderCapabilities.NativeContinuation));
+        var statusFrames = await RuntimeStatusFrames.LoadAsync(connection, transaction, scopeId, window, cancellationToken);
         await transaction.CommitAsync(cancellationToken);
         return new LoadedConversation(systemPrompt, activeCompaction, contextProvider, activeRunId, messages, tools,
-            goalLedger, frames, false, skills, effort, scopeId, isSubagent, replayPolicy);
+            goalLedger, frames, false, skills, effort, scopeId, isSubagent, replayPolicy, statusFrames);
     }
 
     internal static async Task<bool> PersistSummaryAndInvalidateContinuationAsync(
@@ -687,6 +689,9 @@ internal sealed class ToolPairCompactionMaintenance(
     private static IReadOnlyList<HarnessMessage> OccupancyBaseTranscript(LoadedConversation loaded)
     {
         var result = HarnessTranscript.CreateConversation(loaded.SystemPrompt, loaded.ActiveCompaction, [], []);
+        // Retained status frames are not removable by tool-pair summaries; charge
+        // their text in the fixed base (their anchors are weighed with history).
+        result.AddRange(loaded.StatusFrames.Select(frame => HarnessMessage.User(frame.Content)));
         // A planning-only user anchor keeps the late-system form valid. It is
         // counted conservatively here, not stored or sent to the summarizer.
         if (loaded.GoalFrames.Count > 0 || loaded.GoalLedger is not null || loaded.Skills.Count > 0)
@@ -725,7 +730,8 @@ internal sealed class ToolPairCompactionMaintenance(
         IReadOnlyList<LoadedMessage> Messages, IReadOnlyList<LoadedTool> Tools,
         GoalLedgerProjection? GoalLedger, IReadOnlyList<GoalGuidanceFrame> GoalFrames, bool GoalSystemRole,
         IReadOnlyList<(SkillGuidanceReference Reference, StoredSkill Skill)> Skills,
-        string? ReasoningEffort, Guid ScopeId, bool IsSubagent, ProviderReasoningReplayPolicy ReplayPolicy);
+        string? ReasoningEffort, Guid ScopeId, bool IsSubagent, ProviderReasoningReplayPolicy ReplayPolicy,
+        IReadOnlyList<RuntimeStatusFrame> StatusFrames);
     private sealed record LoadedMessage(
         Guid Id, Guid? RunId, int? RunSequence, string Role, string Content, DateTime CreatedAt,
         string? ReasoningContent = null, HarnessReasoningReference? ReasoningSource = null);

@@ -4,7 +4,7 @@
 
 | Measurement | Meaning |
 |---|---|
-| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection. It excludes optional runtime-status text and is not live native-provider occupancy. |
+| Stored context estimate | Scope-selected durable history plus the eligible goal/retained-skill projection and the runtime-status frames retained in the current window. It excludes the next run's own new status and is not live native-provider occupancy. |
 | Candidate estimate | Current context with the draft included. Its difference includes template-boundary effects, not just draft text tokens. |
 | Provider-reported occupancy | The last current-context measurement actually reported by that provider. It may be unavailable for opaque native history. |
 | Cumulative usage | Work billed/reported across responses; not current occupied context. |
@@ -22,7 +22,9 @@ The browser labels a completed count as a stored-context snapshot. Exact compari
 
 `context_status({})` returns current supported context information. Use it when the task needs that information, not on every tool call. Native Codex uses its latest provider report where available, including its applicable automatic-compaction threshold; Harness does not substitute cumulative tokens or a guessed capacity.
 
-For providers that support the ordinary transient status block, Harness can add `[Harness context status]` at a valid input boundary. Verified late-system support permits a system carrier; otherwise the block prefixes the projected active user input. The probe is cached by relevant provider identity. The optional block is omitted if its overhead would break actual admission. It is not persisted as a second user message. The pinned native Codex path does not receive that per-turn status block as if it could replace prior text in place.
+For providers that support the status block, Harness adds `[Harness context status]` once per run (again only after that run adopts a context replacement), at that run's durable input message. Verified late-system support permits a system carrier immediately before that input; otherwise the block prefixes it. The probe is cached by relevant provider identity. The optional block is omitted if its overhead would break actual admission.
+
+The block is recorded as a runtime-status frame (never as message content) before the request is sent, and every later rebuild renders it unchanged at its run's input: tool iterations, non-compacting checkpoints, restarts and later runs keep the exact prefix the provider already processed. Frames belong to the retained-skill window (active compaction, provider configuration and reasoning effort). Adopting a compaction or switching provider/model/effort retires them, so they are never summarized and compaction savings honestly include their removal. A run that cannot record its frame (lost execution authority) sends no status. The pinned native Codex path does not receive the block.
 
 A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the sidecar. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
 

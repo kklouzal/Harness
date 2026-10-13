@@ -142,24 +142,13 @@ internal sealed class RuntimeContextStatusService(
             $"{contextMaximum.ToString("N0", CultureInfo.InvariantCulture)} tokens " +
             $"({percentage.ToString("0.0", CultureInfo.InvariantCulture)}%).\n";
         return status +
-            "This snapshot is not refreshed during tool exchanges and excludes later output. " +
+            // Persisted with its run's input: later runs replay it unchanged.
+            "This snapshot is not refreshed during tool exchanges or later runs and excludes later output. " +
             "Harness considers automatic maintenance at completed tool-group or turn boundaries, not at a token countdown; " +
             "the current task, pending work and recent suffix stay protected. Continue normal work. " +
-            "Use context_status when newer last-request usage, thresholds or summary boundaries would help; " +
+            "Use context_status for newer last-request usage, thresholds or summary boundaries; " +
             "context_compact requests a safe checkpoint when useful, not on a schedule.\n" +
             "[/Harness context status]";
-    }
-
-    internal static bool TryProject(
-        IReadOnlyList<HarnessMessage> messages,
-        string status,
-        bool useSystemRole,
-        out List<HarnessMessage> projected)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-        ArgumentException.ThrowIfNullOrWhiteSpace(status);
-        return TransientPromptEnvelope.TryProject(
-            messages, [status], useSystemRole, out projected);
     }
 
     private readonly record struct ProviderIdentity(

@@ -33,7 +33,9 @@ public sealed class VllmImageViewTests
     public void PixelsSurvivePromptRefreshAndCheckpointUntilConsumedThenLeaveReceipts()
     {
         var source = Messages();
-        Assert.True(TransientPromptEnvelope.TryProject(source, ["ledger"], false, out var projected));
+        var input = Guid.NewGuid();
+        source[0] = source[0].WithSource(input);
+        Assert.True(RuntimeStatusFrames.TryProject(source, "status", false, input, out var projected));
         Assert.Same(source[2].Image, projected[2].Image);
         var restored = source.Select(message => message.Image is null ? message : HarnessMessage.ToolResult(message.ToolCallId!, message.Content!)).ToList();
         MediaViewTool.PreservePendingMedia(source, restored);

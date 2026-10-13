@@ -158,7 +158,7 @@ public sealed class HarnessReasoningReplayTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
-    public void TransientEnvelopeAdmissionIncludesRetainedAnalysis(bool systemRole)
+    public void StatusFrameAdmissionIncludesRetainedAnalysis(bool systemRole)
     {
         var analysis = new string('r', HarnessProviderLimits.MaxReasoningContentBytes);
         var visible = new string('v', HarnessProviderLimits.MaxAssistantContentBytes);
@@ -166,11 +166,11 @@ public sealed class HarnessReasoningReplayTests
         for (var index = 0; index < 7; index++)
             messages.Add(HarnessMessage.Assistant(index == 6 ? visible[..^1] : visible,
                 reasoningContent: index == 0 ? analysis : null));
-        messages.Add(HarnessMessage.User("u"));
+        var input = Guid.NewGuid();
+        messages.Add(HarnessMessage.User("u").WithSource(input));
         Assert.Equal(HarnessProviderLimits.MaxConversationContextContentBytes, HarnessTranscript.MeasureUtf8(messages));
-        Assert.False(TransientPromptEnvelope.TryProject(messages, ["new status"], systemRole, out _));
-        Assert.True(TransientPromptEnvelope.TryProject(messages, [], systemRole, out var unchanged));
-        Assert.Equal(analysis, unchanged[0].ReasoningContent);
+        Assert.False(RuntimeStatusFrames.TryProject(messages, "new status", systemRole, input, out _));
+        Assert.Equal(analysis, messages[0].ReasoningContent);
     }
 
     [Fact]

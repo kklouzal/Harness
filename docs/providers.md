@@ -175,8 +175,10 @@ requests. Eight exact-token-prefix checkpoints are shared by all requests/purpos
 memory-pressure eviction; a prompt can contribute multiple checkpoints. Reuse requires a
 surviving complete matching checkpoint, not an arbitrary partially matching token prefix.
 Visual requests and requests disabling drafts bypass this cache, and restarts discard it.
-New human-turn runtime envelopes, changed tools/thinking/history and required compaction can
-reduce reuse; ordinary tool exchanges retain their runtime envelope. A low hit count is not
+Changed tools/thinking/history and required compaction can reduce reuse; Harness runtime-status
+frames are persisted with each run's input, so later runs replay them unchanged. Input delivered
+into a running run (boundary event wakes, textual tool-call corrections) is stored inside that run's
+input message, so the next rebuild re-processes that run from its input. A low hit count is not
 proof that caching is disabled, and a high hit count does not establish workload performance.
 
 Additional supported launch controls are:

@@ -202,7 +202,7 @@ internal sealed class OpenAiCompatibleContextService
         return baseIndex >= 0 && lateIndex > baseIndex && toolIndex > lateIndex;
     }
 
-    private static bool IsDefinitiveTemplateRejection(HttpStatusCode statusCode) => statusCode is
+    internal static bool IsDefinitiveTemplateRejection(HttpStatusCode statusCode) => statusCode is
         HttpStatusCode.BadRequest or
         HttpStatusCode.NotFound or
         HttpStatusCode.MethodNotAllowed or
@@ -883,8 +883,10 @@ internal sealed class OpenAiCompatibleContextService
             if (visualInput)
                 throw new ProviderContextDiagnosticException(
                     $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
-                    "The live provider validates model support, image count, dimensions and context capacity; its configured limits are not advertised by the standard model API.");
-            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).");
+                    "The live provider validates model support, image count, dimensions and context capacity; its configured limits are not advertised by the standard model API.")
+                { StatusCode = response.StatusCode };
+            throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).")
+            { StatusCode = response.StatusCode };
         }
 
         var mediaType = response.Content.Headers.ContentType?.MediaType;
@@ -1021,4 +1023,8 @@ internal sealed record HttpProviderModel(string Id, int? ContextMaximum);
 // Only project-owned context diagnostic text belongs in this exception. HTTP bodies,
 // model output and transport exception messages must never become its message.
 internal sealed class ProviderContextDiagnosticException(string message, Exception? inner = null)
-    : ProviderContextUnavailableException(message, inner);
+    : ProviderContextUnavailableException(message, inner)
+{
+    // The provider's HTTP rejection status, when one was received.
+    internal HttpStatusCode? StatusCode { get; init; }
+}

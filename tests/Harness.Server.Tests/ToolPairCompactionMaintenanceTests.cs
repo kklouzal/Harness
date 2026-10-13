@@ -43,6 +43,15 @@ public sealed partial class SubagentStoreTests
             var provider = Assert.IsType<ProviderConfig>(
                 await registry.GetDefaultChatAsync(f.Parent.OwnerUserId, f.Token));
             var expectedEffort = pinnedRun ? "high" : "none";
+            // A status frame retained in the current window cannot be removed by
+            // tool-pair summaries, so its text is charged in the fixed base.
+            const string status = "[Harness context status]\nRuntime: retained tool-pair base.\n[/Harness context status]";
+            await f.Execute("""
+                INSERT INTO runtime_status_frames(scope_id,window_key,anchor_message_id,run_id,system_role,content)
+                SELECT m.execution_scope_id,@window,m.id,m.run_id,true,@status
+                FROM messages m WHERE m.run_id=@target_run AND m.run_sequence=0 AND m.role='user';
+                """, ("window", SkillContextSession.WindowKey(null, provider, expectedEffort)),
+                ("status", status), ("target_run", runId));
             var plugin = new ToolPairScopedMetricsPlugin(provider.Type, childConversation, expectedEffort);
             var adapters = new ProviderAdapterCatalog([plugin]);
             var policy = new CompactionPolicySettings(70, 1000, 16);
@@ -59,6 +68,7 @@ public sealed partial class SubagentStoreTests
                 instruction => instruction.Contains("Original instructions", StringComparison.Ordinal));
             if (childConversation) Assert.Contains(SubagentTools.SystemPrompt, effective, StringComparison.Ordinal);
             else Assert.DoesNotContain(SubagentTools.SystemPrompt, effective, StringComparison.Ordinal);
+            Assert.Contains(plugin.CountedContents, content => content == status);
         });
     }
 
@@ -66,6 +76,7 @@ public sealed partial class SubagentStoreTests
         : IProviderPlugin, IProviderPromptMetricsCapability
     {
         internal List<string> CountedInstructions { get; } = [];
+        internal List<string> CountedContents { get; } = [];
         public ProviderPluginDescriptor Descriptor { get; } =
             new(type, "Tool-pair scope test", ProviderCapabilities.PromptMetrics, []);
 
@@ -88,6 +99,7 @@ public sealed partial class SubagentStoreTests
             Assert.Equal(effort, options.ReasoningEffort);
             HarnessTranscript.Validate(messages);
             CountedInstructions.Add(messages[0].Content!);
+            CountedContents.AddRange(messages.Select(message => message.Content).OfType<string>());
             return Task.FromResult(100);
         }
 

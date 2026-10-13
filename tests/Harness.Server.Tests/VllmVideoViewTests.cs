@@ -35,7 +35,9 @@ public sealed class VllmVideoViewTests
     public void PendingMixedMediaSurvivesMaintenanceThenReleasesWithoutSerializingBytes()
     {
         var messages = Messages();
-        Assert.True(TransientPromptEnvelope.TryProject(messages, ["ledger"], false, out var projected));
+        var input = Guid.NewGuid();
+        messages[0] = messages[0].WithSource(input);
+        Assert.True(RuntimeStatusFrames.TryProject(messages, "status", false, input, out var projected));
         Assert.Same(messages[2].Video, projected[2].Video);
         var restored = messages.Select(message => message.HasVisualInput
             ? HarnessMessage.ToolResult(message.ToolCallId!, message.Content!) : message).ToList();

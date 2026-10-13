@@ -378,52 +378,6 @@ internal static class GoalLedgerContract
         $"Goal-ledger provider returned an invalid '{TextBounds.BoundDiagnostic(field, 100)}' value.");
 }
 
-internal static class TransientPromptEnvelope
-{
-    internal static bool TryProject(
-        IReadOnlyList<HarnessMessage> messages,
-        IReadOnlyList<string> sections,
-        bool useSystemRole,
-        out List<HarnessMessage> projected,
-        ProviderReasoningReplayPolicy replayPolicy = ProviderReasoningReplayPolicy.Preserve)
-    {
-        ArgumentNullException.ThrowIfNull(messages);
-        ArgumentNullException.ThrowIfNull(sections);
-        var content = string.Join("\n\n", sections.Where(section =>
-            !string.IsNullOrWhiteSpace(section)));
-        projected = messages.Where(message =>
-            message.Kind != HarnessMessageKind.RuntimeInstruction).ToList();
-        if (content.Length == 0) return true;
-        var userIndex = projected.FindLastIndex(message => message.Kind == HarnessMessageKind.User);
-        if (userIndex < 0)
-            throw new InvalidOperationException(
-                "A transient Harness envelope requires an active user message.");
-        if (useSystemRole)
-            projected.Insert(userIndex, HarnessMessage.RuntimeInstruction(content));
-        else
-            projected[userIndex] = projected[userIndex].WithContent(content + "\n\n" + projected[userIndex].Content);
-
-        var aggregateBytes = 0;
-        var boundary = HarnessReasoningReplay.LastUserBoundary(projected);
-        for (var index = 0; index < projected.Count; index++)
-        {
-            var message = projected[index];
-            if (message.Content is not null
-                && !HarnessTranscript.TryAddContextContentBytes(ref aggregateBytes, message.Content))
-                return false;
-            if (HarnessReasoningReplay.Includes(projected, index, replayPolicy, boundary))
-            {
-                var reasoningBytes = message.ReasoningSource?.Utf8Bytes
-                    ?? (message.ReasoningContent is null ? 0 : Encoding.UTF8.GetByteCount(message.ReasoningContent));
-                if (reasoningBytes > HarnessProviderLimits.MaxConversationContextContentBytes - aggregateBytes) return false;
-                aggregateBytes += reasoningBytes;
-            }
-        }
-        HarnessTranscript.Validate(projected);
-        return true;
-    }
-}
-
 internal sealed record GoalLedgerProjection(string Content, long Revision)
 {
     // Structured state accompanies a projection without changing content/revision

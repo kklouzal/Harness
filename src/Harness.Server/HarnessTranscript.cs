@@ -323,6 +323,9 @@ internal sealed record HarnessMessage
     internal Guid? GoalDeliveryId { get; private init; }
     internal bool GoalSystemRole { get; private init; }
     internal bool PendingGoalGuidance { get; private init; }
+    // A persisted runtime status frame (RuntimeStatusFrames), as opposed to a
+    // transient runtime instruction that a later projection may replace.
+    internal bool RuntimeStatusFrame { get; private init; }
     internal string? ToolCallId { get; }
     internal IReadOnlyList<HarnessToolCall> ToolCalls { get; }
     [System.Text.Json.Serialization.JsonIgnore]
@@ -337,14 +340,17 @@ internal sealed record HarnessMessage
     internal static HarnessMessage RuntimeInstruction(string content) =>
         new(HarnessMessageKind.RuntimeInstruction, RequireContent(content), null, []);
 
+    internal static HarnessMessage PersistedRuntimeStatus(string content) =>
+        new(HarnessMessageKind.RuntimeInstruction, RequireContent(content), null, []) { RuntimeStatusFrame = true };
+
     internal static HarnessMessage SkillGuidance(string content, SkillGuidanceReference? skill = null, bool optional = false) =>
         new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
 
     internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
 
@@ -1060,20 +1066,22 @@ internal static class HarnessTranscript
     internal static void Validate(IReadOnlyList<HarnessMessage> messages)
     {
         ArgumentNullException.ThrowIfNull(messages);
-        var runtimeInstructionCount = 0;
+        var transientRuntimeInstructionCount = 0;
         var pendingCallIds = new HashSet<string>(StringComparer.Ordinal);
         for (var index = 0; index < messages.Count; index++)
         {
             var message = messages[index];
             if (message.Kind == HarnessMessageKind.RuntimeInstruction)
             {
-                runtimeInstructionCount++;
-                if (runtimeInstructionCount > 1
+                // Persisted status frames repeat once per run input; a transient
+                // instruction remains unique. Each precedes its own user message.
+                if (!message.RuntimeStatusFrame) transientRuntimeInstructionCount++;
+                if (transientRuntimeInstructionCount > 1
                     || index + 1 >= messages.Count
                     || messages[index + 1].Kind != HarnessMessageKind.User)
                 {
                     throw new InvalidOperationException(
-                        "A Harness runtime instruction must appear exactly once immediately before a user message.");
+                        "A Harness runtime instruction must appear immediately before its user message, and a transient one only once.");
                 }
             }
             if (message.Kind == HarnessMessageKind.ToolResult)

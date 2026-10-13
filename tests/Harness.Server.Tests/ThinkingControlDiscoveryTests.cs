@@ -423,6 +423,47 @@ public sealed class ThinkingControlDiscoveryTests
         Assert.Null((await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TransportFailureKeepsTheLastValidatedProfileUntilARefreshAnswers(bool renderProbesOnly)
+    {
+        var time = new Clock();
+        HttpStatusCode? failure = null;
+        var answer = true;
+        var requests = 0;
+        var discovery = new ThinkingControlDiscovery(new AsyncFactory(async (request, _) =>
+        {
+            Interlocked.Increment(ref requests);
+            using var body = JsonDocument.Parse(await request.Content!.ReadAsStringAsync());
+            var render = body.RootElement.TryGetProperty("chat_template_kwargs", out var kwargs);
+            // Metadata may answer while the following render probes fail in transport.
+            if (failure is { } status && (render || !renderProbesOnly)) return new HttpResponseMessage(status);
+            if (!answer) return Response("{}");
+            return Response(Envelope(render && kwargs.GetProperty("enable_thinking").GetBoolean() ? 1 : 0));
+        }), timeProvider: time);
+        var provider = Provider(ProviderTypes.TensorFold);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider, CancellationToken.None)).Keyword);
+
+        failure = HttpStatusCode.ServiceUnavailable;
+        time.Elapsed += TimeSpan.FromMinutes(11);
+        var before = requests;
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
+        // One failed metadata request, or answered metadata then one failed render.
+        Assert.Equal(before + (renderProbesOnly ? 2 : 1), requests);
+        // The kept profile is retried only after the short failure lifetime.
+        var refreshed = requests;
+        time.Elapsed += TimeSpan.FromSeconds(30);
+        Assert.Equal("enable_thinking", (await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
+        Assert.Equal(refreshed, requests);
+
+        // A refresh that answers replaces the kept profile, even with "unknown".
+        failure = null;
+        answer = false;
+        time.Elapsed += TimeSpan.FromSeconds(31);
+        Assert.Null((await discovery.ResolveAsync(provider with { }, CancellationToken.None)).Keyword);
+    }
+
     [Fact]
     public async Task IncreasedRequestTimeoutDoesNotReuseTimeoutDerivedUnknown()
     {

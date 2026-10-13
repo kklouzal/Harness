@@ -98,6 +98,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
     {
         internal readonly SemaphoreSlim Gate = new(1, 1);
         internal bool Initialized;
+        // The cached profile came from a provider answer, not a transport failure.
+        internal bool Answered;
         internal long Timestamp;
         internal TimeSpan Lifetime;
         internal ProviderThinkingProfile Profile = ProviderThinkingProfile.Unknown;
@@ -272,15 +274,29 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
                 if (entry.Initialized && clock.GetElapsedTime(entry.Timestamp) < entry.Lifetime) return entry.Profile;
                 using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
                 timeout.CancelAfter(discoveryBudget);
-                ProviderThinkingProfile profile;
-                try { profile = await DiscoverAsync(provider, timeout.Token); }
+                ProviderThinkingProfile? discovered;
+                try { discovered = await DiscoverAsync(provider, timeout.Token); }
                 catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException
                     || exception is OperationCanceledException && !cancellationToken.IsCancellationRequested)
-                { profile = ProviderThinkingProfile.Unknown; }
+                { discovered = null; }
                 cancellationToken.ThrowIfCancellationRequested();
+                if (discovered is null && entry.Initialized && entry.Answered)
+                {
+                    // Stale-while-revalidate: an unavailable refresh keeps this identity's
+                    // last answered profile, so replay and effort policy (and the
+                    // prompt prefix they shape) do not flip; retry after the short lifetime.
+                    entry.Timestamp = clock.GetTimestamp();
+                    entry.Lifetime = TimeSpan.FromMinutes(1);
+                    if (logger?.IsEnabled(LogLevel.Warning) == true)
+                        logger.LogWarning("Thinking profile refresh for provider {ProviderId}, model {Model} was unavailable; keeping the last answered profile",
+                            provider.Id, provider.Model);
+                    return entry.Profile;
+                }
+                var profile = discovered ?? ProviderThinkingProfile.Unknown;
                 if (configured is not null) profile = ProviderThinkingProfiles.Configured(configured, profile);
                 profile = profile with { PromptPreparation = preparation };
                 entry.Profile = profile;
+                entry.Answered = discovered is not null;
                 entry.Timestamp = clock.GetTimestamp();
                 entry.Lifetime = profile.Selections.Count == 0 ? TimeSpan.FromMinutes(1) : TimeSpan.FromMinutes(10);
                 entry.Initialized = true;
@@ -294,6 +310,8 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         finally { lock (cacheLock) entry.Users--; }
     }
 
+    // Transport failures propagate (the refresh is unavailable, not an answer);
+    // a definitive rejection or invalid answer yields a reduced or unknown profile.
     private async Task<ProviderThinkingProfile> DiscoverAsync(ProviderConfig provider,
         CancellationToken cancellationToken)
     {
@@ -380,14 +398,10 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
         && root.TryGetProperty("count", out var count) && count.ValueKind == JsonValueKind.Number
         && count.TryGetInt32(out var tokens) && tokens >= 0;
 
+    // Null is the provider's definitive rejection of this template request (an
+    // answer). I/O, invalid JSON and other HTTP failures throw: discovery is then
+    // unavailable rather than silently reduced to the probes that happened to succeed.
     private async Task<JsonDocument?> SendAsync(ProviderConfig provider, string endpoint, object? payload,
-        CancellationToken cancellationToken)
-    {
-        try { return await SendCoreAsync(provider, endpoint, payload, cancellationToken); }
-        catch (Exception exception) when (exception is HttpRequestException or JsonException or IOException) { return null; }
-    }
-
-    private async Task<JsonDocument?> SendCoreAsync(ProviderConfig provider, string endpoint, object? payload,
         CancellationToken cancellationToken)
     {
         using var client = httpClientFactory.CreateClient(OpenAiCompatibleContextService.HttpClientName);
@@ -397,7 +411,10 @@ internal sealed class ThinkingControlDiscovery(IHttpClientFactory httpClientFact
             ? new HttpRequestMessage(HttpMethod.Get, new Uri(provider.RequireBaseUrl(), endpoint))
             : OpenAiCompatibleRequestBuilder.JsonPost(provider, endpoint, JsonSerializer.SerializeToUtf8Bytes(payload));
         using var response = await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        if (!response.IsSuccessStatusCode) return null;
+        if (!response.IsSuccessStatusCode)
+            return OpenAiCompatibleContextService.IsDefinitiveTemplateRejection(response.StatusCode) ? null
+                : throw new HttpRequestException($"Thinking capability request failed (HTTP {(int)response.StatusCode}).",
+                    null, response.StatusCode);
         await using var stream = await response.Content.ReadAsStreamAsync(cancellationToken);
         await using var bounded = new BoundedReadStream(stream, OpenAiCompatibleContextService.MaxMetadataResponseBytes,
             static () => new IOException("Thinking capability response exceeded its byte limit."));

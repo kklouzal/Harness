@@ -274,6 +274,37 @@ public sealed class RunWorkerContextToolsTests
     }
 
     [PostgreSqlFact]
+    public async Task NoOpCheckpointKeepsTheRecordedStatusAndTheWirePrefix()
+    {
+        await using var fixture = await Fixture.CreateAsync();
+        var metrics = new Metrics(fixture.Claim.ProviderType);
+        using var broadcaster = new AssistantDeltaBroadcaster();
+        var maintenance = fixture.Maintenance(metrics, broadcaster);
+        var requests = new List<IReadOnlyList<HarnessMessage>>();
+        var executor = new Executor(fixture.Claim.ProviderType, request =>
+        {
+            requests.Add(request.Messages.ToArray());
+            return Task.FromResult(requests.Count == 1
+                ? Tools(new HarnessToolCall("compact", ContextTools.CompactName, "{}"))
+                : Done());
+        });
+
+        await fixture.ExecuteAsync(executor, metrics, maintenance, withRuntimeStatus: true);
+
+        Assert.Equal(2, requests.Count);
+        Assert.Equal(("succeeded", "no_eligible_history"), await fixture.ToolStateAsync("compact"));
+        // The checkpoint reload renders the run's recorded frame instead of a new
+        // status, so the rebuilt request extends the request already sent.
+        var before = OpenAiChatMessageTranslator.Translate(requests[0]).Select(item => JsonSerializer.Serialize(item)).ToArray();
+        var after = OpenAiChatMessageTranslator.Translate(requests[1]).Select(item => JsonSerializer.Serialize(item)).ToArray();
+        Assert.Equal(before, after.Take(before.Length));
+        Assert.Equal(
+            Assert.Single(requests[0], message => message.Kind == HarnessMessageKind.RuntimeInstruction).Content,
+            Assert.Single(requests[1], message => message.Kind == HarnessMessageKind.RuntimeInstruction).Content);
+        Assert.Equal("succeeded", await fixture.RunStatusAsync());
+    }
+
+    [PostgreSqlFact]
     public async Task DeferredStatusReusesTheAdmittedMeasurementForMultipleQueries()
     {
         await using var fixture = await Fixture.CreateAsync();
