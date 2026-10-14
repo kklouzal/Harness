@@ -5575,22 +5575,22 @@ public sealed partial class RunWorkerPostgreSqlTests
     }
 
     // A thinking model can stop (finish_reason stop) inside or right after its
-    // reasoning without an answer or tool call. The run fails, but the billed
-    // reasoning and usage remain durable instead of vanishing with the exception.
+    // reasoning without an answer or tool call. Harness retries that turn once with
+    // another sampling seed; when the retry stops the same way the run fails, and the
+    // billed reasoning and usage remain durable instead of vanishing with the exception.
     [PostgreSqlFact]
-    public async Task EmptyTerminalResponseAfterReasoningPersistsReasoningAndUsage()
+    public async Task EmptyTerminalResponseAfterReasoningRetriesOnceThenPersistsReasoningAndUsage()
     {
         var fixture = await CreateFixture();
         try
         {
             // TensorFold's shape for a reply that stopped without an answer: reasoning
             // deltas, then a terminal stop frame carrying usage and native timings.
-            var stream = TensorFoldWorkerTelemetryStream(
-                """{"reasoning_content":"Long reasoning that never reached an answer."}""", "stop",
-                """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":96}}""",
-                """{"prefill_s":0.05,"decode_s":0.02}""");
             var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
-                TensorFoldTestHttpClientFactory.Sse(stream)));
+                TensorFoldTestHttpClientFactory.Sse(TensorFoldWorkerTelemetryStream(
+                    """{"reasoning_content":"Long reasoning that never reached an answer."}""", "stop",
+                    """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":96}}""",
+                    """{"prefill_s":0.05,"decode_s":0.02}"""))));
             var adapter = CreateTensorFoldTransportAdapter(factory);
             var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
             {
@@ -5612,20 +5612,120 @@ public sealed partial class RunWorkerPostgreSqlTests
                 "TensorFold returned an empty terminal assistant response after reasoning; partial output was saved.";
             Assert.Equal(expected, exception.Message);
             Assert.Equal(expected, await ReadRunError(fixture.ConnectionString, fixture.RunId));
+            Assert.Equal(new int?[] { null, RunWorker.EmptyTerminalRetrySeed(claim.Id, 1) }, ChatRequestSeeds(factory));
             Assert.Equal(
                 [("reasoning", 1, "Long reasoning that never reached an answer.")],
                 await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
-            Assert.Equal(100, state.PromptTokens);
-            Assert.Equal(30, state.CompletionTokens);
-            Assert.Equal(96, state.CachedPromptTokens);
+            Assert.Equal(200, state.PromptTokens);
+            Assert.Equal(60, state.CompletionTokens);
+            Assert.Equal(192, state.CachedPromptTokens);
         }
         finally
         {
             await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
         }
     }
+
+    // The retry's answer completes the run; the stopped attempt's reasoning stays out of
+    // the transcript while its usage is still billed.
+    [PostgreSqlFact]
+    public async Task EmptyTerminalResponseAfterReasoningRetrySucceedsWithAnotherSeed()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var streams = new[]
+            {
+                TensorFoldWorkerTelemetryStream(
+                    """{"reasoning_content":"Stopped mid-thought"}""", "stop",
+                    """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":96}}""",
+                    """{"prefill_s":0.05,"decode_s":0.02}"""),
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Second thought.\"},\"finish_reason\":null}]}\n\n"
+                + TensorFoldWorkerTelemetryStream(
+                    """{"content":"Hello there."}""", "stop",
+                    """{"prompt_tokens":100,"completion_tokens":12,"total_tokens":112,"prompt_tokens_details":{"cached_tokens":100}}""",
+                    """{"prefill_s":0.01,"decode_s":0.02}""")
+            };
+            var calls = 0;
+            var factory = new TensorFoldTestHttpClientFactory((request, _) =>
+            {
+                Assert.EndsWith("/v1/chat/completions", request.RequestUri!.AbsolutePath, StringComparison.Ordinal);
+                return Task.FromResult(TensorFoldTestHttpClientFactory.Sse(streams[calls++]));
+            });
+            var adapter = CreateTensorFoldTransportAdapter(factory);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = ProviderTypes.TensorFold,
+                ProviderConfigurationJson = ThinkingTestConfiguration.Boolean
+            };
+
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                providerTurnExecutor: adapter.TurnExecutor,
+                providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                providerCapabilities: adapter.Descriptor.Capabilities,
+                providerDisplayName: "TensorFold",
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64));
+
+            Assert.Equal(2, calls);
+            Assert.Equal(new int?[] { null, RunWorker.EmptyTerminalRetrySeed(claim.Id, 1) }, ChatRequestSeeds(factory));
+            Assert.Equal(
+                [("reasoning", 1, "Second thought."), ("message", 2, "Hello there.")],
+                await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
+            var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", state.Status);
+            Assert.Equal((200L, 42L, 196L), (state.PromptTokens, state.CompletionTokens, state.CachedPromptTokens));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    // Without reasoning there is nothing to recover from a resample: one request, then failure.
+    [PostgreSqlFact]
+    public async Task EmptyTerminalResponseWithoutReasoningDoesNotRetry()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+                TensorFoldTestHttpClientFactory.Sse(TensorFoldWorkerTelemetryStream(
+                    """{"content":""}""", "stop",
+                    """{"prompt_tokens":100,"completion_tokens":1,"total_tokens":101,"prompt_tokens_details":{"cached_tokens":0}}""",
+                    """{"prefill_s":0.05,"decode_s":0.01}"""))));
+            var adapter = CreateTensorFoldTransportAdapter(factory);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))! with
+            {
+                ProviderType = ProviderTypes.TensorFold,
+                ProviderConfigurationJson = ThinkingTestConfiguration.Boolean
+            };
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: adapter.TurnExecutor,
+                    providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                    providerCapabilities: adapter.Descriptor.Capabilities,
+                    providerDisplayName: "TensorFold",
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(64)));
+
+            Assert.Equal("TensorFold returned an empty terminal assistant response.", exception.Message);
+            Assert.Equal(new int?[] { null }, ChatRequestSeeds(factory));
+            Assert.Empty(await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId);
+        }
+    }
+
+    private static int?[] ChatRequestSeeds(TensorFoldTestHttpClientFactory factory) =>
+        factory.Requests
+            .Where(request => request.Path.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
+            .Select(request => JsonDocument.Parse(request.Body!).RootElement.TryGetProperty("seed", out var seed)
+                ? seed.GetInt32() : (int?)null)
+            .ToArray();
 
     [PostgreSqlTheory]
     [InlineData(false)]

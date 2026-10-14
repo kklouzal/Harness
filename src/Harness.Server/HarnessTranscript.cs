@@ -246,7 +246,10 @@ internal sealed record HarnessTurnRequest(
     // Captured before choosing native continuation. A provider must validate
     // this account/configuration scope under its execution admission before
     // resuming an existing native session across an authentication change.
-    string? ContinuationScope = null);
+    string? ContinuationScope = null,
+    // An explicit sampling seed (OpenAI `seed`) for executors that declare
+    // SupportsSamplingSeed; null keeps the provider's own seeding.
+    int? SamplingSeed = null);
 
 internal sealed record HarnessTurnUsage(
     long? PromptTokens,

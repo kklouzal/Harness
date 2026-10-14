@@ -3,7 +3,8 @@ using System.Text.Json;
 
 internal readonly record struct OpenAiCompatibleRequestOptions(
     bool? CachePrompt = null,
-    int? SlotId = null);
+    int? SlotId = null,
+    int? Seed = null);
 
 internal static class OpenAiCompatibleRequestBuilder
 {
@@ -109,6 +110,8 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["cache_prompt"] = cachePrompt;
         if (requestOptions.SlotId is int slotId)
             payload["id_slot"] = slotId;
+        if (requestOptions.Seed is int seed)
+            payload["seed"] = seed;
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
             messages.Any(message => message.HasVisualInput));
     }

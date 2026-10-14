@@ -653,6 +653,8 @@ internal sealed class RunWorker(
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
         var lastAutomaticAttemptSequence = -1;
+        // Set only while retrying a reasoning-only stop (below); cleared once a turn is accepted.
+        int? retrySeed = null;
 
         async Task<PreparedPrompt?> MaintainRequestAsync(
             IReadOnlyList<HarnessMessage> measuredMessages, ContextRequestMeasurement measurement)
@@ -792,7 +794,8 @@ internal sealed class RunWorker(
                         {
                             ledgerRefresh?.SetToolComposition(composing);
                             return ValueTask.CompletedTask;
-                        }),
+                        },
+                        SamplingSeed: retrySeed),
                     providerTimeout.Token);
                 if (skillSession is not null) await AcceptSkillsAsync(skillSession, logger, claim.Id, cancellationToken);
                 await SettleGoalInputAsync(goalSession, accepted: true, logger, claim.Id, cancellationToken);
@@ -857,6 +860,18 @@ internal sealed class RunWorker(
                 if (string.IsNullOrWhiteSpace(turn.AssistantContent))
                 {
                     var reasoningSaved = !string.IsNullOrWhiteSpace(turn.ReasoningContent);
+                    // A model can sample its end token inside its reasoning: finish_reason stop
+                    // with reasoning only. Retry that turn once with another sampling seed, since a
+                    // prompt-seeded provider (TensorFold) would repeat the identical reply. The
+                    // attempt's usage is already recorded; its reasoning is not part of the transcript.
+                    if (reasoningSaved && retrySeed is null && providerTurnExecutor.SupportsSamplingSeed)
+                    {
+                        retrySeed = EmptyTerminalRetrySeed(claim.Id, runSequence);
+                        LogEmptyTerminalRetry(logger, claim, runSequence,
+                            Encoding.UTF8.GetByteCount(turn.ReasoningContent!), retrySeed.Value);
+                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                        continue;
+                    }
                     if (reasoningSaved)
                     {
                         await PersistPartialProviderTurnAsync(
@@ -868,6 +883,7 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException(
                         EmptyTerminalResponseMessage(providerLabel, reasoningSaved));
                 }
+                retrySeed = null;
 
                 if (Encoding.UTF8.GetByteCount(turn.AssistantContent) > MaxAssistantContentBytes)
                 {
@@ -929,6 +945,7 @@ internal sealed class RunWorker(
                 return;
             }
 
+            retrySeed = null;
             foreach (var toolCall in turn.ToolCalls)
             {
                 if (!seenProviderCallIds.Add(toolCall.CallId))
@@ -2264,6 +2281,26 @@ internal sealed class RunWorker(
             "Run {RunId} tool call {ProviderCallId} ran as {ToolName} after normalization (received name {ReceivedName}, arguments normalized {ArgumentsNormalized})",
             claim.Id, call.Call.ProviderCallId, call.Call.Name, correction.ReceivedName ?? call.Call.Name,
             correction.ReceivedArgumentsJson is not null);
+    }
+
+    // Sizes and identifiers only: the reasoning text stays out of logs.
+    private static void LogEmptyTerminalRetry(ILogger<RunWorker>? logger, RunClaim claim, int runSequence,
+        int reasoningBytes, int seed)
+    {
+        if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
+        logger.LogWarning(
+            "Run {RunId} provider turn at run sequence {RunSequence} stopped after {ReasoningBytes} reasoning bytes without an answer or tool call; retrying once with sampling seed {Seed}",
+            claim.Id, runSequence, reasoningBytes, seed);
+    }
+
+    // Stable per run and turn position, so a replayed run asks for the same retry sample.
+    internal static int EmptyTerminalRetrySeed(Guid runId, int runSequence)
+    {
+        Span<byte> key = stackalloc byte[20];
+        runId.TryWriteBytes(key);
+        System.Buffers.Binary.BinaryPrimitives.WriteInt32LittleEndian(key[16..], runSequence);
+        return System.Buffers.Binary.BinaryPrimitives.ReadInt32LittleEndian(
+            System.Security.Cryptography.SHA256.HashData(key)) & int.MaxValue;
     }
 
     // Names and fixed defect labels only: the textual arguments stay out of logs.

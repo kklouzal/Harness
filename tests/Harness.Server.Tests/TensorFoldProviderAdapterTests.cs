@@ -56,6 +56,45 @@ public sealed class TensorFoldProviderAdapterTests
             .GetProperty("function").GetProperty("name").GetString());
         Assert.False(payload.RootElement.TryGetProperty("return_progress", out _));
         Assert.False(payload.RootElement.TryGetProperty("id_slot", out _));
+        Assert.False(payload.RootElement.TryGetProperty("seed", out _));
+    }
+
+    // A retry's explicit seed replaces TensorFold's prompt-derived one on the wire.
+    [Fact]
+    public async Task StreamingTurnSendsAnExplicitSamplingSeed()
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(TensorFoldTestHttpClientFactory.Sse(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":1,\"total_tokens\":9}}\n\n"
+            + "data: [DONE]\n\n")));
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = TensorFoldContextServiceTests.Provider("http://provider.invalid/prefix/")
+            with
+        { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+
+        Assert.True(adapter.TurnExecutor.SupportsSamplingSeed);
+        await adapter.TurnExecutor.ExecuteTurnAsync(provider, new(
+            [HarnessMessage.User("Hello.")], provider.Model, Tools: [], MaxCompletionTokens: 16,
+            SamplingSeed: 1234567), TestContext.Current.CancellationToken);
+        await Assert.ThrowsAsync<ArgumentException>(() => adapter.TurnExecutor.ExecuteTurnAsync(provider, new(
+            [HarnessMessage.User("Hello.")], provider.Model, Tools: [], MaxCompletionTokens: 16,
+            SamplingSeed: -1), TestContext.Current.CancellationToken));
+
+        using var payload = JsonDocument.Parse(Assert.Single(factory.Requests).Body!);
+        Assert.Equal(1234567, payload.RootElement.GetProperty("seed").GetInt32());
+    }
+
+    // Executors that cannot carry a seed refuse one instead of silently resampling with their own.
+    [Fact]
+    public void SamplingSeedIsRefusedByExecutorsWithoutSeedSupport()
+    {
+        var provider = TensorFoldContextServiceTests.Provider("http://provider.invalid/");
+        var request = new HarnessTurnRequest([HarnessMessage.User("Hello.")], provider.Model, SamplingSeed: 7);
+
+        Assert.Throws<ArgumentException>(() =>
+            ProviderTurnRequestContract.ValidateCore(provider, request, provider.Type));
+        ProviderTurnRequestContract.ValidateCore(provider, request, provider.Type, supportsSamplingSeed: true);
+        ProviderTurnRequestContract.ValidateCore(provider, request with { SamplingSeed = null }, provider.Type);
     }
 
     [Theory]
