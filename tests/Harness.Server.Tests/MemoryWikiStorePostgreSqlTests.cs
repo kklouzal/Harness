@@ -1233,7 +1233,9 @@ public sealed class MemoryWikiStorePostgreSqlTests
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Curator", providerType,
-            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.QualifiedVllm());
+            new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0,
+            ConfigurationJson: providerType == ProviderTypes.TensorFold
+                ? ThinkingTestConfiguration.Boolean : ThinkingTestConfiguration.QualifiedVllm());
         // Without the fixture, the supplied handler also owns metadata/tokenize.
         var factory = new HttpClientFactory(fixtureAnswersMeasurement
             ? new CuratorAdmissionHandler { InnerHandler = handler, MaxAdmittedRequests = maxAdmittedRequests }
@@ -1258,6 +1260,86 @@ public sealed class MemoryWikiStorePostgreSqlTests
             registry, adapters,
             new DatabaseInitializationReadiness(), maintenance,
             NullLogger<MemoryCuratorWorker>.Instance, loadGate: loadGate);
+    }
+
+    // The gate admits a claimed batch once (here at its deferral bound); the
+    // admission-size retry of its smaller part is that same work, not a new check.
+    [PostgreSqlFact]
+    public async Task TensorFoldAdmissionRetryOfAnAdmittedBatchIsNotGatedAgain()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-load-retry-{Guid.NewGuid():N}", "Memory Worker Load Retry"));
+        var agent = Guid.NewGuid();
+        try
+        {
+            await InsertAgent(connectionString, owner.Id, agent, "load-retry");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryEditQueue(connectionString);
+            await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "The first durable fact.");
+            await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "The second durable fact.");
+            var completions = 0;
+            var handler = new DelegateHandler(async (request, cancellationToken) =>
+            {
+                var path = request.RequestUri!.AbsolutePath;
+                if (path == "/v1/models") return JsonResponse("{\"data\":[{\"id\":\"test-model\"}]}");
+                if (path == "/health") return JsonResponse("{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":32768}");
+                using var json = JsonDocument.Parse(await request.Content!.ReadAsStringAsync(cancellationToken));
+                using var source = JsonDocument.Parse(json.RootElement.GetProperty("messages")[1].GetProperty("content").GetString()!);
+                if (path == "/v1/tokenize")
+                    return JsonResponse("{\"harness_tokenizer_version\":1,\"model\":\"test-model\",\"context_length\":32768,\"count\":"
+                        + (source.RootElement.GetProperty("editRequests").GetArrayLength() > 1 ? 32768 : 100) + "}");
+                Assert.Equal("/v1/chat/completions", path);
+                Assert.Equal("background", json.RootElement.GetProperty("priority").GetString());
+                completions++;
+                return CuratorResponse(new
+                {
+                    operations = new[]
+                    {
+                        new
+                        {
+                            action = "upsert", path = "facts/first", title = "First fact", markdown = "The first durable fact.",
+                            existingPageId = (string?)null, existingUpdatedAt = (string?)null
+                        }
+                    },
+                    suppressMemoryIds = Array.Empty<string>()
+                }, source.RootElement);
+            });
+            var clock = new TensorFoldServerStatsTests.ManualClock();
+            var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(
+                """{"schema_version":1,"load":{"requests_running":1,"requests_waiting":0}}"""));
+            var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
+                NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
+            var sameServer = TensorFoldContextServiceTests.Provider("http://provider.invalid/");
+            for (var minute = 0; minute < 10; minute++)
+            {
+                Assert.False(await gate.TryAdmitAsync(sameServer, BackgroundProviderWorkload.MemoryCuration,
+                    TestContext.Current.CancellationToken));
+                clock.Now += TimeSpan.FromMinutes(1);
+            }
+
+            Assert.Equal(1, await CreateWorker(queue, store, owner.Id, handler, fixtureAnswersMeasurement: false,
+                providerType: ProviderTypes.TensorFold, loadGate: gate).ProcessAvailableAsync());
+
+            Assert.Equal(1, completions);
+            Assert.NotNull(await store.GetAsync(owner.Id, agent, "facts/first"));
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT count(*) FILTER (WHERE status='curated'),
+                    count(*) FILTER (WHERE status='pending' AND attempts=0 AND available_at > clock_timestamp())
+                FROM memory_write_candidates WHERE owner_user_id=@owner;
+                """, connection);
+            command.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(1L, reader.GetInt64(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
     }
 
     // While TensorFold reports load, the claimed batch returns to pending for a

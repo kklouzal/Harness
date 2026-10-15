@@ -107,11 +107,15 @@ internal sealed class MemoryCuratorWorker(
         try
         {
             CuratorDecision decision;
+            // The load gate admits the claimed batch once; an admission-size
+            // retry of its smaller part is the same admitted work.
+            var checkLoad = true;
             while (true)
             {
-                try { decision = await CurateAsync(requests, cancellationToken); break; }
+                try { decision = await CurateAsync(requests, checkLoad, cancellationToken); break; }
                 catch (CuratorAdmissionException) when (requests.Count > 1)
                 {
+                    checkLoad = false;
                     // Reconstruct admission priority, not model authority order:
                     // explicit requests are admitted first but rendered last in
                     // a mixed prompt. Release only its unadmitted ordered tail.
@@ -202,6 +206,7 @@ internal sealed class MemoryCuratorWorker(
 
     private async Task<CuratorDecision> CurateAsync(
         IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
+        bool checkLoad,
         CancellationToken cancellationToken)
     {
         var first = requests[0];
@@ -213,7 +218,7 @@ internal sealed class MemoryCuratorWorker(
             || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type, out _))
             throw new CuratorProviderUnavailableException("Configured memory curator provider was unavailable.");
-        if (loadGate is not null
+        if (checkLoad && loadGate is not null
             && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, cancellationToken))
             throw new ProviderLoadDeferredException();
 
