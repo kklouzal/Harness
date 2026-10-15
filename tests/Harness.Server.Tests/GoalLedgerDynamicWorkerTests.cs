@@ -81,7 +81,7 @@ public sealed class GoalLedgerDynamicWorkerTests
         Assert.Equal("No attempts", await fixture.AttemptDiagnosticsAsync(token));
 
         snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":0}}""";
-        clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+        clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
         // Fair cursor rotation wraps before revisiting the same scope.
         Assert.False(await worker.ProcessOneAsync(token));
         Assert.True(await worker.ProcessOneAsync(token));

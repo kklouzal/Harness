@@ -666,7 +666,7 @@ public sealed class SkillLearningWorkerPostgreSqlTests
             await using (var available = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection))
             { available.Parameters.AddWithValue("conversation", conversation); await available.ExecuteNonQueryAsync(ct); }
             snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":0}}""";
-            clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+            clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
             Assert.True(await worker.ProcessOneAsync(ct));
             Assert.Equal(1, plugin.Calls);
         }

@@ -126,17 +126,68 @@ public sealed class TensorFoldServerStatsTests
         Assert.Equal(["/prefix/v1/stats"], handler.Paths);
         Assert.Equal(HttpMethod.Get, Assert.Single(handler.Methods));
 
-        clock.Now += TensorFoldServerStatsReader.AvailableLifetime;
+        clock.Advance(TensorFoldServerStatsReader.AvailableLifetime);
         var third = await reader.ReadAsync(provider, TestContext.Current.CancellationToken);
         Assert.NotSame(first, third);
         Assert.Equal(2, handler.Paths.Count);
+    }
+
+    // N1: reuse is a monotonic duration. A backward wall-clock step must not keep
+    // a load reading "fresh" for the size of the step, nor a forward one expire it.
+    [Fact]
+    public async Task AWallClockStepDoesNotChangeHowLongAReadingIsReused()
+    {
+        var clock = new ManualClock();
+        var handler = new Handler(_ => Json(StatsV1));
+        var reader = new TensorFoldServerStatsReader(handler, NullLogger<TensorFoldServerStatsReader>.Instance, clock);
+        var provider = TensorFoldContextServiceTests.Provider();
+        var token = TestContext.Current.CancellationToken;
+
+        var first = await reader.ReadAsync(provider, token);
+        clock.StepWallClock(TimeSpan.FromHours(1));
+        Assert.Same(first, await reader.ReadAsync(provider, token));
+        clock.StepWallClock(TimeSpan.FromHours(-2));
+        clock.Advance(TensorFoldServerStatsReader.AvailableLifetime);
+        var second = await reader.ReadAsync(provider, token);
+
+        Assert.NotSame(first, second);
+        Assert.Equal(2, handler.Paths.Count);
+        // The displayed observation time is still the wall clock at the reading.
+        Assert.Equal(clock.Now, second.ObservedAt);
+    }
+
+    // M6: at most MaximumEndpoints servers are remembered; the least recently
+    // used one is forgotten first and is simply read again when next asked.
+    [Fact]
+    public async Task TheEndpointTableKeepsTheMostRecentlyUsedServers()
+    {
+        var handler = new Handler(_ => Json(StatsV1));
+        var reader = new TensorFoldServerStatsReader(handler, NullLogger<TensorFoldServerStatsReader>.Instance,
+            new ManualClock());
+        var token = TestContext.Current.CancellationToken;
+        ProviderConfig Server(int index) => TensorFoldContextServiceTests.Provider($"http://provider.invalid/s{index}/v1/");
+
+        for (var index = 0; index < TensorFoldServerStatsReader.MaximumEndpoints; index++)
+            await reader.ReadAsync(Server(index), token);
+        await reader.ReadAsync(Server(0), token);
+        await reader.ReadAsync(Server(TensorFoldServerStatsReader.MaximumEndpoints), token);
+        Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints + 1, handler.Paths.Count);
+
+        await reader.ReadAsync(Server(0), token);
+        await reader.ReadAsync(Server(TensorFoldServerStatsReader.MaximumEndpoints), token);
+        Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints + 1, handler.Paths.Count);
+        await reader.ReadAsync(Server(1), token);
+        Assert.Equal(TensorFoldServerStatsReader.MaximumEndpoints + 2, handler.Paths.Count);
+        Assert.Equal(2, handler.Paths.Count(path => path == "/s1/v1/stats"));
     }
 
     // Production TensorFold before stats v1 answers 404: no stats, rechecked rarely.
     [Theory]
     [InlineData(HttpStatusCode.NotFound, nameof(TensorFoldStatsAvailability.Unsupported))]
     [InlineData(HttpStatusCode.Unauthorized, nameof(TensorFoldStatsAvailability.Unsupported))]
+    [InlineData(HttpStatusCode.Forbidden, nameof(TensorFoldStatsAvailability.Unsupported))]
     [InlineData(HttpStatusCode.MethodNotAllowed, nameof(TensorFoldStatsAvailability.Unsupported))]
+    [InlineData(HttpStatusCode.NotImplemented, nameof(TensorFoldStatsAvailability.Unsupported))]
     [InlineData(HttpStatusCode.InternalServerError, nameof(TensorFoldStatsAvailability.Unavailable))]
     [InlineData(HttpStatusCode.ServiceUnavailable, nameof(TensorFoldStatsAvailability.Unavailable))]
     public async Task HttpFailuresAreClassifiedAndCachedForTheirLifetime(HttpStatusCode status, string expectedName)
@@ -155,10 +206,10 @@ public sealed class TensorFoldServerStatsTests
         Assert.Equal(expected, reading.Availability);
         Assert.Null(reading.Stats);
 
-        clock.Now += TensorFoldServerStatsReader.LifetimeOf(expected) - TimeSpan.FromMilliseconds(1);
+        clock.Advance(TensorFoldServerStatsReader.LifetimeOf(expected) - TimeSpan.FromMilliseconds(1));
         await reader.ReadAsync(provider, TestContext.Current.CancellationToken);
         Assert.Single(handler.Paths);
-        clock.Now += TimeSpan.FromMilliseconds(1);
+        clock.Advance(TimeSpan.FromMilliseconds(1));
         await reader.ReadAsync(provider, TestContext.Current.CancellationToken);
         Assert.Equal(2, handler.Paths.Count);
         // One transition, not one line per recheck; no response body in the log.
@@ -191,7 +242,7 @@ public sealed class TensorFoldServerStatsTests
         for (var index = 0; index < 5; index++)
         {
             observed.Add((await reader.ReadAsync(provider, TestContext.Current.CancellationToken)).Availability);
-            clock.Now += TensorFoldServerStatsReader.FailureLifetime;
+            clock.Advance(TensorFoldServerStatsReader.FailureLifetime);
         }
 
         Assert.Equal([TensorFoldStatsAvailability.Invalid, TensorFoldStatsAvailability.Invalid,
@@ -275,11 +326,23 @@ public sealed class TensorFoldServerStatsTests
     internal static HttpResponseMessage Json(string json) =>
         new(HttpStatusCode.OK) { Content = new StringContent(json, Encoding.UTF8, "application/json") };
 
+    // Wall-clock and monotonic time advance together unless a test steps the
+    // wall clock alone (an NTP correction or a manual change).
     internal sealed class ManualClock : TimeProvider
     {
-        internal DateTimeOffset Now { get; set; } =
+        private long elapsedTicks;
+        internal DateTimeOffset Now { get; private set; } =
             DateTimeOffset.Parse("2026-10-15T12:00:00Z", CultureInfo.InvariantCulture);
+        internal void Advance(TimeSpan duration)
+        {
+            ArgumentOutOfRangeException.ThrowIfLessThan(duration, TimeSpan.Zero);
+            Now += duration;
+            elapsedTicks += duration.Ticks;
+        }
+        internal void StepWallClock(TimeSpan step) => Now += step;
         public override DateTimeOffset GetUtcNow() => Now;
+        public override long GetTimestamp() => elapsedTicks;
+        public override long TimestampFrequency => TimeSpan.TicksPerSecond;
     }
 
     internal sealed class Handler : IHttpClientFactory

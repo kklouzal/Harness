@@ -50,6 +50,8 @@ internal sealed record TensorFoldServerStats(
     }
 }
 
+// ObservedAt is wall-clock time for display; the reader times a reading's reuse
+// on the monotonic clock, so a wall-clock step cannot stretch or cut it short.
 internal sealed record TensorFoldStatsReading(
     TensorFoldStatsAvailability Availability,
     DateTimeOffset ObservedAt,
@@ -128,13 +130,13 @@ internal sealed class TensorFoldServerStatsReader(
             throw new ArgumentException("Server statistics are read only from TensorFold providers.", nameof(provider));
         var root = TensorFoldEndpoint.Root(provider);
         var key = root.AbsoluteUri;
-        Task<TensorFoldStatsReading> fetch;
+        Task<Fetched> fetch;
         lock (gate)
         {
-            var now = clock.GetUtcNow();
             if (entries.TryGetValue(key, out var existing)
                 && (!existing.Fetch.IsCompleted || existing.Fetch.IsCompletedSuccessfully
-                    && now < existing.Fetch.Result.ObservedAt + LifetimeOf(existing.Fetch.Result.Availability)))
+                    && clock.GetElapsedTime(existing.Fetch.Result.Timestamp)
+                        < LifetimeOf(existing.Fetch.Result.Reading.Availability)))
             {
                 order.Remove(existing.OrderNode);
                 order.AddLast(existing.OrderNode);
@@ -144,7 +146,7 @@ internal sealed class TensorFoldServerStatsReader(
             {
                 if (existing is not null) order.Remove(existing.OrderNode);
                 var previous = existing?.Fetch is { IsCompletedSuccessfully: true } completed
-                    ? completed.Result.Availability : (TensorFoldStatsAvailability?)null;
+                    ? completed.Result.Reading.Availability : (TensorFoldStatsAvailability?)null;
                 // Shared by every waiter: a cancelled caller must not cancel it.
                 fetch = FetchAsync(root, previous);
                 entries[key] = new(fetch, order.AddLast(key));
@@ -156,15 +158,16 @@ internal sealed class TensorFoldServerStatsReader(
                 }
             }
         }
-        return await fetch.WaitAsync(cancellationToken);
+        return (await fetch.WaitAsync(cancellationToken)).Reading;
     }
 
-    private async Task<TensorFoldStatsReading> FetchAsync(Uri root, TensorFoldStatsAvailability? previous)
+    private async Task<Fetched> FetchAsync(Uri root, TensorFoldStatsAvailability? previous)
     {
         // Started under the reader's lock: leave it before any request work runs.
         await Task.Yield();
         var (availability, stats, diagnostic) = await RequestAsync(root);
         var reading = new TensorFoldStatsReading(availability, clock.GetUtcNow(), stats);
+        var timestamp = clock.GetTimestamp();
         // Log transitions only: a steady missing route or outage is not repeated
         // every lifetime. Only project-owned diagnostics, never response bodies.
         if (availability != previous)
@@ -181,7 +184,7 @@ internal sealed class TensorFoldServerStatsReader(
                     server, availability.ToString().ToLowerInvariant(),
                     diagnostic is null ? "" : $" ({diagnostic}); background work is not load-gated");
         }
-        return reading;
+        return new(reading, timestamp);
     }
 
     private async Task<(TensorFoldStatsAvailability, TensorFoldServerStats?, string?)> RequestAsync(Uri root)
@@ -338,7 +341,10 @@ internal sealed class TensorFoldServerStatsReader(
         return DateTimeOffset.FromUnixTimeMilliseconds((long)Math.Floor(seconds * 1000));
     }
 
-    private sealed record Entry(Task<TensorFoldStatsReading> Fetch, LinkedListNode<string> OrderNode);
+    // Timestamp: the monotonic clock (TimeProvider.GetTimestamp) when the reading was taken.
+    private sealed record Fetched(TensorFoldStatsReading Reading, long Timestamp);
+
+    private sealed record Entry(Task<Fetched> Fetch, LinkedListNode<string> OrderNode);
 
     // Project-owned diagnostic text only; never the response body.
     private sealed class StatsFormatException(string message) : Exception(message);

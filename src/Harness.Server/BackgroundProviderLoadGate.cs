@@ -47,14 +47,18 @@ internal sealed class BackgroundProviderLoadGate(
         var root = TensorFoldEndpoint.Root(provider);
         var server = root.GetLeftPart(UriPartial.Authority);
         var key = (root.AbsoluteUri, workload);
-        var now = clock.GetUtcNow();
         Decision decision;
         TimeSpan deferred = default;
         lock (gate)
         {
+            // Windows are monotonic durations: a wall-clock step neither stretches
+            // nor shortens the deferral bound. Read under the lock, so window
+            // timestamps never move backwards between concurrent callers.
+            var now = clock.GetTimestamp();
             // Every outcome but a continued deferral ends the current window.
-            var open = windows.Remove(key, out var window) && now - window.LastDeferredAt <= WindowGap;
-            if (open) deferred = now - window!.Since;
+            var open = windows.Remove(key, out var window)
+                && clock.GetElapsedTime(window.LastDeferredAt, now) <= WindowGap;
+            if (open) deferred = clock.GetElapsedTime(window!.Since, now);
             if (load is null) decision = open ? Decision.Resumed : Decision.Admitted;
             else if (!open)
             {
@@ -97,7 +101,8 @@ internal sealed class BackgroundProviderLoadGate(
 
     private enum Decision { Admitted, Resumed, Deferring, Deferred, Bounded }
 
-    private sealed record Window(DateTimeOffset Since, DateTimeOffset LastDeferredAt);
+    // TimeProvider.GetTimestamp values.
+    private sealed record Window(long Since, long LastDeferredAt);
 }
 
 // Dispatch was deferred for provider load: the caller returns its job to pending.

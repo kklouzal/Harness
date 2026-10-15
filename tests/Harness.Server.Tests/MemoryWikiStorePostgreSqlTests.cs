@@ -1315,7 +1315,7 @@ public sealed class MemoryWikiStorePostgreSqlTests
             {
                 Assert.False(await gate.TryAdmitAsync(sameServer, BackgroundProviderWorkload.MemoryCuration,
                     TestContext.Current.CancellationToken));
-                clock.Now += TimeSpan.FromMinutes(1);
+                clock.Advance(TimeSpan.FromMinutes(1));
             }
 
             Assert.Equal(1, await CreateWorker(queue, store, owner.Id, handler, fixtureAnswersMeasurement: false,

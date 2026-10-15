@@ -65,7 +65,7 @@ public sealed class BackgroundProviderLoadGateTests
         while (elapsed <= BackgroundProviderLoadGate.MaximumDeferral * 2 + BackgroundProviderLoadGate.RecheckDelay)
         {
             decisions.Add(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
-            fixture.Clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+            fixture.Clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
             elapsed += BackgroundProviderLoadGate.RecheckDelay;
         }
 
@@ -83,7 +83,7 @@ public sealed class BackgroundProviderLoadGateTests
     {
         var fixture = new Fixture(Busy);
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
-        fixture.Clock.Now += TimeSpan.FromMinutes(1);
+        fixture.Clock.Advance(TimeSpan.FromMinutes(1));
         fixture.Snapshot = Idle;
         Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
         Assert.Contains("Resuming background GoalLedger", fixture.GateLog.Entries[^1].Message, StringComparison.Ordinal);
@@ -92,9 +92,9 @@ public sealed class BackgroundProviderLoadGateTests
         // Deferred, then nothing asked for longer than the window gap: the bound
         // counts from the next deferral, not from the stale one.
         fixture.Snapshot = Busy;
-        fixture.Clock.Now += TimeSpan.FromSeconds(3);
+        fixture.Clock.Advance(TimeSpan.FromSeconds(3));
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
-        fixture.Clock.Now += BackgroundProviderLoadGate.MaximumDeferral;
+        fixture.Clock.Advance(BackgroundProviderLoadGate.MaximumDeferral);
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.GoalLedger));
         Assert.Equal(3, fixture.GateLog.Entries.Count(entry => entry.Message.StartsWith("Deferring", StringComparison.Ordinal)));
         Assert.DoesNotContain(fixture.GateLog.Entries, entry => entry.Level == LogLevel.Warning);
@@ -107,11 +107,11 @@ public sealed class BackgroundProviderLoadGateTests
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
         for (var step = 0; step < 19; step++)
         {
-            fixture.Clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+            fixture.Clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
             Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
         }
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
-        fixture.Clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+        fixture.Clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
         Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
     }
@@ -133,13 +133,56 @@ public sealed class BackgroundProviderLoadGateTests
         {
             decisions.Add(await fixture.Gate.TryAdmitAsync(busy, BackgroundProviderWorkload.SkillLearning, token));
             Assert.True(await fixture.Gate.TryAdmitAsync(idle, BackgroundProviderWorkload.SkillLearning, token));
-            fixture.Clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+            fixture.Clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
         }
 
         Assert.Equal([(int)(BackgroundProviderLoadGate.MaximumDeferral / BackgroundProviderLoadGate.RecheckDelay)],
             decisions.Select((admitted, index) => (admitted, index)).Where(item => item.admitted).Select(item => item.index));
         Assert.DoesNotContain(fixture.GateLog.Entries, entry => entry.Message.StartsWith("Resuming", StringComparison.Ordinal));
         Assert.Single(fixture.GateLog.Entries, entry => entry.Level == LogLevel.Warning);
+    }
+
+    // N1: the 10-minute bound is a monotonic duration. A backward wall-clock step
+    // (an NTP correction) must not stretch the deferral by the size of the step.
+    [Fact]
+    public async Task AWallClockStepDoesNotStretchTheDeferralBound()
+    {
+        var fixture = new Fixture(Busy);
+        Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
+        fixture.Clock.StepWallClock(TimeSpan.FromHours(-1));
+        var rechecks = (int)(BackgroundProviderLoadGate.MaximumDeferral / BackgroundProviderLoadGate.RecheckDelay);
+        for (var recheck = 1; recheck < rechecks; recheck++)
+        {
+            fixture.Clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
+            Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
+        }
+        fixture.Clock.Advance(BackgroundProviderLoadGate.RecheckDelay);
+        Assert.True(await fixture.AdmitAsync(BackgroundProviderWorkload.SkillLearning));
+        Assert.Equal(LogLevel.Warning, fixture.GateLog.Entries[^1].Level);
+    }
+
+    // M6: at most MaximumTrackedWindows deferral windows are kept; the one
+    // deferred least recently is forgotten first and starts a new window.
+    [Fact]
+    public async Task TheDeferralWindowTableIsBounded()
+    {
+        var fixture = new Fixture(Busy);
+        var token = TestContext.Current.CancellationToken;
+        ProviderConfig Server(int index) => TensorFoldContextServiceTests.Provider($"http://provider.invalid/s{index}/v1/");
+        int Deferring() => fixture.GateLog.Entries.Count(entry => entry.Message.StartsWith("Deferring", StringComparison.Ordinal));
+
+        for (var index = 0; index <= BackgroundProviderLoadGate.MaximumTrackedWindows; index++)
+        {
+            Assert.False(await fixture.Gate.TryAdmitAsync(Server(index), BackgroundProviderWorkload.GoalLedger, token));
+            fixture.Clock.Advance(TimeSpan.FromMilliseconds(1));
+        }
+        Assert.Equal(BackgroundProviderLoadGate.MaximumTrackedWindows + 1, Deferring());
+
+        // Server 0's window was evicted for the newest one; server 2's is still open.
+        Assert.False(await fixture.Gate.TryAdmitAsync(Server(0), BackgroundProviderWorkload.GoalLedger, token));
+        Assert.Equal(BackgroundProviderLoadGate.MaximumTrackedWindows + 2, Deferring());
+        Assert.False(await fixture.Gate.TryAdmitAsync(Server(2), BackgroundProviderWorkload.GoalLedger, token));
+        Assert.Equal(BackgroundProviderLoadGate.MaximumTrackedWindows + 2, Deferring());
     }
 
     [Fact]
