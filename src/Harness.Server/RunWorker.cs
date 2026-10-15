@@ -2294,7 +2294,11 @@ internal sealed class RunWorker(
             claim.Id, runSequence, Encoding.UTF8.GetByteCount(reasoning), seed);
     }
 
-    // Stable per run and turn position, so a replayed run asks for the same retry sample.
+    // A pure function of the run ID and the turn's run-output position, not a hidden RNG:
+    // a retry's seed is reproducible from the run record, and retries at different
+    // positions draw independent seeds. The key bytes are platform-independent (GUID's
+    // fixed byte layout; the span always fits it) and the result is non-negative, as
+    // ProviderTurnRequestContract requires.
     internal static int EmptyTerminalRetrySeed(Guid runId, int runSequence)
     {
         Span<byte> key = stackalloc byte[20];

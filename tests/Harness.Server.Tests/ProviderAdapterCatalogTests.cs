@@ -448,6 +448,74 @@ public sealed class ProviderAdapterCatalogTests
         Assert.False(payload.RootElement.TryGetProperty("id_slot", out _));
     }
 
+    // The empty-terminal retry's seed reaches the wire beside each adapter's own request
+    // options (llama.cpp's slot), and a turn without a seed sends none.
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    public async Task TurnExecutorSendsAnExplicitSamplingSeedOnlyWhenRequested(string providerType)
+    {
+        var chatBodies = new List<string>();
+        var factory = new AnyNamedRecordingHttpClientFactory(async request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/props") return Json("{\"total_slots\":2}");
+            chatBodies.Add(await request.Content!.ReadAsStringAsync());
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+                    + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":1,\"total_tokens\":9}}\n\n"
+                    + "data: [DONE]\n\n",
+                    Encoding.UTF8, "text/event-stream")
+            };
+        });
+        var context = new OpenAiCompatibleContextService(factory);
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        OpenAiCompatibleProviderAdapter adapter = providerType == ProviderTypes.LlamaCpp
+            ? new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), transport,
+                new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context))
+            : new VllmProviderAdapter(context, new ProviderStatusProbe(factory), transport,
+                new OpenAiEmbeddingTransport(factory));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), providerType, providerType,
+            new Uri("http://provider.invalid/prefix/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+
+        Assert.True(adapter.TurnExecutor.SupportsSamplingSeed);
+        foreach (var seed in new int?[] { 1234567, null })
+        {
+            await adapter.TurnExecutor.ExecuteTurnAsync(provider, new HarnessTurnRequest(
+                [HarnessMessage.User("hello")], provider.Model, Tools: [], MaxCompletionTokens: 16,
+                SamplingSeed: seed), TestContext.Current.CancellationToken);
+        }
+
+        Assert.Equal(2, chatBodies.Count);
+        using var seeded = JsonDocument.Parse(chatBodies[0]);
+        using var unseeded = JsonDocument.Parse(chatBodies[1]);
+        Assert.Equal(1234567, seeded.RootElement.GetProperty("seed").GetInt32());
+        Assert.False(unseeded.RootElement.TryGetProperty("seed", out _));
+        if (providerType == ProviderTypes.LlamaCpp)
+            Assert.Equal(0, seeded.RootElement.GetProperty("id_slot").GetInt32());
+    }
+
+    // Every request option is a wire field on both chat request paths; none is dropped.
+    [Fact]
+    public void RequestOptionsAreEmittedByBothChatSerializers()
+    {
+        var options = new OpenAiCompatibleRequestOptions(CachePrompt: true, SlotId: 1, Seed: 1234567);
+        using var streaming = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
+            "model", [HarnessMessage.User("Hello")], true, 32, requestOptions: options));
+        using var plain = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
+            "model", [HarnessMessage.User("Hello")], 32, requestOptions: options));
+
+        foreach (var payload in new[] { streaming.RootElement, plain.RootElement })
+        {
+            Assert.True(payload.GetProperty("cache_prompt").GetBoolean());
+            Assert.Equal(1, payload.GetProperty("id_slot").GetInt32());
+            Assert.Equal(1234567, payload.GetProperty("seed").GetInt32());
+        }
+    }
+
     [Fact]
     public async Task VllmAdapter_LabelsSharedStreamProtocolFailuresAsVllm()
     {

@@ -1,6 +1,8 @@
 using System.Net.Http.Headers;
 using System.Text.Json;
 
+// Optional per-request wire fields. Both chat serializers emit every field that is set,
+// so an option is never dropped silently on one request path.
 internal readonly record struct OpenAiCompatibleRequestOptions(
     bool? CachePrompt = null,
     int? SlotId = null,
@@ -202,6 +204,8 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["cache_prompt"] = cachePrompt;
         if (requestOptions.SlotId is int slotId)
             payload["id_slot"] = slotId;
+        if (requestOptions.Seed is int seed)
+            payload["seed"] = seed;
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload,
             selectedControl, enableThinking);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);

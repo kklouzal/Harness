@@ -5662,8 +5662,13 @@ public sealed partial class RunWorkerPostgreSqlTests
                 ProviderType = ProviderTypes.TensorFold,
                 ProviderConfigurationJson = ThinkingTestConfiguration.Boolean
             };
+            using var broadcaster = new AssistantDeltaBroadcaster();
+            Assert.True(broadcaster.Start(claim.OwnerUserId, claim.ConversationId, claim.Id));
+            using var subscription = broadcaster.Subscribe(claim.OwnerUserId, claim.ConversationId)!;
+            _ = await subscription.Reader.ReadAsync(TestContext.Current.CancellationToken);
 
             await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                deltaBroadcaster: broadcaster,
                 providerTurnExecutor: adapter.TurnExecutor,
                 providerPromptMetrics: new RuntimeStatusPromptMetrics(),
                 providerCapabilities: adapter.Descriptor.Capabilities,
@@ -5672,6 +5677,17 @@ public sealed partial class RunWorkerPostgreSqlTests
 
             Assert.Equal(2, calls);
             Assert.Equal(new int?[] { null, RunWorker.EmptyTerminalRetrySeed(claim.Id, 1) }, ChatRequestSeeds(factory));
+            // Live viewers see the stopped attempt's streamed reasoning withdrawn before the
+            // retry streams its own; the two attempts are never shown as one reply. Replay the
+            // reasoning stream as a client does: a reset clears it, a delta appends.
+            var liveReasoning = new StringBuilder();
+            while (subscription.Reader.TryRead(out var item))
+            {
+                if (!item.Reasoning || item.Complete) continue;
+                if (item.Reset) liveReasoning.Clear();
+                else liveReasoning.Append(item.Text);
+            }
+            Assert.Equal("Second thought.", liveReasoning.ToString());
             Assert.Equal(
                 [("reasoning", 1, "Second thought."), ("message", 2, "Hello there.")],
                 await ReadRunOutput(fixture.ConnectionString, fixture.RunId));

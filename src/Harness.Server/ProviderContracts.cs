@@ -26,6 +26,7 @@ internal interface IProviderTurnExecutor
     bool SupportsVideoToolResults => false;
     bool SupportsGoalGuidance => false;
     // True when the provider's wire request carries HarnessTurnRequest.SamplingSeed.
+    // Otherwise ValidateCore refuses a seed instead of ignoring it.
     bool SupportsSamplingSeed => false;
 
     // Resolve once for the immutable run/model snapshot, before media tool
