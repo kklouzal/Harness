@@ -92,7 +92,8 @@ internal sealed class MemoryCuratorWorker(
             if (requests.Count == 0) break;
             var (count, loadDeferred) = await ProcessBatchAsync(requests, cancellationToken);
             processed += count;
-            // The provider is busy; later batches would only be claimed and deferred.
+            // The provider is busy: batches sharing it would only be claimed and
+            // deferred. Another agent's ready batch is claimed by the next cycle.
             if (loadDeferred) break;
         }
         return processed;

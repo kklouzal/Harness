@@ -29,7 +29,7 @@ llama.cpp, vLLM and TensorFold adapters translate the shared transcript/tool cat
 
 The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
 
-A server can end an accepted stream with an error event instead of a finish reason (TensorFold sends `data: {"error":{...}}` and then `[DONE]`). Harness ends that turn as a provider failure whose message is the provider's own: its `message` (at most 512 characters), plus its `type` and `code` when present; other fields of the event are not kept. Output streamed before the event is saved as partial output. A malformed event is still a protocol failure.
+A server can end an accepted stream with an error event instead of a finish reason (TensorFold sends `data: {"error":{...}}` and then `[DONE]`). Harness ends that turn as a provider failure whose message is the provider's own: its `message` (at most 512 characters), plus its `type` and `code` when present; other fields of the event are not kept. Output streamed before the event is saved as partial output. Any other non-null `error` value also ends the turn, with a generic provider-error message; an event that is not valid JSON is still a protocol failure.
 
 A well-formed terminal turn with neither an answer nor a tool call—for example a thinking model that stops inside, or directly after, its reasoning—is an empty terminal response. When that turn produced reasoning and the provider accepts an explicit sampling seed (the OpenAI-compatible TensorFold, vLLM and llama.cpp adapters send it as `seed`), Harness retries the turn once, pending media included, with a seed derived from the run and its position: TensorFold otherwise derives the seed from the prompt and would repeat the identical reply. The stopped attempt's usage is billed; its reasoning is not added to the transcript, and a server warning records the retry (run ID, position, reasoning size and seed; never the reasoning text). If the retry also stops empty, or the turn had no reasoning, or the provider takes no seed (Codex, Claude Code), the run fails: usage and any reasoning are saved first (`…after reasoning; partial output was saved.`). Harness does not continue or reprompt the turn.
 
@@ -265,11 +265,12 @@ that depends on what it showed:
 | `available` | a schema-1 snapshot | 2 seconds |
 | `unsupported` | HTTP 401, 403, 404, 405 or 501, or another `schema_version` | 5 minutes |
 | `unavailable` | no response, a transport error or another HTTP error | 30 seconds |
-| `invalid` | not JSON, too large, duplicate keys, or a known field with the wrong type or range | 30 seconds |
+| `invalid` | not JSON, too large, duplicate keys, no integer `schema_version`, another `object` type, or a known field with the wrong type or range | 30 seconds |
 
 TensorFold releases before the statistics endpoint (including the deployed 0.6.6) answer 404,
-so Harness shows no runtime view and gates nothing; the long reuse keeps the 404 probe out of
-TensorFold's request log except about every 5 minutes, and only while something asks. Unknown
+so the System status menu says the server does not report them and Harness gates nothing; the
+long reuse keeps the 404 probe out of TensorFold's request log except about every 5 minutes,
+and only while something asks. Unknown
 fields are ignored, and a field the server omits or sends as null stays unknown, never zero. A
 change of result is logged once per server: missing or unreachable statistics at Information,
 a rejected snapshot at Warning with a fixed reason, never the response body.
