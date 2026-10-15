@@ -765,6 +765,64 @@ public sealed class OpenAiChatStreamParserTests
         Assert.IsNotAssignableFrom<IHarnessProviderStreamFailure>(exception);
     }
 
+    // r1 §9: a mid-stream error event (TensorFold: `data: {"error":{...}}` then
+    // [DONE]) is the provider's own failure report, not a malformed choices frame.
+    [Theory]
+    [InlineData(nameof(OpenAiChatTelemetryDialect.Standard))]
+    [InlineData(nameof(OpenAiChatTelemetryDialect.LlamaCpp))]
+    [InlineData(nameof(OpenAiChatTelemetryDialect.Vllm))]
+    [InlineData(nameof(OpenAiChatTelemetryDialect.TensorFold))]
+    public async Task ProviderErrorEventSurfacesItsBoundedMessageAndKeepsPartialOutput(string dialectName)
+    {
+        var dialect = Enum.Parse<OpenAiChatTelemetryDialect>(dialectName);
+        var stream = Chunk("{\"reasoning_content\":\"think\"}") + Chunk("{\"content\":\"partial\"}")
+            + "data: {\"error\":{\"message\":\"the prompt is 9 tokens, beyond the context window\","
+            + "\"type\":\"invalid_request_error\",\"param\":\"messages\",\"code\":\"context_length_exceeded\"}}\n\n"
+            + Done;
+
+        var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamErrorException>(() =>
+            OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(stream)),
+                providerLabel: "TensorFold", telemetryDialect: dialect));
+
+        Assert.Equal("TensorFold reported a stream error (invalid_request_error, context_length_exceeded): "
+            + "the prompt is 9 tokens, beyond the context window", failure.Message);
+        Assert.IsAssignableFrom<ProviderUnavailableException>(failure);
+        var partial = ((IHarnessProviderStreamFailure)failure).PartialTurn;
+        Assert.Equal("partial", partial.Content);
+        Assert.Equal("think", partial.ReasoningContent);
+        Assert.Equal(failure.Message, RunWorker.FailureText(failure));
+    }
+
+    [Theory]
+    [InlineData("\"not found\"", "Provider reported a stream error: not found")]
+    [InlineData("{\"message\":\"boom\",\"type\":\"server_error\"}", "Provider reported a stream error (server_error): boom")]
+    [InlineData("{\"code\":500,\"message\":\" spaced \"}", "Provider reported a stream error (500): spaced")]
+    [InlineData("{\"type\":\"server_error\"}", "Provider reported a stream error (server_error).")]
+    [InlineData("{\"message\":42,\"type\":[]}", "Provider reported a stream error.")]
+    [InlineData("{\"message\":\"\\uD800 bad\"}", "Provider reported a stream error.")]
+    [InlineData("[]", "Provider reported a stream error.")]
+    public async Task ProviderErrorEventShapesProduceContentSafeDiagnostics(string error, string expected)
+    {
+        var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamErrorException>(() =>
+            OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(
+                "data: {\"error\":" + error + "}\n\n" + Done)), providerLabel: "Provider"));
+        Assert.Equal(expected, failure.Message);
+        Assert.Null(((IHarnessProviderStreamFailure)failure).PartialTurn.Content);
+    }
+
+    [Fact]
+    public async Task ProviderErrorMessageIsBoundedAndANullErrorFieldIsNotAnError()
+    {
+        var failure = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamErrorException>(() =>
+            OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(
+                "data: {\"error\":{\"message\":\"" + new string('x', 5000) + "\"}}\n\n" + Done))));
+        Assert.True(failure.Message.Length <= OpenAiChatStreamParser.MaxReportedErrorCharacters + 64);
+        Assert.EndsWith(new string('x', 100), failure.Message, StringComparison.Ordinal);
+
+        var turn = await Parse("data: {\"error\":null,\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n" + Done);
+        Assert.Equal("ok", turn.Content);
+    }
+
     private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string value) =>
         OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(value)));
 

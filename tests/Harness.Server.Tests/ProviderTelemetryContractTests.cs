@@ -12,12 +12,13 @@ public sealed class ProviderTelemetryContractTests
             OutputTokens: 10, TimeToFirstTokenMilliseconds: 12, InputProcessingMilliseconds: 50,
             GenerationMilliseconds: 20, InputTokensPerSecond: 123, OutputTokensPerSecond: 456,
             ClientTimeToFirstTokenMilliseconds: 0, DerivedInputTokensPerSecond: 1200,
-            DerivedOutputTokensPerSecond: 500);
+            DerivedOutputTokensPerSecond: 500, InputPreparationMilliseconds: 7.5);
 
         var json = ProviderTelemetryContract.SerializeMetrics(metrics);
 
         Assert.Equal(metrics, ProviderTelemetryContract.DeserializeMetrics(json));
         using var document = JsonDocument.Parse(json!);
+        Assert.Equal(7.5, document.RootElement.GetProperty("inputPreparationMilliseconds").GetDouble());
         Assert.Equal(0, document.RootElement.GetProperty("clientTimeToFirstTokenMilliseconds").GetDouble());
         Assert.Equal(456, document.RootElement.GetProperty("outputTokensPerSecond").GetDouble());
         Assert.Equal(500, document.RootElement.GetProperty("derivedOutputTokensPerSecond").GetDouble());
@@ -31,6 +32,7 @@ public sealed class ProviderTelemetryContractTests
         Assert.Null(metrics.ClientTimeToFirstTokenMilliseconds);
         Assert.Null(metrics.DerivedInputTokensPerSecond);
         Assert.Null(metrics.DerivedOutputTokensPerSecond);
+        Assert.Null(metrics.InputPreparationMilliseconds);
         Assert.Equal(metrics, ProviderTelemetryContract.DeserializeMetrics(
             ProviderTelemetryContract.SerializeMetrics(metrics)));
     }
@@ -55,6 +57,8 @@ public sealed class ProviderTelemetryContractTests
     {
         Assert.Throws<ProviderProtocolException>(() => ProviderTelemetryContract.ValidateMetrics(
             new(ClientTimeToFirstTokenMilliseconds: value)));
+        Assert.Throws<ProviderProtocolException>(() => ProviderTelemetryContract.ValidateMetrics(
+            new(InputPreparationMilliseconds: value)));
         Assert.Throws<ProviderProtocolException>(() => ProviderTelemetryContract.ValidateMetrics(
             new(InputTokens: 10, CachedInputTokens: 5, InputProcessingMilliseconds: 5,
                 DerivedInputTokensPerSecond: value)));

@@ -151,13 +151,14 @@ instead describes the latest completed provider call, not the whole run.
 
 Existing native timing/rate fields retain their provider-reported meanings. TensorFold
 also maps the final response's exact `inputTokens`, `cachedInputTokens` and `outputTokens`
-into that same-call metrics object, and can expose three optional, nullable extensions:
+into that same-call metrics object, and can expose four optional, nullable extensions:
 
 | Field | Provenance and scope |
 |---|---|
 | `derivedInputTokensPerSecond` | Same-terminal-event uncached input tokens divided by native prefill seconds; requires known cache count and positive finite duration. |
 | `derivedOutputTokensPerSecond` | Same-terminal-event completion tokens divided by native decode seconds; requires positive finite duration. |
 | `clientTimeToFirstTokenMilliseconds` | Client-monotonic elapsed time from dispatch after discovery/preparation to the first validated nonempty content/reasoning/tool-name/argument delta, before subscriber callbacks. Includes client/network/queue overhead; not native TTFT. |
+| `inputPreparationMilliseconds` | Native TensorFold `prepare_s` (stats v2): request arrival to finished template rendering, tokenization and media preprocessing. |
 
 Derived values are labeled phase averages, not measured GPU-exclusive or whole-run
 throughput. Their double-precision API expression is `tokens * 1000 / phaseMilliseconds`
@@ -169,6 +170,8 @@ Old persisted JSON and DTOs without these extensions remain
 valid. Final completion-limit statistics are retained with their failure, while cancelled,
 disconnected or invalid streams do not manufacture complete terminal statistics. Native
 TensorFold statistics arrive at call completion, not as a live per-token telemetry feed.
+TensorFold stats v2 also fills the native `timeToFirstTokenMilliseconds` (from request arrival)
+and `queueTimeMilliseconds`.
 See the [TensorFold metric contract](providers.md#tensorfold) for interval and cache limits.
 
 ### Goals and learned skills

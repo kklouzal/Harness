@@ -29,6 +29,8 @@ llama.cpp, vLLM and TensorFold adapters translate the shared transcript/tool cat
 
 The adapter validates tool-call identities, framing, finish reasons, usage, bounded text and valid Unicode before accepting output. Unknown tools or malformed arguments can become bounded tool errors; a malformed provider protocol is not silently repaired by a new conversation. Completed output is preserved at the appropriate durable boundary, including accepted prefixes when a later operation fails.
 
+A server can end an accepted stream with an error event instead of a finish reason (TensorFold sends `data: {"error":{...}}` and then `[DONE]`). Harness ends that turn as a provider failure whose message is the provider's own: its `message` (at most 512 characters), plus its `type` and `code` when present; other fields of the event are not kept. Output streamed before the event is saved as partial output. A malformed event is still a protocol failure.
+
 A well-formed terminal turn with neither an answer nor a tool call—for example a thinking model that stops inside, or directly after, its reasoning—is an empty terminal response. When that turn produced reasoning and the provider accepts an explicit sampling seed (the OpenAI-compatible TensorFold, vLLM and llama.cpp adapters send it as `seed`), Harness retries the turn once, pending media included, with a seed derived from the run and its position: TensorFold otherwise derives the seed from the prompt and would repeat the identical reply. The stopped attempt's usage is billed; its reasoning is not added to the transcript, and a server warning records the retry (run ID, position, reasoning size and seed; never the reasoning text). If the retry also stops empty, or the turn had no reasoning, or the provider takes no seed (Codex, Claude Code), the run fails: usage and any reasoning are saved first (`…after reasoning; partial output was saved.`). Harness does not continue or reprompt the turn.
 
 A terminal turn whose whole content is tool-call markup naming an advertised tool—an envelope the server's parser rejected and returned as text—is not an answer either. Harness executes nothing from it, keeps the reply, and continues with a bounded runtime correction (at most two per run; a third fails the run). See [tool calls returned as text](development.md#tool-calls-returned-as-text).
@@ -119,10 +121,24 @@ Harness requests a zero budget.
 
 TensorFold's prefix cache is engine-owned. Its API has no per-request reuse toggle, so Harness's
 background reuse switches do not disable it. Native
-`usage.prompt_tokens_details.cached_tokens` records cache reads. Harness reads
-`tensorfold.prefill_s`, `decode_s`, and `decode_tps`, converting native seconds to milliseconds
-for timing displays. The current parallel CUDA path omits `decode_tps`; native throughput
-remains unknown when absent. Cache-read tokens still occupy context.
+`usage.prompt_tokens_details.cached_tokens` records cache reads. Cache-read tokens still occupy context.
+
+Harness reads these keys of the per-request `tensorfold` block, converting native seconds to
+milliseconds for timing displays:
+
+| Key | Harness metric | TensorFold meaning |
+|---|---|---|
+| `prefill_s` | input processing | prompt prefill |
+| `decode_s` | generation | decoding |
+| `decode_tps` | native output rate | `(completion_tokens - 1) / decode_s` |
+| `ttft_s` | TTFT | request arrival to the first generated token (stats v2) |
+| `queue_s` | queue | lane submission to admission, including a memory hold (stats v2) |
+| `prepare_s` | preparation | request arrival to finished template rendering, tokenization and media preprocessing (stats v2) |
+
+The audited 0.6.x parallel CUDA path sends only `prefill_s` and `decode_s` (plus counters Harness
+does not read); the other measurements remain unknown when absent, never zero. TensorFold's TTFT
+starts at request arrival, unlike vLLM's per-request `time_to_first_token_ms`, which starts when the
+request is scheduled. Other keys in the block, such as `stats_version`, are ignored.
 
 The latest-call display also records the same response's reported input, cached-input and
 completion token counts. TensorFold terminal events supply statistics only after that model
@@ -161,7 +177,10 @@ after the native seconds-to-milliseconds conversion. Both stored-value and front
 coherence checks use that operation order; displayed rates are rounded for readability.
 
 Derived rates require usage and native durations from the same terminal event and a positive
-finite denominator and a finite representable result. Missing inputs, zero-duration phases
+finite denominator and a finite representable result. Harness streams with
+`stream_options.include_usage`, so TensorFold sends usage in a separate final `choices: []` event.
+Before stats v2 that event has no `tensorfold` block: streamed calls keep their native durations,
+but the derived rates stay unknown. Stats v2 repeats the block on the usage event, which pairs them. Missing inputs, zero-duration phases
 and an unrepresentable derived rate leave that rate unknown without discarding reported
 counts/durations; known zero token counts remain zero. Completion usage includes provider-counted reasoning/stop
 tokens, and parallel phase durations can include shared work, scheduling and replay. These

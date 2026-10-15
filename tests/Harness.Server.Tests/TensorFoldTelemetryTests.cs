@@ -79,11 +79,69 @@ public sealed class TensorFoldTelemetryTests
         Assert.Null(turn.ProviderMetrics.DerivedOutputTokensPerSecond);
     }
 
+    // Stats v2 (r2 E3): arrival-based TTFT, queue wait and request preparation.
+    // Unknown keys (stats_version, rounds, token_sha) stay ignored.
+    [Fact]
+    public async Task StatsV2LatencyFieldsMapToNativeMilliseconds()
+    {
+        var turn = await Parse(Frame("{\"content\":\"answer\"}")
+            + Terminal(100, 10, 40, "{\"stats_version\":2,\"prepare_s\":0.25,\"queue_s\":1.5,"
+                + "\"ttft_s\":2,\"prefill_s\":0.05,\"decode_s\":0.02,\"decode_tps\":450,"
+                + "\"rounds\":3,\"token_sha\":\"abc\"}") + Done);
+
+        var metrics = turn.ProviderMetrics!;
+        Assert.Equal(250, metrics.InputPreparationMilliseconds);
+        Assert.Equal(1500, metrics.QueueTimeMilliseconds);
+        Assert.Equal(2000, metrics.TimeToFirstTokenMilliseconds);
+        Assert.Equal(50, metrics.InputProcessingMilliseconds);
+        Assert.Equal(20, metrics.GenerationMilliseconds);
+        Assert.Equal(450, metrics.OutputTokensPerSecond);
+        Assert.Equal(1200, metrics.DerivedInputTokensPerSecond);
+        Assert.Null(metrics.MeanInterTokenLatencyMilliseconds);
+    }
+
+    [Fact]
+    public async Task LatencyOnlyBlockIsRetainedWithoutPhaseDurations()
+    {
+        var turn = await Parse(Frame("{\"content\":\"answer\"}")
+            + Terminal(100, 10, 40, "{\"ttft_s\":0,\"queue_s\":null}") + Done);
+        Assert.Equal(0, turn.ProviderMetrics!.TimeToFirstTokenMilliseconds);
+        Assert.Null(turn.ProviderMetrics.QueueTimeMilliseconds);
+        Assert.Null(turn.ProviderMetrics.InputProcessingMilliseconds);
+        Assert.Null(turn.ProviderMetrics.DerivedInputTokensPerSecond);
+    }
+
+    // include_usage moves usage to a `choices: []` frame (r2 F3). Production
+    // TensorFold attaches its block only to the finish chunk, so durations are
+    // kept but rates stay unpaired; stats v2 repeats the block on the usage frame.
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task SeparateUsageFramePairsRatesOnlyWhenItCarriesTheBlock(bool usageFrameCarriesBlock)
+    {
+        const string block = "{\"prefill_s\":0.05,\"decode_s\":0.02,\"ttft_s\":0.3}";
+        var turn = await Parse(Frame("{\"content\":\"answer\"}")
+            + Frame("{}", "\"stop\"", block)
+            + UsageOnly(100, 10, 40, usageFrameCarriesBlock ? block : null) + Done);
+
+        var metrics = turn.ProviderMetrics!;
+        Assert.Equal(100, metrics.InputTokens);
+        Assert.Equal(40, metrics.CachedInputTokens);
+        Assert.Equal(300, metrics.TimeToFirstTokenMilliseconds);
+        Assert.Equal(50, metrics.InputProcessingMilliseconds);
+        Assert.Equal(usageFrameCarriesBlock ? 1200d : null, metrics.DerivedInputTokensPerSecond);
+        Assert.Equal(usageFrameCarriesBlock ? 500d : null, metrics.DerivedOutputTokensPerSecond);
+    }
+
     [Theory]
     [InlineData("{\"prefill_s\":1e308}")]
     [InlineData("{\"decode_s\":1e400}")]
     [InlineData("{\"decode_tps\":-1}")]
     [InlineData("{\"decode_tps\":\"NaN\"}")]
+    [InlineData("{\"ttft_s\":-0.5}")]
+    [InlineData("{\"queue_s\":\"1\"}")]
+    [InlineData("{\"prepare_s\":1e308}")]
+    [InlineData("{\"ttft_s\":1,\"ttft_s\":2}")]
     public async Task InvalidNativeMetricNumbersFailWithoutSuccessfulMetrics(string native)
     {
         await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
@@ -185,6 +243,11 @@ public sealed class TensorFoldTelemetryTests
         "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish + "\"}],\"usage\":{\"prompt_tokens\":"
         + prompt + ",\"completion_tokens\":" + completion + ",\"total_tokens\":" + checked(prompt + completion)
         + (cache is null ? "" : ",\"prompt_tokens_details\":{\"cached_tokens\":" + cache + "}") + "}"
+        + (native is null ? "" : ",\"tensorfold\":" + native) + "}\n\n";
+
+    internal static string UsageOnly(long prompt, long completion, long cache, string? native) =>
+        "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":" + prompt + ",\"completion_tokens\":" + completion
+        + ",\"total_tokens\":" + checked(prompt + completion) + ",\"prompt_tokens_details\":{\"cached_tokens\":" + cache + "}}"
         + (native is null ? "" : ",\"tensorfold\":" + native) + "}\n\n";
 
     private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string text,

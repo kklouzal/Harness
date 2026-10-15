@@ -45,7 +45,8 @@ test('provider metrics reject empty, negative, non-finite, and incoherent cache 
 })
 
 test('optional client and derived metrics preserve older DTOs and reject invalid present values', () => {
-  const keys = ['clientTimeToFirstTokenMilliseconds', 'derivedInputTokensPerSecond', 'derivedOutputTokensPerSecond']
+  const keys = ['clientTimeToFirstTokenMilliseconds', 'derivedInputTokensPerSecond', 'derivedOutputTokensPerSecond',
+    'inputPreparationMilliseconds']
   assert.equal(isProviderMetrics(metrics()), true)
   assert.equal(isProviderMetrics({ ...metrics(), ...Object.fromEntries(keys.map((key) => [key, null])) }), true)
   for (const key of keys) {
@@ -114,6 +115,18 @@ test('latest-call label preserves counts and separates native, client, and deriv
   }
   assert.equal(providerMetricsLabel(value),
     'Latest provider call · input 100 tokens · cached 20 tokens · output 40 tokens · TTFT 10 ms · client-observed TTFT 25 ms · input 400 ms · generation 2 s · input 17 tok/s · output 19 tok/s · derived input phase average 200 tok/s · derived output phase average 20 tok/s')
+})
+
+test('TensorFold stats v2 latency breakdown labels preparation before queue and input processing', () => {
+  const empty = Object.fromEntries(Object.keys(metrics()).map((key) => [key, null])) as ProviderMetrics
+  const value = {
+    ...empty, timeToFirstTokenMilliseconds: 2500, inputPreparationMilliseconds: 300,
+    queueTimeMilliseconds: 1200, inputProcessingMilliseconds: 900,
+  }
+  assert.equal(isProviderMetrics(value), true)
+  assert.equal(isProviderMetrics({ ...empty, inputPreparationMilliseconds: 0 }), true)
+  assert.equal(providerMetricsLabel(value),
+    'Latest provider call · TTFT 2.5 s · preparation 300 ms · queue 1.2 s · input 900 ms')
 })
 
 test('zero telemetry is shown while null and absent optional telemetry is omitted', () => {

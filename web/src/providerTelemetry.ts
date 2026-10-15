@@ -14,6 +14,7 @@ export type ProviderMetrics = {
   clientTimeToFirstTokenMilliseconds?: number | null
   derivedInputTokensPerSecond?: number | null
   derivedOutputTokensPerSecond?: number | null
+  inputPreparationMilliseconds?: number | null
 }
 
 export type ProviderProgress = {
@@ -55,6 +56,7 @@ const optionalMetricKeys: readonly (keyof ProviderMetrics)[] = [
   'clientTimeToFirstTokenMilliseconds',
   'derivedInputTokensPerSecond',
   'derivedOutputTokensPerSecond',
+  'inputPreparationMilliseconds',
 ]
 
 const isNullableNonnegativeInteger = (value: unknown): value is number | null =>
@@ -138,6 +140,8 @@ export function providerMetricsLabel(metrics: ProviderMetrics): string {
     parts.push(`TTFT ${duration(metrics.timeToFirstTokenMilliseconds)}`)
   if (metrics.clientTimeToFirstTokenMilliseconds != null)
     parts.push(`client-observed TTFT ${duration(metrics.clientTimeToFirstTokenMilliseconds)}`)
+  if (metrics.inputPreparationMilliseconds != null)
+    parts.push(`preparation ${duration(metrics.inputPreparationMilliseconds)}`)
   if (metrics.queueTimeMilliseconds !== null)
     parts.push(`queue ${duration(metrics.queueTimeMilliseconds)}`)
   if (metrics.inputProcessingMilliseconds !== null)

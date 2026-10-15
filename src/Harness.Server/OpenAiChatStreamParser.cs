@@ -161,6 +161,10 @@ internal static class OpenAiChatStreamParser
         {
             throw new ProviderStreamProtocolException(exception.Message, Partial(content, reasoning), exception);
         }
+        catch (ProviderReportedErrorSignal signal)
+        {
+            throw new ProviderStreamErrorException(signal.Message, Partial(content, reasoning));
+        }
     }
 
     private static PartialProviderTurn Partial(StringBuilder content, StringBuilder reasoning) =>
@@ -263,6 +267,11 @@ internal static class OpenAiChatStreamParser
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object)
                 throw Protocol(providerLabel, "returned an invalid streaming chunk shape.");
+            // OpenAI-compatible servers end an accepted stream with an error event
+            // (TensorFold: `data: {"error":{...}}` then [DONE]) instead of a finish.
+            if (TryGetUniqueProperty(root, "error", providerLabel, out var reportedError)
+                && reportedError.ValueKind != JsonValueKind.Null)
+                throw new ProviderReportedErrorSignal(ReportedErrorMessage(reportedError, providerLabel));
             var frameMetrics = ParseProviderMetrics(root, state, telemetryDialect, providerLabel);
             if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array
                 || choices.GetArrayLength() > 1)
@@ -493,16 +502,67 @@ internal static class OpenAiChatStreamParser
         }
     }
 
+    // TensorFold's native per-request block (seconds). Stats v2 adds the
+    // arrival-based ttft_s, the queue wait and request preparation; earlier
+    // servers omit them, which leaves those measurements unknown.
     private static HarnessProviderMetrics? ParseTensorFoldMetrics(JsonElement value, string providerLabel)
     {
         if (value.ValueKind != JsonValueKind.Object
             || !TryReadOptionalNonnegativeDouble(value, "prefill_s", out var prefill, providerLabel)
             || !TryReadOptionalNonnegativeDouble(value, "decode_s", out var decode, providerLabel)
-            || !TryReadOptionalNonnegativeDouble(value, "decode_tps", out var throughput, providerLabel))
+            || !TryReadOptionalNonnegativeDouble(value, "decode_tps", out var throughput, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(value, "ttft_s", out var firstToken, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(value, "queue_s", out var queue, providerLabel)
+            || !TryReadOptionalNonnegativeDouble(value, "prepare_s", out var preparation, providerLabel))
             throw Protocol(providerLabel, "returned invalid TensorFold performance metrics.");
-        if (prefill is null && decode is null && throughput is null) return null;
-        return new(InputProcessingMilliseconds: prefill * 1000,
-            GenerationMilliseconds: decode * 1000, OutputTokensPerSecond: throughput);
+        if (prefill is null && decode is null && throughput is null
+            && firstToken is null && queue is null && preparation is null) return null;
+        return new(TimeToFirstTokenMilliseconds: firstToken * 1000,
+            QueueTimeMilliseconds: queue * 1000,
+            InputProcessingMilliseconds: prefill * 1000,
+            GenerationMilliseconds: decode * 1000, OutputTokensPerSecond: throughput,
+            InputPreparationMilliseconds: preparation * 1000);
+    }
+
+    internal const int MaxReportedErrorCharacters = 512;
+
+    // The error event is provider-authored diagnostic text: keep its message,
+    // type and code bounded, never the rest of the event body.
+    private static string ReportedErrorMessage(JsonElement error, string providerLabel)
+    {
+        string? detail = null, type = null, code = null;
+        if (error.ValueKind == JsonValueKind.String) detail = DiagnosticText(error, MaxReportedErrorCharacters);
+        else if (error.ValueKind == JsonValueKind.Object)
+        {
+            if (TryGetUniqueProperty(error, "message", providerLabel, out var message))
+                detail = DiagnosticText(message, MaxReportedErrorCharacters);
+            if (TryGetUniqueProperty(error, "type", providerLabel, out var kind))
+                type = DiagnosticText(kind, 64);
+            if (TryGetUniqueProperty(error, "code", providerLabel, out var reported))
+                code = reported.ValueKind == JsonValueKind.Number && reported.TryGetInt64(out var number)
+                    ? number.ToString(System.Globalization.CultureInfo.InvariantCulture)
+                    : DiagnosticText(reported, 64);
+        }
+        var classification = (type, code) switch
+        {
+            (null, null) => "",
+            (not null, null) => $" ({type})",
+            (null, not null) => $" ({code})",
+            _ => $" ({type}, {code})"
+        };
+        return detail is null
+            ? $"{providerLabel} reported a stream error{classification}."
+            : $"{providerLabel} reported a stream error{classification}: {detail}";
+    }
+
+    private static string? DiagnosticText(JsonElement value, int maximum)
+    {
+        if (value.ValueKind != JsonValueKind.String) return null;
+        string? text;
+        try { text = value.GetString(); }
+        catch (InvalidOperationException) { return null; }
+        text = string.IsNullOrWhiteSpace(text) ? null : TextBounds.BoundDiagnostic(text.Trim(), maximum);
+        return string.IsNullOrWhiteSpace(text) ? null : text;
     }
 
     private static HarnessProviderMetrics? ParseLlamaCppMetrics(
@@ -818,6 +878,7 @@ internal static class OpenAiChatStreamParser
 
     private sealed class ProviderProtocolViolationException(string message, Exception? innerException = null)
         : InvalidOperationException(message, innerException);
+    private sealed class ProviderReportedErrorSignal(string message) : Exception(message);
 
     internal sealed record ProviderTurn(
         string? Content,
@@ -849,6 +910,17 @@ internal static class OpenAiChatStreamParser
             CancellationToken cancellationToken) : OperationCanceledException(
             "The provider stream was cancelled before it completed.", innerException, cancellationToken),
         IProviderStreamFailure, IHarnessProviderStreamFailure, IHarnessProviderStreamCancellation
+    {
+        public PartialProviderTurn PartialTurn { get; } = partialTurn;
+        HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>
+            new(PartialTurn.Content, PartialTurn.ReasoningContent);
+    }
+    // The provider ended an accepted stream with its own error event rather than
+    // a finish reason. The message carries its bounded diagnostic text.
+    internal sealed class ProviderStreamErrorException(
+        string message,
+        PartialProviderTurn partialTurn) : ProviderUnavailableException(message),
+        IProviderStreamFailure, IHarnessProviderStreamFailure
     {
         public PartialProviderTurn PartialTurn { get; } = partialTurn;
         HarnessPartialTurn IHarnessProviderStreamFailure.PartialTurn =>

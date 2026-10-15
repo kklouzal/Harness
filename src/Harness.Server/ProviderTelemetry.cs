@@ -30,7 +30,10 @@ internal sealed record HarnessProviderMetrics(
     double? ClientTimeToFirstTokenMilliseconds = null,
     // Same-call phase averages; these are distinct from provider-reported rates.
     double? DerivedInputTokensPerSecond = null,
-    double? DerivedOutputTokensPerSecond = null);
+    double? DerivedOutputTokensPerSecond = null,
+    // Provider-reported request preparation before queueing (template rendering,
+    // tokenization and media preprocessing), where the provider measures it.
+    double? InputPreparationMilliseconds = null);
 
 internal static class ProviderTelemetryContract
 {
@@ -84,6 +87,7 @@ internal static class ProviderTelemetryContract
             || !ValidOptionalMetric(metrics.ClientTimeToFirstTokenMilliseconds)
             || !ValidOptionalMetric(metrics.DerivedInputTokensPerSecond)
             || !ValidOptionalMetric(metrics.DerivedOutputTokensPerSecond)
+            || !ValidOptionalMetric(metrics.InputPreparationMilliseconds)
             || metrics.DerivedInputTokensPerSecond is double inputRate
                 && (metrics.InputTokens is not long inputTokens
                     || metrics.CachedInputTokens is not long cachedTokens
@@ -106,7 +110,8 @@ internal static class ProviderTelemetryContract
                 OverallOutputTokensPerSecond: null,
                 ClientTimeToFirstTokenMilliseconds: null,
                 DerivedInputTokensPerSecond: null,
-                DerivedOutputTokensPerSecond: null
+                DerivedOutputTokensPerSecond: null,
+                InputPreparationMilliseconds: null
             })
         {
             throw new ProviderProtocolException(
