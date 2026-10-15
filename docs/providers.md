@@ -252,6 +252,36 @@ Every TensorFold request names the configured model. TensorFold answers an unkno
 with HTTP 404, and model discovery already rejects a configured model that the server does not
 list.
 
+### Server statistics
+
+Harness reads TensorFold's statistics snapshot, `GET /v1/stats` at the server root (schema
+version 1), for two purposes: the System status menu and background admission (below). The
+reader is pull-only; no timer polls the server. Concurrent readers of one server share a single
+request with a 2-second deadline and a 64 KiB response limit, and a result is reused for a time
+that depends on what it showed:
+
+| Result | Meaning | Reused for |
+|---|---|---|
+| `available` | a schema-1 snapshot | 2 seconds |
+| `unsupported` | HTTP 401, 403, 404, 405 or 501, or another `schema_version` | 5 minutes |
+| `unavailable` | no response, a transport error or another HTTP error | 30 seconds |
+| `invalid` | not JSON, too large, duplicate keys, or a known field with the wrong type or range | 30 seconds |
+
+TensorFold releases before the statistics endpoint (including the deployed 0.6.6) answer 404,
+so Harness shows no runtime view and gates nothing; the long reuse keeps the 404 probe out of
+TensorFold's request log except about every 5 minutes, and only while something asks. Unknown
+fields are ignored, and a field the server omits or sends as null stays unknown, never zero. A
+change of result is logged once per server: missing or unreachable statistics at Information,
+a rejected snapshot at Warning with a fixed reason, never the response body.
+
+Harness reads the server version, backend, instance ID and start time; lanes; requests in
+flight, running and waiting and whether one is held for memory; KV memory use and the
+estimated free tokens; and prefix-cache entries, capacity and tokens. These are TensorFold's
+independent, advisory readings, not one atomic snapshot, and TensorFold's own admission stays
+authoritative. They are volatile operator state: Harness neither stores them nor adds them to
+the agent's runtime status block. The System status menu shows them for the default chat
+provider and rereads provider status each time the menu opens, with the time of the reading.
+
 ## Native Codex
 
 The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.

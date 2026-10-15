@@ -108,8 +108,9 @@ public sealed class ProviderStatusEndpointTests
 
         Assert.Equal(HttpStatusCode.OK, response.StatusCode);
         Assert.Equal(
-            ["compatibilityStatus", "contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "reservedCompletionTokens", "status"],
+            ["compatibilityStatus", "contextCapabilityStatus", "contextMaximum", "exactPromptCountingStatus", "model", "provider", "providerRuntime", "reservedCompletionTokens", "status"],
             body.RootElement.EnumerateObject().Select(x => x.Name).Order());
+        Assert.Equal(JsonValueKind.Null, body.RootElement.GetProperty("providerRuntime").ValueKind);
         Assert.Equal("llama.cpp", body.RootElement.GetProperty("provider").GetString());
         Assert.Equal("test-model", body.RootElement.GetProperty("model").GetString());
         Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
@@ -131,6 +132,61 @@ public sealed class ProviderStatusEndpointTests
             item.Uri.AbsolutePath.EndsWith("/apply-template", StringComparison.Ordinal)
             || item.Uri.AbsolutePath.EndsWith("/tokenize", StringComparison.Ordinal));
         Assert.DoesNotContain("provider.invalid", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
+    }
+
+    // Production TensorFold before stats v1 answers /v1/stats with 404: the status
+    // stays successful and reports only that the runtime view is unsupported.
+    [Theory]
+    [InlineData(true)]
+    [InlineData(false)]
+    public async Task TensorFoldStatusAddsTheServerRuntimeViewOrItsAbsence(bool statsServed)
+    {
+        var handler = new StubHandler(request => request.RequestUri!.AbsolutePath switch
+        {
+            "/prefix/health" => TensorFoldServerStatsTests.Json(
+                "{\"ok\":true,\"backend\":\"tensorfold\",\"context_length\":8192}"),
+            "/prefix/v1/models" => TensorFoldServerStatsTests.Json("{\"data\":[{\"id\":\"test-model\"}]}"),
+            "/prefix/v1/tokenize" => TensorFoldServerStatsTests.Json(
+                "{\"count\":5,\"model\":\"test-model\",\"context_length\":8192,\"harness_tokenizer_version\":1}"),
+            "/prefix/v1/stats" when statsServed => TensorFoldServerStatsTests.Json(TensorFoldServerStatsTests.StatsV1),
+            _ => new HttpResponseMessage(HttpStatusCode.NotFound)
+        });
+        await using var factory = new ProviderFactory(handler, new ProviderConfig(
+            Guid.Parse("8d0a8a43-9f8e-4b7a-8a4d-5f0e2f3c1a11"), TestApplicationFactory.User.Id, "TensorFold",
+            ProviderTypes.TensorFold, new Uri("http://provider.invalid/prefix/v1/"), "test-model",
+            TimeSpan.FromSeconds(120), true, 0));
+        using var client = factory.CreateClient();
+
+        using var response = await client.GetAsync("/api/provider/status", TestContext.Current.CancellationToken);
+        var text = await response.Content.ReadAsStringAsync(TestContext.Current.CancellationToken);
+        using var body = JsonDocument.Parse(text);
+
+        Assert.Equal(HttpStatusCode.OK, response.StatusCode);
+        Assert.Equal("reachable", body.RootElement.GetProperty("status").GetString());
+        Assert.Equal(8192, body.RootElement.GetProperty("contextMaximum").GetInt32());
+        var runtime = body.RootElement.GetProperty("providerRuntime");
+        Assert.True(DateTimeOffset.TryParse(runtime.GetProperty("observedAt").GetString(),
+            System.Globalization.CultureInfo.InvariantCulture, out _));
+        if (statsServed)
+        {
+            Assert.Equal("available", runtime.GetProperty("status").GetString());
+            Assert.Equal("0.6.7", runtime.GetProperty("serverVersion").GetString());
+            Assert.Equal("3f9c2a", runtime.GetProperty("instanceId").GetString());
+            Assert.Equal(4, runtime.GetProperty("lanes").GetInt32());
+            Assert.Equal(1, runtime.GetProperty("requestsRunning").GetInt64());
+            Assert.Equal(0, runtime.GetProperty("requestsWaiting").GetInt64());
+            Assert.Equal(0.25, runtime.GetProperty("kvUsageRatio").GetDouble());
+            Assert.Equal(8, runtime.GetProperty("prefixCacheCapacity").GetInt32());
+            Assert.Equal("1 in flight, 1/4 lanes running, 0 waiting", runtime.GetProperty("backgroundDeferral").GetString());
+        }
+        else
+        {
+            Assert.Equal("unsupported", runtime.GetProperty("status").GetString());
+            Assert.All(runtime.EnumerateObject().Where(item => item.Name is not ("status" or "observedAt")),
+                item => Assert.Equal(JsonValueKind.Null, item.Value.ValueKind));
+        }
+        Assert.Single(handler.Requests, item => item.Uri.AbsolutePath == "/prefix/v1/stats");
+        Assert.DoesNotContain("provider.invalid", text, StringComparison.Ordinal);
     }
 
     [Theory]

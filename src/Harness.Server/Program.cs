@@ -74,6 +74,7 @@ builder.Services.AddSingleton<ProviderAuthenticationReconcilerCatalog>();
 builder.Services.AddSingleton<ThinkingControlDiscovery>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<TensorFoldContextService>();
+builder.Services.AddSingleton<TensorFoldServerStatsReader>();
 builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();
@@ -283,6 +284,7 @@ app.MapGet("/api/provider/status", async (
     IProviderRegistryReader providerRegistry,
     CurrentIdentity currentIdentity,
     IRuntimeSettingsAccessor runtimeSettingsStore,
+    TensorFoldServerStatsReader tensorFoldStats,
     CancellationToken cancellationToken) =>
 {
     var provider = await providerRegistry.GetDefaultChatAsync(
@@ -306,6 +308,10 @@ app.MapGet("/api/provider/status", async (
             metadata = ProviderResultContract.Validate(
                 await promptMetrics!.GetMetadataAsync(provider, cancellationToken));
         var runtimeSettings = await runtimeSettingsStore.GetAsync(cancellationToken);
+        // Volatile server load for operators; never part of the agent's status block.
+        var providerRuntime = provider.Type == ProviderTypes.TensorFold
+            ? ProviderRuntimeStatusResponse.From(await tensorFoldStats.ReadAsync(provider, cancellationToken))
+            : null;
         return Results.Ok(new
         {
             provider = provider.Type,
@@ -315,7 +321,8 @@ app.MapGet("/api/provider/status", async (
             contextCapabilityStatus = metadata?.Capability.Status ?? "unavailable",
             compatibilityStatus = metadata?.Compatibility.Status ?? "unavailable",
             reservedCompletionTokens = runtimeSettings.ReservedCompletionTokens,
-            exactPromptCountingStatus = "not_probed"
+            exactPromptCountingStatus = "not_probed",
+            providerRuntime
         });
     }
     catch (Exception exception) when (

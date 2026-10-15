@@ -519,7 +519,7 @@ const globalStatus = { provider: 'llama.cpp', model: 'model.gguf', status: 'reac
   exactPromptCountingStatus: 'not_probed' }
 
 test('the default provider status keeps the server context invariant', () => {
-  assert.deepEqual(decodeProviderStatus(globalStatus), globalStatus)
+  assert.deepEqual(decodeProviderStatus(globalStatus), { ...globalStatus, providerRuntime: null })
   assert.deepEqual(decodeProviderStatus({ ...globalStatus, contextMaximum: null, contextCapabilityStatus: 'unavailable',
     compatibilityStatus: 'unavailable' }).contextMaximum, null)
   for (const invalid of [{ ...globalStatus, status: 'ok' }, { ...globalStatus, contextMaximum: null },
@@ -535,4 +535,28 @@ test('a registry provider status must name the requested provider and carry vali
   assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p2', status: 'reachable', metadata: null }, 'p1'), /invalid response/)
   assert.throws(() => decodeRegistryProviderStatus({ providerId: 'p1', status: 'reachable',
     metadata: { ...metadata, capability: { status: 'available', contextMaximum: null } } }, 'p1'), /invalid context metadata/)
+})
+
+const runtime = {
+  status: 'available', observedAt: '2026-10-15T12:00:03.5+00:00', serverVersion: '0.6.7', backend: 'cuda',
+  instanceId: '3f9c2a', startedAt: '2026-10-15T10:44:38.4+00:00', lanes: 4, requestsInFlight: 1,
+  requestsRunning: 1, requestsWaiting: 0, heldForMemory: false, kvUsageRatio: 0.25, kvFreeTokensEstimate: 375,
+  prefixCacheEntries: 5, prefixCacheCapacity: 8, prefixCacheTokens: 412000,
+  backgroundDeferral: '1 in flight, 1/4 lanes running, 0 waiting',
+}
+
+test('the TensorFold runtime view is optional, typed and never coerced', () => {
+  assert.deepEqual(decodeProviderStatus({ ...globalStatus, providerRuntime: runtime }).providerRuntime, runtime)
+  assert.equal(decodeProviderStatus({ ...globalStatus, providerRuntime: null }).providerRuntime, null)
+  const sparse = decodeProviderStatus({ ...globalStatus,
+    providerRuntime: { status: 'unsupported', observedAt: runtime.observedAt } }).providerRuntime
+  assert.equal(sparse?.status, 'unsupported')
+  assert.equal(sparse?.requestsRunning, null)
+  assert.equal(sparse?.backgroundDeferral, null)
+  for (const invalid of [{ ...runtime, status: 'fine' }, { ...runtime, observedAt: 'yesterday' },
+    { ...runtime, requestsRunning: -1 }, { ...runtime, lanes: '4' }, { ...runtime, kvUsageRatio: Number.NaN },
+    { ...runtime, heldForMemory: 'no' }, { ...runtime, serverVersion: 6 }, { ...runtime, startedAt: 'soon' },
+    'available'])
+    assert.throws(() => decodeProviderStatus({ ...globalStatus, providerRuntime: invalid }),
+      /invalid runtime view/)
 })

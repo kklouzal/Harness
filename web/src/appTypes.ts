@@ -12,6 +12,30 @@ export type ProviderStatus = {
   compatibilityStatus: string
   reservedCompletionTokens: number
   exactPromptCountingStatus: string
+  /** TensorFold's live server view; null for other providers and older servers. */
+  providerRuntime: ProviderRuntime | null
+}
+
+/** Volatile, advisory server statistics read when the status was requested. */
+export type ProviderRuntime = {
+  status: 'available' | 'unsupported' | 'unavailable' | 'invalid'
+  observedAt: string
+  serverVersion: string | null
+  backend: string | null
+  instanceId: string | null
+  startedAt: string | null
+  lanes: number | null
+  requestsInFlight: number | null
+  requestsRunning: number | null
+  requestsWaiting: number | null
+  heldForMemory: boolean | null
+  kvUsageRatio: number | null
+  kvFreeTokensEstimate: number | null
+  prefixCacheEntries: number | null
+  prefixCacheCapacity: number | null
+  prefixCacheTokens: number | null
+  /** Why background work would be deferred now; null admits it. */
+  backgroundDeferral: string | null
 }
 
 export type CurrentUser = { id: string; displayName: string }

@@ -89,6 +89,19 @@ function skipToComposer(event: MouseEvent<HTMLAnchorElement>) {
  * and notifications). Each stateful view is an always-mounted owner that
  * renders only while active, so view-local updates never re-render the shell.
  */
+/** Shown when the default provider status cannot be read. */
+const unavailableProviderStatus: ProviderStatus = {
+  provider: 'unavailable',
+  model: 'unavailable',
+  status: 'unavailable',
+  contextMaximum: null,
+  contextCapabilityStatus: 'unavailable',
+  compatibilityStatus: 'unavailable',
+  reservedCompletionTokens: 4096,
+  exactPromptCountingStatus: 'not_probed',
+  providerRuntime: null,
+}
+
 export function App() {
   const initialNotificationRouteRef = useRef<{ agentId: string; conversationId: string } | null>((() => {
     const query = new URLSearchParams(window.location.search)
@@ -294,6 +307,19 @@ export function App() {
     return loaded
   }
 
+  // Opening the status menu rereads provider status: its server load is volatile.
+  // A newer read supersedes an older one; a failure reports the status unavailable.
+  const providerStatusReadRef = useRef<AbortController | null>(null)
+  const refreshProviderStatus = useCallback(() => {
+    providerStatusReadRef.current?.abort()
+    const controller = new AbortController()
+    providerStatusReadRef.current = controller
+    api<unknown>('/api/provider/status', { signal: controller.signal })
+      .then((value) => !controller.signal.aborted && setProviderStatus(decodeProviderStatus(value)))
+      .catch(() => !controller.signal.aborted && setProviderStatus(unavailableProviderStatus))
+  }, [])
+  useEffect(() => () => providerStatusReadRef.current?.abort(), [])
+
   useEffect(() => {
     const controller = new AbortController()
 
@@ -311,19 +337,7 @@ export function App() {
 
     api<unknown>('/api/provider/status', { signal: controller.signal })
       .then((value) => setProviderStatus(decodeProviderStatus(value)))
-      .catch(() =>
-        !controller.signal.aborted &&
-        setProviderStatus({
-          provider: 'unavailable',
-          model: 'unavailable',
-          status: 'unavailable',
-          contextMaximum: null,
-          contextCapabilityStatus: 'unavailable',
-          compatibilityStatus: 'unavailable',
-          reservedCompletionTokens: 4096,
-          exactPromptCountingStatus: 'not_probed',
-        }),
-      )
+      .catch(() => !controller.signal.aborted && setProviderStatus(unavailableProviderStatus))
 
     api<unknown>('/api/me', { signal: controller.signal })
       .then((value) => setCurrentUser(decodeCurrentUser(value)))
@@ -648,6 +662,7 @@ export function App() {
         databaseStatus={databaseStatus}
         pendingQuestionCount={pendingQuestions.length}
         providerStatus={providerStatus}
+        refreshProviderStatus={refreshProviderStatus}
         selectView={stableSelectView}
       />
       <div aria-atomic="true" aria-live="polite" className="visually-hidden">

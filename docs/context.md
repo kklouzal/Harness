@@ -26,6 +26,8 @@ For providers that support the status block, Harness adds `[Harness context stat
 
 The block is recorded as a runtime-status frame (never as message content) before the request is sent, and every later rebuild renders it unchanged at its run's input: tool iterations, non-compacting checkpoints, restarts and later runs keep the exact prefix the provider already processed. Frames belong to the retained-skill window (active compaction, provider configuration and reasoning effort). Adopting a compaction or switching provider/model/effort retires them, so they are never summarized and compaction savings honestly include their removal. A run that cannot record its frame (lost execution authority) sends no status. The pinned native Codex path does not receive the block.
 
+Live provider load (TensorFold's server statistics) is never added to the block: the block is persisted and replayed unchanged, so a load reading would be stale at once and gives the model nothing to act on. Operators see it in the System status menu instead.
+
 A compact execution-capacity line in that block reports visible cgroup CPU, memory and PID ceilings from the sidecar. They are shared ceilings, not free resources or a safe concurrency count. The bounded local read is cached for up to 30 seconds and uses a one-second fetch deadline; unsupported/unreadable values remain unknown. It creates no model call.
 
 ## Automatic maintenance

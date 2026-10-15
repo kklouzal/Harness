@@ -1,4 +1,4 @@
-import type { ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
+import type { ProviderRuntime, ProviderStatus, RegistryProviderStatus } from './appTypes.ts'
 import { hasServerText, isRecord, isServerTrimmed } from './jsonValues.ts'
 // Mirrors the server's HarnessProviderLimits.MaxRequestTimeoutSeconds.
 export const MAX_PROVIDER_REQUEST_TIMEOUT_SECONDS = 900
@@ -495,6 +495,41 @@ const compatibilityStatuses = new Set(['compatible', 'incompatible', 'unavailabl
 const healthStatuses = new Set(['reachable', 'unavailable'])
 const positiveInteger = (value: unknown): value is number => typeof value === 'number' && Number.isSafeInteger(value) && value > 0
 
+const runtimeStatuses = new Set(['available', 'unsupported', 'unavailable', 'invalid'])
+const runtimeTextFields = ['serverVersion', 'backend', 'instanceId', 'backgroundDeferral'] as const
+const runtimeCountFields = ['lanes', 'requestsInFlight', 'requestsRunning', 'requestsWaiting',
+  'kvFreeTokensEstimate', 'prefixCacheEntries', 'prefixCacheCapacity', 'prefixCacheTokens'] as const
+const nullableCount = (value: unknown): value is number | null =>
+  value === null || (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0)
+const nullableTimestamp = (value: unknown): value is string | null =>
+  value === null || (typeof value === 'string' && !Number.isNaN(Date.parse(value)))
+
+/** The optional `providerRuntime` object; absent (older server) and null both mean none. */
+function decodeProviderRuntime(value: unknown): ProviderRuntime | null {
+  if (value === undefined || value === null) return null
+  if (!isRecord(value) || !runtimeStatuses.has(value.status as string)
+      || typeof value.observedAt !== 'string' || Number.isNaN(Date.parse(value.observedAt))
+      || !nullableTimestamp(value.startedAt ?? null)
+      || !runtimeTextFields.every((key) => (value[key] ?? null) === null || typeof value[key] === 'string')
+      || !runtimeCountFields.every((key) => nullableCount(value[key] ?? null))
+      || !((value.heldForMemory ?? null) === null || typeof value.heldForMemory === 'boolean')
+      || !((value.kvUsageRatio ?? null) === null
+        || (typeof value.kvUsageRatio === 'number' && Number.isFinite(value.kvUsageRatio) && value.kvUsageRatio >= 0)))
+    throw new Error('Provider status returned an invalid runtime view.')
+  const text = (key: typeof runtimeTextFields[number]) => (value[key] ?? null) as string | null
+  const count = (key: typeof runtimeCountFields[number]) => (value[key] ?? null) as number | null
+  return {
+    status: value.status as ProviderRuntime['status'], observedAt: value.observedAt,
+    serverVersion: text('serverVersion'), backend: text('backend'), instanceId: text('instanceId'),
+    startedAt: (value.startedAt ?? null) as string | null,
+    lanes: count('lanes'), requestsInFlight: count('requestsInFlight'), requestsRunning: count('requestsRunning'),
+    requestsWaiting: count('requestsWaiting'), heldForMemory: (value.heldForMemory ?? null) as boolean | null,
+    kvUsageRatio: (value.kvUsageRatio ?? null) as number | null, kvFreeTokensEstimate: count('kvFreeTokensEstimate'),
+    prefixCacheEntries: count('prefixCacheEntries'), prefixCacheCapacity: count('prefixCacheCapacity'),
+    prefixCacheTokens: count('prefixCacheTokens'), backgroundDeferral: text('backgroundDeferral'),
+  }
+}
+
 /** Default chat provider summary (GET /api/provider/status): plugin type, model,
  * health and the validated context metadata (or "unavailable" when absent). */
 export function decodeProviderStatus(value: unknown): ProviderStatus {
@@ -513,6 +548,7 @@ export function decodeProviderStatus(value: unknown): ProviderStatus {
     contextMaximum: value.contextMaximum, contextCapabilityStatus: value.contextCapabilityStatus,
     compatibilityStatus: value.compatibilityStatus, reservedCompletionTokens: value.reservedCompletionTokens,
     exactPromptCountingStatus: value.exactPromptCountingStatus,
+    providerRuntime: decodeProviderRuntime(value.providerRuntime),
   }
 }
 

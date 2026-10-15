@@ -1,3 +1,5 @@
+import type { ProviderRuntime } from './appTypes.ts'
+
 type ShellHealth = 'checking' | 'ready' | 'unavailable'
 
 export function compactModelName(model: string | null | undefined): string {
@@ -10,4 +12,49 @@ export function shellHealthLabel(api: ShellHealth, database: ShellHealth): strin
   if (api === 'unavailable' || database === 'unavailable') return 'System issue'
   if (api === 'checking' || database === 'checking') return 'Checking system'
   return 'System ready'
+}
+
+type RuntimeRow = { label: string; value: string }
+
+const runtimeAbsence: Record<Exclude<ProviderRuntime['status'], 'available'>, string> = {
+  unsupported: 'not reported by this server',
+  unavailable: 'statistics unavailable',
+  invalid: 'statistics rejected',
+}
+
+/** System-status rows for TensorFold's live server view (advisory; not the agent's status). */
+export function providerRuntimeRows(
+  runtime: ProviderRuntime,
+  formatTime: (iso: string) => string = (iso) => new Date(iso).toLocaleTimeString(),
+): RuntimeRow[] {
+  if (runtime.status !== 'available') return [{ label: 'Provider server', value: runtimeAbsence[runtime.status] }]
+  const server = [runtime.serverVersion ?? 'version unknown', runtime.backend]
+  if (runtime.startedAt) server.push(`started ${formatTime(runtime.startedAt)}`)
+  const rows: RuntimeRow[] = [{ label: 'Provider server', value: server.filter(Boolean).join(' · ') }]
+  const load: string[] = []
+  if (runtime.requestsRunning !== null)
+    load.push(runtime.lanes === null ? `${runtime.requestsRunning} running`
+      : `${runtime.requestsRunning}/${runtime.lanes} lanes busy`)
+  if (runtime.requestsWaiting !== null) load.push(`${runtime.requestsWaiting} waiting`)
+  if (runtime.heldForMemory) load.push('held for memory')
+  load.push(`as of ${formatTime(runtime.observedAt)}`)
+  rows.push({ label: 'Provider load', value: load.join(' · ') })
+  const memory: string[] = []
+  if (runtime.kvUsageRatio !== null) memory.push(`${Math.round(runtime.kvUsageRatio * 100)}% used`)
+  if (runtime.kvFreeTokensEstimate !== null) memory.push(`~${runtime.kvFreeTokensEstimate.toLocaleString()} tokens free`)
+  if (memory.length > 0) rows.push({ label: 'KV memory', value: memory.join(' · ') })
+  const cache: string[] = []
+  if (runtime.prefixCacheEntries !== null)
+    cache.push(runtime.prefixCacheCapacity === null ? `${runtime.prefixCacheEntries} entries`
+      : `${runtime.prefixCacheEntries} / ${runtime.prefixCacheCapacity} entries`)
+  if (runtime.prefixCacheTokens !== null) cache.push(`${runtime.prefixCacheTokens.toLocaleString()} tokens`)
+  if (cache.length > 0) rows.push({ label: 'Prefix cache', value: cache.join(' · ') })
+  const loadKnown = runtime.requestsInFlight !== null || runtime.requestsRunning !== null
+    || runtime.requestsWaiting !== null || runtime.heldForMemory !== null
+  rows.push({
+    label: 'Background work',
+    value: runtime.backgroundDeferral !== null ? `deferred · ${runtime.backgroundDeferral}`
+      : loadKnown ? 'admitted' : 'not load-gated',
+  })
+  return rows
 }

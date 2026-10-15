@@ -1,7 +1,7 @@
 import { memo, type KeyboardEvent } from 'react'
 import type { Agent, CurrentUser, Health, ProviderStatus } from './appTypes.ts'
 import { notificationText, type HarnessNotification } from './notifications.ts'
-import { compactModelName, shellHealthLabel } from './shellStatus.ts'
+import { compactModelName, providerRuntimeRows, shellHealthLabel } from './shellStatus.ts'
 import type { summarizeUnsentWork } from './unsentWork.ts'
 import { workspaceViewIds, workspaceViews, type WorkspaceViewId } from './viewArchitecture.ts'
 import { ConfirmButton } from './AppPrimitives.tsx'
@@ -17,6 +17,8 @@ type ShellHeaderProps = {
   providerStatus: ProviderStatus | null
   currentUser: CurrentUser | null
   selectView: (view: WorkspaceViewId) => void
+  /** Opening the status menu rereads provider status, whose server load is volatile. */
+  refreshProviderStatus: () => void
 }
 
 /** Escape closes the open status disclosure and returns focus to its summary. */
@@ -31,6 +33,7 @@ function closeStatusOnEscape(event: KeyboardEvent<HTMLDetailsElement>) {
 /** Brand, primary navigation and the system status menu. */
 export const ShellHeader = memo(function ShellHeader({
   activeView, pendingQuestionCount, apiStatus, databaseStatus, providerStatus, currentUser, selectView,
+  refreshProviderStatus,
 }: ShellHeaderProps) {
   return (
     <header className="topbar">
@@ -52,7 +55,8 @@ export const ShellHeader = memo(function ShellHeader({
           </button>
         ))}
       </nav>
-      <details className="system-status" onKeyDown={closeStatusOnEscape}>
+      <details className="system-status" onKeyDown={closeStatusOnEscape}
+        onToggle={(event) => { if (event.currentTarget.open) refreshProviderStatus() }}>
         <summary>
           {/* Narrow layouts hide the summary's spans and model; this name stays. */}
           <small className="visually-hidden">System status: </small>
@@ -75,6 +79,8 @@ export const ShellHeader = memo(function ShellHeader({
           <div><dt>Compatibility</dt><dd>{providerStatus?.compatibilityStatus ?? 'checking'}</dd></div>
           <div><dt>Context headroom</dt><dd>{providerStatus ? providerStatus.reservedCompletionTokens.toLocaleString() : 'checking'}</dd></div>
           <div><dt>Exact count</dt><dd>{providerStatus?.exactPromptCountingStatus ?? 'checking'}</dd></div>
+          {providerStatus?.providerRuntime && providerRuntimeRows(providerStatus.providerRuntime).map((row) =>
+            <div key={row.label}><dt>{row.label}</dt><dd>{row.value}</dd></div>)}
           <div><dt>User</dt><dd>{currentUser?.displayName ?? 'checking'}</dd></div>
         </dl>
       </details>
