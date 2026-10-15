@@ -937,6 +937,20 @@ internal sealed partial class MemoryEditQueue
               AND status = 'processing' AND lease_id = @lease_id;
             """, cancellationToken);
 
+    // Provider-load deferral is not evidence about the requests either: the whole
+    // lease returns to pending for a later recheck without an attempt or an error.
+    internal Task<bool> DeferBatchAsync(
+        IReadOnlyList<MemoryEditRequest> requests,
+        TimeSpan delay,
+        CancellationToken cancellationToken = default) =>
+        TransitionBatchAsync(requests, null, """
+            UPDATE memory_write_candidates
+            SET status = 'pending', locked_at = NULL, lease_id = NULL,
+                available_at = clock_timestamp() + @delay, updated_at = clock_timestamp()
+            WHERE id = ANY(@ids) AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id;
+            """, cancellationToken, delay: delay);
+
     internal Task<bool> FailBatchAsync(
         IReadOnlyList<MemoryEditRequest> requests,
         string error,
@@ -955,7 +969,8 @@ internal sealed partial class MemoryEditQueue
         string? error,
         string sql,
         CancellationToken cancellationToken,
-        int? maximumAttempts = null)
+        int? maximumAttempts = null,
+        TimeSpan? delay = null)
     {
         if (requests.Count == 0) return true;
         if (!TryGetBatchScope(requests, out var first, out var ids)) return false;
@@ -969,6 +984,8 @@ internal sealed partial class MemoryEditQueue
         command.Parameters.AddWithValue("lease_id", first.LeaseId);
         if (maximumAttempts is not null)
             command.Parameters.AddWithValue("maximum_attempts", maximumAttempts.Value);
+        if (delay is not null)
+            command.Parameters.AddWithValue("delay", delay.Value);
         if (error is not null)
             command.Parameters.AddWithValue("error", TextBounds.BoundDiagnostic(error, 1_000));
         var transitioned = await command.ExecuteNonQueryAsync(cancellationToken);

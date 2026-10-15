@@ -25,13 +25,17 @@ internal sealed class GoalLedgerPendingWorker(
     RuntimeRecoveryReadiness runtimeReadiness,
     GoalLedgerObserver observer,
     TimeProvider timeProvider,
-    ILogger<GoalLedgerPendingWorker> logger) : BackgroundService
+    ILogger<GoalLedgerPendingWorker> logger,
+    IProviderRegistryReader? providerRegistry = null,
+    BackgroundProviderLoadGate? loadGate = null) : BackgroundService
 {
     private readonly string connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException("Required PostgreSQL connection string is missing.");
     // A cursor provides fair rotation without a second durable queue. Generations
     // remain authoritative; restart can safely begin the rotation again.
     private Guid afterScope;
+    // The last selection waited for provider load; the loop rechecks later.
+    private bool loadDeferred;
 
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
@@ -47,7 +51,8 @@ internal sealed class GoalLedgerPendingWorker(
                     var progressed = await ProcessOneAsync(stoppingToken);
                     failureDelay = TimeSpan.FromSeconds(2);
                     if (progressed) await Task.Yield();
-                    else await Task.Delay(TimeSpan.FromSeconds(2), timeProvider, stoppingToken);
+                    else await Task.Delay(loadDeferred ? BackgroundProviderLoadGate.RecheckDelay
+                        : TimeSpan.FromSeconds(2), timeProvider, stoppingToken);
                 }
                 catch (Exception exception) when (exception is NpgsqlException or TimeoutException)
                 {
@@ -63,6 +68,7 @@ internal sealed class GoalLedgerPendingWorker(
 
     internal async Task<bool> ProcessOneAsync(CancellationToken token)
     {
+        loadDeferred = false;
         if (!await observer.EnabledAsync(token)) return false;
         var work = await ReadPendingAsync(connectionString, afterScope, token);
         if (work is null)
@@ -71,6 +77,15 @@ internal sealed class GoalLedgerPendingWorker(
             return false;
         }
         afterScope = work.Scope;
+        // Idle-conversation observation is discretionary: its durable evidence stays
+        // pending while the provider is busy. Run-time observation is not gated.
+        if (loadGate is not null && providerRegistry is not null
+            && await providerRegistry.GetDefaultGoalLedgerAsync(work.Owner, token) is { Enabled: true } provider
+            && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.GoalLedger, token))
+        {
+            loadDeferred = true;
+            return false;
+        }
         try
         {
             await observer.ObservePendingAsync(work, token);

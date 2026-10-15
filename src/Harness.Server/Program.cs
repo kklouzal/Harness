@@ -75,6 +75,7 @@ builder.Services.AddSingleton<ThinkingControlDiscovery>();
 builder.Services.AddSingleton<OpenAiCompatibleContextService>();
 builder.Services.AddSingleton<TensorFoldContextService>();
 builder.Services.AddSingleton<TensorFoldServerStatsReader>();
+builder.Services.AddSingleton<BackgroundProviderLoadGate>();
 builder.Services.AddSingleton<LlamaCppRequestSlotResolver>();
 builder.Services.AddSingleton<OpenAiChatTransport>();
 builder.Services.AddSingleton<OpenAiEmbeddingTransport>();

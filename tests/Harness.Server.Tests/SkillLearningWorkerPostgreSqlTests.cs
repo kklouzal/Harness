@@ -606,6 +606,73 @@ public sealed class SkillLearningWorkerPostgreSqlTests
         }
     }
 
+    // While TensorFold reports load, learning defers like foreground pressure does:
+    // no call receipt, no consumed attempt, rechecked after the gate's delay.
+    [PostgreSqlFact]
+    public async Task TensorFoldLoadDefersLearningWithoutACallAndIdleLoadResumesIt()
+    {
+        var cs = PostgreSqlFactAttribute.ConnectionString!;
+        var config = PostgresTestSupport.Configuration(cs, $"skill-load-{Guid.NewGuid():N}", "Skill load test");
+        var owner = await DatabaseInitializer.InitializeAsync(config);
+        var ct = TestContext.Current.CancellationToken;
+        var agent = Guid.NewGuid(); var conversation = Guid.NewGuid(); var message = Guid.NewGuid();
+        try
+        {
+            await using var connection = new NpgsqlConnection(cs);
+            await connection.OpenAsync(ct);
+            await using (var seed = new NpgsqlCommand("""
+                INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Skill load','');
+                INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Skill load');
+                INSERT INTO messages(id,conversation_id,role,content) VALUES(@message,@conversation,'user','The archive member validation and extraction passed an independent readback.');
+                """, connection))
+            {
+                seed.Parameters.AddWithValue("agent", agent); seed.Parameters.AddWithValue("owner", owner.Id);
+                seed.Parameters.AddWithValue("conversation", conversation); seed.Parameters.AddWithValue("message", message);
+                await seed.ExecuteNonQueryAsync(ct);
+            }
+            var catalog = new SkillStore(cs); var store = new SkillLearningStore(config, catalog);
+            await catalog.SetModeAsync(owner.Id, SkillMode.Shadow, ct);
+            await store.RequestHistoryAsync(owner.Id, agent, ct);
+            var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(config).GetDefaultChatAsync(owner.Id, ct)) with
+            { Type = ProviderTypes.TensorFold, BaseUrl = new Uri("http://tensorfold.invalid/v1/"), RequestTimeout = TimeSpan.FromSeconds(5) };
+            var plugin = new LearningPlugin(provider.Type, false, message, false, false, false, null, false, null, false, false, false);
+            var snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":1,"requests_waiting":0}}""";
+            var clock = new TensorFoldServerStatsTests.ManualClock();
+            var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(snapshot));
+            var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
+                NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
+            using var worker = new SkillLearningWorker(store, catalog, new Registry(provider), new ProviderAdapterCatalog([plugin]),
+                new DatabaseInitializationReadiness(), new RuntimeRecoveryReadiness(), new SkillProviderActivity(),
+                NullLogger<SkillLearningWorker>.Instance, loadGate: gate);
+
+            Assert.True(await worker.ProcessOneAsync(ct));
+            Assert.Equal(0, plugin.Calls);
+            await using (var deferred = new NpgsqlCommand("""
+                SELECT j.attempts,j.available_at>clock_timestamp()+interval '20 seconds',
+                    (SELECT count(*) FROM skill_learning_calls c WHERE c.job_id=j.id)
+                FROM skill_learning_jobs j JOIN execution_scopes s ON s.id=j.scope_id WHERE s.conversation_id=@conversation;
+                """, connection))
+            {
+                deferred.Parameters.AddWithValue("conversation", conversation);
+                await using var reader = await deferred.ExecuteReaderAsync(ct);
+                Assert.True(await reader.ReadAsync(ct));
+                Assert.Equal(0, reader.GetInt32(0));
+                Assert.True(reader.GetBoolean(1));
+                Assert.Equal(0, reader.GetInt64(2));
+                Assert.False(await reader.ReadAsync(ct));
+            }
+            Assert.Equal(["/v1/stats"], stats.Paths);
+
+            await using (var available = new NpgsqlCommand("UPDATE skill_learning_jobs SET available_at=clock_timestamp() WHERE scope_id IN (SELECT id FROM execution_scopes WHERE conversation_id=@conversation)", connection))
+            { available.Parameters.AddWithValue("conversation", conversation); await available.ExecuteNonQueryAsync(ct); }
+            snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":0}}""";
+            clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+            Assert.True(await worker.ProcessOneAsync(ct));
+            Assert.Equal(1, plugin.Calls);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(cs, owner.Id); }
+    }
+
     private sealed class Registry(ProviderConfig provider) : IProviderRegistryReader
     {
         public Task<ProviderConfig?> GetAsync(Guid ownerUserId, Guid providerId, CancellationToken cancellationToken) => Task.FromResult<ProviderConfig?>(provider);

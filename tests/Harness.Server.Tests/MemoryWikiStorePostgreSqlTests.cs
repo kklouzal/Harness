@@ -1228,10 +1228,11 @@ public sealed class MemoryWikiStorePostgreSqlTests
         MemoryEditQueue queue,
         MemoryWikiStore store,
         Guid ownerId,
-        HttpMessageHandler handler, int maxAdmittedRequests = 5, bool fixtureAnswersMeasurement = true)
+        HttpMessageHandler handler, int maxAdmittedRequests = 5, bool fixtureAnswersMeasurement = true,
+        string providerType = ProviderTypes.Vllm, BackgroundProviderLoadGate? loadGate = null)
     {
         var provider = new ProviderConfig(
-            Guid.NewGuid(), ownerId, "Curator", ProviderTypes.Vllm,
+            Guid.NewGuid(), ownerId, "Curator", providerType,
             new Uri("http://provider.invalid/"), "test-model", TimeSpan.FromSeconds(5), true, 0, ConfigurationJson: ThinkingTestConfiguration.QualifiedVllm());
         // Without the fixture, the supplied handler also owns metadata/tokenize.
         var factory = new HttpClientFactory(fixtureAnswersMeasurement
@@ -1243,18 +1244,71 @@ public sealed class MemoryWikiStorePostgreSqlTests
         var embeddings = new OpenAiEmbeddingTransport(factory);
         var adapters = new ProviderAdapterCatalog([
             new LlamaCppProviderAdapter(contextService, statusProbe, transport, embeddings),
-            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings)]);
+            new VllmProviderAdapter(contextService, statusProbe, transport, embeddings),
+            new TensorFoldProviderAdapter(new TensorFoldContextService(contextService,
+                ThinkingTestConfiguration.UnavailableMetadata()), statusProbe, transport)]);
         var registry = new StaticProviderRegistryReader(provider);
         var maintenanceStore = new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!);
         var maintenance = new MemoryMaintenanceCoordinator(
             maintenanceStore, registry, adapters,
-            NullLogger<MemoryMaintenanceCoordinator>.Instance);
+            NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);
         return new MemoryCuratorWorker(
             queue, store,
             new MemoryStore(PostgreSqlFactAttribute.ConnectionString!, registry, adapters),
             registry, adapters,
             new DatabaseInitializationReadiness(), maintenance,
-            NullLogger<MemoryCuratorWorker>.Instance);
+            NullLogger<MemoryCuratorWorker>.Instance, loadGate: loadGate);
+    }
+
+    // While TensorFold reports load, the claimed batch returns to pending for a
+    // later recheck: no provider request, attempt, error or outcome, and the sweep
+    // stops instead of claiming and deferring every other batch.
+    [PostgreSqlFact]
+    public async Task TensorFoldLoadDefersACuratorBatchWithoutAnAttemptOrError()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"memory-worker-load-{Guid.NewGuid():N}", "Memory Worker Load"));
+        var agents = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        try
+        {
+            foreach (var agent in agents) await InsertAgent(connectionString, owner.Id, agent, $"load-{agent:N}");
+            var store = new MemoryWikiStore(connectionString);
+            var queue = new MemoryEditQueue(connectionString);
+            foreach (var agent in agents) await queue.EnqueueAsync(owner.Id, agent, MemoryEditAction.Remember, "candidate");
+            var handler = new DelegateHandler((request, _) =>
+                throw new InvalidOperationException($"No provider request is expected: {request.RequestUri}"));
+            var clock = new TensorFoldServerStatsTests.ManualClock();
+            var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(
+                """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":4,"requests_waiting":0}}"""));
+            var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
+                NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
+
+            Assert.Equal(0, await CreateWorker(queue, store, owner.Id, handler,
+                providerType: ProviderTypes.TensorFold, loadGate: gate).ProcessAvailableAsync());
+
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT count(*) FILTER (WHERE status='pending' AND attempts=0 AND unavailable_attempts=0
+                        AND last_error IS NULL AND lease_id IS NULL AND locked_at IS NULL
+                        AND available_at > clock_timestamp() + interval '20 seconds'),
+                    count(*) FILTER (WHERE status='pending' AND available_at <= clock_timestamp()),
+                    count(*)
+                FROM memory_write_candidates WHERE owner_user_id=@owner;
+                """, connection);
+            command.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal(1L, reader.GetInt64(0));
+            Assert.Equal(1L, reader.GetInt64(1));
+            Assert.Equal(2L, reader.GetInt64(2));
+            Assert.Equal(["/v1/stats"], stats.Paths);
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
     }
 
     private static HttpResponseMessage CuratorResponse(object decision, JsonElement source, string[]? represented = null)

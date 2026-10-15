@@ -13,7 +13,8 @@ internal sealed class MemoryCuratorWorker(
     MemoryMaintenanceCoordinator maintenance,
     ILogger<MemoryCuratorWorker> logger,
     MemoryWikiWakeSignal? wakeSignal = null,
-    IRuntimeSettingsAccessor? runtimeSettings = null) : BackgroundService
+    IRuntimeSettingsAccessor? runtimeSettings = null,
+    BackgroundProviderLoadGate? loadGate = null) : BackgroundService
 {
     internal const int BatchSize = 5;
     internal const int MaxBatchesPerSweep = 8;
@@ -89,12 +90,15 @@ internal sealed class MemoryCuratorWorker(
         {
             var requests = await queue.ClaimBatchAsync(BatchSize, cancellationToken);
             if (requests.Count == 0) break;
-            processed += await ProcessBatchAsync(requests, cancellationToken);
+            var (count, loadDeferred) = await ProcessBatchAsync(requests, cancellationToken);
+            processed += count;
+            // The provider is busy; later batches would only be claimed and deferred.
+            if (loadDeferred) break;
         }
         return processed;
     }
 
-    private async Task<int> ProcessBatchAsync(
+    private async Task<(int Processed, bool LoadDeferred)> ProcessBatchAsync(
         IReadOnlyList<MemoryEditQueue.MemoryEditRequest> requests,
         CancellationToken cancellationToken)
     {
@@ -148,6 +152,15 @@ internal sealed class MemoryCuratorWorker(
                     leaseId, requests.Select(request => request.Id).ToArray());
             throw;
         }
+        catch (ProviderLoadDeferredException)
+        {
+            // Not a failure: no attempt, error or outcome is recorded for the requests.
+            if (!await queue.DeferBatchAsync(requests, BackgroundProviderLoadGate.RecheckDelay, cancellationToken)
+                && logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation("Memory curator load deferral was stale for lease {LeaseId} and requests {RequestIds}",
+                    leaseId, requests.Select(request => request.Id).ToArray());
+            return (0, true);
+        }
         catch (Exception exception)
         {
             var category = FailureCategory(exception);
@@ -161,7 +174,7 @@ internal sealed class MemoryCuratorWorker(
             await TransitionFailedBatchAsync(requests, diagnostic, cancellationToken,
                 environmental: category == ProviderUnavailableCategory);
         }
-        return requests.Count;
+        return (requests.Count, false);
     }
 
     private async Task TransitionFailedBatchAsync(
@@ -200,6 +213,9 @@ internal sealed class MemoryCuratorWorker(
             || !providerAdapters.TryResolveCapability<IProviderTextCompletionCapability>(
                 provider.Type, out _))
             throw new CuratorProviderUnavailableException("Configured memory curator provider was unavailable.");
+        if (loadGate is not null
+            && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.MemoryCuration, cancellationToken))
+            throw new ProviderLoadDeferredException();
 
         using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         // A complete attempt (including one context expansion and one repair)

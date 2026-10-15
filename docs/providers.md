@@ -282,6 +282,33 @@ authoritative. They are volatile operator state: Harness neither stores them nor
 the agent's runtime status block. The System status menu shows them for the default chat
 provider and rereads provider status each time the menu opens, with the time of the reading.
 
+### Background admission
+
+Autonomous background work checks its TensorFold provider's load just before it dispatches:
+skill learning (each stage job), goal observation of idle conversations, memory curation
+(each claimed batch), and memory maintenance (each Dreaming or consolidation quantum,
+including a consolidation's embedding refresh). Work that a run or a person is waiting for
+is never gated: conversation turns, subagent turns, goal observation and compaction inside a
+run, and manual compaction.
+
+TensorFold counts as busy when its statistics report any request in flight, running or
+waiting, a request held for memory, or as many running requests as lanes. Its schema does not
+separate foreground from background requests, so every request counts, including Harness's
+own background work and other clients'. Any other provider type, a server without statistics,
+an unusable reading, or a reading without load fields admits the work, exactly as before.
+
+A busy reading defers the job without consuming an attempt or recording an error: skill
+learning and memory curation return the job or batch to pending for 30 seconds, a maintenance
+run is released for 30 seconds, and the goal worker leaves the evidence pending and waits 30
+seconds before its next selection. Deferral is bounded per TensorFold server and workload: once
+a workload has been deferred continuously for 10 minutes, one job is admitted anyway and the
+window restarts, so each workload still dispatches at least one job per 10 minutes under
+sustained load. That job carries `priority: "background"`, so TensorFold still serves
+foreground requests first. A gap of more than 2 minutes without a deferral ends the window.
+The log records when deferral of a workload starts, when it resumes (with the time deferred),
+and each bounded admission (a warning), not every recheck. The 10-minute bound is a policy
+choice, not a measured throughput limit; the reading it acts on can be up to 2 seconds old.
+
 ## Native Codex
 
 The shipped image pins `codex-cli 0.162.1`; authenticate through the supported provider UI and persist its private state. One authenticated app-server process is shared and kept warm, with thread-scoped routing for concurrent conversations. New threads receive developer instructions, dynamic tools and the appropriate canonical history; an established thread resumes with its new input rather than receiving the whole transcript again.

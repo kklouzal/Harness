@@ -56,6 +56,40 @@ public sealed class GoalLedgerDynamicWorkerTests
         Assert.Equal(1L, await fixture.SucceededAsync(token));
     }
 
+    // Idle-conversation observation is discretionary: while TensorFold reports load
+    // its evidence stays pending, with no provider call and no held attempt.
+    [PostgreSqlFact]
+    public async Task TensorFoldLoadKeepsIdleEvidencePendingUntilTheProviderIsIdle()
+    {
+        await using var fixture = await Fixture.CreateAsync(ProviderTypes.TensorFold);
+        var snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":1}}""";
+        var clock = new TensorFoldServerStatsTests.ManualClock();
+        var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(snapshot));
+        var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
+            NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
+        var runtime = new MutableRuntimeSettingsAccessor
+        {
+            Value = new(4096, 900, 3600, 3, 4096, 8192, 0, GoalLedgerMode: "active")
+        };
+        using var worker = fixture.CreateWorker(runtime, TimeProvider.System, gate);
+        var token = TestContext.Current.CancellationToken;
+        var original = Assert.IsType<GoalLedgerPendingWork>(await fixture.PendingAsync(token));
+
+        Assert.False(await worker.ProcessOneAsync(token));
+        Assert.Equal(0, fixture.Plugin.Calls);
+        Assert.Equal(original, await fixture.PendingAsync(token));
+        Assert.Equal("No attempts", await fixture.AttemptDiagnosticsAsync(token));
+
+        snapshot = """{"schema_version":1,"limits":{"lanes":4},"load":{"requests_running":0,"requests_waiting":0}}""";
+        clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+        // Fair cursor rotation wraps before revisiting the same scope.
+        Assert.False(await worker.ProcessOneAsync(token));
+        Assert.True(await worker.ProcessOneAsync(token));
+        Assert.True(fixture.Plugin.Calls == 1, await fixture.AttemptDiagnosticsAsync(token));
+        Assert.Null(await fixture.PendingAsync(token));
+        Assert.Equal(2, stats.Paths.Count);
+    }
+
     private static async Task WaitUntil(Func<Task<bool>> condition, CancellationToken token)
     {
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -81,7 +115,7 @@ public sealed class GoalLedgerDynamicWorkerTests
     {
         internal readonly CompletionPlugin Plugin = new(provider.Type);
         private readonly AssistantDeltaBroadcaster broadcaster = new();
-        internal static async Task<Fixture> CreateAsync()
+        internal static async Task<Fixture> CreateAsync(string? providerType = null)
         {
             var schema = "goal_dynamic_" + Guid.NewGuid().ToString("N");
             var cs = new NpgsqlConnectionStringBuilder(PostgreSqlFactAttribute.ConnectionString!) { SearchPath = schema }.ConnectionString;
@@ -95,9 +129,11 @@ public sealed class GoalLedgerDynamicWorkerTests
                 var owner = await DatabaseInitializer.InitializeAsync(configuration);
                 var provider = Assert.IsType<ProviderConfig>(await new ProviderRegistryStore(configuration)
                     .GetDefaultChatAsync(owner.Id, TestContext.Current.CancellationToken));
+                if (providerType is not null) provider = provider with { Type = providerType };
                 await using var isolated = new NpgsqlConnection(cs);
                 await isolated.OpenAsync(TestContext.Current.CancellationToken);
                 await using var insert = new NpgsqlCommand("""
+                    UPDATE providers SET type=@type WHERE id=@provider;
                     UPDATE provider_defaults SET default_goal_ledger_provider_id=@provider WHERE owner_user_id=@owner;
                     INSERT INTO agents(id,owner_user_id,name,system_prompt) VALUES(@agent,@owner,'Dynamic worker','Keep goals.');
                     INSERT INTO conversations(id,owner_user_id,agent_id,title) VALUES(@conversation,@owner,@agent,'Existing pending work');
@@ -105,6 +141,7 @@ public sealed class GoalLedgerDynamicWorkerTests
                     VALUES(gen_random_uuid(),@owner,@conversation,'user','Implement the requested feature.');
                     """, isolated);
                 insert.Parameters.AddWithValue("provider", provider.Id);
+                insert.Parameters.AddWithValue("type", provider.Type);
                 insert.Parameters.AddWithValue("owner", owner.Id);
                 insert.Parameters.AddWithValue("agent", Guid.NewGuid());
                 insert.Parameters.AddWithValue("conversation", Guid.NewGuid());
@@ -118,14 +155,16 @@ public sealed class GoalLedgerDynamicWorkerTests
                 throw;
             }
         }
-        internal GoalLedgerPendingWorker CreateWorker(IRuntimeSettingsAccessor runtime, TimeProvider time)
+        internal GoalLedgerPendingWorker CreateWorker(IRuntimeSettingsAccessor runtime, TimeProvider time,
+            BackgroundProviderLoadGate? gate = null)
         {
             var database = new DatabaseInitializationReadiness(); database.MarkReady();
             var readiness = new RuntimeRecoveryReadiness(); readiness.MarkRunsRecovered(); readiness.MarkJobsRecovered();
             var observer = new GoalLedgerObserver(new(GoalLedgerRolloutMode.Disabled, new HashSet<Guid>(), new HashSet<Guid>()),
                 new(configuration), new Registry(provider), new([Plugin]), broadcaster,
                 NullLogger<GoalLedgerObserver>.Instance, runtime);
-            return new(configuration, database, readiness, observer, time, NullLogger<GoalLedgerPendingWorker>.Instance);
+            return new(configuration, database, readiness, observer, time, NullLogger<GoalLedgerPendingWorker>.Instance,
+                new Registry(provider), gate);
         }
         internal Task<GoalLedgerPendingWork?> PendingAsync(CancellationToken token) =>
             GoalLedgerPendingWorker.ReadPendingAsync(connectionString, Guid.Empty, token);

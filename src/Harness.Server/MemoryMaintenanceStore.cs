@@ -1590,6 +1590,25 @@ internal sealed partial class MemoryMaintenanceStore
               AND status = 'processing' AND lease_id = @lease_id;
             """, cancellationToken);
 
+    // Provider-load deferral is not a failure: the run returns to pending for a
+    // later recheck without consuming an attempt.
+    internal async Task<bool> DeferAsync(MaintenanceRun run, TimeSpan delay,
+        CancellationToken cancellationToken = default)
+    {
+        await using var connection = new NpgsqlConnection(_connectionString);
+        await connection.OpenAsync(cancellationToken);
+        await using var command = new NpgsqlCommand("""
+            UPDATE memory_maintenance_runs
+            SET status = 'pending', available_at = clock_timestamp() + @delay, locked_at = NULL,
+                lease_id = NULL, updated_at = clock_timestamp()
+            WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
+              AND status = 'processing' AND lease_id = @lease_id;
+            """, connection);
+        AddScopeParameters(command, run);
+        command.Parameters.AddWithValue("delay", delay);
+        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
+    }
+
     internal Task<bool> CloseExhaustedConsolidationWindowAsync(
         MaintenanceRun run,
         CancellationToken cancellationToken = default) =>

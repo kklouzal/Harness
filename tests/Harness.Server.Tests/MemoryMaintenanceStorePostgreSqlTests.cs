@@ -12,6 +12,62 @@ namespace Harness.Server.Tests;
 
 public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 {
+    // While the curator's TensorFold reports load, a claimed quantum returns its run
+    // to pending for a later recheck without an attempt or any provider request.
+    [PostgreSqlFact]
+    public async Task TensorFoldLoadDefersAMaintenanceRunWithoutAnAttempt()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"maintenance-load-{Guid.NewGuid():N}", "Maintenance Load"));
+        try
+        {
+            using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            using var response = await client.PostAsJsonAsync(
+                $"/api/conversations/{conversation.Id}/messages",
+                new { content = "I always use dark mode." });
+            var message = (await response.Content.ReadFromJsonAsync<MessageResponse>())!;
+            await AgeMessageAsync(connectionString, message.Id,
+                MemoryMaintenanceStore.IdleTailDelay + TimeSpan.FromHours(1));
+            var clock = new TensorFoldServerStatsTests.ManualClock();
+            var stats = new TensorFoldServerStatsTests.Handler(_ => TensorFoldServerStatsTests.Json(
+                """{"schema_version":1,"load":{"requests_running":0,"requests_waiting":0,"held_for_memory":true}}"""));
+            var gate = new BackgroundProviderLoadGate(new TensorFoldServerStatsReader(stats,
+                NullLogger<TensorFoldServerStatsReader>.Instance, clock), NullLogger<BackgroundProviderLoadGate>.Instance, clock);
+            var coordinator = Coordinator(owner.Id, request =>
+                throw new InvalidOperationException($"No provider request is expected: {request.RequestUri}"),
+                providerType: ProviderTypes.TensorFold, loadGate: gate);
+
+            var result = await coordinator.ProcessOneAsync();
+
+            Assert.False(result.Claimed);
+            Assert.False(result.GeneratedCandidates);
+            Assert.Equal(["/v1/stats"], stats.Paths);
+            await using var connection = new NpgsqlConnection(connectionString);
+            await connection.OpenAsync();
+            await using var command = new NpgsqlCommand("""
+                SELECT status, attempts, lease_id IS NULL AND locked_at IS NULL,
+                    available_at > clock_timestamp() + interval '20 seconds', provider_calls
+                FROM memory_maintenance_runs WHERE owner_user_id=@owner AND kind='dream';
+                """, connection);
+            command.Parameters.AddWithValue("owner", owner.Id);
+            await using var reader = await command.ExecuteReaderAsync();
+            Assert.True(await reader.ReadAsync());
+            Assert.Equal("pending", reader.GetString(0));
+            Assert.Equal(0, reader.GetInt32(1));
+            Assert.True(reader.GetBoolean(2));
+            Assert.True(reader.GetBoolean(3));
+            Assert.Equal(0, reader.GetInt32(4));
+            Assert.False(await reader.ReadAsync());
+        }
+        finally
+        {
+            await PostgresTestSupport.DeleteUsers(connectionString, owner.Id);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task CoordinatorDreamsThroughExactProviderContractAndPersistsEvidence()
     {
@@ -2724,7 +2780,8 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         Guid ownerId,
         Func<HttpRequestMessage, Task<HttpResponseMessage>> response,
         bool useEmbeddingProvider = false, ProviderConfig? embeddingSnapshot = null,
-        ILogger<MemoryMaintenanceCoordinator>? logger = null, string providerType = ProviderTypes.Vllm)
+        ILogger<MemoryMaintenanceCoordinator>? logger = null, string providerType = ProviderTypes.Vllm,
+        BackgroundProviderLoadGate? loadGate = null)
     {
         var provider = new ProviderConfig(
             Guid.NewGuid(), ownerId, "Maintenance", providerType,
@@ -2745,7 +2802,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
         return new MemoryMaintenanceCoordinator(
             new MemoryMaintenanceStore(PostgreSqlFactAttribute.ConnectionString!),
             new TestProviderRegistry(provider, useEmbeddingProvider, embeddingSnapshot), adapters,
-            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance);
+            logger ?? NullLogger<MemoryMaintenanceCoordinator>.Instance, loadGate: loadGate);
     }
 
     private static HttpResponseMessage Admission(HttpRequestMessage request)

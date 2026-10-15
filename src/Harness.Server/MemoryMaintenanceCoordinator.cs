@@ -9,7 +9,8 @@ internal sealed class MemoryMaintenanceCoordinator(
     IProviderRegistryReader providerRegistry,
     ProviderAdapterCatalog providerAdapters,
     ILogger<MemoryMaintenanceCoordinator> logger,
-    IRuntimeSettingsAccessor? runtimeSettings = null)
+    IRuntimeSettingsAccessor? runtimeSettings = null,
+    BackgroundProviderLoadGate? loadGate = null)
 {
     private long nextScheduleScanTicks;
     private long scheduleGeneration;
@@ -78,6 +79,18 @@ internal sealed class MemoryMaintenanceCoordinator(
         if (run is null) return new MaintenanceWorkResult(false, false);
         try
         {
+            // A quantum's model calls use the memory-curator provider. Deferral for its
+            // load returns the run unchanged; a missing provider keeps its usual handling.
+            if (loadGate is not null
+                && await providerRegistry.GetDefaultMemoryCuratorAsync(run.OwnerUserId, cancellationToken)
+                    is { Enabled: true } curator
+                && !await loadGate.TryAdmitAsync(curator, BackgroundProviderWorkload.MemoryMaintenance, cancellationToken))
+            {
+                if (!await store.DeferAsync(run, BackgroundProviderLoadGate.RecheckDelay, cancellationToken)
+                    && logger.IsEnabled(LogLevel.Information))
+                    logger.LogInformation("Memory maintenance load deferral was stale for run {RunId}", run.Id);
+                return new MaintenanceWorkResult(false, false);
+            }
             var generatedCandidates = run.Kind == MemoryMaintenanceStore.MaintenanceKind.Dream
                 ? await ProcessDreamAsync(run, cancellationToken)
                 : await ProcessConsolidationAsync(run, cancellationToken);

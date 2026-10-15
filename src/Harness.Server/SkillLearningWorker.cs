@@ -11,7 +11,8 @@ internal sealed class SkillLearningWorker(
     RuntimeRecoveryReadiness runtimeReadiness,
     SkillProviderActivity activity,
     ILogger<SkillLearningWorker> logger,
-    IRuntimeSettingsAccessor? runtimeSettings = null) : BackgroundService
+    IRuntimeSettingsAccessor? runtimeSettings = null,
+    BackgroundProviderLoadGate? loadGate = null) : BackgroundService
 {
     // Every top-level parameter has one JSON type: XML tool-call providers (TensorFold 0.6.1's Qwen
     // parameter decoder) convert parameter text to JSON only for a single non-string type and pass
@@ -196,6 +197,14 @@ internal sealed class SkillLearningWorker(
             }
             using var admission = activity.TryBeginLearning(provider);
             if (admission is null) { await store.DeferAsync(job, token); return true; }
+            // The in-process gate sees Harness's own foreground runs; the server's
+            // reported load also covers other clients and queued work.
+            if (loadGate is not null
+                && !await loadGate.TryAdmitAsync(provider, BackgroundProviderWorkload.SkillLearning, token))
+            {
+                await store.DeferAsync(job, token);
+                return true;
+            }
             var evidence = await store.LoadEvidenceAsync(job, token);
             if (evidence is null)
             {
