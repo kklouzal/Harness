@@ -41,7 +41,6 @@ public sealed class TensorFoldServerStatsTests
             Lanes: 4, PrefixCacheCapacity: 8, RequestsInFlight: 1, RequestsRunning: 1, RequestsWaiting: 0,
             HeldForMemory: false, KvUsageRatio: 0.25, KvFreeTokensEstimate: 375,
             PrefixCacheEntries: 5, PrefixCacheTokens: 412_000), stats);
-        Assert.True(stats!.LoadKnown);
     }
 
     [Fact]
@@ -53,8 +52,7 @@ public sealed class TensorFoldServerStatsTests
 
         Assert.Equal(TensorFoldStatsAvailability.Available, availability);
         Assert.Equal(new TensorFoldServerStats(), stats);
-        Assert.False(stats!.LoadKnown);
-        Assert.Null(stats.BusyReason());
+        Assert.Null(stats!.BusyReason());
     }
 
     [Theory]
@@ -149,7 +147,7 @@ public sealed class TensorFoldServerStatsTests
         {
             Content = new StringContent("{\"error\":\"not found\"}", Encoding.UTF8, "application/json")
         });
-        var logger = new RecordingLogger();
+        var logger = new RecordingLogger<TensorFoldServerStatsReader>();
         var reader = new TensorFoldServerStatsReader(handler, logger, clock);
         var provider = TensorFoldContextServiceTests.Provider();
 
@@ -186,7 +184,7 @@ public sealed class TensorFoldServerStatsTests
             () => throw new HttpRequestException("connection refused")
         ]);
         var clock = new ManualClock();
-        var logger = new RecordingLogger();
+        var logger = new RecordingLogger<TensorFoldServerStatsReader>();
         var reader = new TensorFoldServerStatsReader(new Handler(_ => responses.Dequeue()()), logger, clock);
         var provider = TensorFoldContextServiceTests.Provider();
         var observed = new List<TensorFoldStatsAvailability>();
@@ -334,7 +332,7 @@ public sealed class TensorFoldServerStatsTests
 
     internal sealed record LogEntry(LogLevel Level, string Message);
 
-    internal sealed class RecordingLogger : ILogger<TensorFoldServerStatsReader>
+    internal sealed class RecordingLogger<T> : ILogger<T>
     {
         private readonly ConcurrentQueue<LogEntry> entries = new();
         internal IReadOnlyList<LogEntry> Entries => entries.ToArray();

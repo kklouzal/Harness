@@ -560,9 +560,9 @@ internal static class OpenAiChatStreamParser
         if (value.ValueKind != JsonValueKind.String) return null;
         string? text;
         try { text = value.GetString(); }
-        catch (InvalidOperationException) { return null; }
-        text = string.IsNullOrWhiteSpace(text) ? null : TextBounds.BoundDiagnostic(text.Trim(), maximum);
-        return string.IsNullOrWhiteSpace(text) ? null : text;
+        catch (InvalidOperationException) { return null; } // an escaped lone surrogate
+        // Trimmed text starts with a non-space character that bounding keeps.
+        return string.IsNullOrWhiteSpace(text) ? null : TextBounds.BoundDiagnostic(text.Trim(), maximum);
     }
 
     private static HarnessProviderMetrics? ParseLlamaCppMetrics(

@@ -4,7 +4,8 @@ using System.Text.Json;
 internal enum TensorFoldStatsAvailability
 {
     Available,
-    // No stats route (servers before stats v1 answer 404) or one Harness may not read.
+    // No stats route (servers before stats v1 answer 404), one Harness may not
+    // read, or a schema version Harness does not interpret.
     Unsupported,
     Unavailable,
     Invalid
@@ -31,17 +32,14 @@ internal sealed record TensorFoldServerStats(
     long? PrefixCacheEntries = null,
     long? PrefixCacheTokens = null)
 {
-    internal bool LoadKnown => RequestsInFlight is not null || RequestsRunning is not null
-        || RequestsWaiting is not null || HeldForMemory is not null;
-
-    // Background admission rule: any admitted, running or queued request, a memory
-    // hold, or no free lane is load. The schema has no foreground/background split,
-    // so every request counts, including other clients' and Harness's own.
-    // Null means idle or unknown load; the caller decides what unknown means.
+    // Background admission rule: any admitted, running or queued request or a
+    // memory hold is load (so a full set of lanes is too, since Lanes >= 1). The
+    // schema has no foreground/background split, so every request counts,
+    // including other clients' and Harness's own. Null means idle or unknown load.
     internal string? BusyReason()
     {
         if (HeldForMemory != true && RequestsWaiting is not > 0 && RequestsRunning is not > 0
-            && RequestsInFlight is not > 0 && !(Lanes is int lanes && RequestsRunning >= lanes))
+            && RequestsInFlight is not > 0)
             return null;
         var parts = new List<string>(4);
         if (RequestsInFlight is long inFlight) parts.Add($"{inFlight} in flight");
@@ -163,6 +161,7 @@ internal sealed class TensorFoldServerStatsReader(
 
     private async Task<TensorFoldStatsReading> FetchAsync(Uri root, TensorFoldStatsAvailability? previous)
     {
+        // Started under the reader's lock: leave it before any request work runs.
         await Task.Yield();
         var (availability, stats, diagnostic) = await RequestAsync(root);
         var reading = new TensorFoldStatsReading(availability, clock.GetUtcNow(), stats);
@@ -227,7 +226,8 @@ internal sealed class TensorFoldServerStatsReader(
             or OperationCanceledException or TimeoutException)
         {
             return (TensorFoldStatsAvailability.Unavailable, null,
-                exception is OperationCanceledException ? "no response within 2 s" : "unreachable");
+                exception is OperationCanceledException
+                    ? $"no response within {FetchTimeout.TotalSeconds:0} s" : "unreachable");
         }
     }
 
@@ -293,7 +293,7 @@ internal sealed class TensorFoldServerStatsReader(
         if (section is not { } parent || Optional(parent, name) is not { } value) return null;
         string? text = null;
         try { if (value.ValueKind == JsonValueKind.String) text = value.GetString(); }
-        catch (InvalidOperationException) { }
+        catch (InvalidOperationException) { } // an escaped lone surrogate: rejected below
         if (!ProviderResultContract.ValidText(text, maximum))
             throw new StatsFormatException($"invalid {name}");
         return text;

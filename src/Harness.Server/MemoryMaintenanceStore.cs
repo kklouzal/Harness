@@ -1592,22 +1592,15 @@ internal sealed partial class MemoryMaintenanceStore
 
     // Provider-load deferral is not a failure: the run returns to pending for a
     // later recheck without consuming an attempt.
-    internal async Task<bool> DeferAsync(MaintenanceRun run, TimeSpan delay,
-        CancellationToken cancellationToken = default)
-    {
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand("""
+    internal Task<bool> DeferAsync(MaintenanceRun run, TimeSpan delay,
+        CancellationToken cancellationToken = default) =>
+        TransitionAsync(run, """
             UPDATE memory_maintenance_runs
             SET status = 'pending', available_at = clock_timestamp() + @delay, locked_at = NULL,
                 lease_id = NULL, updated_at = clock_timestamp()
             WHERE id = @id AND owner_user_id = @owner_user_id AND agent_id = @agent_id
               AND status = 'processing' AND lease_id = @lease_id;
-            """, connection);
-        AddScopeParameters(command, run);
-        command.Parameters.AddWithValue("delay", delay);
-        return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
-    }
+            """, cancellationToken, delay: delay);
 
     internal Task<bool> CloseExhaustedConsolidationWindowAsync(
         MaintenanceRun run,
@@ -2208,7 +2201,8 @@ internal sealed partial class MemoryMaintenanceStore
         MaintenanceRun run,
         string sql,
         CancellationToken cancellationToken,
-        int? databasePageLimit = null)
+        int? databasePageLimit = null,
+        TimeSpan? delay = null)
     {
         await using var connection = new NpgsqlConnection(_connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -2216,6 +2210,8 @@ internal sealed partial class MemoryMaintenanceStore
         AddScopeParameters(command, run);
         if (databasePageLimit is not null)
             command.Parameters.AddWithValue("database_page_limit", databasePageLimit.Value);
+        if (delay is not null)
+            command.Parameters.AddWithValue("delay", delay.Value);
         return await command.ExecuteNonQueryAsync(cancellationToken) == 1;
     }
 

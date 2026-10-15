@@ -52,27 +52,19 @@ internal sealed class BackgroundProviderLoadGate(
         TimeSpan deferred = default;
         lock (gate)
         {
-            var open = windows.TryGetValue(key, out var window) && now - window.LastDeferredAt <= WindowGap;
-            if (!open) windows.Remove(key);
-            if (load is null)
-            {
-                decision = open ? Decision.Resumed : Decision.Admitted;
-                if (open) { windows.Remove(key); deferred = now - window!.Since; }
-            }
+            // Every outcome but a continued deferral ends the current window.
+            var open = windows.Remove(key, out var window) && now - window.LastDeferredAt <= WindowGap;
+            if (open) deferred = now - window!.Since;
+            if (load is null) decision = open ? Decision.Resumed : Decision.Admitted;
             else if (!open)
             {
                 Track(key, new(now, now));
                 decision = Decision.Deferring;
             }
-            else if (now - window!.Since >= MaximumDeferral)
-            {
-                windows.Remove(key);
-                deferred = now - window.Since;
-                decision = Decision.Bounded;
-            }
+            else if (deferred >= MaximumDeferral) decision = Decision.Bounded;
             else
             {
-                windows[key] = window with { LastDeferredAt = now };
+                windows[key] = window! with { LastDeferredAt = now };
                 decision = Decision.Deferred;
             }
         }

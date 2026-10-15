@@ -291,9 +291,9 @@ including a consolidation's embedding refresh). Work that a run or a person is w
 is never gated: conversation turns, subagent turns, goal observation and compaction inside a
 run, and manual compaction.
 
-TensorFold counts as busy when its statistics report any request in flight, running or
-waiting, a request held for memory, or as many running requests as lanes. Its schema does not
-separate foreground from background requests, so every request counts, including Harness's
+TensorFold counts as busy when its statistics report any request in flight, running or waiting,
+or a request held for memory (so a server with every lane running is busy too). Its schema does
+not separate foreground from background requests, so every request counts, including Harness's
 own background work and other clients'. Any other provider type, a server without statistics,
 an unusable reading, or a reading without load fields admits the work, exactly as before.
 

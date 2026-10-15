@@ -83,12 +83,6 @@ function skipToComposer(event: MouseEvent<HTMLAnchorElement>) {
   composer.focus()
 }
 
-/**
- * Workspace shell: bootstrap, navigation and the state shared across views
- * (agents, conversation selection, provider registry, composer session, errors
- * and notifications). Each stateful view is an always-mounted owner that
- * renders only while active, so view-local updates never re-render the shell.
- */
 /** Shown when the default provider status cannot be read. */
 const unavailableProviderStatus: ProviderStatus = {
   provider: 'unavailable',
@@ -102,6 +96,12 @@ const unavailableProviderStatus: ProviderStatus = {
   providerRuntime: null,
 }
 
+/**
+ * Workspace shell: bootstrap, navigation and the state shared across views
+ * (agents, conversation selection, provider registry, composer session, errors
+ * and notifications). Each stateful view is an always-mounted owner that
+ * renders only while active, so view-local updates never re-render the shell.
+ */
 export function App() {
   const initialNotificationRouteRef = useRef<{ agentId: string; conversationId: string } | null>((() => {
     const query = new URLSearchParams(window.location.search)
@@ -307,8 +307,9 @@ export function App() {
     return loaded
   }
 
-  // Opening the status menu rereads provider status: its server load is volatile.
-  // A newer read supersedes an older one; a failure reports the status unavailable.
+  // Bootstrap and each opening of the status menu read provider status (its server
+  // load is volatile). A newer read supersedes an older one; a failure reports the
+  // status unavailable.
   const providerStatusReadRef = useRef<AbortController | null>(null)
   const refreshProviderStatus = useCallback(() => {
     providerStatusReadRef.current?.abort()
@@ -335,9 +336,7 @@ export function App() {
       )
       .catch(() => !controller.signal.aborted && setDatabaseStatus('unavailable'))
 
-    api<unknown>('/api/provider/status', { signal: controller.signal })
-      .then((value) => setProviderStatus(decodeProviderStatus(value)))
-      .catch(() => !controller.signal.aborted && setProviderStatus(unavailableProviderStatus))
+    refreshProviderStatus()
 
     api<unknown>('/api/me', { signal: controller.signal })
       .then((value) => setCurrentUser(decodeCurrentUser(value)))

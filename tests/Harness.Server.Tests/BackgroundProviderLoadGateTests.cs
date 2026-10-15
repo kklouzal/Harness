@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using Microsoft.Extensions.Logging;
 using Xunit;
@@ -159,28 +158,18 @@ public sealed class BackgroundProviderLoadGateTests
         internal Fixture(Func<HttpRequestMessage, HttpResponseMessage>? respond)
         {
             Handler = new(respond ?? (_ => TensorFoldServerStatsTests.Json(Snapshot)));
-            Gate = new(new TensorFoldServerStatsReader(Handler, new TensorFoldServerStatsTests.RecordingLogger(), Clock),
-                GateLog, Clock);
+            Gate = new(new TensorFoldServerStatsReader(Handler,
+                new TensorFoldServerStatsTests.RecordingLogger<TensorFoldServerStatsReader>(), Clock), GateLog, Clock);
         }
 
         internal string Snapshot { get; set; } = "";
         internal TensorFoldServerStatsTests.ManualClock Clock { get; } = new();
         internal TensorFoldServerStatsTests.Handler Handler { get; }
-        internal GateLogger GateLog { get; } = new();
+        internal TensorFoldServerStatsTests.RecordingLogger<BackgroundProviderLoadGate> GateLog { get; } = new();
         internal BackgroundProviderLoadGate Gate { get; }
         internal ProviderConfig Provider { get; } = TensorFoldContextServiceTests.Provider();
 
         internal Task<bool> AdmitAsync(BackgroundProviderWorkload workload) =>
             Gate.TryAdmitAsync(Provider, workload, TestContext.Current.CancellationToken);
-    }
-
-    internal sealed class GateLogger : ILogger<BackgroundProviderLoadGate>
-    {
-        private readonly ConcurrentQueue<TensorFoldServerStatsTests.LogEntry> entries = new();
-        internal IReadOnlyList<TensorFoldServerStatsTests.LogEntry> Entries => entries.ToArray();
-        public IDisposable? BeginScope<TState>(TState state) where TState : notnull => null;
-        public bool IsEnabled(LogLevel logLevel) => true;
-        public void Log<TState>(LogLevel logLevel, EventId eventId, TState state, Exception? exception,
-            Func<TState, Exception?, string> formatter) => entries.Enqueue(new(logLevel, formatter(state, exception)));
     }
 }
