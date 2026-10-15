@@ -6,7 +6,11 @@ using System.Text.Json;
 internal readonly record struct OpenAiCompatibleRequestOptions(
     bool? CachePrompt = null,
     int? SlotId = null,
-    int? Seed = null);
+    int? Seed = null,
+    // TensorFold's `priority: "background"`: the request queues behind foreground
+    // requests and its stream can yield its lane and later replay. vLLM's integer
+    // priority and llama.cpp differ, so only the TensorFold adapter sets it.
+    bool BackgroundPriority = false);
 
 internal static class OpenAiCompatibleRequestBuilder
 {
@@ -114,6 +118,8 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["id_slot"] = slotId;
         if (requestOptions.Seed is int seed)
             payload["seed"] = seed;
+        if (requestOptions.BackgroundPriority)
+            payload["priority"] = "background";
         return SerializeAndBound(payload, HarnessProviderLimits.MaxConversationRequestBytes,
             messages.Any(message => message.HasVisualInput));
     }
@@ -206,6 +212,8 @@ internal static class OpenAiCompatibleRequestBuilder
             payload["id_slot"] = slotId;
         if (requestOptions.Seed is int seed)
             payload["seed"] = seed;
+        if (requestOptions.BackgroundPriority)
+            payload["priority"] = "background";
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload,
             selectedControl, enableThinking);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);

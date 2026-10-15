@@ -142,16 +142,26 @@ request is scheduled. Other keys in the block, such as `stats_version`, are igno
 
 The latest-call display also records the same response's reported input, cached-input and
 completion token counts. TensorFold terminal events supply statistics only after that model
-call finishes; an active call has no native live progress/rate feed. Run token/cache totals
-accumulate all model calls, while the displayed timing statistics describe only the latest
-completed call. Never divide those run totals by the latest call's duration.
+call finishes. Run token/cache totals accumulate all model calls, while the displayed timing
+statistics describe only the latest completed call. Never divide those run totals by the latest
+call's duration.
+
+Foreground conversation turns also send `return_progress: true`. A TensorFold server that
+implements it answers with llama.cpp-shaped `prompt_progress` events (`total`, `cache`,
+`processed`, `time_ms`) while the request waits or prefills, and the chat shows them as
+"Processing input · x / y tokens". Harness holds TensorFold progress to the llama.cpp contract:
+`cache <= processed <= total`, never regressing, and only before generated output; a violation
+fails the turn as a protocol error. The deployed 0.6.6 server ignores the field. Background
+turns do not request progress, because a yielded background stream replays its prompt.
 
 The provider request timeout is an inactivity deadline: every streamed byte resets it. The
-audited TensorFold stream sends its role frame at once, then nothing while the request waits
-for a lane or prefills its uncached prompt suffix, and nothing while it withholds reasoning
+deployed TensorFold 0.6.6 stream sends its role frame at once and an SSE `: keepalive` comment
+every 15 seconds while the request waits for a lane or prefills its uncached prompt suffix
+(earlier audited releases sent nothing then). It sends nothing while it withholds reasoning
 written after a `<tool_call>` opener inside a still-open think block. A silent phase longer
 than the configured timeout (at most 900 seconds) fails the turn with its streamed partial
-output saved; TensorFold does not log individual requests.
+output saved. Non-streaming maintenance calls have no such bytes: their timeout covers the
+whole call, including any time queued behind foreground requests.
 
 TensorFold parses tool calls from the model's text and keeps an envelope it cannot parse, or one
 naming an unoffered tool, as ordinary content with finish reason stop. Its `<tool_call>` block
@@ -223,6 +233,24 @@ flags or `--checkpoint-slots` does not tune this site's Flash Next CUDA cache. I
 retention policy requires a supported upstream change or a deliberately maintained fork,
 with correctness, memory/concurrency and representative cache/latency verification—not an
 in-place edit of installed TensorFold dependencies.
+
+### Request priority
+
+Harness sends `priority: "background"` on every TensorFold request whose Harness lane is not
+the foreground conversation: goal-ledger observation, skill learning, memory curation and
+maintenance, compaction (including compaction inside a run and manual compaction), private
+submissions, and subagent turns. Foreground conversation turns send no priority. TensorFold
+queues a background request behind foreground ones; when every lane is busy and a foreground
+request waits, the newest background stream gives up its lane and later replays from its
+prompt, with an identical reply and no resent tokens. Flash Next finishes a background prefill
+once it has started, and grammar-constrained or visual streams keep their lane. Background
+work can therefore take longer under foreground load. llama.cpp and vLLM never receive the
+field: vLLM's `priority` is an integer scheduling value, and llama.cpp has none (it uses the
+separate slot pinning described below).
+
+Every TensorFold request names the configured model. TensorFold answers an unknown model name
+with HTTP 404, and model discovery already rejects a configured model that the server does not
+list.
 
 ## Native Codex
 

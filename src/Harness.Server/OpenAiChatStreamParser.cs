@@ -313,7 +313,7 @@ internal static class OpenAiChatStreamParser
             var isPromptProgress = false;
             if (root.TryGetProperty("prompt_progress", out var promptProgress))
             {
-                if (telemetryDialect != OpenAiChatTelemetryDialect.LlamaCpp)
+                if (telemetryDialect is not (OpenAiChatTelemetryDialect.LlamaCpp or OpenAiChatTelemetryDialect.TensorFold))
                     throw Protocol(providerLabel, "returned unsupported prompt progress.");
                 var progress = ParsePromptProgress(promptProgress, state, providerLabel);
                 if (content.Length != 0 || reasoning.Length != 0 || calls.Count != 0

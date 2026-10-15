@@ -29,6 +29,11 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
         var profile = await thinkingDiscovery.ResolveProfileAsync(provider, cancellationToken);
         var control = reasoningEffort is null ? ThinkingControl.Unknown : profile.Select(reasoningEffort);
         var maxStreamBytes = RunWorker.CalculateProviderStreamByteLimit(maxCompletionTokens);
+        // A TensorFold background stream can yield its lane and replay from its
+        // prompt, so its progress could repeat after output; only foreground
+        // TensorFold streams request llama.cpp-shaped prompt progress.
+        var includePromptProgress = telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp
+            || telemetryDialect == OpenAiChatTelemetryDialect.TensorFold && !requestOptions.BackgroundPriority;
         var requestBytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             provider.Model,
             messages,
@@ -36,7 +41,7 @@ internal sealed class OpenAiChatTransport(IHttpClientFactory httpClientFactory,
             maxCompletionTokens,
             toolChoice,
             tools,
-            includePromptProgress: telemetryDialect == OpenAiChatTelemetryDialect.LlamaCpp,
+            includePromptProgress: includePromptProgress,
             requestOptions: requestOptions,
             thinkingControl: control,
             thinkingTokenBudget: thinkingTokenBudget,

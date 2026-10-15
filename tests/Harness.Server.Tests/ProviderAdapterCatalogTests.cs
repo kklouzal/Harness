@@ -498,11 +498,59 @@ public sealed class ProviderAdapterCatalogTests
             Assert.Equal(0, seeded.RootElement.GetProperty("id_slot").GetInt32());
     }
 
+    // TensorFold's string priority is not a llama.cpp field and would fail vLLM's
+    // integer priority validation, so neither receives it on any lane or path.
+    [Theory]
+    [InlineData(ProviderTypes.LlamaCpp)]
+    [InlineData(ProviderTypes.Vllm)]
+    public async Task BackgroundLaneRequestsCarryNoTensorFoldPriority(string providerType)
+    {
+        var bodies = new List<string>();
+        var factory = new AnyNamedRecordingHttpClientFactory(async request =>
+        {
+            if (request.RequestUri!.AbsolutePath == "/prefix/props") return Json("{\"total_slots\":2}");
+            var body = await request.Content!.ReadAsStringAsync();
+            bodies.Add(body);
+            if (body.Contains("\"stream\":true", StringComparison.Ordinal))
+                return new HttpResponseMessage(HttpStatusCode.OK)
+                {
+                    Content = new StringContent(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":\"stop\"}]}\n\n"
+                        + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":8,\"completion_tokens\":1,\"total_tokens\":9}}\n\n"
+                        + "data: [DONE]\n\n",
+                        Encoding.UTF8, "text/event-stream")
+                };
+            return Json("{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+                + "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}");
+        });
+        var context = new OpenAiCompatibleContextService(factory);
+        var transport = new OpenAiChatTransport(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        OpenAiCompatibleProviderAdapter adapter = providerType == ProviderTypes.LlamaCpp
+            ? new LlamaCppProviderAdapter(context, new ProviderStatusProbe(factory), transport,
+                new OpenAiEmbeddingTransport(factory), new LlamaCppRequestSlotResolver(context))
+            : new VllmProviderAdapter(context, new ProviderStatusProbe(factory), transport,
+                new OpenAiEmbeddingTransport(factory));
+        var provider = new ProviderConfig(
+            Guid.NewGuid(), Guid.NewGuid(), providerType, providerType,
+            new Uri("http://provider.invalid/prefix/"), "selected-model",
+            TimeSpan.FromSeconds(30), true, 0, ConfigurationJson: ThinkingTestConfiguration.Boolean);
+
+        await adapter.TurnExecutor.ExecuteTurnAsync(provider, new HarnessTurnRequest(
+            [HarnessMessage.User("hello")], provider.Model, Tools: [], MaxCompletionTokens: 16,
+            RequestLane: HarnessProviderRequestLane.BackgroundMaintenance), TestContext.Current.CancellationToken);
+        await adapter.CompleteNonStreamingAsync(provider, [HarnessMessage.User("hello")], 16, 0, 4096,
+            HarnessPromptCaching.PreferReuse, TestContext.Current.CancellationToken);
+
+        Assert.Equal(2, bodies.Count);
+        Assert.All(bodies, body => Assert.False(JsonDocument.Parse(body).RootElement.TryGetProperty("priority", out _)));
+    }
+
     // Every request option is a wire field on both chat request paths; none is dropped.
     [Fact]
     public void RequestOptionsAreEmittedByBothChatSerializers()
     {
-        var options = new OpenAiCompatibleRequestOptions(CachePrompt: true, SlotId: 1, Seed: 1234567);
+        var options = new OpenAiCompatibleRequestOptions(CachePrompt: true, SlotId: 1, Seed: 1234567,
+            BackgroundPriority: true);
         using var streaming = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializeChatRequest(
             "model", [HarnessMessage.User("Hello")], true, 32, requestOptions: options));
         using var plain = JsonDocument.Parse(OpenAiCompatibleRequestBuilder.SerializePlainChatRequest(
@@ -513,6 +561,7 @@ public sealed class ProviderAdapterCatalogTests
             Assert.True(payload.GetProperty("cache_prompt").GetBoolean());
             Assert.Equal(1, payload.GetProperty("id_slot").GetInt32());
             Assert.Equal(1234567, payload.GetProperty("seed").GetInt32());
+            Assert.Equal("background", payload.GetProperty("priority").GetString());
         }
     }
 

@@ -133,6 +133,32 @@ public sealed class TensorFoldTelemetryTests
         Assert.Equal(usageFrameCarriesBlock ? 500d : null, metrics.DerivedOutputTokensPerSecond);
     }
 
+    // r2 E5: opt-in llama.cpp-shaped progress, with the same strict contract
+    // (cache <= processed <= total, monotonic, before any generated output).
+    [Fact]
+    public async Task PromptProgressFollowsTheLlamaCppContract()
+    {
+        const string progress0 = "{\"total\":100,\"cache\":40,\"processed\":40,\"time_ms\":0}";
+        const string progress1 = "{\"total\":100,\"cache\":40,\"processed\":100,\"time_ms\":250}";
+        var published = new List<HarnessProviderProgress>();
+        var turn = await Parse(Frame("{\"role\":\"assistant\"}") + Progress(progress0) + Progress(progress1)
+            + Frame("{\"content\":\"answer\"}") + Terminal(100, 1, 40, null) + Done,
+            onProgress: (item, _) => { published.Add(item); return ValueTask.CompletedTask; });
+
+        Assert.Equal("answer", turn.Content);
+        Assert.Equal([40L, 100L], published.Select(item => item.ProcessedInputTokens));
+        Assert.All(published, item => Assert.Equal(40, item.CachedInputTokens));
+
+        var regression = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            Parse(Progress(progress1) + Progress(progress0)));
+        Assert.Contains("regressing prompt progress", regression.Message, StringComparison.Ordinal);
+        var afterOutput = await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            Parse(Frame("{\"content\":\"started\"}") + Progress(progress1)));
+        Assert.Contains("mixed prompt progress", afterOutput.Message, StringComparison.Ordinal);
+        await Assert.ThrowsAsync<OpenAiChatStreamParser.ProviderStreamProtocolException>(() =>
+            Parse(Progress("{\"total\":100,\"cache\":40,\"processed\":0,\"time_ms\":0}")));
+    }
+
     [Theory]
     [InlineData("{\"prefill_s\":1e308}")]
     [InlineData("{\"decode_s\":1e400}")]
@@ -250,13 +276,18 @@ public sealed class TensorFoldTelemetryTests
         + ",\"total_tokens\":" + checked(prompt + completion) + ",\"prompt_tokens_details\":{\"cached_tokens\":" + cache + "}}"
         + (native is null ? "" : ",\"tensorfold\":" + native) + "}\n\n";
 
+    private static string Progress(string progress) =>
+        "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}],\"prompt_progress\":"
+        + progress + "}\n\n";
+
     private static Task<OpenAiChatStreamParser.ProviderTurn> Parse(string text,
         Func<double>? onFirstOutput = null,
         Func<string, CancellationToken, ValueTask>? onContent = null,
         Func<string, CancellationToken, ValueTask>? onReasoning = null,
-        Func<OpenAiChatStreamParser.ProviderToolCallStart, CancellationToken, ValueTask>? onTool = null) =>
+        Func<OpenAiChatStreamParser.ProviderToolCallStart, CancellationToken, ValueTask>? onTool = null,
+        Func<HarnessProviderProgress, CancellationToken, ValueTask>? onProgress = null) =>
         OpenAiChatStreamParser.ParseAsync(new MemoryStream(Encoding.UTF8.GetBytes(text)),
             onContent, onReasoning, TestContext.Current.CancellationToken,
-            providerLabel: "TensorFold", onToolCallStarted: onTool,
+            providerLabel: "TensorFold", onToolCallStarted: onTool, onProviderProgress: onProgress,
             telemetryDialect: OpenAiChatTelemetryDialect.TensorFold, onFirstOutput: onFirstOutput);
 }

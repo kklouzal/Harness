@@ -54,9 +54,75 @@ public sealed class TensorFoldProviderAdapterTests
         Assert.True(payload.RootElement.GetProperty("stream_options").GetProperty("include_usage").GetBoolean());
         Assert.Equal("lookup", Assert.Single(payload.RootElement.GetProperty("tools").EnumerateArray())
             .GetProperty("function").GetProperty("name").GetString());
-        Assert.False(payload.RootElement.TryGetProperty("return_progress", out _));
+        Assert.True(payload.RootElement.GetProperty("return_progress").GetBoolean());
+        Assert.False(payload.RootElement.TryGetProperty("priority", out _));
         Assert.False(payload.RootElement.TryGetProperty("id_slot", out _));
         Assert.False(payload.RootElement.TryGetProperty("seed", out _));
+    }
+
+    // Owner decision 2026-10-15: every non-foreground lane is TensorFold background
+    // priority. Background streams can yield and replay, so only foreground streams
+    // request prompt progress (production 0.6.x ignores both fields).
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task StreamingLaneSelectsPriorityAndPromptProgress(bool background)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(TensorFoldTestHttpClientFactory.Sse(
+            "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":4,\"time_ms\":0}}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}],\"prompt_progress\":{\"total\":12,\"cache\":4,\"processed\":12,\"time_ms\":15000}}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"answer\"},\"finish_reason\":null}]}\n\n"
+            + "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            + "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":12,\"completion_tokens\":1,\"total_tokens\":13}}\n\n"
+            + "data: [DONE]\n\n")));
+        var adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = TensorFoldContextServiceTests.Provider() with { ConfigurationJson = ThinkingTestConfiguration.Boolean };
+        var progress = new List<HarnessProviderProgress>();
+
+        var turn = await adapter.TurnExecutor.ExecuteTurnAsync(provider, new(
+            [HarnessMessage.User("hello")], provider.Model, Tools: [], MaxCompletionTokens: 16,
+            ProviderProgressCallback: item => { progress.Add(item); return ValueTask.CompletedTask; },
+            RequestLane: background ? HarnessProviderRequestLane.BackgroundMaintenance
+                : HarnessProviderRequestLane.ForegroundConversation),
+            TestContext.Current.CancellationToken);
+
+        Assert.Equal("answer", turn.AssistantContent);
+        Assert.Equal([4L, 12L], progress.Select(item => item.ProcessedInputTokens));
+        Assert.Equal(15000, progress[1].ElapsedMilliseconds);
+        using var payload = JsonDocument.Parse(Assert.Single(factory.Requests).Body!);
+        Assert.Equal(!background, payload.RootElement.TryGetProperty("return_progress", out var requested)
+            && requested.GetBoolean());
+        Assert.Equal(background, payload.RootElement.TryGetProperty("priority", out var priority)
+            && priority.GetString() == "background");
+    }
+
+    [Theory]
+    [InlineData(null)]
+    [InlineData(nameof(HarnessProviderRequestLane.BackgroundMaintenance))]
+    [InlineData(nameof(HarnessProviderRequestLane.ForegroundConversation))]
+    public async Task NonStreamingCompletionPriorityFollowsItsLane(string? laneName)
+    {
+        HarnessProviderRequestLane? lane = laneName is null ? null : Enum.Parse<HarnessProviderRequestLane>(laneName);
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(TensorFoldTestHttpClientFactory.Json(
+            "{\"choices\":[{\"index\":0,\"finish_reason\":\"stop\",\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}],"
+            + "\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}")));
+        IProviderTextCompletionCapability adapter = CreateAdapter(factory, ThinkingTestConfiguration.UnavailableMetadata());
+        var provider = TensorFoldContextServiceTests.Provider();
+
+        var completion = lane is { } selected
+            ? await adapter.CompleteNonStreamingAsync(provider, [HarnessMessage.User("hello")], 16, 0, 4096,
+                HarnessPromptCaching.NoReuse, new(EnableThinking: null, RequestLane: selected),
+                TestContext.Current.CancellationToken)
+            : await adapter.CompleteNonStreamingAsync(provider, [HarnessMessage.User("hello")], 16, 0, 4096,
+                HarnessPromptCaching.NoReuse, TestContext.Current.CancellationToken);
+
+        Assert.Equal("ok", completion.Content);
+        using var payload = JsonDocument.Parse(Assert.Single(factory.Requests).Body!);
+        Assert.Equal(lane != HarnessProviderRequestLane.ForegroundConversation,
+            payload.RootElement.TryGetProperty("priority", out var priority) && priority.GetString() == "background");
+        Assert.False(payload.RootElement.TryGetProperty("return_progress", out _));
+        Assert.Equal("selected-model", payload.RootElement.GetProperty("model").GetString());
     }
 
     // A retry's explicit seed replaces TensorFold's prompt-derived one on the wire.

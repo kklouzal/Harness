@@ -18,6 +18,20 @@ internal sealed class TensorFoldProviderAdapter(
     protected override OpenAiChatTelemetryDialect TelemetryDialect => OpenAiChatTelemetryDialect.TensorFold;
     protected override OpenAiCompatibleRequestOptions CacheOptionsFor(HarnessPromptCaching promptCaching) =>
         Enum.IsDefined(promptCaching) ? new() : throw new ArgumentOutOfRangeException(nameof(promptCaching));
+    // Every non-foreground lane (maintenance, private submissions, subagent turns)
+    // yields to foreground requests on the server; replies stay exact on replay.
+    protected override ValueTask<OpenAiCompatibleRequestOptions> RequestOptionsForAsync(
+        ProviderConfig provider, HarnessPromptCaching promptCaching,
+        HarnessProviderRequestLane requestLane, CancellationToken cancellationToken) =>
+        ValueTask.FromResult(CacheOptionsFor(promptCaching) with
+        {
+            BackgroundPriority = requestLane switch
+            {
+                HarnessProviderRequestLane.ForegroundConversation => false,
+                HarnessProviderRequestLane.BackgroundMaintenance => true,
+                _ => throw new ArgumentOutOfRangeException(nameof(requestLane))
+            }
+        });
 
     public override Task<IReadOnlyList<ProviderModel>> ListModelsAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         contextService.ListModelsAsync(provider, cancellationToken);
