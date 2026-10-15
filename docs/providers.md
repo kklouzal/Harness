@@ -300,9 +300,9 @@ an unusable reading, or a reading without load fields admits the work, exactly a
 A busy reading defers the job without consuming an attempt or recording an error: skill
 learning and memory curation return the job or batch to pending for 30 seconds, a maintenance
 run is released for 30 seconds, and the goal worker leaves the evidence pending and waits 30
-seconds before its next selection. Deferral is bounded per TensorFold server and workload: once
-a workload has been deferred continuously for 10 minutes, one job is admitted anyway and the
-window restarts, so each workload still dispatches at least one job per 10 minutes under
+seconds before its next selection. Deferral is bounded per TensorFold server root and workload:
+once a workload has been deferred continuously for 10 minutes, one job is admitted anyway and
+the window restarts, so each workload still dispatches at least one job per 10 minutes under
 sustained load. That job carries `priority: "background"`, so TensorFold still serves
 foreground requests first. A gap of more than 2 minutes without a deferral ends the window.
 The log records when deferral of a workload starts, when it resumes (with the time deferred),

@@ -12,12 +12,14 @@ internal enum BackgroundProviderWorkload
 // run or user is waiting for (in-run compaction and observation, manual compaction,
 // subagent turns) never ask, so this can only delay autonomous background jobs.
 //
-// Deferral is bounded per (server, workload): when a workload has been deferred
-// continuously for MaximumDeferral, one job is admitted anyway and the window
-// restarts, so each workload still dispatches at least one job per window under
-// sustained load. Admitted jobs carry priority "background", so TensorFold keeps
-// serving foreground requests first. Load readings are advisory and up to
-// TensorFoldServerStatsReader.AvailableLifetime old; TensorFold admission decides.
+// Deferral is bounded per (server, workload), where the server is the stats
+// reader's root, so distinct servers never share or reset one window: when a
+// workload has been deferred continuously for MaximumDeferral, one job is
+// admitted anyway and the window restarts, so each workload still dispatches at
+// least one job per window under sustained load. Admitted jobs carry priority
+// "background", so TensorFold keeps serving foreground requests first. Load
+// readings are advisory and up to TensorFoldServerStatsReader.AvailableLifetime
+// old; TensorFold admission decides.
 internal sealed class BackgroundProviderLoadGate(
     TensorFoldServerStatsReader statsReader,
     ILogger<BackgroundProviderLoadGate> logger,
@@ -32,7 +34,7 @@ internal sealed class BackgroundProviderLoadGate(
 
     private readonly TimeProvider clock = timeProvider ?? TimeProvider.System;
     private readonly object gate = new();
-    private readonly Dictionary<(string Server, BackgroundProviderWorkload Workload), Window> windows = [];
+    private readonly Dictionary<(string Root, BackgroundProviderWorkload Workload), Window> windows = [];
 
     internal async Task<bool> TryAdmitAsync(ProviderConfig provider, BackgroundProviderWorkload workload,
         CancellationToken cancellationToken)
@@ -42,8 +44,9 @@ internal sealed class BackgroundProviderLoadGate(
         if (provider.Type != ProviderTypes.TensorFold) return true;
         var reading = await statsReader.ReadAsync(provider, cancellationToken);
         var load = reading.Stats?.BusyReason();
-        var server = TensorFoldEndpoint.Root(provider).GetLeftPart(UriPartial.Authority);
-        var key = (server, workload);
+        var root = TensorFoldEndpoint.Root(provider);
+        var server = root.GetLeftPart(UriPartial.Authority);
+        var key = (root.AbsoluteUri, workload);
         var now = clock.GetUtcNow();
         Decision decision;
         TimeSpan deferred = default;

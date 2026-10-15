@@ -117,6 +117,32 @@ public sealed class BackgroundProviderLoadGateTests
         Assert.False(await fixture.AdmitAsync(BackgroundProviderWorkload.MemoryCuration));
     }
 
+    // Path-prefixed roots on one authority are distinct servers with their own
+    // statistics: an idle one must not keep ending (and so unbounding) the busy
+    // one's deferral window.
+    [Fact]
+    public async Task ServersSharingAnAuthorityKeepSeparateDeferralWindows()
+    {
+        var fixture = new Fixture(request => TensorFoldServerStatsTests.Json(
+            request.RequestUri!.AbsolutePath.StartsWith("/busy/", StringComparison.Ordinal) ? Busy : Idle));
+        var busy = TensorFoldContextServiceTests.Provider("http://provider.invalid/busy/v1/");
+        var idle = TensorFoldContextServiceTests.Provider("http://provider.invalid/idle/v1/");
+        var token = TestContext.Current.CancellationToken;
+        var decisions = new List<bool>();
+        for (var elapsed = TimeSpan.Zero; elapsed <= BackgroundProviderLoadGate.MaximumDeferral;
+             elapsed += BackgroundProviderLoadGate.RecheckDelay)
+        {
+            decisions.Add(await fixture.Gate.TryAdmitAsync(busy, BackgroundProviderWorkload.SkillLearning, token));
+            Assert.True(await fixture.Gate.TryAdmitAsync(idle, BackgroundProviderWorkload.SkillLearning, token));
+            fixture.Clock.Now += BackgroundProviderLoadGate.RecheckDelay;
+        }
+
+        Assert.Equal([(int)(BackgroundProviderLoadGate.MaximumDeferral / BackgroundProviderLoadGate.RecheckDelay)],
+            decisions.Select((admitted, index) => (admitted, index)).Where(item => item.admitted).Select(item => item.index));
+        Assert.DoesNotContain(fixture.GateLog.Entries, entry => entry.Message.StartsWith("Resuming", StringComparison.Ordinal));
+        Assert.Single(fixture.GateLog.Entries, entry => entry.Level == LogLevel.Warning);
+    }
+
     [Fact]
     public async Task StatisticsAreSharedAcrossWorkloadsWithinTheirLifetime()
     {
