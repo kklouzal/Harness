@@ -5586,9 +5586,10 @@ public sealed partial class RunWorkerPostgreSqlTests
         {
             // TensorFold's shape for a reply that stopped without an answer: reasoning
             // deltas, then a terminal stop frame carrying usage and native timings.
+            var attempt = 0;
             var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
                 TensorFoldTestHttpClientFactory.Sse(TensorFoldWorkerTelemetryStream(
-                    """{"reasoning_content":"Long reasoning that never reached an answer."}""", "stop",
+                    $$"""{"reasoning_content":"Reasoning {{++attempt}} never reached an answer."}""", "stop",
                     """{"prompt_tokens":100,"completion_tokens":30,"total_tokens":130,"prompt_tokens_details":{"cached_tokens":96}}""",
                     """{"prefill_s":0.05,"decode_s":0.02}"""))));
             var adapter = CreateTensorFoldTransportAdapter(factory);
@@ -5613,8 +5614,9 @@ public sealed partial class RunWorkerPostgreSqlTests
             Assert.Equal(expected, exception.Message);
             Assert.Equal(expected, await ReadRunError(fixture.ConnectionString, fixture.RunId));
             Assert.Equal(new int?[] { null, RunWorker.EmptyTerminalRetrySeed(claim.Id, 1) }, ChatRequestSeeds(factory));
+            // The retry's reasoning is saved; the stopped attempt's is not.
             Assert.Equal(
-                [("reasoning", 1, "Long reasoning that never reached an answer.")],
+                [("reasoning", 1, "Reasoning 2 never reached an answer.")],
                 await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
             var state = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
             Assert.Equal("failed", state.Status);
@@ -5720,10 +5722,82 @@ public sealed partial class RunWorkerPostgreSqlTests
         }
     }
 
+    // Only an executor that carries the seed can resample; others fail without a retry.
+    [PostgreSqlFact]
+    public async Task EmptyTerminalResponseAfterReasoningIsNotRetriedWithoutSeedSupport()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var calls = 0;
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                calls++;
+                Assert.Null(request.SamplingSeed);
+                return Task.FromResult(new HarnessTurnResult(null, null, null, "Stopped mid-thought", [],
+                    new(null, null, null), HarnessFinishReason.Completed));
+            });
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            var exception = await Assert.ThrowsAsync<InvalidOperationException>(() =>
+                ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                    providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                    providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                    runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100)));
+
+            Assert.Equal(1, calls);
+            Assert.Equal(
+                "Provider returned an empty terminal assistant response after reasoning; partial output was saved.",
+                exception.Message);
+            Assert.Equal([("reasoning", 1, "Stopped mid-thought")], await ReadRunOutput(fixture.ConnectionString, fixture.RunId));
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    // The stopped attempt is discarded, so the seeded retry repeats its input: pixels from a
+    // media_view result reach the retry as they reached the attempt.
+    [PostgreSqlFact]
+    public async Task EmptyTerminalRetryResendsPendingImage()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            await ConfigureCodexProvider(fixture);
+            var workspace = Workspace(fixture);
+            await File.WriteAllBytesAsync(Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "fixture.png"),
+                GeneratedImageSanitizerTests.CreatePng(false));
+            var seeds = new List<int?>();
+            var executor = new DelegateTurnExecutor((_, request, _) =>
+            {
+                seeds.Add(request.SamplingSeed);
+                if (seeds.Count == 1)
+                    return Task.FromResult(new HarnessTurnResult(null, null, null, null,
+                        [new("view", MediaViewTool.Name, "{\"path\":\"fixture.png\"}")], new(null, null, null), HarnessFinishReason.ToolCalls));
+                Assert.Single(request.Messages, message => message.Image is not null);
+                return Task.FromResult(seeds.Count == 2
+                    ? new HarnessTurnResult(null, null, null, "Stopped before describing it.", [],
+                        new(null, null, null), HarnessFinishReason.Completed)
+                    : new HarnessTurnResult(null, null, "A small test image.", null, [],
+                        new(null, null, null), HarnessFinishReason.Completed));
+            }, supportsImageToolResults: true, supportsSamplingSeed: true);
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, claim,
+                providerTurnExecutor: executor, providerCapabilities: ProviderCapabilities.DeferredToolExecution,
+                providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(100));
+
+            Assert.Equal(new int?[] { null, null, RunWorker.EmptyTerminalRetrySeed(claim.Id, 2) }, seeds);
+            Assert.Equal("succeeded", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
     private static int?[] ChatRequestSeeds(TensorFoldTestHttpClientFactory factory) =>
         factory.Requests
             .Where(request => request.Path.EndsWith("/v1/chat/completions", StringComparison.Ordinal))
-            .Select(request => JsonDocument.Parse(request.Body!).RootElement.TryGetProperty("seed", out var seed)
+            .Select(request => JsonSerializer.Deserialize<JsonElement>(request.Body!).TryGetProperty("seed", out var seed)
                 ? seed.GetInt32() : (int?)null)
             .ToArray();
 
@@ -6866,12 +6940,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         Func<ProviderConfig, HarnessTurnRequest, CancellationToken, Task<HarnessTurnResult>> execute,
         string providerType = ProviderTypes.Codex,
         bool supportsImageToolResults = false,
-        bool supportsVideoToolResults = false)
+        bool supportsVideoToolResults = false,
+        bool supportsSamplingSeed = false)
         : IProviderTurnExecutor
     {
         public string ProviderType => providerType;
         public bool SupportsImageToolResults => supportsImageToolResults;
         public bool SupportsVideoToolResults => supportsVideoToolResults;
+        public bool SupportsSamplingSeed => supportsSamplingSeed;
 
         public Task<HarnessTurnResult> ExecuteTurnAsync(
             ProviderConfig provider,

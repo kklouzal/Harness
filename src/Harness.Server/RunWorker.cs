@@ -653,7 +653,7 @@ internal sealed class RunWorker(
         int? preparedMaxCompletionTokens = preparedPrompt.MaxCompletionTokens;
         var appliedProjectionGeneration = initialProjectionGeneration;
         var lastAutomaticAttemptSequence = -1;
-        // Set only while retrying a reasoning-only stop (below); cleared once a turn is accepted.
+        // Set only for the retry of a reasoning-only stop (below); any other turn clears it.
         int? retrySeed = null;
 
         async Task<PreparedPrompt?> MaintainRequestAsync(
@@ -848,30 +848,33 @@ internal sealed class RunWorker(
                 allowDeferredToolCalls: true,
                 allowNativeIds: false,
                 allowOrderedOutput: false);
-            // Pixels served this continuation. Keep receipts/observations, not a
-            // growing visual transcript that must be reprocessed on every call.
-            MediaViewTool.ReleaseMedia(messages);
             await AccumulateAndPersistUsageAsync(
                 connectionString, claim, usageAccumulator, turn.Usage,
                 turn.ProviderMetrics, providerLabel, cancellationToken);
             LogProviderTurn(logger, claim.Id, turn);
+            // A model can sample its end token inside its reasoning: finish_reason stop
+            // with reasoning only. Retry that turn once with another sampling seed, since a
+            // prompt-seeded provider (TensorFold) would repeat the identical reply. The
+            // attempt's usage is already recorded; its reasoning is not part of the transcript.
+            // The retry repeats the turn's input, so pending media is released only below.
+            if (turn.ToolCalls.Count == 0 && string.IsNullOrWhiteSpace(turn.AssistantContent)
+                && !string.IsNullOrWhiteSpace(turn.ReasoningContent)
+                && retrySeed is null && providerTurnExecutor.SupportsSamplingSeed)
+            {
+                retrySeed = EmptyTerminalRetrySeed(claim.Id, runSequence);
+                LogEmptyTerminalRetry(logger, claim, runSequence, turn.ReasoningContent, retrySeed.Value);
+                deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
+                continue;
+            }
+            retrySeed = null;
+            // Pixels served this continuation. Keep receipts/observations, not a
+            // growing visual transcript that must be reprocessed on every call.
+            MediaViewTool.ReleaseMedia(messages);
             if (turn.ToolCalls.Count == 0)
             {
                 if (string.IsNullOrWhiteSpace(turn.AssistantContent))
                 {
                     var reasoningSaved = !string.IsNullOrWhiteSpace(turn.ReasoningContent);
-                    // A model can sample its end token inside its reasoning: finish_reason stop
-                    // with reasoning only. Retry that turn once with another sampling seed, since a
-                    // prompt-seeded provider (TensorFold) would repeat the identical reply. The
-                    // attempt's usage is already recorded; its reasoning is not part of the transcript.
-                    if (reasoningSaved && retrySeed is null && providerTurnExecutor.SupportsSamplingSeed)
-                    {
-                        retrySeed = EmptyTerminalRetrySeed(claim.Id, runSequence);
-                        LogEmptyTerminalRetry(logger, claim, runSequence,
-                            Encoding.UTF8.GetByteCount(turn.ReasoningContent!), retrySeed.Value);
-                        deltaBroadcaster?.ResetProviderTurn(claim.OwnerUserId, claim.ConversationId, claim.Id);
-                        continue;
-                    }
                     if (reasoningSaved)
                     {
                         await PersistPartialProviderTurnAsync(
@@ -883,7 +886,6 @@ internal sealed class RunWorker(
                     throw new InvalidOperationException(
                         EmptyTerminalResponseMessage(providerLabel, reasoningSaved));
                 }
-                retrySeed = null;
 
                 if (Encoding.UTF8.GetByteCount(turn.AssistantContent) > MaxAssistantContentBytes)
                 {
@@ -945,7 +947,6 @@ internal sealed class RunWorker(
                 return;
             }
 
-            retrySeed = null;
             foreach (var toolCall in turn.ToolCalls)
             {
                 if (!seenProviderCallIds.Add(toolCall.CallId))
@@ -2285,12 +2286,12 @@ internal sealed class RunWorker(
 
     // Sizes and identifiers only: the reasoning text stays out of logs.
     private static void LogEmptyTerminalRetry(ILogger<RunWorker>? logger, RunClaim claim, int runSequence,
-        int reasoningBytes, int seed)
+        string reasoning, int seed)
     {
         if (logger is null || !logger.IsEnabled(LogLevel.Warning)) return;
         logger.LogWarning(
             "Run {RunId} provider turn at run sequence {RunSequence} stopped after {ReasoningBytes} reasoning bytes without an answer or tool call; retrying once with sampling seed {Seed}",
-            claim.Id, runSequence, reasoningBytes, seed);
+            claim.Id, runSequence, Encoding.UTF8.GetByteCount(reasoning), seed);
     }
 
     // Stable per run and turn position, so a replayed run asks for the same retry sample.
