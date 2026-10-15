@@ -330,6 +330,7 @@ public sealed class ClaudeCodeRuntimeTests
     [InlineData("toolchoice")]
     [InlineData("cache")]
     [InlineData("steering")]
+    [InlineData("seed")]
     public async Task UnsupportedExplicitControlsFailBeforeStartingAnyProcess(string control)
     {
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Claude fixture", "claude-code", null,
@@ -345,6 +346,7 @@ public sealed class ClaudeCodeRuntimeTests
             "toolchoice" => request with { ToolChoice = HarnessToolChoice.Required },
             "cache" => request with { PromptCaching = HarnessPromptCaching.NoReuse },
             "steering" => request with { Steering = new EmptySteering() },
+            "seed" => request with { SamplingSeed = 7 },
             _ => throw new InvalidOperationException()
         };
         await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => runtime.ExecuteAsync(provider, request, CancellationToken.None));

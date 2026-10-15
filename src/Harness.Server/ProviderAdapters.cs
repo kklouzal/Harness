@@ -62,7 +62,7 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
         HarnessTurnRequest request,
         CancellationToken cancellationToken)
     {
-        ProviderTurnRequestContract.ValidateCore(provider, request, ProviderType, supportsSamplingSeed: true);
+        ProviderTurnRequestContract.ValidateCore(provider, request, ProviderType, SupportsSamplingSeed);
         if (request.ContinuationId is not null)
             throw new InvalidOperationException(
                 $"{ProviderType} does not support durable continuation IDs.");
@@ -381,7 +381,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken)
     {
         var requestOptions = await RequestOptionsForAsync(
-            provider, request.PromptCaching, request.RequestLane, cancellationToken) with { Seed = request.SamplingSeed };
+            provider, request.PromptCaching, request.RequestLane, cancellationToken);
+        requestOptions = requestOptions with { Seed = request.SamplingSeed };
         var composingTools = false;
         async ValueTask ToolStartedAsync(HarnessToolCallStart call)
         {

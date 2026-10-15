@@ -84,19 +84,6 @@ public sealed class TensorFoldProviderAdapterTests
         Assert.Equal(1234567, payload.RootElement.GetProperty("seed").GetInt32());
     }
 
-    // Executors that cannot carry a seed refuse one instead of silently resampling with their own.
-    [Fact]
-    public void SamplingSeedIsRefusedByExecutorsWithoutSeedSupport()
-    {
-        var provider = TensorFoldContextServiceTests.Provider("http://provider.invalid/");
-        var request = new HarnessTurnRequest([HarnessMessage.User("Hello.")], provider.Model, SamplingSeed: 7);
-
-        Assert.Throws<ArgumentException>(() =>
-            ProviderTurnRequestContract.ValidateCore(provider, request, provider.Type));
-        ProviderTurnRequestContract.ValidateCore(provider, request, provider.Type, supportsSamplingSeed: true);
-        ProviderTurnRequestContract.ValidateCore(provider, request with { SamplingSeed = null }, provider.Type);
-    }
-
     [Theory]
     [InlineData(false)]
     [InlineData(true)]

@@ -354,6 +354,24 @@ public sealed class CodexProviderAdapterTests
             adapter.GetModelSupportAsync(provider, TestContext.Current.CancellationToken));
     }
 
+    // Codex owns its sampling: the run loop never retries with a seed, and an explicit
+    // seed is refused before any native execution rather than silently ignored.
+    [Fact]
+    public async Task ExplicitSamplingSeedIsRefusedBeforeNativeExecution()
+    {
+        var runtime = new RecordingRuntime();
+        var adapter = new CodexProviderAdapter(runtime,
+            new CodexSettings("/codex", "/codex-home", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
+        var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Native provider",
+            ProviderTypes.Codex, null, "gpt-codex", TimeSpan.FromSeconds(5), true, 0);
+
+        Assert.False(((IProviderTurnExecutor)adapter).SupportsSamplingSeed);
+        await Assert.ThrowsAsync<UnsupportedProviderCapabilityException>(() => adapter.ExecuteTurnAsync(provider,
+            new HarnessTurnRequest([HarnessMessage.User("Hello.")], provider.Model, SamplingSeed: 7),
+            TestContext.Current.CancellationToken));
+        Assert.Null(runtime.Execution);
+    }
+
     private static CodexAppServerProtocol.Model NativeSupportModel(
         string id, string name, IReadOnlyList<string> modalities, bool hidden = false) =>
         new(id, name, null, null, null, "Native model", "Model description", null,

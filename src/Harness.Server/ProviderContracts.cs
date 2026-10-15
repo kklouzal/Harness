@@ -69,10 +69,12 @@ internal static class ProviderTurnRequestContract
                 "Provider request lane is invalid.");
         if (!ProviderResultContract.ValidOptionalText(request.ContinuationScope, 256))
             throw new ArgumentException("Native continuation scope is invalid.", nameof(request));
-        if (request.SamplingSeed is { } seed && (!supportsSamplingSeed || seed < 0))
-            throw new ArgumentException(supportsSamplingSeed
-                ? "Sampling seed must be non-negative."
-                : "This provider does not accept a sampling seed.", nameof(request));
+        if (request.SamplingSeed is { } seed)
+        {
+            if (!supportsSamplingSeed)
+                throw new UnsupportedProviderCapabilityException(providerType, nameof(HarnessTurnRequest.SamplingSeed));
+            if (seed < 0) throw new ArgumentException("Sampling seed must be non-negative.", nameof(request));
+        }
     }
 }
 
