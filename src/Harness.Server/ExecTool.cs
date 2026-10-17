@@ -87,7 +87,7 @@ internal static class ExecTool
             },
             required = new[] { "command" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string argumentsJson,

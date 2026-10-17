@@ -52,7 +52,7 @@ internal static class YieldUntilTool
             },
             required = new[] { "reason" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string json,

@@ -34,7 +34,7 @@ internal static class AttachFileTool
             },
             required = new[] { "path" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string json, out AttachFileArguments? arguments, out string? error)
@@ -97,7 +97,7 @@ internal static class TextToSpeechTool
             },
             required = new[] { "text" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string json, out TextToSpeechArguments? arguments, out string? error)

@@ -15,7 +15,7 @@ internal static class SkillLookupTool
             properties = new
             { query = new { type = "string", minLength = 1, maxLength = 1024 } },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
     internal sealed record Arguments(string? Query, string? Note = null);
     internal static bool TryParseArguments(string json, out Arguments? arguments, out string? error)
     {

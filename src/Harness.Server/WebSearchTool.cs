@@ -33,7 +33,7 @@ internal static class WebSearchTool
             },
             required = new[] { "query" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal sealed record Arguments(string Query, int Count = 5, string? Freshness = null,
         string? Country = null, string? Language = null, int Page = 0, bool Spellcheck = true, bool Refresh = false);

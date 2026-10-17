@@ -51,7 +51,7 @@ internal static class MediaViewTool
             },
             required = new[] { "path" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     // Requested central alias (alias -> canonical). image_generate and media_view receipts
     // name this same value workspace_path, so a model passing that key means path.

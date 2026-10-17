@@ -16,7 +16,9 @@ internal static class MemoryCompletionSchemas
                     maxItems = MemoryCuratorWorker.MaxOperations,
                     items = new
                     {
-                        oneOf = new object[]
+                        // Both branches require different action constants, so they
+                        // are disjoint: anyOf accepts exactly the same operations.
+                        anyOf = new object[]
                         {
                             new
                             {

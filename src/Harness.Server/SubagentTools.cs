@@ -38,7 +38,7 @@ internal static class SubagentTools
                 },
                 required = new[] { "title", "prompt" },
                 additionalProperties = false
-            })),
+            }), RequiresStrictArguments: false),
         new(StatusName,
             "Inspect child progress/results: up to 8, active/pending first; consumes reports. subagent_id reads one " +
             "retained report. Automatic reports avoid polling.",

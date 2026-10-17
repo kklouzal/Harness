@@ -1,5 +1,7 @@
 # TensorFold for Harness
 
+Foreground tool requests select decoder enforcement per tool. Tools with independently validated string-length constraints use `strict: false`, keeping their complete advertised schemas and Harness's pre-execution parsers; compatible tools retain `strict: true`. Private goal and skill submission functions and structured JSON completions always request strict enforcement. TensorFold must enforce an explicit strict request or refuse it before generation; Harness does not retry with weaker settings. Generation and native token counting carry the same selection.
+
 Harness adds a native `tensorfold` provider. Configure its Base URL as
 `http://192.168.1.50:8888/v1` and select `Qwen3.8-Flash-Next` through model discovery.
 See [provider contracts and flags](../../docs/providers.md#tensorfold).

@@ -125,7 +125,7 @@ internal static class ImageGenerateTool
             },
             required = new[] { "prompt", "negative_prompt" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(string json, out ProviderImageGenerationRequest? arguments, out string? error)
     {

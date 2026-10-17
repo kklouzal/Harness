@@ -51,7 +51,7 @@ internal static class CronTools
             },
             required = new[] { "action" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     // Central argument-name aliases (alias -> canonical top-level property); the
     // normalizer applies one only to a tool whose schema declares the canonical name.

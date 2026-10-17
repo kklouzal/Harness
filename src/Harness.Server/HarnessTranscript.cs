@@ -120,7 +120,11 @@ internal static class HarnessProviderLimits
 internal sealed record HarnessToolDefinition(
     string Name,
     string Description,
-    JsonElement InputSchema);
+    JsonElement InputSchema,
+    // Default to decoder enforcement. A tool may opt out only when its own
+    // admission/parser rejects invalid arguments before any effects. TensorFold
+    // honors this selection; other providers retain their existing strict policy.
+    bool RequiresStrictArguments = true);
 
 internal static class HarnessToolCatalog
 {
@@ -170,6 +174,7 @@ internal static class HarnessToolCatalog
         string systemPrompt,
         IReadOnlyList<HarnessToolDefinition>? effectiveTools = null)
     {
+        var selectStrictness = provider.Type == ProviderTypes.TensorFold;
         var payload = JsonSerializer.SerializeToUtf8Bytes(new
         {
             contractVersion = 2,
@@ -179,12 +184,9 @@ internal static class HarnessToolCatalog
             provider.ConfigurationJson,
             providerScope,
             systemPrompt,
-            tools = (effectiveTools ?? All).Select(tool => new
-            {
-                tool.Name,
-                tool.Description,
-                schema = tool.InputSchema
-            })
+            tools = (effectiveTools ?? All).Select(tool => selectStrictness
+                ? (object)new { tool.Name, tool.Description, schema = tool.InputSchema, strict = tool.RequiresStrictArguments }
+                : new { tool.Name, tool.Description, schema = tool.InputSchema })
         });
         return Convert.ToHexString(SHA256.HashData(payload)).ToLowerInvariant();
     }

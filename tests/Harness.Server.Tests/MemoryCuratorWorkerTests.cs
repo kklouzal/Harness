@@ -81,11 +81,18 @@ public sealed class MemoryCuratorWorkerTests
         Assert.Equal("json_schema", responseFormat.GetProperty("type").GetString());
         Assert.Equal(MemoryCompletionSchemas.Curator.Name,
             responseFormat.GetProperty("json_schema").GetProperty("name").GetString());
+        Assert.True(responseFormat.GetProperty("json_schema").GetProperty("strict").GetBoolean());
         var schema = responseFormat.GetProperty("json_schema").GetProperty("schema");
         Assert.Equal(JsonValueKind.Object, schema.ValueKind);
         var variants = schema.GetProperty("properties").GetProperty("operations")
-            .GetProperty("items").GetProperty("oneOf");
+            .GetProperty("items").GetProperty("anyOf");
         Assert.Equal(2, variants.GetArrayLength());
+        // Required, distinct action constants make these branches disjoint:
+        // the anyOf contract is exactly the former oneOf contract for every input.
+        Assert.Equal(new[] { "upsert", "delete" }, variants.EnumerateArray()
+            .Select(branch => branch.GetProperty("properties").GetProperty("action").GetProperty("const").GetString()));
+        Assert.All(variants.EnumerateArray(), branch => Assert.Contains("action",
+            branch.GetProperty("required").EnumerateArray().Select(item => item.GetString())));
         Assert.Equal(["string", "null"], variants[0].GetProperty("properties")
             .GetProperty("existingPageId").GetProperty("type")
             .EnumerateArray().Select(value => value.GetString()));

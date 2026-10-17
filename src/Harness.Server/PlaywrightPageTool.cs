@@ -121,7 +121,7 @@ internal static partial class PlaywrightPageTool
             },
             required = new[] { "action" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal sealed record Arguments(
         string Action,

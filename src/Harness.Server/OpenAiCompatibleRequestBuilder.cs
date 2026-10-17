@@ -23,7 +23,8 @@ internal static class OpenAiCompatibleRequestBuilder
     }
 
     private static void AddForegroundTools(Dictionary<string, object?> payload,
-        IReadOnlyList<HarnessToolDefinition> tools, string toolChoice, bool useCachedDefault = false)
+        IReadOnlyList<HarnessToolDefinition> tools, string toolChoice, bool useCachedDefault = false,
+        string? providerType = null)
     {
         var choice = ValidateToolChoice(toolChoice);
         if (tools.Count == 0)
@@ -31,8 +32,9 @@ internal static class OpenAiCompatibleRequestBuilder
             if (choice == "required") throw new ArgumentException("Required tool choice needs at least one available tool.", nameof(tools));
             return;
         }
-        payload["tools"] = useCachedDefault && ReferenceEquals(tools, HarnessToolCatalog.All)
-            ? ToolDefinitions : ToolDefinitionsFor(tools);
+        var selectStrictness = providerType == ProviderTypes.TensorFold;
+        payload["tools"] = useCachedDefault && !selectStrictness && ReferenceEquals(tools, HarnessToolCatalog.All)
+            ? ToolDefinitions : ToolDefinitionsFor(tools, selectStrictness);
         payload["tool_choice"] = choice;
     }
 
@@ -107,7 +109,7 @@ internal static class OpenAiCompatibleRequestBuilder
             ["stream_options"] = stream ? new { include_usage = true } : null,
             ["messages"] = OpenAiChatMessageTranslator.Translate(messages, thinkingProfile)
         };
-        AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice);
+        AddForegroundTools(payload, tools ?? HarnessToolCatalog.All, toolChoice, providerType: providerType);
         if (thinkingProfile?.SupportsParallelToolCalls == false && payload.ContainsKey("tools")) payload["parallel_tool_calls"] = false;
         ThinkingControl.ApplyForGeneration(providerType ?? "", payload, thinkingControl, true);
         AddThinkingTokenBudget(payload, thinkingTokenBudget, thinkingTokenBudgetFieldName);
@@ -313,7 +315,8 @@ internal static class OpenAiCompatibleRequestBuilder
             "Tool choice must be 'auto' or 'required'.")
     };
 
-    private static object[] ToolDefinitionsFor(IReadOnlyList<HarnessToolDefinition> tools) => tools
+    private static object[] ToolDefinitionsFor(IReadOnlyList<HarnessToolDefinition> tools,
+        bool selectStrictness = false) => tools
         .Select(definition => new
         {
             type = "function",
@@ -321,7 +324,7 @@ internal static class OpenAiCompatibleRequestBuilder
             {
                 name = definition.Name,
                 description = definition.Description,
-                strict = true,
+                strict = !selectStrictness || definition.RequiresStrictArguments,
                 parameters = definition.InputSchema
             }
         })

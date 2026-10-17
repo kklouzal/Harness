@@ -69,7 +69,7 @@ internal static class AskUserTool
             },
             required = new[] { "prompt", "choices" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     // Central argument-name aliases (alias -> canonical top-level property). Common agent
     // tool conventions (for example AskUserQuestion's question/options/multiSelect) name

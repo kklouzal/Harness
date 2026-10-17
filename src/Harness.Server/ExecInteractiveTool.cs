@@ -103,7 +103,7 @@ internal static class ExecInteractiveTool
             },
             required = new[] { "action" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string argumentsJson,

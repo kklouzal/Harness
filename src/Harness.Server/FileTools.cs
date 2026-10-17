@@ -114,7 +114,7 @@ internal static class FileTools
                 }
             },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition SearchToolDefinition = new(
         SearchName,
@@ -169,7 +169,7 @@ internal static class FileTools
             },
             required = new[] { "query" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition ReadToolDefinition = new(
         ReadName,
@@ -213,7 +213,7 @@ internal static class FileTools
             },
             required = new[] { "path" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition EditToolDefinition = new(
         EditName,
@@ -263,7 +263,7 @@ internal static class FileTools
             },
             required = new[] { "path", "old_text", "new_text" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition CreateToolDefinition = new(
         CreateName,
@@ -298,7 +298,7 @@ internal static class FileTools
             },
             required = new[] { "path", "content" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseReadArguments(
         string json,

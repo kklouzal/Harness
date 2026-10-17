@@ -44,7 +44,7 @@ internal sealed class TensorFoldContextService(
             // Metadata checks the required endpoint without optional thinking probes.
             var payload = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
                 provider.Model, [HarnessMessage.User("Harness compatibility probe.")],
-                stream: false, maxCompletionTokens: 1, tools: []);
+                stream: false, maxCompletionTokens: 1, tools: [], providerType: provider.Type);
             await CountAsync(provider, payload, timeout.Token);
             return metadata;
         }
@@ -123,7 +123,7 @@ internal sealed class TensorFoldContextService(
             HarnessMessage.GoalGuidance(afterTools, systemRole: true)
         };
         var serialized = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            provider.Model, messages, false, 1);
+            provider.Model, messages, false, 1, providerType: provider.Type);
         var payload = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(serialized)!;
         payload["return_prompt"] = JsonSerializer.SerializeToElement(true);
         JsonDocument document;

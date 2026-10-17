@@ -45,7 +45,7 @@ internal static class ContextTools
                 }
             },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool IsKnown(string name) => name is StatusName or CompactName;
 

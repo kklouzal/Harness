@@ -55,7 +55,7 @@ internal static class ExecHistoryTool
                 }
             },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static bool TryParseArguments(
         string json, out Arguments? arguments, out string? error)

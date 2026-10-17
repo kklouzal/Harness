@@ -44,7 +44,7 @@ internal static class MemoryTools
             },
             required = new[] { "query" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition GetToolDefinition = new(
         GetName,
@@ -89,7 +89,7 @@ internal static class MemoryTools
             },
             required = new[] { "action", "content" },
             additionalProperties = false
-        }));
+        }), RequiresStrictArguments: false);
 
     internal static readonly HarnessToolDefinition ListToolDefinition = new(
         ListName,
