@@ -225,6 +225,12 @@ The checked-in manifests reference `harness-server:410bbbf8222c`, `harness-exec-
 
 Use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` target for the sidecar, and `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this site uses local image distribution rather than a registry. Verify imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
 
+The [2026-10-18 storage cleanup receipt](../../review/tensorfold-strictness-release-20261018/storage-cleanup-receipt.json)
+records removal of 1,362 unused image references and six verified import archives,
+with an observed 245.94 GiB increase in available space across the three nodes.
+Current workload and retained ReplicaSet images were preserved. All nodes were
+Ready without disk pressure afterward; no new unhealthy active pods were observed.
+
 Before apply, recheck that the requested LAN IP is free or belongs only to the
 canonical Harness Service. A different owner is a hard stop:
 
