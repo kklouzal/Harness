@@ -17,7 +17,10 @@ public sealed class TensorFoldMaintenanceLiveTests(ITestOutputHelper output)
             ProviderTypes.TensorFold, baseUrl!, model!, TimeSpan.FromSeconds(5), true, 0,
             ConfigurationJson: ThinkingTestConfiguration.Boolean);
         using var factory = new CountOnlyFactory();
-        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory);
+        // This transport oracle counts only its three real maintenance requests.
+        // Profile discovery has separate coverage; retain the explicit Boolean provider contract.
+        var adapter = TensorFoldProviderAdapterTests.CreateAdapter(factory,
+            ThinkingTestConfiguration.UnavailableMetadata());
         using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
         deadline.CancelAfter(TimeSpan.FromSeconds(15));
         Task<int> Count(IReadOnlyList<HarnessMessage> messages) => adapter.CountPromptTokensAsync(provider,
