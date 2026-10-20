@@ -65,7 +65,7 @@ Settled outcomes refresh actual native account status before reconciliation.
 Responses use `no-store` and never expose credentials or protocol diagnostics.
 Native account files stay beneath the respective server-only private PVCs.
 
-The server's Cloak bridge pins Bot SDK 0.5.0, LiveKit rtc-node 1.1.0, and
+The server's Cloak bridge pins Bot SDK 0.6.1, LiveKit rtc-node 1.1.0, and
 rtc-ffi-bindings 0.12.73. Package installation does not patch vendor files.
 The bundled first-party `voice-engine.mjs` is required beside `bridge.mjs`; its
 version/layout guards reject unsupported voice runtime changes. See the

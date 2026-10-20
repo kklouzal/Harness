@@ -411,7 +411,7 @@ internal sealed class CloakChannelAdapter(
                 HelpText: "Required with a self-hosted gateway so attachments and REST credentials stay on that deployment. HTTPS is required except for loopback development.",
                 MaximumLength: 2_048),
             new("livekitUrl", "LiveKit URL", ChannelConfigurationFieldType.String,
-                HelpText: "Optional LiveKit signaling override. By default Cloak derives the gateway host on port 7880.",
+                HelpText: "Optional LiveKit signaling override. Leave empty for hosted Cloak so each room uses its server-assigned voice region.",
                 MaximumLength: 2_048),
             new("allowInsecure", "Allow insecure WebSockets", ChannelConfigurationFieldType.Boolean,
                 HelpText: "Local development only. Allows ws:// gateway and LiveKit URLs; bot and media credentials can cross those connections in cleartext."),

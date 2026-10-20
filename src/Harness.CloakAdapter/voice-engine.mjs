@@ -76,7 +76,7 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
       return this.#disconnecting
     }
   }
-  // SDK 0.5.0 swallows AudioSource.close failures during detach. Retain the
+  // SDK 0.6.1 still swallows AudioSource.close failures during detach. Retain the
   // actual injected native owner, not the SDK's already-detached boolean.
   const AudioSource = typeof rtc.AudioSource === 'function' ? class extends rtc.AudioSource {
     #closing = null

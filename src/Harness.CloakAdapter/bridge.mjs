@@ -46,7 +46,7 @@ const MAX_VOICE_TARGETS = 100
 const MAX_DISCONNECT_RECOVERY_MS = 60 * 60_000
 const MAX_DISCONNECT_RECOVERY_CALLS = 10
 const DISCONNECT_RECOVERY_PAGE_SIZE = 100
-// SDK 0.5.0 pageHistory uses strictly-newer timestamp cursors, including for
+// SDK 0.6.1 pageHistory still uses strictly-newer timestamp cursors, including for
 // Message cursors, and internally advances after 25-row wire batches. Neither
 // a full SDK page nor a shorter internally-paged result proves tied rows were
 // exhausted. Keep this aligned with the pinned SDK when upgrading it.
@@ -89,6 +89,9 @@ let quiescing = null
 let shutdownTask = null
 let credentialToRedact = null
 let mediaRoot = null
+// One account/startup owns this bridge process. Set before any voice action;
+// the endpoint policy stays fixed until that process and its media owners exit.
+let voiceAllowInsecure = false
 let voiceMedia = null
 let voiceNativeOwner = null
 let voiceInputOwner = null
@@ -446,6 +449,27 @@ function inboundError(message, dropReason = 'invalid_inbound') {
   return Object.assign(new Error(message), { dropReason })
 }
 
+function endpoint(raw, label, secureProtocol, insecureProtocol, insecureAllowed, rejectQuery = false) {
+  if (raw == null) return undefined
+  if (!validString(raw, 2_048) || raw.trim() !== raw)
+    throw new Error(`Invalid Cloak ${label} URL.`)
+  let parsed
+  try { parsed = new URL(raw) } catch { throw new Error(`Invalid Cloak ${label} URL.`) }
+  if (!parsed.hostname || parsed.username || parsed.password || parsed.hash
+      || rejectQuery && parsed.search
+      || parsed.protocol !== secureProtocol
+        && !(parsed.protocol === insecureProtocol && insecureAllowed(parsed))) {
+    throw new Error(`Invalid or insecure Cloak ${label} URL.`)
+  }
+  return raw
+}
+
+export function validateVoiceEndpoint(raw, allowInsecure = false) {
+  const validated = endpoint(raw, 'LiveKit', 'wss:', 'ws:', () => allowInsecure)
+  if (validated === undefined) throw new Error('Invalid Cloak LiveKit URL.')
+  return validated
+}
+
 export function parseStartup(value) {
   const tokenParts = validString(value?.token, 8_192) ? value.token.split('.') : []
   if (!value || typeof value !== 'object' || !['runtime', 'verify'].includes(value.mode)
@@ -461,22 +485,6 @@ export function parseStartup(value) {
   }
   if (value.nativeObservedAtFloor === MAX_NATIVE_OBSERVED_AT)
     throw new Error('Cloak native observation clock is exhausted.')
-  const endpoint = (
-    raw, label, secureProtocol, insecureProtocol, insecureAllowed, rejectQuery = false,
-  ) => {
-    if (raw == null) return undefined
-    if (!validString(raw, 2_048) || raw.trim() !== raw)
-      throw new Error(`Invalid Cloak ${label} URL.`)
-    let parsed
-    try { parsed = new URL(raw) } catch { throw new Error(`Invalid Cloak ${label} URL.`) }
-    if (!parsed.hostname || parsed.username || parsed.password || parsed.hash
-        || rejectQuery && parsed.search
-        || parsed.protocol !== secureProtocol
-          && !(parsed.protocol === insecureProtocol && insecureAllowed(parsed))) {
-      throw new Error(`Invalid or insecure Cloak ${label} URL.`)
-    }
-    return raw
-  }
   const allowInsecure = value.allowInsecure === true
   const gatewayUrl = endpoint(value.gatewayUrl, 'gateway', 'wss:', 'ws:',
     () => allowInsecure)
@@ -1675,6 +1683,9 @@ function interruptVoicePlayback() {
 }
 
 async function attachVoiceMedia(connection) {
+  // SDK 0.6.1 may select a regional URL from the server's join reply. Apply the
+  // same transport policy as configured URLs before sending its media token.
+  const url = validateVoiceEndpoint(connection.url, voiceAllowInsecure)
   await detachVoiceMedia()
   const owner = createVoiceResourceOwner()
   const bufferBudget = new PcmBufferBudget()
@@ -1686,7 +1697,7 @@ async function attachVoiceMedia(connection) {
     const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
     session = await VoiceMediaSession.attach({
       engine,
-      url: connection.url,
+      url,
       token: connection.token,
       botId: client.user.id,
       serverId: connection.serverId,
@@ -3039,6 +3050,13 @@ export function questionSelectionContent(values, customId, message = null) {
   return values.length === 1 ? labels[0] : `Selected options: ${labels.join('; ')}`
 }
 
+export function questionTextContent(fields) {
+  // The SDK also supports dropdown arrays; Harness's answer modal is text-only.
+  const answer = typeof fields?.answer === 'string' ? fields.answer.trim() : null
+  if (!validString(answer, 4_000)) throw inboundError('Invalid custom question response.')
+  return answer
+}
+
 export function questionInteractionAllowed(interaction, ownCard = null) {
   if (!interaction || !validString(interaction.userId)) return false
   // Harness questions are responses to an inbound turn. The own-message echo
@@ -3073,7 +3091,7 @@ export async function fetchQuestionCard(interaction, activeClient, limit = 100) 
   const botId = activeClient.user?.id
   if (!validString(botId)) return null
   let messages
-  // SDK 0.5.0 fetchMessage decodes a container's parent as its own child ID,
+  // SDK 0.6.1 still decodes a container's parent as its own child ID in fetchMessage,
   // breaking action closures. Parent-addressed history remains authoritative.
   if (activeClient.capabilities?.()?.fetchMessage === true
       && interaction.threadId == null && interaction.postId == null) {
@@ -4190,6 +4208,7 @@ async function start(raw) {
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
+  voiceAllowInsecure = config.allowInsecure
   activityReactionIds = null
   const keystore = createCheckedKeystore(createDurableFileKeystore(config.keystorePath),
     config.token.split('.')[0], config.requireExistingIdentity, () => {
@@ -4480,10 +4499,9 @@ async function start(raw) {
           interaction.values, customId, ownCard)
       } else if (modal) {
         const questionId = customId.slice('harness:q:modal:'.length)
-        const answer = interaction.fields?.answer?.trim()
-        if (!validString(questionId, 50) || !validString(answer, 4_000))
+        if (!validString(questionId, 50))
           throw inboundError('Invalid custom question response.')
-        content = answer
+        content = questionTextContent(interaction.fields)
       }
       if (acceptedQuestionMessages.has(interaction.messageId)) {
         if (acknowledged)

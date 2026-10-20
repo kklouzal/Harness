@@ -25,7 +25,7 @@ No webhook/SDK implementation type leaks into generic inbox/outbox policy. Anoth
 
 ## Cloak setup and private state
 
-The checked-in bridge uses official Cloak SDK **0.5.0** with the qualified injected LiveKit engine **rtc-node 1.1.0 / rtc-ffi-bindings 0.12.73**. That FFI version is the RTC package’s exact upstream dependency; independent newer FFI releases are not interchangeable. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
+The checked-in bridge uses official Cloak SDK **0.6.1** with the qualified injected LiveKit engine **rtc-node 1.1.0 / rtc-ffi-bindings 0.12.73**. That FFI version is the RTC package’s exact upstream dependency; independent newer FFI releases are not interchangeable. Create an account in Settings → Channels, authenticate the intended bot, then configure its exact address bindings and allowed native user IDs. Keep account identity stable: replacing its token with a different bot is not a safe way to reuse its encryption keys.
 
 Account state beneath `Channels:Cloak:StatePath` is isolated by owner/account UUID and contains `token`, `identity.json`, and the SDK’s `keys.json`. Directories are private; Harness writes its own files atomically. Back up identity and keys together, privately. Never mount that state in the execution sidecar or copy one account’s keys into another.
 
@@ -95,6 +95,8 @@ Voice is an independent binding mode for a scoped group channel. Text ingress/ou
 A voice-follow target can drive membership across enabled discovered voice bindings. Following a user into a room does **not** authorize that person’s audio as an allowed speaker. Manual joins/leaves and moderator removals override immediate refollow behavior until the documented lifecycle permits it again. Reconnect uses fresh roster/credential state; old asynchronous results cannot preserve an obsolete room.
 
 The bridge attaches encrypted LiveKit media and reports publish/listen readiness only from actual supported attachment. It uses the required connection reporter and pinned guarded compatibility handling. Text and media operations have separate serialization so long playback does not block ordinary messaging. Room/key/scope changes stop active pumps before their ordered control actions. Short-lived media credentials never leave the bridge in logs/API output.
+
+SDK 0.6.1 selects the room's regional signaling URL from the server's join reply. Leave the LiveKit URL override empty for hosted Cloak; an explicit override takes precedence over that room selection. Harness validates the selected URL against the same secure-transport policy as configured URLs before media attachment. A joined channel is not proof of working audio: listen and speak readiness require successful media attachment.
 
 Allowed room-scope speaker frames are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and speaker authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
 

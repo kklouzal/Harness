@@ -62,6 +62,7 @@ import {
   publishRuntimePresence,
   questionInteractionAllowed,
   questionSelectionContent,
+  questionTextContent,
   readyEnvelope,
   reconcileActivityReactions,
   reconcileForumTargets,
@@ -101,6 +102,16 @@ import {
   VoicePlaybackInterlock,
   voiceUtteranceEnvelope,
 } from './bridge.mjs'
+
+test('custom question responses accept text and reject SDK dropdown arrays', () => {
+  assert.equal(questionTextContent({ answer: '  A complete answer.  ' }), 'A complete answer.')
+  assert.equal(questionTextContent({ answer: 'x'.repeat(4000) }), 'x'.repeat(4000))
+  for (const fields of [undefined, null, {}, { answer: [] }, { answer: ['one'] },
+    { answer: {} }, { answer: 42 }, { answer: true }, { answer: '' },
+    { answer: '   ' }, { answer: 'x'.repeat(4001) }]) {
+    assert.throws(() => questionTextContent(fields), /Invalid custom question response/)
+  }
+})
 
 const ACTIVITY_REACTION_GLYPHS = [
   '👀', '🧠', '🛠️', '🗜️', '✍️', '⏳',
