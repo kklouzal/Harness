@@ -611,6 +611,10 @@ internal sealed class ChannelInboxWorker(
                 await DiscardAttachmentsAsync(receipt, cancellationToken);
                 await store.FinishAsync(receipt, "ignored", "not_authorized", null, cancellationToken);
                 break;
+            case ConversationTurnAdmissionStatus.AgentNameNotPresent:
+                await DiscardAttachmentsAsync(receipt, cancellationToken);
+                await store.FinishAsync(receipt, "ignored", "agent_name_not_present", null, cancellationToken);
+                break;
             case ConversationTurnAdmissionStatus.ProviderDisabled:
             case ConversationTurnAdmissionStatus.ProviderUnsupported:
                 await FailWithResponseAsync(receipt,
@@ -643,7 +647,8 @@ internal sealed class ChannelInboxWorker(
         CancellationToken cancellationToken)
     {
         const string routeSql = """
-            SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id)
+            SELECT b.id, COALESCE(sc.conversation_id, b.conversation_id),
+                   b.require_agent_name, b.agent_id
             FROM channel_accounts a
             INNER JOIN channel_bindings b
               ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
@@ -668,7 +673,7 @@ internal sealed class ChannelInboxWorker(
                        AND b.native_thread_id IS NULL AND @thread_id IS NOT NULL
                        AND sc.id IS NOT NULL AND sc.native_available))
               AND u.native_user_id = @user_id AND u.enabled
-            FOR UPDATE OF b, c;
+            FOR UPDATE OF b;
             """;
         const string admitSql = """
             WITH admitted AS (
@@ -737,6 +742,8 @@ internal sealed class ChannelInboxWorker(
         }
         Guid bindingId;
         Guid conversationId;
+        Guid agentId;
+        bool requireAgentName;
         await using (var route = new NpgsqlCommand(routeSql, connection, transaction))
         {
             route.Parameters.AddWithValue("account_id", receipt.AccountId);
@@ -752,6 +759,26 @@ internal sealed class ChannelInboxWorker(
                 return new(ConversationTurnAdmissionStatus.NotFound);
             bindingId = reader.GetGuid(0);
             conversationId = reader.GetGuid(1);
+            requireAgentName = reader.GetBoolean(2);
+            agentId = reader.GetGuid(3);
+        }
+        if (receipt.ChannelMode == "voice" && requireAgentName)
+        {
+            // Binding -> agent -> conversation is also the deletion/rotation lock order.
+            // A rename does not acquire the owner lock, so retain its row through
+            // this admission decision. Match the locked source, never projected reply text.
+            await using var agent = new NpgsqlCommand("""
+                SELECT name FROM agents
+                WHERE id=@agent AND owner_user_id=@owner
+                FOR SHARE;
+                """, connection, transaction);
+            agent.Parameters.AddWithValue("agent", agentId);
+            agent.Parameters.AddWithValue("owner", receipt.OwnerUserId);
+            var name = (string?)await agent.ExecuteScalarAsync(cancellationToken);
+            if (name is null)
+                return new(ConversationTurnAdmissionStatus.NotFound);
+            if (!ChannelAgentNameMatcher.IsPresent(receipt.Content!, name))
+                return new(ConversationTurnAdmissionStatus.AgentNameNotPresent);
         }
         var outcome = await turnAdmission.AdmitInTransactionAsync(
             connection, transaction, receipt.OwnerUserId, conversationId,

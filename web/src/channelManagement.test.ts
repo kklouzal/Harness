@@ -151,7 +151,7 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     reasoningEffort: 'high',
     displayName: 'support / triage', conversationKind: 'group', nativeScopeId: 'guild',
     nativeConversationId: 'channel', nativeThreadId: 'thread', routingMode: 'single',
-    channelMode: 'text',
+    channelMode: 'text', requireAgentName: false,
     showThinking: false, showTokenUsage: true,
     enabled: true,
     nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: timestamp,
@@ -166,6 +166,10 @@ test('bindings retain exact scope, conversation, thread, agent, and user routing
     ['guild', 'channel', 'thread', 'agent', 'provider', 'model', 'high', false, true],
   )
   assert.throws(() => decodeChannelBindings([{ ...binding, showThinking: 'yes' }]))
+  assert.equal(binding.requireAgentName, false)
+  assert.equal(decodeChannelBindings([{ ...binding, channelMode: 'voice', requireAgentName: true }])[0]?.requireAgentName, true)
+  for (const invalid of [undefined, null, 0, 1, 'false', 'true'])
+    assert.throws(() => decodeChannelBindings([{ ...binding, requireAgentName: invalid }]), /bindings response is invalid/)
   assert.throws(() => decodeChannelBindings([{ ...binding, allowedUsers: [
     binding.allowedUsers[0], binding.allowedUsers[0],
   ] }]))

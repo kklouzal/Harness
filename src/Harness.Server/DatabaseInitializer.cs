@@ -4399,6 +4399,7 @@ internal sealed class DatabaseInitializer(
                 routing_mode IN ('single', 'subconversation')),
             channel_mode text NOT NULL DEFAULT 'text' CHECK (
                 channel_mode IN ('text', 'voice')),
+            require_agent_name boolean NOT NULL DEFAULT FALSE,
             show_thinking boolean NOT NULL DEFAULT TRUE,
             show_token_usage boolean NOT NULL DEFAULT TRUE,
             enabled boolean NOT NULL DEFAULT TRUE,
@@ -4411,6 +4412,8 @@ internal sealed class DatabaseInitializer(
                 REFERENCES conversations (id, owner_user_id, agent_id) ON DELETE CASCADE,
             UNIQUE (id, owner_user_id),
             UNIQUE (conversation_id),
+            CONSTRAINT channel_bindings_require_agent_name_voice_check CHECK (
+                NOT require_agent_name OR channel_mode = 'voice'),
             CHECK (updated_at >= created_at)
         );
 
@@ -4430,6 +4433,8 @@ internal sealed class DatabaseInitializer(
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS channel_mode text NOT NULL DEFAULT 'text';
+        ALTER TABLE channel_bindings
+            ADD COLUMN IF NOT EXISTS require_agent_name boolean NOT NULL DEFAULT FALSE;
         ALTER TABLE channel_bindings
             ADD COLUMN IF NOT EXISTS show_thinking boolean NOT NULL DEFAULT TRUE;
         ALTER TABLE channel_bindings
@@ -4451,6 +4456,11 @@ internal sealed class DatabaseInitializer(
         DO $$ BEGIN
             ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_channel_mode_check
                 CHECK (channel_mode IN ('text', 'voice'));
+        EXCEPTION WHEN duplicate_object THEN NULL; END $$;
+        DO $$ BEGIN
+            ALTER TABLE channel_bindings
+                ADD CONSTRAINT channel_bindings_require_agent_name_voice_check CHECK (
+                    NOT require_agent_name OR channel_mode = 'voice');
         EXCEPTION WHEN duplicate_object THEN NULL; END $$;
         DO $$ BEGIN
             ALTER TABLE channel_bindings ADD CONSTRAINT channel_bindings_voice_shape_check

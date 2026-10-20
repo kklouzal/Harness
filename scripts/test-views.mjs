@@ -196,7 +196,7 @@ try {
     runtimeFails: true, authenticationReads: 0 }
   const voiceBinding = { id: bindingId, accountId: accountA, accountName: 'Primary', channelType: 'fixture-chat', agentId, agentName: 'Fixture agent', conversationId: 'conversation-1',
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
-    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', showThinking: true, showTokenUsage: true,
+    nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
   await scenario('Channel settings', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
@@ -270,6 +270,114 @@ try {
       await rail.getByRole('button', { name: /^Secondary/ }).click()
       await page.locator('#channel-title').filter({ hasText: 'Secondary' }).waitFor()
       assert.equal(await page.getByRole('button', { name: 'Enable Secondary', exact: true }).isDisabled(), true)
+    })
+  })
+
+  const nameTriggerPlugin = { ...channelPlugin,
+    capabilityNames: [...channelPlugin.capabilityNames, 'inboundDirectMessages'],
+    bindingPresentation: { ...channelPlugin.bindingPresentation,
+      direct: { label: 'Direct conversation', helpText: 'One direct conversation.',
+        conversationId: presentationField('Conversation ID'), scopeId: null, threadId: null, subconversations: null } } }
+  const nameTriggerBindings = [{ ...voiceBinding, requireAgentName: true }]
+  const nameTriggerSaves = []
+  await scenario('Voice agent-name trigger', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+    if (request.path === '/api/channel-plugins') return { json: [nameTriggerPlugin] }
+    if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
+    if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: nameTriggerBindings }
+    if (request.path === `/api/providers/${providerId}/models`) return { json: catalog }
+    if (request.path.endsWith('/runtime')) return { json: { accountId: accountA, status: 'ready', botId: null, botDisplayName: 'Fixture bot', lastError: null,
+      connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
+      indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
+    if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
+    if (request.path === `/api/channel-bindings/${bindingId}/voice`) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+      participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
+    if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
+        || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
+      const body = raw.postDataJSON()
+      nameTriggerSaves.push(body)
+      const id = request.method === 'POST' ? 'new-binding' : bindingId
+      const saved = { ...voiceBinding, ...body, id, selectedModel: body.model,
+        revision: (body.expectedRevision ?? 0) + 1,
+        allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: `allowed-${index}`, createdAt: stamp, updatedAt: stamp })) }
+      const index = nameTriggerBindings.findIndex((binding) => binding.id === id)
+      if (index < 0) nameTriggerBindings.push(saved)
+      else nameTriggerBindings[index] = saved
+      return { json: saved }
+    }
+    return null
+  }, async ({ page, check }) => {
+    const option = page.getByRole('checkbox', { name: 'Only respond when agent name is spoken', exact: true })
+    const edit = () => page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+    const save = async () => {
+      await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+    }
+    await check('saved enabled status and edit state use the configured agent name', async () => {
+      await page.getByText('Only when Fixture agent is spoken', { exact: true }).waitFor()
+      await edit()
+      assert.equal(await option.isChecked(), true)
+      assert.equal(await accessibleName(option), 'Only respond when agent name is spoken')
+      assert.match(await page.locator('#channel-binding-agent-name-help').textContent(), /Authorized speech is still transcribed.*case-insensitive whole-name match/)
+      await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
+      await option.uncheck()
+      await save()
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      await page.getByText('All authorized speech', { exact: true }).waitFor()
+      await edit()
+      assert.equal(await option.isChecked(), false)
+    })
+    await check('switching to text clears the gate and omits its voice-only control and status', async () => {
+      await option.check()
+      await page.getByLabel('Channel format', { exact: true }).selectOption('text')
+      assert.equal(await option.count(), 0)
+      await save()
+      assert.equal(nameTriggerSaves.at(-1).channelMode, 'text')
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      assert.equal(await page.getByText('Voice trigger', { exact: true }).count(), 0)
+      await edit()
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
+      assert.equal(await option.isChecked(), false)
+      await option.check()
+      await save()
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, true)
+      await edit()
+      assert.equal(await option.isChecked(), true)
+    })
+    await check('leaving voice through conversation kind also clears the option', async () => {
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('direct')
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
+      assert.equal(await option.isChecked(), false)
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+    })
+    await check('new voice bindings start unchecked and submit explicit false', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      assert.equal(await option.count(), 0)
+      await page.getByLabel('Display name', { exact: true }).fill('New voice room')
+      await page.getByLabel('Conversation type', { exact: true }).selectOption('group')
+      await page.getByLabel('Channel format', { exact: true }).selectOption('voice')
+      assert.equal(await option.isChecked(), false)
+      await page.getByLabel('Server ID', { exact: true }).fill('server-1')
+      await page.getByLabel('Channel ID', { exact: true }).fill('new-voice')
+      await page.getByLabel('Allowed speakers', { exact: true }).fill('speaker')
+      await page.getByRole('button', { name: 'Create binding', exact: true }).click()
+      await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
+      assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      assert.equal(nameTriggerSaves.at(-1).expectedRevision, null)
+    })
+    await check('discovered voice edits preserve the trigger without asserting client topology', async () => {
+      nameTriggerPlugin.bindingPresentation.discoverTopology = true
+      await page.reload()
+      await edit()
+      assert.equal(await option.isChecked(), true)
+      assert.equal(await page.getByLabel('Channel format', { exact: true }).count(), 0)
+      await save()
+      const saved = nameTriggerSaves.at(-1)
+      assert.equal(saved.requireAgentName, true)
+      assert.equal(Object.hasOwn(saved, 'channelMode'), false)
+      assert.equal(Object.hasOwn(saved, 'routingMode'), false)
     })
   })
 

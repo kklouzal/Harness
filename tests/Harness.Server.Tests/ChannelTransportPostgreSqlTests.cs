@@ -749,6 +749,278 @@ public sealed partial class ChannelTransportPostgreSqlTests
     }
 
     [PostgreSqlFact]
+    public async Task VoiceAgentNameGateIgnoresUnaddressedSpeechBeforeBusyAdmission()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-voice-name-{Guid.NewGuid():N}", "Voice name gate"));
+        Exception? primaryFailure = null;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            await ExecuteAsync(connectionString, "UPDATE agents SET name='Ann' WHERE id=@id", conversation.AgentId);
+            var accountId = Guid.NewGuid();
+            var bindingId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
+                conversation.AgentId, conversation.Id, channelMode: "voice");
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var worker = CreateInboxWorker(factory, inbox);
+
+            // Default-off keeps existing admission even without the configured name.
+            await inbox.ReceiveAsync(account, Envelope("gate-off", "allowed", "first request") with
+            { ChannelMode = "voice" }, CancellationToken.None);
+            var first = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(first, CancellationToken.None);
+            var firstRun = await ScalarAsync<Guid>(connectionString,
+                "SELECT run_id FROM channel_inbound_events WHERE id=@id", first.Id);
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_bindings SET require_agent_name=TRUE WHERE id=@id", bindingId);
+
+            await inbox.ReceiveAsync(account, Envelope("gate-on", "allowed", "We are planning today.") with
+            {
+                ChannelMode = "voice",
+                RepliedTo = new("prior", "allowed", DateTime.UtcNow, "Ann, please help.")
+            }, CancellationToken.None);
+            var ignored = Require(await inbox.ClaimAsync(CancellationToken.None));
+            // Neither cached claim content nor quoted reply text may supply the name.
+            await worker.ProcessAsync(ignored with { Content = "Ann, forged cached content" }, CancellationToken.None);
+            Assert.Equal("ignored", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", ignored.Id));
+            Assert.Equal("agent_name_not_present", await ScalarAsync<string>(connectionString,
+                "SELECT disposition FROM channel_inbound_events WHERE id=@id", ignored.Id));
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT run_id IS NULL AND error IS NULL AND lease_until IS NULL FROM channel_inbound_events WHERE id=@id", ignored.Id));
+            Assert.Equal("We are planning today.", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM channel_inbound_events WHERE id=@id", ignored.Id));
+            Assert.Equal(1, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
+            Assert.Equal(1, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM messages WHERE conversation_id=@id AND role='user'", conversation.Id));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM conversation_input_appends a JOIN messages m ON m.id=a.message_id WHERE m.conversation_id=@id", conversation.Id));
+            var textOutbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
+            var voiceOutbox = factory.Services.GetRequiredService<ChannelVoiceOutboxStore>();
+            await textOutbox.ProjectResponsesAsync(CancellationToken.None);
+            await voiceOutbox.ProjectTerminalRunsAsync(CancellationToken.None);
+            Assert.Null(await textOutbox.ClaimAsync(CancellationToken.None));
+            Assert.Null(await voiceOutbox.ClaimAsync(CancellationToken.None));
+
+            await CompleteRunAsync(connectionString, firstRun, owner.Id, conversation.Id, "first response");
+            const string addressed = "Please help, aNN!";
+            await inbox.ReceiveAsync(account, Envelope("gate-match", "allowed", addressed) with
+            { ChannelMode = "voice" }, CancellationToken.None);
+            var matched = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await worker.ProcessAsync(matched, CancellationToken.None);
+            Assert.Equal("admitted", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", matched.Id));
+            Assert.Equal(addressed, await ScalarAsync<string>(connectionString,
+                "SELECT m.content FROM messages m JOIN runs r ON r.id=m.run_id JOIN channel_inbound_events e ON e.run_id=r.id WHERE e.id=@id AND m.role='user'", matched.Id));
+            Assert.Equal("Ann", await ScalarAsync<string>(connectionString,
+                "SELECT name FROM agents WHERE id=@id", conversation.AgentId));
+            Assert.True(await ScalarAsync<bool>(connectionString,
+                "SELECT require_agent_name FROM channel_bindings WHERE id=@id", bindingId));
+        }
+        catch (Exception failure) { primaryFailure = failure; throw; }
+        finally { await DeleteNameGateFixtureAsync(connectionString, owner.Id, primaryFailure); }
+    }
+
+    [PostgreSqlFact]
+    public async Task VoiceAgentNameGateUsesCurrentFlagAndStillRequiresAnAllowedSpeaker()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-voice-name-current-{Guid.NewGuid():N}", "Current voice name gate"));
+        Exception? primaryFailure = null;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            var bindingId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, bindingId,
+                conversation.AgentId, conversation.Id, channelMode: "voice", requireAgentName: true);
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var worker = CreateInboxWorker(factory, inbox);
+            await inbox.ReceiveAsync(account, Envelope("disabled-after-claim", "allowed", "ordinary speech") with
+            { ChannelMode = "voice" }, CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_bindings SET require_agent_name=FALSE WHERE id=@id", bindingId);
+            await worker.ProcessAsync(receipt, CancellationToken.None);
+            Assert.Equal("admitted", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", receipt.Id));
+
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_bindings SET require_agent_name=TRUE WHERE id=@id", bindingId);
+            await inbox.ReceiveAsync(account, Envelope("revoked-speaker", "allowed", "Runner, please help") with
+            { ChannelMode = "voice" }, CancellationToken.None);
+            var denied = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await ExecuteAsync(connectionString,
+                "UPDATE channel_allowed_users SET enabled=FALSE WHERE binding_id=@id", bindingId);
+            await worker.ProcessAsync(denied, CancellationToken.None);
+            Assert.Equal("not_authorized", await ScalarAsync<string>(connectionString,
+                "SELECT disposition FROM channel_inbound_events WHERE id=@id", denied.Id));
+            Assert.Equal(1, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
+        }
+        catch (Exception failure) { primaryFailure = failure; throw; }
+        finally { await DeleteNameGateFixtureAsync(connectionString, owner.Id, primaryFailure); }
+    }
+
+    [PostgreSqlFact]
+    public async Task VoiceAgentNameGateWaitsForAndUsesTheCommittedAgentRename()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-voice-name-rename-{Guid.NewGuid():N}", "Renamed voice agent"));
+        Exception? primaryFailure = null;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id, channelMode: "voice", requireAgentName: true);
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            await inbox.ReceiveAsync(account, Envelope("before-rename", "allowed", "Runner, please help") with
+            { ChannelMode = "voice" }, CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await using var rename = new NpgsqlConnection(connectionString);
+            await rename.OpenAsync();
+            await using var transaction = await rename.BeginTransactionAsync();
+            await using (var update = new NpgsqlCommand("UPDATE agents SET name='Ann' WHERE id=@id", rename, transaction))
+            {
+                update.Parameters.AddWithValue("id", conversation.AgentId);
+                await update.ExecuteNonQueryAsync();
+            }
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var processing = CreateInboxWorker(factory, inbox).ProcessAsync(receipt, deadline.Token);
+            var committed = false;
+            Exception? processingFailure = null;
+            try
+            {
+                while (true)
+                {
+                    await using var refresh = new NpgsqlCommand("SELECT pg_stat_clear_snapshot()", rename, transaction);
+                    await refresh.ExecuteNonQueryAsync(deadline.Token);
+                    await using var blocked = new NpgsqlCommand("SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE pid<>pg_backend_pid() AND pg_backend_pid()=ANY(pg_blocking_pids(pid)))", rename, transaction);
+                    if (await blocked.ExecuteScalarAsync(deadline.Token) is true) break;
+                    await Task.Delay(10, deadline.Token);
+                }
+                Assert.False(processing.IsCompleted);
+                await transaction.CommitAsync(deadline.Token);
+                committed = true;
+                await processing;
+            }
+            catch (Exception failure) { processingFailure = failure; throw; }
+            finally
+            {
+                var cleanupFailures = new List<Exception>();
+                if (!committed)
+                {
+                    try { await transaction.RollbackAsync(CancellationToken.None); }
+                    catch (Exception cleanup) { cleanupFailures.Add(cleanup); }
+                }
+                try { await deadline.CancelAsync(); }
+                catch (Exception cleanup) { cleanupFailures.Add(cleanup); }
+                // Always settle/observe the started operation, including an already-faulted task.
+                try { await processing; }
+                catch (OperationCanceledException) when (deadline.IsCancellationRequested) { }
+                catch (Exception cleanup) when (!ReferenceEquals(cleanup, processingFailure))
+                { cleanupFailures.Add(cleanup); }
+                catch (Exception) when (processingFailure is not null) { }
+                if (cleanupFailures.Count > 0)
+                    throw new AggregateException("Voice-name rename fixture and cleanup did not both settle.",
+                        processingFailure is null ? cleanupFailures : [processingFailure, .. cleanupFailures]);
+            }
+            Assert.Equal("agent_name_not_present", await ScalarAsync<string>(connectionString,
+                "SELECT disposition FROM channel_inbound_events WHERE id=@id", receipt.Id));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
+        }
+        catch (Exception failure) { primaryFailure = failure; throw; }
+        finally { await DeleteNameGateFixtureAsync(connectionString, owner.Id, primaryFailure); }
+    }
+
+    [PostgreSqlFact]
+    public async Task EditedVoiceTranscriptRetriesItsOwnRevisionBeforeNameAdmission()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-voice-name-edit-{Guid.NewGuid():N}", "Edited voice transcript"));
+        Exception? primaryFailure = null;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id, channelMode: "voice", requireAgentName: true);
+            var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { }));
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            await inbox.ReceiveAsync(account, Envelope("transcript-edit", "allowed", "Runner, please help") with
+            { ChannelMode = "voice" }, CancellationToken.None);
+            var stale = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await factory.Services.GetRequiredService<ChannelMessageMutationService>().ReceiveAsync(account,
+                new("transcript-edit:mutation", "edit", "transcript-edit", "server", "channel", "ordinary speech"),
+                CancellationToken.None);
+            var worker = CreateInboxWorker(factory, inbox);
+            await worker.ProcessAsync(stale, CancellationToken.None);
+            var current = Require(await inbox.ClaimAsync(CancellationToken.None));
+            Assert.True(current.TurnRevision > stale.TurnRevision);
+            await worker.ProcessAsync(current, CancellationToken.None);
+            Assert.Equal("agent_name_not_present", await ScalarAsync<string>(connectionString,
+                "SELECT disposition FROM channel_inbound_events WHERE id=@id", current.Id));
+            Assert.Equal("ordinary speech", await ScalarAsync<string>(connectionString,
+                "SELECT content FROM channel_inbound_events WHERE id=@id", current.Id));
+            Assert.Equal(0, await ScalarAsync<int>(connectionString,
+                "SELECT count(*)::integer FROM runs WHERE conversation_id=@id", conversation.Id));
+        }
+        catch (Exception failure) { primaryFailure = failure; throw; }
+        finally { await DeleteNameGateFixtureAsync(connectionString, owner.Id, primaryFailure); }
+    }
+
+    [PostgreSqlFact]
+    public async Task TextAdmissionDoesNotRequireTheVoiceAgentsName()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-text-name-{Guid.NewGuid():N}", "Text without name gate"));
+        Exception? primaryFailure = null;
+        try
+        {
+            await using var factory = new DatabaseApplicationFactory(connectionString, owner);
+            using var client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            await inbox.ReceiveAsync(new(accountId, owner.Id, CloakChannelAdapter.Type,
+                JsonSerializer.SerializeToElement(new { })), Envelope("text", "allowed", "ordinary text"),
+                CancellationToken.None);
+            var receipt = Require(await inbox.ClaimAsync(CancellationToken.None));
+            await CreateInboxWorker(factory, inbox).ProcessAsync(receipt, CancellationToken.None);
+            Assert.Equal("admitted", await ScalarAsync<string>(connectionString,
+                "SELECT status FROM channel_inbound_events WHERE id=@id", receipt.Id));
+        }
+        catch (Exception failure) { primaryFailure = failure; throw; }
+        finally { await DeleteNameGateFixtureAsync(connectionString, owner.Id, primaryFailure); }
+    }
+
+    [PostgreSqlFact]
     public async Task VoiceTurnsUseTheirOwnAdmissionAndPlaybackLedger()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -2802,6 +3074,14 @@ public sealed partial class ChannelTransportPostgreSqlTests
             new("server", "channel", null), userId, userId, messageId,
             "group", content, DateTime.UtcNow);
 
+    private static async Task DeleteNameGateFixtureAsync(
+        string connectionString, Guid ownerId, Exception? primaryFailure)
+    {
+        try { await PostgresTestSupport.DeleteUsers(connectionString, ownerId); }
+        catch (Exception cleanup) when (primaryFailure is not null)
+        { throw new AggregateException("Voice-name fixture and owned-user cleanup both failed.", primaryFailure, cleanup); }
+    }
+
     private static async Task InsertRoutingAsync(
         string connectionString,
         Guid ownerId,
@@ -2813,7 +3093,8 @@ public sealed partial class ChannelTransportPostgreSqlTests
         string routingMode = "single",
         string channelMode = "text",
         bool showThinking = true,
-        bool showTokenUsage = true)
+        bool showTokenUsage = true,
+        bool requireAgentName = false)
     {
         const string sql = """
             INSERT INTO channel_accounts (
@@ -2825,10 +3106,10 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, routing_mode, channel_mode,
-                show_thinking, show_token_usage, enabled)
+                show_thinking, show_token_usage, require_agent_name, enabled)
             VALUES (@binding, @owner, @account, @agent, @conversation,
                     'Cloak channel', 'group', 'server', 'channel', @routing_mode,
-                    @channel_mode, @show_thinking, @show_token_usage, TRUE);
+                    @channel_mode, @show_thinking, @show_token_usage, @require_agent_name, TRUE);
             INSERT INTO channel_allowed_users (
                 id, owner_user_id, binding_id, native_user_id, display_name, enabled)
             VALUES (gen_random_uuid(), @owner, @binding, 'allowed', 'Allowed', TRUE);
@@ -2846,6 +3127,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         command.Parameters.AddWithValue("channel_mode", channelMode);
         command.Parameters.AddWithValue("show_thinking", showThinking);
         command.Parameters.AddWithValue("show_token_usage", showTokenUsage);
+        command.Parameters.AddWithValue("require_agent_name", requireAgentName);
         await command.ExecuteNonQueryAsync();
     }
 

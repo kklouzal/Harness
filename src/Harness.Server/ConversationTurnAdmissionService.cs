@@ -16,6 +16,7 @@ internal enum ConversationTurnAdmissionStatus
     RequestConflict,
     SourceRemoved,
     SourceChanged,
+    AgentNameNotPresent,
     StaleQuestion,
     ScopeSelectionRequired
 }

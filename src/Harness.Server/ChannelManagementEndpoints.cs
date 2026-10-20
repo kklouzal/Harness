@@ -902,6 +902,9 @@ internal static class ChannelManagementEndpoints
                 native_thread_id = @native_thread_id,
                 routing_mode = @routing_mode,
                 channel_mode = @channel_mode,
+                require_agent_name = CASE WHEN @channel_mode = 'voice'
+                    THEN COALESCE(@require_agent_name, require_agent_name)
+                    ELSE FALSE END,
                 show_thinking = COALESCE(@show_thinking, show_thinking),
                 show_token_usage = COALESCE(@show_token_usage, show_token_usage),
                 enabled = @enabled,
@@ -1252,7 +1255,8 @@ internal static class ChannelManagementEndpoints
             }
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
-                request.ShowThinking, request.ShowTokenUsage, users.AsReadOnly());
+                request.ShowThinking, request.ShowTokenUsage,
+                request.RequireAgentName, users.AsReadOnly());
             error = null;
             return true;
         }
@@ -1327,7 +1331,7 @@ internal static class ChannelManagementEndpoints
     {
         if (!adapters.TryResolveCapability<IChannelBindingDiscoveryCapability>(
                 descriptor.Type, out var discovery))
-            return (input, null);
+            return ValidateResolvedBindingOptions(input);
         try
         {
             var topology = await discovery!.ResolveBindingTopologyAsync(
@@ -1351,7 +1355,7 @@ internal static class ChannelManagementEndpoints
                         || resolved.Address.ThreadId is not null))
                 throw new ChannelProtocolException(
                     "Channel adapter returned inconsistent binding topology.");
-            return (resolved, null);
+            return ValidateResolvedBindingOptions(resolved);
         }
         catch (ChannelManagementValidationException exception)
         {
@@ -1365,6 +1369,12 @@ internal static class ChannelManagementEndpoints
                 statusCode: StatusCodes.Status503ServiceUnavailable));
         }
     }
+
+    private static (NormalizedBinding Input, IResult? Error) ValidateResolvedBindingOptions(
+        NormalizedBinding input) =>
+        (input, input.RequireAgentName is true && input.ChannelMode != "voice"
+            ? Invalid("Require agent name is available only for voice channels.")
+            : null);
 
     private static async Task<bool> AgentExistsAsync(
         NpgsqlConnection connection,
@@ -1685,12 +1695,13 @@ internal static class ChannelManagementEndpoints
                 id, owner_user_id, account_id, agent_id, conversation_id,
                 display_name, conversation_kind, native_scope_id,
                 native_conversation_id, native_thread_id, routing_mode,
-                channel_mode, show_thinking, show_token_usage, enabled)
+                channel_mode, require_agent_name, show_thinking, show_token_usage, enabled)
             VALUES (
                 @id, @owner_user_id, @account_id, @agent_id, @conversation_id,
                 @display_name, @conversation_kind, @native_scope_id,
                 @native_conversation_id, @native_thread_id, @routing_mode,
-                @channel_mode, COALESCE(@show_thinking, TRUE),
+                @channel_mode, COALESCE(@require_agent_name, FALSE),
+                COALESCE(@show_thinking, TRUE),
                 COALESCE(@show_token_usage, TRUE), @enabled);
             """, connection, transaction);
         command.Parameters.AddWithValue("account_id", accountId);
@@ -1721,6 +1732,8 @@ internal static class ChannelManagementEndpoints
             "native_thread_id", (object?)input.Address.ThreadId ?? DBNull.Value);
         command.Parameters.AddWithValue("routing_mode", input.RoutingMode);
         command.Parameters.AddWithValue("channel_mode", input.ChannelMode);
+        command.Parameters.Add("require_agent_name", NpgsqlDbType.Boolean).Value =
+            (object?)input.RequireAgentName ?? DBNull.Value;
         command.Parameters.Add("show_thinking", NpgsqlDbType.Boolean).Value =
             (object?)input.ShowThinking ?? DBNull.Value;
         command.Parameters.Add("show_token_usage", NpgsqlDbType.Boolean).Value =
@@ -1781,7 +1794,7 @@ internal static class ChannelManagementEndpoints
                    b.created_at, b.updated_at,
                    c.provider_id, p.name, c.selected_model, c.reasoning_effort,
                    b.native_available, b.native_availability_reason,
-                   b.native_observed_at
+                   b.native_observed_at, b.require_agent_name
             FROM channel_bindings b
             INNER JOIN channel_accounts a
                 ON a.id = b.account_id AND a.owner_user_id = b.owner_user_id
@@ -1825,7 +1838,8 @@ internal static class ChannelManagementEndpoints
                 reader.IsDBNull(23) ? null : reader.GetString(23),
                 reader.GetBoolean(24),
                 reader.IsDBNull(25) ? null : reader.GetString(25),
-                reader.IsDBNull(26) ? null : reader.GetDateTime(26)));
+                reader.IsDBNull(26) ? null : reader.GetDateTime(26),
+                reader.GetBoolean(27)));
         await reader.NextResultAsync(cancellationToken);
         while (await reader.ReadAsync(cancellationToken))
         {
@@ -1847,7 +1861,7 @@ internal static class ChannelManagementEndpoints
             row.ProviderName, row.SelectedModel,
             row.ReasoningEffort,
             row.NativeAvailable, row.NativeAvailabilityReason,
-            row.NativeObservedAt,
+            row.NativeObservedAt, row.RequireAgentName,
             users.TryGetValue(row.Id, out var allowed)
                 ? allowed.AsReadOnly()
                 : Array.Empty<ChannelAllowedUserResponse>())).ToArray();
@@ -2074,7 +2088,8 @@ internal static class ChannelManagementEndpoints
         string? Model = null,
         string? ReasoningEffort = null,
         bool? ShowThinking = null,
-        bool? ShowTokenUsage = null);
+        bool? ShowTokenUsage = null,
+        bool? RequireAgentName = null);
 
     private sealed record SaveAllowedUserRequest(
         string? NativeUserId,
@@ -2090,6 +2105,7 @@ internal static class ChannelManagementEndpoints
         bool Enabled,
         bool? ShowThinking,
         bool? ShowTokenUsage,
+        bool? RequireAgentName,
         IReadOnlyList<NormalizedAllowedUser> AllowedUsers);
 
     private sealed record NormalizedAllowedUser(
@@ -2153,6 +2169,7 @@ internal static class ChannelManagementEndpoints
         bool NativeAvailable,
         string? NativeAvailabilityReason,
         DateTime? NativeObservedAt,
+        bool RequireAgentName,
         IReadOnlyList<ChannelAllowedUserResponse> AllowedUsers);
 
     private static object RotationResponse(
@@ -2203,7 +2220,8 @@ internal static class ChannelManagementEndpoints
         string? ReasoningEffort,
         bool NativeAvailable,
         string? NativeAvailabilityReason,
-        DateTime? NativeObservedAt);
+        DateTime? NativeObservedAt,
+        bool RequireAgentName);
 
     private sealed record VoiceBindingControl(
         ChannelAccountContext Account,
