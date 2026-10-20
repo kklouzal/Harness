@@ -401,6 +401,18 @@ checks validate declared controls; distinct output alone does not establish an e
 contract. Unknown templates do not acquire guessed controls from a model name or a
 protocol-wide enum.
 
+The exact Google Gemma 4 template from `google/gemma-4-26B-A4B-it` revision
+`4d7ae4984b7db7de8f8457170b3f1a419ee76d52` (SHA256 `ae53464b…`) is qualified
+for its binary `enable_thinking` control and `reasoning_content` replay within
+the current user turn. This preserves thoughts between tool calls, as required
+by [Google's function-calling contract](https://ai.google.dev/gemma/docs/core/prompt-formatting-gemma4#managing-thought-context-between-turns),
+while omitting thoughts from earlier user turns under that template's default
+history policy. Counting and generation use the same message projection. Other
+template bytes remain unknown unless separately qualified; a model name does
+not select this profile. Provider-default thinking and TensorFold's native
+unlimited budget remain unchanged. This integration contract does not by
+itself establish that a model will avoid repeated tool calls.
+
 A supported binary toggle advertises `off` and `on`. Graded models advertise only their
 verified canonical efforts, with `off` only when disabling reasoning is supported.
 The nullable catalog field `reasoningEffortAliases` records supported earlier spellings;
