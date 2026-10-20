@@ -7,9 +7,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "410bbbf8222c"
+    app.kubernetes.io/version: "a39d3f1e36bb"
   annotations:
-    harness.openclaw.dev/source-commit: 410bbbf8222c8f75e469b5a019dc88c712e54b66
+    harness.openclaw.dev/source-commit: a39d3f1e36bb6f47e9618d6ea48dcdd47189e671
 spec:
   replicas: 1
   selector:
@@ -22,15 +22,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: web
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "410bbbf8222c"
+        app.kubernetes.io/version: "a39d3f1e36bb"
       annotations:
-        harness.openclaw.dev/source-commit: 410bbbf8222c8f75e469b5a019dc88c712e54b66
+        harness.openclaw.dev/source-commit: a39d3f1e36bb6f47e9618d6ea48dcdd47189e671
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:410bbbf8222c
+          image: harness-web:a39d3f1e36bb
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -97,9 +97,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "410bbbf8222c"
+    app.kubernetes.io/version: "a39d3f1e36bb"
   annotations:
-    harness.openclaw.dev/source-commit: 410bbbf8222c8f75e469b5a019dc88c712e54b66
+    harness.openclaw.dev/source-commit: a39d3f1e36bb6f47e9618d6ea48dcdd47189e671
 spec:
   type: ClusterIP
   selector:
@@ -120,9 +120,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "410bbbf8222c"
+    app.kubernetes.io/version: "a39d3f1e36bb"
   annotations:
-    harness.openclaw.dev/source-commit: 410bbbf8222c8f75e469b5a019dc88c712e54b66
+    harness.openclaw.dev/source-commit: a39d3f1e36bb6f47e9618d6ea48dcdd47189e671
     io.cilium/lb-ipam-ips: 172.16.8.18
 spec:
   type: LoadBalancer
