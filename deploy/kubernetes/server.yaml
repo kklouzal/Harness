@@ -7,9 +7,10 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "77991d5f78b7"
+    app.kubernetes.io/version: "48521b2282a8"
   annotations:
-    harness.openclaw.dev/source-commit: 77991d5f78b75a32eca27cba5eadacdfbdd72446
+    harness.openclaw.dev/source-commit: 48521b2282a85b1e45a3b38f70c6e07ccbf539aa
+    harness.openclaw.dev/rebuilt-at: "2026-10-21T03:33:10.798514+00:00"
 spec:
   replicas: 1
   strategy:
@@ -24,17 +25,20 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "77991d5f78b7"
+        app.kubernetes.io/version: "48521b2282a8"
       annotations:
-        harness.openclaw.dev/source-commit: 77991d5f78b75a32eca27cba5eadacdfbdd72446
+        harness.openclaw.dev/source-commit: 48521b2282a85b1e45a3b38f70c6e07ccbf539aa
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:77991d5f78b7
+          image: harness-server:48521b2282a8
           imagePullPolicy: IfNotPresent
+          env:
+            - name: GoalLedger__Mode
+              value: shadow
           command:
             - /bin/bash
             - -euo
@@ -103,7 +107,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:77991d5f78b7
+          image: harness-server:48521b2282a8
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
