@@ -101,6 +101,82 @@ public sealed class OpenAiSpeechProviderAdapterTests
 
     [Theory]
     [InlineData(null)]
+    [InlineData(false)]
+    public async Task AsteriskRemovalRequiresExplicitProviderSelection(bool? enabled)
+    {
+        const string original = "*in a low tone* Keep **these words**, [laugh] and `2 * 3`.";
+        var adapter = TextToSpeech(new StubHandler(async request =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal(original, payload.RootElement.GetProperty("input").GetString());
+            return Audio(WaveAudioValidationTests.Wave(), "audio/wav");
+        }));
+        await using var destination = new MemoryStream();
+        await adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "claudia", enabled),
+            new(original), destination, CancellationToken.None);
+    }
+
+    [Theory]
+    [InlineData("*in a low tone* Hello, **dear friend**.", "in a low tone Hello, dear friend.")]
+    [InlineData("*laughs* [laugh] [chuckle] [whispering]", "laughs [laugh] [chuckle] [whispering]")]
+    [InlineData("`2 * 3` _words_ [link](https://example.invalid)", "`2  3` _words_ [link](https://example.invalid)")]
+    [InlineData("* hello *", " hello ")]
+    [InlineData("Hello 😀 ＊ ★ ✱ **world**.", "Hello 😀 ＊ ★ ✱ world.")]
+    public async Task SelectedRemovalChangesOnlyAsciiAsterisksInTheOutgoingCopy(string original, string expected)
+    {
+        var provider = SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "claudia", true);
+        var configuration = provider.ConfigurationJson;
+        var input = new ProviderTextToSpeechRequest(original, "chosen-voice");
+        var adapter = TextToSpeech(new StubHandler(async request =>
+        {
+            using var payload = JsonDocument.Parse(await request.Content!.ReadAsStreamAsync());
+            Assert.Equal(expected, payload.RootElement.GetProperty("input").GetString());
+            Assert.Equal(provider.Model, payload.RootElement.GetProperty("model").GetString());
+            Assert.Equal("chosen-voice", payload.RootElement.GetProperty("voice").GetString());
+            Assert.Equal("wav", payload.RootElement.GetProperty("response_format").GetString());
+            return Audio(WaveAudioValidationTests.Wave(), "audio/wav");
+        }));
+        await using var destination = new MemoryStream();
+        await adapter.SynthesizeAsync(provider, input, destination, CancellationToken.None);
+        Assert.Equal(original, input.Text);
+        Assert.Equal(configuration, provider.ConfigurationJson);
+    }
+
+    [Theory]
+    [InlineData("***")]
+    [InlineData("** **")]
+    public async Task RemovalWithNoRemainingTextFailsBeforeProviderHttp(string text)
+    {
+        var calls = 0;
+        var adapter = TextToSpeech(new StubHandler(_ =>
+        {
+            calls++;
+            return Task.FromResult(Audio(WaveAudioValidationTests.Wave(), "audio/wav"));
+        }));
+        await using var destination = new MemoryStream();
+        await Assert.ThrowsAsync<ArgumentException>(() => adapter.SynthesizeAsync(
+            SpeechProvider(ProviderTypes.OpenAiTextToSpeech, "claudia", true),
+            new(text), destination, CancellationToken.None));
+        Assert.Equal(0, calls);
+        Assert.Empty(destination.ToArray());
+    }
+
+    [Theory]
+    [InlineData("true", true)]
+    [InlineData("false", true)]
+    [InlineData("null", true)]
+    [InlineData("\"true\"", false)]
+    [InlineData("1", false)]
+    public void AsteriskRemovalUsesTheExistingStrictBooleanConfigurationBoundary(string value, bool accepted)
+    {
+        using var input = JsonDocument.Parse("{\"baseUrl\":\"https://speech.invalid/\",\"defaultVoice\":\"claudia\",\"removeAsterisks\":" + value + "}");
+        Assert.Equal(accepted, ProviderConfiguration.TryNormalize(OpenAiTextToSpeechProviderAdapter.PluginDescriptor,
+            input.RootElement, out _, out _));
+    }
+
+    [Theory]
+    [InlineData(null)]
     [InlineData("application/octet-stream")]
     [InlineData("audio/wav")]
     [InlineData("audio/x-wav")]
@@ -386,15 +462,12 @@ public sealed class OpenAiSpeechProviderAdapterTests
         return new(new(factory));
     }
 
-    private static ProviderConfig SpeechProvider(string type, string? defaultVoice = null)
+    private static ProviderConfig SpeechProvider(string type, string? defaultVoice = null, bool? removeAsterisks = null)
     {
-        var configuration = defaultVoice is null
-            ? "{\"baseUrl\":\"https://speech.invalid/root/\"}"
-            : JsonSerializer.Serialize(new
-            {
-                baseUrl = "https://speech.invalid/root/",
-                defaultVoice
-            });
+        var fields = new Dictionary<string, object?> { ["baseUrl"] = "https://speech.invalid/root/" };
+        if (defaultVoice is not null) fields["defaultVoice"] = defaultVoice;
+        if (removeAsterisks.HasValue) fields["removeAsterisks"] = removeAsterisks.Value;
+        var configuration = JsonSerializer.Serialize(fields);
         return new(
             Guid.NewGuid(), Guid.NewGuid(), "Speech", type,
             new Uri("https://speech.invalid/root/"), "speech-model",

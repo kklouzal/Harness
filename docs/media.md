@@ -142,6 +142,16 @@ The settings snapshot is backend-wide, not per conversation. Another successful 
 
 Speech-to-text and text-to-speech have independent explicit defaults. The supported OpenAI-compatible adapters use bounded transcription multipart input and bounded WAV synthesis, with provider-neutral stream contracts. A compatible local endpoint can supply them; Core does not need a vendor-specific branch.
 
+For the configured Chatterbox provider, enable **Remove asterisks from speech text**
+(`configuration.removeAsterisks: true`) if it reads `*` aloud. This optional strict
+Boolean defaults to absent/false and does not select a provider or voice. It removes
+every ASCII `*` from the outgoing request only, including asterisks in code or math;
+all other characters and whitespace are retained. For example, `*in a low tone* Hello`
+becomes `in a low tone Hello`. Words and native bracketed cues such as `[laugh]` and
+`[chuckle]` are not interpreted, mapped, or removed. This setting does not infer tone
+or promise a model's audible behavior. The original message/tool input stays intact.
+If removing asterisks leaves only whitespace or no text, synthesis fails before HTTP.
+
 The `tts` tool creates a normal attachment from bounded generated audio. Channel voice additionally applies speaker authorization, utterance limits and playback-state rules described in [Channels](channels.md#voice). Successful synthesis is not proof that a remote room heard the complete response; room changes or interrupted playback can remain indeterminate. Transcriptions and synthesis text use validated Unicode/persistence boundaries.
 
 Audio media types and filenames must be valid before constructing a provider request. Duplicate

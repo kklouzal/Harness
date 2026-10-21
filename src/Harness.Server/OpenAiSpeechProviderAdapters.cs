@@ -61,10 +61,19 @@ internal sealed class OpenAiSpeechTransport(IHttpClientFactory httpClientFactory
         if (!ProviderResultContract.ValidText(voice, ProviderSpeechContract.MaxVoiceLength))
             throw new InvalidOperationException(
                 "Text-to-speech provider does not configure a valid default voice.");
+        var text = input.Text;
+        var configuration = provider.Configuration;
+        if (configuration.TryGetProperty("removeAsterisks", out var removeAsterisks)
+            && removeAsterisks.ValueKind == JsonValueKind.True)
+        {
+            text = text.Replace("*", "", StringComparison.Ordinal);
+            if (string.IsNullOrWhiteSpace(text))
+                throw new ArgumentException("Text-to-speech input contains no text after removing asterisks.", nameof(input));
+        }
         var requestBytes = JsonSerializer.SerializeToUtf8Bytes(new
         {
             model = provider.Model,
-            input = input.Text,
+            input = text,
             voice,
             response_format = "wav"
         });
@@ -233,7 +242,11 @@ internal sealed class OpenAiTextToSpeechProviderAdapter(
                 "defaultVoice", "Default voice", ProviderConfigurationFieldType.String,
                 Required: true,
                 HelpText: "Voice identifier sent when a request does not select one explicitly.",
-                MaximumLength: ProviderSpeechContract.MaxVoiceLength)
+                MaximumLength: ProviderSpeechContract.MaxVoiceLength),
+            new(
+                "removeAsterisks", "Remove asterisks from speech text", ProviderConfigurationFieldType.Boolean,
+                HelpText: "Remove only ASCII * characters from outgoing speech, for providers that read them aloud. " +
+                          "Preserve all other characters and the original message. Disabled by default.")
         ]);
 
     public ProviderPluginDescriptor Descriptor => PluginDescriptor;

@@ -16,6 +16,10 @@ Harness is a self-hosted agent runtime built with ASP.NET Core, PostgreSQL, and 
 
 Feature availability depends on configured providers and their verified capabilities. Goal observation, skill learning, and media are separately controlled; a missing capability is not silently replaced with another model or tool.
 
+A speech provider can explicitly enable **Remove asterisks from speech text** when it reads `*` aloud.
+This removes only ASCII asterisks from its outgoing speech request; other characters, native bracketed cues,
+and the stored message remain unchanged. See [speech settings](docs/media.md#speech).
+
 ## Start with Docker Compose
 
 Use a Linux Docker host whose kernel permits the required Landlock confinement, Docker Compose, and a reachable compatible model endpoint. Run commands from the repository root. The example deliberately disables goal observation until its provider is configured; it does not change the Compose default.
