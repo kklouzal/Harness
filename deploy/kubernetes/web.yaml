@@ -7,10 +7,10 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f17afc35a424"
+    app.kubernetes.io/version: "1742ab1b6b8c"
   annotations:
-    harness.openclaw.dev/source-commit: f17afc35a4248e4ea11051fb30e771818c098bf3
-    harness.openclaw.dev/rebuilt-at: "2026-10-22T03:00:37.871348+00:00"
+    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
+    harness.openclaw.dev/rebuilt-at: "2026-10-22T03:55:55.936890+00:00"
 spec:
   replicas: 1
   selector:
@@ -23,15 +23,15 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: web
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "f17afc35a424"
+        app.kubernetes.io/version: "1742ab1b6b8c"
       annotations:
-        harness.openclaw.dev/source-commit: f17afc35a4248e4ea11051fb30e771818c098bf3
+        harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       containers:
         - name: web
-          image: harness-web:f17afc35a424
+          image: harness-web:1742ab1b6b8c
           imagePullPolicy: IfNotPresent
           ports:
             - name: http
@@ -98,9 +98,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f17afc35a424"
+    app.kubernetes.io/version: "1742ab1b6b8c"
   annotations:
-    harness.openclaw.dev/source-commit: f17afc35a4248e4ea11051fb30e771818c098bf3
+    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
 spec:
   type: ClusterIP
   selector:
@@ -121,9 +121,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: web
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "f17afc35a424"
+    app.kubernetes.io/version: "1742ab1b6b8c"
   annotations:
-    harness.openclaw.dev/source-commit: f17afc35a4248e4ea11051fb30e771818c098bf3
+    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
     io.cilium/lb-ipam-ips: 172.16.8.18
 spec:
   type: LoadBalancer

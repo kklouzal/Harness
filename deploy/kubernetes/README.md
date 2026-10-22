@@ -6,7 +6,7 @@ The manifests define one Harness server Pod with its execution sidecar and one w
 
 ## Assumptions
 
-- Images `harness-server:f17afc35a424`, `harness-exec-runtime:f17afc35a424`, and `harness-web:f17afc35a424` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
+- Images `harness-server:1742ab1b6b8c`, `harness-exec-runtime:1742ab1b6b8c`, and `harness-web:1742ab1b6b8c` have been imported into the `k8s.io` containerd namespace on all schedulable nodes.
 - PostgreSQL is reachable at `postgres-pgvector.data-services.svc.cluster.local:5432`; the copied source Secret `data-services/harness-postgres-client` provides `host`, `port`, `database`, `username`, and `password` keys selecting database/role `harness`. The deployment assembles the in-cluster connection string from those keys rather than using the Secret's external-LB `connection-string` value. The target database must already have the `vector` extension installed by a privileged database migration; the non-superuser Harness role only verifies that prerequisite at startup.
 - llama.cpp is reachable from pods at `http://192.168.1.250:18080/` and serves `/models/gemma-4-E2B-it-qat-UD-Q4_K_XL.gguf`.
 - The OpenAI-compatible embedding endpoint is separately reachable at `http://192.168.1.250:18081/`, serves `Qwen3-Embedding-4B-Q8_0.gguf`, and returns 2560-dimensional vectors.
@@ -221,7 +221,7 @@ browser push-registration rejection is not mistaken for a Harness server failure
 
 ## Build, distribute, and deploy
 
-The checked-in manifests reference `harness-server:f17afc35a424`, `harness-exec-runtime:f17afc35a424`, and `harness-web:f17afc35a424`. These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all three images from that same checkout, and update every manifest reference consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
+The checked-in manifests reference `harness-server:1742ab1b6b8c`, `harness-exec-runtime:1742ab1b6b8c`, and `harness-web:1742ab1b6b8c`. These are recorded image selections, **not** proof that the current source is built or deployed. For an update, select one verified source revision and a corresponding immutable image tag, build all three images from that same checkout, and update every manifest reference consistently before applying it. Do not label new source with an old release tag merely to reuse these examples.
 
 Use the server Dockerfile’s default `final` stage for the server, its `exec-runtime` target for the sidecar, and `web/Dockerfile` for the web image. Save, copy, and import the images with `ctr -n k8s.io images import`; this site uses local image distribution rather than a registry. Verify imports on every eligible node. Exact transfer commands depend on operator access and are intentionally not automated here.
 
