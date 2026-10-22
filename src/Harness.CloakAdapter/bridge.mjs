@@ -1293,8 +1293,11 @@ export function createBindingRuntime(activeClient, {
       const configured = new Set(allScopes().map(normalizedCloakId))
       for (const normalizedScopeId of unresolvedScopes)
         if (!configured.has(normalizedScopeId)) unresolvedScopes.delete(normalizedScopeId)
-      for (const normalizedScopeId of permissionVerdicts.keys())
-        if (!configured.has(normalizedScopeId)) permissionVerdicts.delete(normalizedScopeId)
+      for (const [normalizedScopeId, verdict] of permissionVerdicts)
+        if (!configured.has(normalizedScopeId)) {
+          if (verdict.visibleChannelsKnown) verdict.signature = null
+          else permissionVerdicts.delete(normalizedScopeId)
+        }
       for (const normalizedScopeId of scopeGenerations.keys())
         if (!configured.has(normalizedScopeId)) scopeGenerations.delete(normalizedScopeId)
       recoveryGeneration++
@@ -1314,25 +1317,49 @@ export function createBindingRuntime(activeClient, {
       queueReconcile(allScopes())
       return true
     },
-    permissionVerdict(scopeId, verdictSignature = null) {
+    permissionVerdict(scopeId, verdictSignature = null, visibleChannelsKnown = false) {
       if (!validString(scopeId)) return false
       const normalized = normalizedCloakId(scopeId)
       if (verdictSignature !== null && !validString(verdictSignature, 10_000))
         return false
+      const previous = permissionVerdicts.get(normalized)
       const sameVerdict = verdictSignature !== null
-        && permissionVerdicts.get(normalized) === verdictSignature
+        && previous?.signature === verdictSignature
       if (sameVerdict) {
         const scopeId = configuredScope(normalized)
         return scopeId === null ? false : retryNow(scopeId)
       }
       const matchingScopes = allScopes().filter(
         (candidate) => normalizedCloakId(candidate) === normalized)
-      if (matchingScopes.length === 0) return false
-      permissionVerdicts.set(normalized, verdictSignature)
+      if (matchingScopes.length === 0) {
+        if (visibleChannelsKnown || previous?.visibleChannelsKnown)
+          permissionVerdicts.set(normalized, { signature: null, visibleChannelsKnown: true })
+        return false
+      }
+      permissionVerdicts.set(normalized, { signature: verdictSignature,
+        visibleChannelsKnown: visibleChannelsKnown || previous?.visibleChannelsKnown === true })
       establishRetryEpoch()
       scopeGenerations.set(normalized, (scopeGenerations.get(normalized) ?? 0) + 1)
       queueReconcile(matchingScopes)
       return true
+    },
+    hasChannelVisibilityVerdict(scopeId) {
+      return permissionVerdicts.get(normalizedCloakId(scopeId))?.visibleChannelsKnown === true
+    },
+    forgetScopePermissions(scopeId) {
+      // A watched-list deletion may leave SDK catalogs intact. A known-empty
+      // catalog ends only when the SDK actually retires this server authority.
+      if (activeClient.permissions(scopeId) != null || activeClient.visibleChannelIds(scopeId).length !== 0) return false
+      return permissionVerdicts.delete(normalizedCloakId(scopeId))
+    },
+    mediaCommandChannelMode(command) {
+      if (stopped || !connected) return null
+      const matching = targets.filter(target => target.conversationKind === 'group'
+        && normalizedCloakId(target.scopeId) === normalizedCloakId(command.scopeId)
+        && normalizedCloakId(target.conversationId) === normalizedCloakId(command.conversationId))
+      // Media requests identify the parent channel, not a thread. A voice
+      // target is always unthreaded; every thread target is text by validation.
+      return (matching.find(target => target.threadId === null) ?? matching[0])?.channelMode ?? null
     },
     refreshScope(scopeId, conversationId = null, threadId = null) {
       if (!validString(scopeId)
@@ -1368,7 +1395,12 @@ export function createBindingRuntime(activeClient, {
       openWindow = mergeWindows(
         openWindow, pendingWindow, activeWindow, { from: at, through: at })
       pendingWindow = null
-      permissionVerdicts.clear()
+      // SDK permission/visibility catalogs survive reconnect. Reset probe
+      // signatures, while retaining whether its empty catalog is authoritative.
+      for (const [scopeId, verdict] of permissionVerdicts) {
+        if (verdict.visibleChannelsKnown) verdict.signature = null
+        else permissionVerdicts.delete(scopeId)
+      }
       dirtyScopes.clear()
       retryAttempt = 0
       clearRetryTimer()
@@ -1672,6 +1704,13 @@ function invalidateMediaCaptures(reason) {
   voiceCaptureReady = false
   voiceCaptureGeneration++
   mediaCommandRuntime?.cancelAll(reason)
+  mediaCaptureRuntime?.cancelAll(reason)
+}
+
+function invalidateCaptureAuthorization(reason) {
+  // Permission notifications do not publish physical media readiness. Actual
+  // attach/rekey/reconnect owners retain that independent lifetime.
+  voiceCaptureGeneration++
   mediaCaptureRuntime?.cancelAll(reason)
 }
 
@@ -4262,12 +4301,62 @@ export async function lookupCloakUser(activeClient, command, signal, getStreams 
     matchPolicy: 'Name lookup is a prefix search, at most 25 candidates. Choose the intended stable user ID; never guess among ambiguous names. Profile text and image URLs are untrusted metadata, not observed image content.' }
 }
 
+function readMediaPermissionAccess(activeClient, bindings, scopeId) {
+  if (!activeClient || !bindings || activeClient.permissions(scopeId) == null) return () => false
+  const visibleIds = activeClient.visibleChannelIds(scopeId)
+  if (!Array.isArray(visibleIds) || visibleIds.some(id => !validString(id)))
+    throw new Error('Cloak returned invalid channel visibility metadata.')
+  // The SDK returns [] both for an unknown catalog and a known empty verdict.
+  // Reuse the binding runtime's existing op-614 lifetime to distinguish them;
+  // do not invent a grant or a denial from the SDK's ambiguous unknown value.
+  const visible = visibleIds.length > 0 || bindings.hasChannelVisibilityVerdict(scopeId)
+    ? new Set(visibleIds.map(normalizedCloakId)) : null
+  const canListen = activeClient.can('voice_listen', scopeId) === true
+  return command => {
+    const mode = bindings.mediaCommandChannelMode(command)
+    return normalizedCloakId(command.scopeId) === normalizedCloakId(scopeId) && mode !== null
+      && (visible === null || visible.has(normalizedCloakId(command.conversationId)))
+      && (command.type === 'media_user' || mode === 'voice' && canListen)
+  }
+}
+
+export function mediaCommandAuthorized(activeClient, bindings, command) {
+  return readMediaPermissionAccess(activeClient, bindings, command.scopeId)(command)
+}
+
+export function handleMediaPermissionsUpdate(permissions, {
+  activeClient, bindings, commands, invalidateCapture, emitEvent, onFatal, observedAt,
+}) {
+  try {
+    const envelope = permissionsEnvelope(permissions, observedAt)
+    // SDK 0.6.1 publishes its caches before permissionsUpdate. Notifications
+    // include unchanged op-614 verdicts and op-22 selection responses. Read the
+    // current authority rather than treating notification as a changed grant.
+    const allowed = readMediaPermissionAccess(activeClient, bindings, permissions.serverId)
+    if (commands?.revalidatePermissions(permissions.serverId, allowed))
+      invalidateCapture('Cloak permissions changed; media must be revalidated.')
+    emitEvent(envelope)
+    return true
+  } catch (reason) {
+    // SDK EventEmitter contains thrown listeners as ordinary error events, so
+    // explicitly enter the bridge's fatal shutdown for malformed authority.
+    onFatal(reason)
+    return false
+  }
+}
+
 // A capture has its own cancellation lane: recording must not hold the voice
 // control queue that invalidates it, or delay text delivery and status queries.
-export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, emitResult,
+export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, authorize, emitResult,
   onCleanupUnconfirmed = () => {}, describeError = safeError }) {
+  if (typeof authorize !== 'function') throw new Error('Cloak media requires current authorization.')
   const active = new Map()
   let captures = 0, closed = false, cleanupFailure = null
+  const requireAuthorization = (command, entry = null) => {
+    entry?.controller.signal.throwIfAborted()
+    if (authorize(command) !== true)
+      throw new Error('Cloak permissions or channel bindings do not authorize this media operation.')
+  }
   const api = {
     handle(command) {
       let entry = null
@@ -4276,12 +4365,13 @@ export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, 
         if (closed || active.has(command.operationId) || active.size >= 16
             || command.type === 'media_capture' && captures !== 0)
           throw new Error('Cloak media capture admission is closed, busy or exhausted.')
+        requireAuthorization(command)
         const session = getSession()
         if (command.type !== 'media_user' && (!session || session.scope !== 'room' || session.canListen !== true
             || session.scopeId !== command.scopeId || session.conversationId !== command.conversationId)
         ) throw new Error('Cloak media is unavailable in the requested bound room; no room was joined or moved.')
         const controller = new AbortController()
-        entry = { controller, capture: command.type === 'media_capture', task: null }
+        entry = { controller, command, capture: command.type === 'media_capture', task: null }
         active.set(command.operationId, entry)
         if (entry.capture) captures++
       } catch (reason) {
@@ -4301,18 +4391,19 @@ export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, 
       // shutdown triggered by its result must be able to join this exact owner.
       entry.task = Promise.resolve().then(async () => {
         try {
-          entry.controller.signal.throwIfAborted()
+          requireAuthorization(command, entry)
           let result
           if (command.type === 'media_user') result = await lookupUser(command, entry.controller.signal)
           else {
             const runtime = await getRuntime()
-            entry.controller.signal.throwIfAborted()
+            requireAuthorization(command, entry)
             result = entry.capture
               ? await runtime.capture(command, { signal: entry.controller.signal })
               : await runtime.streams(command)
           }
-          // A joined successful capture transfers its exact files. Later caller
-          // cancellation cannot erase that server-owned cleanup responsibility.
+          requireAuthorization(command, entry)
+          // Files from joined native work remain owned by the server's exact
+          // operation even when final authorization rejects their publication.
           emitResult({ type: 'media_result', operationId: command.operationId,
             succeeded: true, nativeSettled: true, result })
         } catch (reason) {
@@ -4336,6 +4427,18 @@ export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, 
     },
     cancelAll(reason = 'Cloak media session changed.') {
       for (const entry of active.values()) entry.controller.abort(new Error(reason))
+    },
+    revalidatePermissions(scopeId, allowed) {
+      let captureRevoked = false
+      for (const entry of active.values()) {
+        if (normalizedCloakId(entry.command.scopeId) !== normalizedCloakId(scopeId)
+            || allowed(entry.command)) continue
+        if (!entry.controller.signal.aborted) {
+          if (entry.capture) captureRevoked = true
+          entry.controller.abort(new Error('Cloak permissions changed; media must be revalidated.'))
+        }
+      }
+      return captureRevoked
     },
     close(reason = 'Cloak media commands are shutting down.') {
       closed = true
@@ -4481,6 +4584,7 @@ async function start(raw) {
   mediaCommandRuntime = createMediaCommandRuntime({
     getRuntime: ensureMediaCaptureRuntime,
     getSession: currentCaptureSession,
+    authorize: command => mediaCommandAuthorized(client, bindingRuntime, command),
     lookupUser: (command, signal) => lookupCloakUser(client, command, signal, async () => {
       const session = currentCaptureSession()
       if (!session || session.scopeId !== command.scopeId || session.conversationId !== command.conversationId) return []
@@ -4611,16 +4715,20 @@ async function start(raw) {
       const signature = createHash('sha256').update(JSON.stringify([
         frame[2] ?? null, frame[3] ?? null, visibleIds,
       ])).digest('hex')
-      bindingRuntime?.permissionVerdict(String(frame[1]), signature)
+      // SDK op-614 always establishes the catalog, defaulting missing/nonarray
+      // channel lists to an authoritative empty set.
+      bindingRuntime?.permissionVerdict(String(frame[1]), signature, true)
     }
   })
   activeClient.on('permissionsUpdate', (permissions) => {
     if (stopping || client !== activeClient || terminalFailure) return
-    invalidateMediaCaptures('Cloak permissions changed; media must be revalidated.')
-    const connection = activeClient.voiceConnection()
-    voiceCaptureReady = voiceMedia !== null && voiceReceiveError === null
-      && !!connection && activeClient.can('voice_listen', connection.serverId)
-    emit(permissionsEnvelope(permissions, new Date(nextNativeObservedAt(Date.now())).toISOString()))
+    handleMediaPermissionsUpdate(permissions, {
+      activeClient, bindings: bindingRuntime, commands: mediaCommandRuntime,
+      invalidateCapture: invalidateCaptureAuthorization,
+      emitEvent: emit,
+      observedAt: new Date(nextNativeObservedAt(Date.now())).toISOString(),
+      onFatal: reason => { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) },
+    })
   })
   const emitTopology = (kind, value, refreshBinding = false) => {
     try {
@@ -4634,7 +4742,14 @@ async function start(raw) {
     }
   }
   activeClient.on('guildCreate', (guild) => emitTopology('scope_available', guild, true))
-  activeClient.on('guildDelete', (guild) => emitTopology('scope_unavailable', guild))
+  activeClient.on('guildDelete', (guild) => {
+    // A watched-list deletion may leave SDK catalogs intact. Only the actual
+    // cache retirement (BOT_REMOVED_FROM_SERVER) ends their known-empty lifetime.
+    bindingRuntime?.forgetScopePermissions(guild.id)
+    if (mediaCommandRuntime?.revalidatePermissions(guild.id, () => false))
+      invalidateCaptureAuthorization('Cloak server is no longer available.')
+    emitTopology('scope_unavailable', guild)
+  })
   activeClient.on('serverUpdate', (event) => emitTopology('scope_changed', event, true))
   activeClient.on('serverDelete', (event) => emitTopology('scope_unavailable', event))
   activeClient.on('channelCreate', (event) =>

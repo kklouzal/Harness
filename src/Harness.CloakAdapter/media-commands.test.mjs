@@ -2,6 +2,7 @@ import test from 'node:test'
 import assert from 'node:assert/strict'
 import { ChannelType } from '@cloak-software/bot-sdk'
 import { createBindingRuntime, createMediaCommandRuntime, handleBindingTargetsCommand,
+  handleMediaPermissionsUpdate, mediaCommandAuthorized, REQUIRED_PERMISSIONS,
   lookupCloakUser, validateMediaCommand } from './bridge.mjs'
 
 const operationId = '12345678-1234-1234-1234-123456789012'
@@ -18,6 +19,303 @@ function deferred() {
 function operationOrder(left, right) {
   return left.operationId < right.operationId ? -1 : left.operationId > right.operationId ? 1 : 0
 }
+
+function permissionSet(serverId = 'server', changes = {}) {
+  return { serverId, effectiveRank: 1,
+    ...Object.fromEntries(['administrator', ...REQUIRED_PERMISSIONS].map(name => [name, name !== 'administrator'])),
+    ...changes }
+}
+
+async function activePermissionOperations(t, { ignoreAbort = false, initialization = null } = {}) {
+  const state = { ready: true, generation: 1, invalidations: [], results: [], fatals: [], events: [],
+    signals: {}, initializations: 0 }
+  const permissions = new Map(['server', 'other-server'].map(scope => [scope, permissionSet(scope)]))
+  const visible = new Map([['server', ['room', 'text']], ['other-server', ['elsewhere']]])
+  const client = {
+    permissions: scope => permissions.get(scope),
+    can: (name, scope) => permissions.get(scope)?.administrator === true || permissions.get(scope)?.[name] === true,
+    visibleChannelIds: scope => [...(visible.get(scope) ?? [])],
+    async fetchChannels(scope) {
+      return scope === 'server' ? [{ id: 'room', type: ChannelType.VOICE }, { id: 'text', type: ChannelType.TEXT }]
+        : [{ id: 'elsewhere', type: ChannelType.VOICE }]
+    },
+  }
+  const binding = createBindingRuntime(client, { emitEvent: () => {}, emitError: reason => assert.fail(reason) })
+  binding.configure({ type: 'binding_targets', targets: [
+    { scopeId: 'server', conversationId: 'room', threadId: null, conversationKind: 'group', routingMode: 'single', channelMode: 'voice' },
+    { scopeId: 'server', conversationId: 'text', threadId: null, conversationKind: 'group', routingMode: 'single', channelMode: 'text' },
+    { scopeId: 'other-server', conversationId: 'elsewhere', threadId: null, conversationKind: 'group', routingMode: 'single', channelMode: 'voice' },
+  ] })
+  for (const scope of permissions.keys()) binding.permissionVerdict(scope, 'initial-verdict', true)
+  binding.initialReady()
+  await binding.settled()
+  const finish = deferred(), started = { capture: deferred(), lookup: deferred(), initialization: deferred() }
+  const wait = async (kind, signal, result) => {
+    state.signals[kind] = signal
+    started[kind].resolve()
+    await finish.promise
+    if (!ignoreAbort) signal.throwIfAborted()
+    return result
+  }
+  const media = createMediaCommandRuntime({ authorize: value => mediaCommandAuthorized(client, binding, value),
+    getSession: () => state.ready ? session : null,
+    getRuntime: async () => {
+      state.initializations++
+      started.initialization.resolve()
+      if (initialization) await initialization.promise
+      return { capture: (value, { signal }) => wait('capture', signal, { files: [{ path: 'owned.mp4' }] }) }
+    },
+    lookupUser: (value, signal) => wait('lookup', signal, { users: [{ userId: 'speaker' }], streams: [] }),
+    emitResult: value => state.results.push(value) })
+  const lookup = { type: 'media_user', operationId: '87654321-4321-4321-4321-210987654321',
+    scopeId: 'server', conversationId: 'room', query: 'Speaker' }
+  const notify = (value, options = {}) => {
+    // Model the SDK's exact order: raw verdict -> cache publication -> event.
+    if (Object.hasOwn(options, 'visibleIds')) {
+      binding.permissionVerdict(value.serverId, JSON.stringify([value, options.visibleIds]), true)
+      visible.set(value.serverId, options.visibleIds)
+    }
+    permissions.set(value.serverId, value)
+    return handleMediaPermissionsUpdate(value, { activeClient: client, bindings: binding, commands: media,
+      invalidateCapture: reason => { state.generation++; state.invalidations.push(reason) },
+      emitEvent: value => state.events.push(value), observedAt: '2026-10-22T03:00:00.000Z',
+      onFatal: reason => { state.fatals.push(reason); state.ready = false; binding.stop(); media.close() } })
+  }
+  t.after(async () => {
+    initialization?.resolve()
+    finish.resolve()
+    binding.stop()
+    media.close()
+    await Promise.all([binding.settled(), media.settled()])
+  })
+  const pending = [media.handle(command), media.handle(lookup)]
+  await Promise.all([started.lookup.promise, initialization ? started.initialization.promise : started.capture.promise])
+  return { state, permissions, visible, client, binding, media, lookup, notify, finish, pending, started }
+}
+
+test('duplicate permission verdicts, selection replies and unrelated changes preserve active media owners', async t => {
+  const { state, notify, finish, pending } = await activePermissionOperations(t)
+  assert.equal(notify(permissionSet(), { visibleIds: ['room', 'text'] }), true)
+  assert.equal(notify(permissionSet()), true) // UPDATE_CURRENT_SERVER has no new visibility catalog.
+  assert.equal(notify(permissionSet('server', { voice_speak: false, message_send: false, effectiveRank: 2 })), true)
+  assert.equal(notify(permissionSet('server', { administrator: true, voice_listen: false, view_text: false })), true)
+  assert.equal(notify(permissionSet('other-server', { voice_listen: false }), { visibleIds: [] }), true)
+  assert.equal(state.signals.capture.aborted, false)
+  assert.equal(state.signals.lookup.aborted, false)
+  assert.equal(state.ready, true)
+  assert.equal(state.generation, 1)
+  assert.deepEqual(state.invalidations, [])
+  assert.deepEqual(state.results, [])
+  finish.resolve()
+  await Promise.all(pending)
+  assert.deepEqual(state.results.toSorted(operationOrder).map(value => [value.operationId, value.succeeded, value.nativeSettled]),
+    [[operationId, true, true], ['87654321-4321-4321-4321-210987654321', true, true]])
+})
+
+test('cancelled asynchronous capture and lookup cannot publish success even if the consumer ignores abort', async t => {
+  const { state, media, finish, pending } = await activePermissionOperations(t, { ignoreAbort: true })
+  media.cancelAll('Primary caller cancellation.')
+  let joined = false
+  const settlement = media.settled().then(() => { joined = true })
+  await Promise.resolve()
+  assert.equal(joined, false)
+  assert.deepEqual(state.results, [])
+  finish.resolve()
+  await Promise.all([...pending, settlement])
+  assert.equal(joined, true)
+  assert.equal(state.results.length, 2)
+  assert.equal(state.results.every(value => value.succeeded === false && value.nativeSettled === true
+    && value.error === 'Primary caller cancellation.'), true)
+})
+
+test('completion rechecks current channel authority even without a matching notification', async t => {
+  const { state, visible, finish, pending } = await activePermissionOperations(t, { ignoreAbort: true })
+  visible.set('server', [])
+  finish.resolve()
+  await Promise.all(pending)
+  assert.equal(state.results.length, 2)
+  assert.equal(state.results.every(value => value.succeeded === false && value.nativeSettled === true
+    && /do not authorize/.test(value.error)), true)
+})
+
+test('cancelled asynchronous stream discovery returns a joined failure even if discovery ignores abort', async t => {
+  const started = deferred(), finish = deferred(), results = []
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
+    getRuntime: () => ({ async streams() { started.resolve(); await finish.promise; return { streams: [] } } }),
+    emitResult: value => results.push(value) })
+  t.after(async () => { finish.resolve(); runtime.close(); await runtime.settled() })
+  const pending = runtime.handle({ type: 'media_streams', operationId, scopeId: 'server', conversationId: 'room' })
+  await started.promise
+  runtime.cancel(operationId, 'Primary discovery cancellation.')
+  assert.deepEqual(results, [])
+  finish.resolve()
+  await pending
+  assert.deepEqual(results, [{ type: 'media_result', operationId, succeeded: false, nativeSettled: true,
+    error: 'Primary discovery cancellation.' }])
+})
+
+test('known empty channel visibility revokes capture and lookup until joined, even after permission returns', async t => {
+  const { state, notify, finish, pending, media } = await activePermissionOperations(t, { ignoreAbort: true })
+  notify(permissionSet(), { visibleIds: [] })
+  notify(permissionSet(), { visibleIds: [] })
+  assert.equal(state.signals.capture.aborted, true)
+  assert.equal(state.signals.lookup.aborted, true)
+  assert.equal(state.generation, 2)
+  assert.equal(state.invalidations.length, 1)
+  assert.deepEqual(state.results, [])
+  let joined = false
+  const settlement = media.settled().then(() => { joined = true })
+  notify(permissionSet(), { visibleIds: ['room', 'text'] })
+  await media.handle({ ...command, operationId: 'still-owned' })
+  assert.equal(joined, false)
+  assert.match(state.results[0].error, /busy/)
+  finish.resolve()
+  await Promise.all([...pending, settlement])
+  assert.deepEqual(state.results.slice(1).toSorted(operationOrder).map(value => [value.operationId, value.succeeded, value.nativeSettled, value.error]),
+    [[operationId, false, true, 'Cloak permissions changed; media must be revalidated.'],
+      ['87654321-4321-4321-4321-210987654321', false, true, 'Cloak permissions changed; media must be revalidated.']])
+})
+
+test('listen revocation stops recording while visible user lookup remains valid without voice input', async t => {
+  const { state, notify, finish, pending, media } = await activePermissionOperations(t)
+  notify(permissionSet('server', { voice_listen: false }))
+  assert.equal(state.signals.capture.aborted, true)
+  assert.equal(state.signals.lookup.aborted, false)
+  assert.equal(state.invalidations.length, 1)
+  finish.resolve()
+  await Promise.all(pending)
+  assert.equal(state.results.find(value => value.operationId === operationId).succeeded, false)
+  assert.equal(state.results.find(value => value.operationId !== operationId).succeeded, true)
+  await media.handle({ ...command, operationId: 'denied-before-native' })
+  assert.equal(state.initializations, 1)
+  assert.match(state.results.at(-1).error, /do not authorize/)
+})
+
+test('permission revocation during native initialization prevents reader startup and joins the pending owner', async t => {
+  const initialization = deferred()
+  const { state, notify, finish, pending, media } = await activePermissionOperations(t, { initialization })
+  notify(permissionSet(), { visibleIds: [] })
+  let joined = false
+  const settlement = media.settled().then(() => { joined = true })
+  await Promise.resolve()
+  assert.equal(joined, false)
+  assert.equal(state.signals.capture, undefined)
+  assert.deepEqual(state.results, [])
+  initialization.resolve()
+  finish.resolve()
+  await Promise.all([...pending, settlement])
+  assert.equal(state.signals.capture, undefined)
+  assert.equal(joined, true)
+  assert.equal(state.results.length, 2)
+  assert.equal(state.results.every(value => value.succeeded === false && value.nativeSettled === true), true)
+})
+
+test('permission refresh cannot publish physical readiness during pending media restoration', async t => {
+  const { state, notify, finish, pending, media } = await activePermissionOperations(t)
+  state.ready = false // Existing reconnect/key owner has not restored the media yet.
+  notify(permissionSet())
+  assert.equal(state.ready, false)
+  assert.equal(state.generation, 1)
+  assert.equal(state.signals.capture.aborted, false)
+  finish.resolve()
+  await Promise.all(pending)
+  await media.handle({ ...command, operationId: 'pending-restore' })
+  assert.equal(state.initializations, 1)
+  assert.match(state.results.at(-1).error, /unavailable.*bound room/)
+})
+
+test('malformed permission event explicitly enters fatal containment and joins active media', async t => {
+  const { state, notify, finish, pending, media } = await activePermissionOperations(t)
+  assert.equal(notify(permissionSet('server', { voice_listen: null })), false)
+  assert.equal(state.fatals.length, 1)
+  assert.match(state.fatals[0].message, /invalid permissions metadata/)
+  assert.equal(state.signals.capture.aborted, true)
+  assert.equal(state.signals.lookup.aborted, true)
+  assert.deepEqual(state.results, [])
+  await media.handle({ ...command, operationId: 'after-invalid-event' })
+  assert.match(state.results[0].error, /closed/)
+  finish.resolve()
+  await Promise.all(pending)
+  assert.equal(state.results.slice(1).every(value => value.succeeded === false && value.nativeSettled === true), true)
+})
+
+test('malformed cached visibility explicitly enters fatal containment before publishing permission metadata', async t => {
+  const { state, visible, notify, finish, pending } = await activePermissionOperations(t)
+  visible.set('server', [null])
+  assert.equal(notify(permissionSet()), false)
+  assert.equal(state.events.length, 0)
+  assert.match(state.fatals[0].message, /invalid channel visibility metadata/)
+  assert.equal(state.signals.capture.aborted, true)
+  assert.equal(state.signals.lookup.aborted, true)
+  finish.resolve()
+  await Promise.all(pending)
+})
+
+test('unknown SDK visibility differs from an authoritative empty catalog and route selection ignores thread order', async t => {
+  const voice = { scopeId: 'server', conversationId: 'room', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'voice' }
+  const thread = { ...voice, threadId: 'thread', channelMode: 'text' }
+  let cached = permissionSet('server', { view_text: false })
+  const client = { permissions: () => cached, visibleChannelIds: () => [], can: name => cached?.[name] === true,
+    fetchChannels: async () => [{ id: 'room', type: ChannelType.VOICE }], fetchMessages: async () => [] }
+  const binding = createBindingRuntime(client, { emitEvent: () => {}, emitError: reason => assert.fail(reason) })
+  t.after(async () => { binding.stop(); await binding.settled() })
+  binding.configure({ type: 'binding_targets', targets: [thread, voice] })
+  binding.initialReady()
+  assert.equal(mediaCommandAuthorized(client, binding, command), true)
+  assert.equal(mediaCommandAuthorized(client, binding, { ...command, conversationId: 'unbound' }), false)
+  binding.permissionVerdict('server', 'known-empty', true)
+  assert.equal(mediaCommandAuthorized(client, binding, command), false)
+  binding.disconnected()
+  assert.equal(mediaCommandAuthorized(client, binding, command), false)
+  binding.reconnected()
+  assert.equal(mediaCommandAuthorized(client, binding, command), false)
+  binding.configure({ type: 'binding_targets', targets: [] })
+  binding.configure({ type: 'binding_targets', targets: [thread, voice] })
+  assert.equal(mediaCommandAuthorized(client, binding, command), false)
+  binding.configure({ type: 'binding_targets', targets: [thread] })
+  assert.equal(mediaCommandAuthorized(client, binding, command), false)
+  assert.equal(binding.forgetScopePermissions('server'), false)
+  assert.equal(binding.hasChannelVisibilityVerdict('server'), true)
+  cached = undefined // Actual SDK server removal retires both catalogs.
+  assert.equal(binding.forgetScopePermissions('server'), true)
+  const lookup = { type: 'media_user', scopeId: 'server', conversationId: 'room' }
+  assert.equal(mediaCommandAuthorized(client, binding, lookup), false)
+  cached = permissionSet()
+  assert.equal(mediaCommandAuthorized(client, binding, lookup), true)
+})
+
+test('an authoritative empty verdict before target configuration remains a denial after configuration', async t => {
+  const client = { permissions: () => permissionSet(), visibleChannelIds: () => [], can: () => true,
+    fetchChannels: async () => [{ id: 'room', type: ChannelType.VOICE }] }
+  const binding = createBindingRuntime(client, { emitEvent: () => {}, emitError: reason => assert.fail(reason) })
+  t.after(async () => { binding.stop(); await binding.settled() })
+  assert.equal(binding.permissionVerdict('server', 'before-configuration', true), false)
+  binding.configure({ type: 'binding_targets', targets: [{ scopeId: 'server', conversationId: 'room', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'voice' }] })
+  binding.initialReady()
+  assert.equal(mediaCommandAuthorized(client, binding, command), false)
+})
+
+test('bound text lookup honors per-channel override and needs no listening permission or joined voice room', async t => {
+  const { state, binding, client, media, notify, finish, pending, lookup } = await activePermissionOperations(t)
+  finish.resolve()
+  await Promise.all(pending)
+  state.ready = false
+  notify(permissionSet('server', { voice_listen: false }))
+  const textLookup = { ...lookup, operationId: 'text-lookup', conversationId: 'text' }
+  assert.equal(mediaCommandAuthorized(client, binding, textLookup), true)
+  await media.handle(textLookup)
+  assert.equal(state.results.at(-1).succeeded, true)
+  notify(permissionSet('server', { voice_listen: false, view_text: false }), { visibleIds: ['text'] })
+  assert.equal(mediaCommandAuthorized(client, binding, textLookup), true)
+  await media.handle({ ...textLookup, operationId: 'text-override' })
+  assert.equal(state.results.at(-1).succeeded, true)
+  notify(permissionSet('server', { voice_listen: false, view_text: false }), { visibleIds: [] })
+  assert.equal(mediaCommandAuthorized(client, binding, textLookup), false)
+  await media.handle({ ...textLookup, operationId: 'text-revoked' })
+  assert.equal(state.results.at(-1).succeeded, false)
+})
 
 async function activeBindingOperations(t) {
   const target = { scopeId: 'server', conversationId: 'room', threadId: null,
@@ -37,7 +335,7 @@ async function activeBindingOperations(t) {
     return result
   }
   const captureResult = { files: [{ path: 'owned.mp4' }] }, lookupResult = { users: [{ userId: 'speaker' }], streams: [] }
-  const media = createMediaCommandRuntime({ getSession: () => session,
+  const media = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
     getRuntime: () => ({ capture: (value, { signal }) => waitForOwner('capture', signal, captureResult) }),
     lookupUser: (value, signal) => waitForOwner('lookup', signal, lookupResult),
     emitResult: value => results.push(value) })
@@ -150,7 +448,7 @@ test('media commands reject excess fields, invalid modes/durations and malformed
 test('capture checks current room before loading native media and returns its exact joined result', async () => {
   const results = [], requests = []
   let current = null
-  const runtime = createMediaCommandRuntime({ getSession: () => current,
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => current,
     getRuntime: async () => { requests.push('loaded'); return { capture: async value => {
       requests.push(value); return { files: [{ path: 'owned.mp4' }] }
     } } }, emitResult: value => results.push(value) })
@@ -170,7 +468,7 @@ test('capture cancellation bypasses recording and preserves admission until the 
   const begun = new Promise(resolve => { started = resolve })
   const joined = new Promise(resolve => { join = resolve })
   const results = []
-  const runtime = createMediaCommandRuntime({ getSession: () => session,
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
     getRuntime: () => ({ async capture(value, { signal }) {
       started()
       await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
@@ -196,7 +494,7 @@ test('command shutdown closes admission and joins a cancelled user lookup before
   const joined = new Promise(resolve => { join = resolve })
   const results = []
   let searches = 0, settled = false
-  const runtime = createMediaCommandRuntime({ getSession: () => session,
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
     getRuntime: () => assert.fail('User lookup must not create capture readers'),
     async lookupUser(value, signal) {
       searches++
@@ -227,7 +525,7 @@ test('command shutdown closes admission and joins a cancelled user lookup before
 test('unconfirmed native cleanup poisons command admission and cannot authenticate file retirement', async () => {
   const failure = Object.assign(new Error('Reader ownership remains held.'), { mediaCleanupUnconfirmed: true })
   const results = [], shutdowns = []
-  const runtime = createMediaCommandRuntime({ getSession: () => session,
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
     getRuntime: () => ({ async capture() { throw failure } }),
     emitResult: value => results.push(value), onCleanupUnconfirmed: reason => shutdowns.push(reason) })
   await runtime.handle(command)
@@ -243,7 +541,7 @@ test('unconfirmed native cleanup poisons command admission and cannot authentica
 
 test('shutdown before the admitted task starts prevents deferred native initialization', async () => {
   const results = []
-  const runtime = createMediaCommandRuntime({ getSession: () => session,
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
     getRuntime: () => assert.fail('Closed admission cannot initialize native media'),
     emitResult: value => results.push(value) })
   const pending = runtime.handle(command)
@@ -258,7 +556,7 @@ test('duplicate active operation IDs cannot authenticate retirement of an unsett
   const begun = new Promise(resolve => { started = resolve })
   const joined = new Promise(resolve => { join = resolve })
   const results = [], shutdowns = []
-  const runtime = createMediaCommandRuntime({ getSession: () => session,
+  const runtime = createMediaCommandRuntime({ authorize: () => true, getSession: () => session,
     getRuntime: () => ({ async capture(value, { signal }) {
       started()
       await new Promise(resolve => signal.addEventListener('abort', resolve, { once: true }))
