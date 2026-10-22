@@ -172,3 +172,67 @@ test('user lookup accepts a roster ID without claiming unavailable profile data,
   assert.deepEqual(result.users, [{ userId: 'aabbcc', profileAvailable: false, inVoice: true }])
   assert.deepEqual(result.streams, [])
 })
+
+const lookupCommand = { type: 'media_user', operationId, scopeId: 'server', conversationId: 'room', query: 'NamedPerson' }
+const member = { userId: 'stable-member-id', username: 'user', displayName: 'Display', nickname: 'Nick', isBot: false, status: 1, icon: null }
+
+function lookupMembers(members) {
+  return lookupCloakUser({ user: { id: 'bot' }, voiceConnection: () => null,
+    async searchMembers() { return members } }, lookupCommand, new AbortController().signal)
+}
+
+test('SDK-normalized empty profile strings are preserved without inventing names or identity', async () => {
+  const empty = { ...member, username: '', displayName: '', nickname: '' }
+  const result = await lookupMembers([empty])
+  const { icon, ...profile } = empty
+  assert.deepEqual(result.users, [{ ...profile, avatarUrl: null, profileAvailable: true, inVoice: false }])
+  assert.deepEqual(result.streams, [])
+  for (const field of ['username', 'displayName', 'nickname']) {
+    const mixed = await lookupMembers([{ ...member, [field]: '' }])
+    assert.equal(mixed.users[0][field], '')
+    assert.equal(mixed.users[0].userId, member.userId)
+  }
+  const maximum = await lookupMembers([{ ...member, username: '😀'.repeat(128), displayName: 'x'.repeat(256), nickname: '\t ' }])
+  assert.equal(maximum.users[0].username, '😀'.repeat(128))
+  assert.equal(maximum.users[0].displayName, 'x'.repeat(256))
+  assert.equal(maximum.users[0].nickname, '\t ')
+})
+
+test('each profile field rejects invalid SDK values with a field-specific value-free diagnostic', async t => {
+  const invalid = new Map([
+    ['missing', undefined], ['null', null], ['number', 42], ['boolean', false], ['object', {}],
+    ['oversize', 'private-sentinel-'.repeat(20)], ['NUL', 'private-sentinel-\0'],
+    ['unpaired-high-surrogate', 'private-sentinel-\ud800'], ['unpaired-low-surrogate', 'private-sentinel-\udc00'],
+  ])
+  for (const field of ['username', 'displayName', 'nickname']) {
+    for (const [kind, value] of invalid) {
+      await t.test(`${field}/${kind}`, async () => {
+        await assert.rejects(lookupMembers([{ ...member, [field]: value }]), error => {
+          assert.equal(error.message, `Cloak returned invalid member metadata: ${field} must be bounded, well-formed NUL-free text.`)
+          assert.equal(error.message.includes('private-sentinel'), false)
+          return true
+        })
+      })
+    }
+  }
+})
+
+test('required stable IDs, duplicate IDs and typed bot/status fields remain strict without leaking values', async t => {
+  for (const [field, invalid] of [
+    ['userId', ['', null, undefined, 42, 'private-sentinel-'.repeat(20), 'private-sentinel-\0', '\ud800']],
+    ['isBot', [null, undefined, 0, 'private-sentinel']],
+    ['status', [null, undefined, 'private-sentinel', NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]],
+  ]) {
+    for (const [index, value] of invalid.entries()) {
+      await t.test(`${field}/${index}`, async () => {
+        await assert.rejects(lookupMembers([{ ...member, [field]: value }]), error => {
+          assert.match(error.message, new RegExp(`invalid member metadata: ${field} `))
+          assert.equal(error.message.includes('private-sentinel'), false)
+          return true
+        })
+      })
+    }
+  }
+  await assert.rejects(lookupMembers([member, { ...member, userId: 'STABLEMEMBERID' }]),
+    { message: 'Cloak returned invalid member metadata: userId is duplicated.' })
+})

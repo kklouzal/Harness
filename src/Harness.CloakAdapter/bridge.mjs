@@ -4214,13 +4214,23 @@ export async function lookupCloakUser(activeClient, command, signal, getStreams 
     if (!Array.isArray(found) || found.length > 25)
       throw new Error('Cloak returned an invalid or oversized user lookup.')
     const ids = new Set()
+    const profileFields = ['username', 'displayName', 'nickname']
     users = found.map(person => {
-      if (!validString(person?.userId, 256) || ids.has(normalizedCloakId(person.userId))
-          || !validString(person.username, 256) || !validString(person.displayName, 256)
-          || typeof person.nickname !== 'string' || person.nickname.length > 256
-          || !person.nickname.isWellFormed() || person.nickname.includes('\0')
-          || typeof person.isBot !== 'boolean' || !Number.isSafeInteger(person.status))
-        throw new Error('Cloak returned invalid member metadata.')
+      if (!validString(person?.userId, 256))
+        throw new Error('Cloak returned invalid member metadata: userId must be a nonempty bounded stable ID.')
+      if (ids.has(normalizedCloakId(person.userId)))
+        throw new Error('Cloak returned invalid member metadata: userId is duplicated.')
+      // SDK0.6.1 searchMembers normalizes absent/null wire profile columns to
+      // empty strings. Preserve those strings; presentation is never identity.
+      for (const field of profileFields) {
+        const text = person[field]
+        if (typeof text !== 'string' || text.length > 256 || !text.isWellFormed() || text.includes('\0'))
+          throw new Error(`Cloak returned invalid member metadata: ${field} must be bounded, well-formed NUL-free text.`)
+      }
+      if (typeof person.isBot !== 'boolean')
+        throw new Error('Cloak returned invalid member metadata: isBot must be boolean.')
+      if (!Number.isSafeInteger(person.status))
+        throw new Error('Cloak returned invalid member metadata: status must be a safe integer.')
       ids.add(normalizedCloakId(person.userId))
       return { userId: person.userId, username: person.username, displayName: person.displayName,
         nickname: person.nickname, isBot: person.isBot, status: person.status,
