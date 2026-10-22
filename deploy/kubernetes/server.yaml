@@ -7,10 +7,10 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "48521b2282a8"
+    app.kubernetes.io/version: "89d5bd70759b"
   annotations:
-    harness.openclaw.dev/source-commit: 48521b2282a85b1e45a3b38f70c6e07ccbf539aa
-    harness.openclaw.dev/rebuilt-at: "2026-10-21T03:33:10.798514+00:00"
+    harness.openclaw.dev/source-commit: 89d5bd70759bdd16e75a578bd576d21e222ddbb4
+    harness.openclaw.dev/rebuilt-at: "2026-10-22T02:17:37.649155+00:00"
 spec:
   replicas: 1
   strategy:
@@ -25,16 +25,16 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "48521b2282a8"
+        app.kubernetes.io/version: "89d5bd70759b"
       annotations:
-        harness.openclaw.dev/source-commit: 48521b2282a85b1e45a3b38f70c6e07ccbf539aa
+        harness.openclaw.dev/source-commit: 89d5bd70759bdd16e75a578bd576d21e222ddbb4
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:48521b2282a8
+          image: harness-server:89d5bd70759b
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -107,7 +107,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:48521b2282a8
+          image: harness-server:89d5bd70759b
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -307,7 +307,7 @@ spec:
               mountPath: /var/run/harness-ca
               readOnly: true
         - name: exec-runtime
-          image: harness-exec-runtime:77991d5f78b7
+          image: harness-exec-runtime:89d5bd70759b
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -444,9 +444,9 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "77991d5f78b7"
+    app.kubernetes.io/version: "89d5bd70759b"
   annotations:
-    harness.openclaw.dev/source-commit: 77991d5f78b75a32eca27cba5eadacdfbdd72446
+    harness.openclaw.dev/source-commit: 89d5bd70759bdd16e75a578bd576d21e222ddbb4
 spec:
   type: ClusterIP
   selector:

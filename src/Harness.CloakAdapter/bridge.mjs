@@ -1425,6 +1425,21 @@ export function resumeBindingAfterReconnect(runtime, emitEvent = emit, resumed =
   return true
 }
 
+export function handleBindingTargetsCommand(command, runtime, mediaRuntime, onFatal) {
+  try {
+    if (runtime?.configure(command) !== true) return false
+    // configure publishes the new targets synchronously and queues visibility
+    // reconciliation. Abort old media owners before yielding to that work;
+    // an unchanged polling refresh must leave those owners running.
+    mediaRuntime?.cancelAll('Cloak channel bindings changed.')
+    return true
+  } catch (reason) {
+    // The dispatcher's fatal path closes admission and joins media owners.
+    onFatal(reason)
+    return false
+  }
+}
+
 export function validateVoiceConfigurationCommand(command) {
   if (!command || typeof command !== 'object'
       || command.type !== 'voice_configuration'
@@ -5117,9 +5132,9 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       try { configureForumTargets?.(value) }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'binding_targets') {
-      mediaCommandRuntime?.cancelAll('Cloak channel bindings changed.')
-      try { bindingRuntime?.configure(value) }
-      catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
+      handleBindingTargetsCommand(value, bindingRuntime, mediaCommandRuntime, (reason) => {
+        emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1)
+      })
     } else if (value?.type === 'voice_configuration') {
       try {
         if (voiceRuntime?.configure(value)) {

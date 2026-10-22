@@ -1,11 +1,142 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { createMediaCommandRuntime, lookupCloakUser, validateMediaCommand } from './bridge.mjs'
+import { ChannelType } from '@cloak-software/bot-sdk'
+import { createBindingRuntime, createMediaCommandRuntime, handleBindingTargetsCommand,
+  lookupCloakUser, validateMediaCommand } from './bridge.mjs'
 
 const operationId = '12345678-1234-1234-1234-123456789012'
 const command = { type: 'media_capture', operationId, scopeId: 'server', conversationId: 'room',
   userId: 'speaker', publicationId: 'screen', mode: 'video', durationSeconds: 1 }
 const session = { scopeId: 'server', conversationId: 'room', scope: 'room', canListen: true }
+
+function deferred() {
+  let resolve
+  const promise = new Promise(done => { resolve = done })
+  return { promise, resolve }
+}
+
+function operationOrder(left, right) {
+  return left.operationId < right.operationId ? -1 : left.operationId > right.operationId ? 1 : 0
+}
+
+async function activeBindingOperations(t) {
+  const target = { scopeId: 'server', conversationId: 'room', threadId: null,
+    conversationKind: 'group', routingMode: 'single', channelMode: 'voice' }
+  const configuration = { type: 'binding_targets', targets: [target] }
+  const finish = deferred(), started = { capture: deferred(), lookup: deferred() }
+  const signals = {}, results = [], fatals = [], probes = []
+  const binding = createBindingRuntime({ async fetchChannels() {
+    probes.push({ captureAborted: signals.capture?.aborted, lookupAborted: signals.lookup?.aborted })
+    return ['room', 'other-room'].map(id => ({ id, type: ChannelType.VOICE }))
+  } }, { emitEvent: () => {}, emitError: reason => assert.fail(reason) })
+  const waitForOwner = async (kind, signal, result) => {
+    signals[kind] = signal
+    started[kind].resolve()
+    await finish.promise
+    signal.throwIfAborted()
+    return result
+  }
+  const captureResult = { files: [{ path: 'owned.mp4' }] }, lookupResult = { users: [{ userId: 'speaker' }], streams: [] }
+  const media = createMediaCommandRuntime({ getSession: () => session,
+    getRuntime: () => ({ capture: (value, { signal }) => waitForOwner('capture', signal, captureResult) }),
+    lookupUser: (value, signal) => waitForOwner('lookup', signal, lookupResult),
+    emitResult: value => results.push(value) })
+  const dispatch = value => handleBindingTargetsCommand(value, binding, media, reason => {
+    fatals.push(reason)
+    // Production dispatch enters shutdown synchronously: quiesce stops binding
+    // reconciliation and closes media admission before joining these owners.
+    binding.stop()
+    media.close()
+  })
+  t.after(async () => {
+    finish.resolve()
+    binding.stop()
+    media.close()
+    await Promise.all([binding.settled(), media.settled()])
+  })
+  assert.equal(dispatch(configuration), true)
+  binding.initialReady()
+  await binding.settled()
+  const lookup = { type: 'media_user', operationId: '87654321-4321-4321-4321-210987654321',
+    scopeId: 'server', conversationId: 'room', query: 'Speaker' }
+  const pending = [media.handle(command), media.handle(lookup)]
+  await Promise.all([started.capture.promise, started.lookup.promise])
+  return { target, configuration, binding, media, dispatch, finish, pending, signals, results,
+    fatals, probes, captureResult, lookupResult, lookup }
+}
+
+test('identical binding refreshes preserve active capture and user lookup through joined success', async t => {
+  const state = await activeBindingOperations(t)
+  for (let poll = 0; poll < 3; poll++) {
+    assert.equal(state.dispatch(JSON.parse(JSON.stringify(state.configuration))), false)
+    await state.binding.settled()
+    assert.equal(state.signals.capture.aborted, false)
+    assert.equal(state.signals.lookup.aborted, false)
+  }
+  assert.equal(state.probes.length, 1)
+  assert.deepEqual(state.results, [])
+  assert.deepEqual(state.fatals, [])
+  state.finish.resolve()
+  await Promise.all(state.pending)
+  assert.deepEqual(state.results.toSorted(operationOrder), [
+    { type: 'media_result', operationId, succeeded: true, nativeSettled: true, result: state.captureResult },
+    { type: 'media_result', operationId: state.lookup.operationId, succeeded: true, nativeSettled: true, result: state.lookupResult },
+  ])
+})
+
+test('changed or removed bindings abort old media before reconciliation and retain ownership until joined', async t => {
+  for (const change of ['replace', 'remove']) await t.test(change, async t => {
+    const state = await activeBindingOperations(t)
+    const targets = change === 'remove' ? [] : [{ ...state.target, conversationId: 'other-room' }]
+    assert.equal(state.dispatch({ type: 'binding_targets', targets }), true)
+    assert.equal(state.signals.capture.aborted, true)
+    assert.equal(state.signals.lookup.aborted, true)
+    assert.equal(state.probes.length, 1)
+    assert.deepEqual(state.results, [])
+    let joined = false
+    const settlement = state.media.settled().then(() => { joined = true })
+    await state.binding.settled()
+    assert.equal(joined, false)
+    if (change === 'replace') assert.deepEqual(state.probes[1], { captureAborted: true, lookupAborted: true })
+    else assert.equal(state.probes.length, 1)
+    await state.media.handle({ ...command, operationId: 'other-operation' })
+    assert.equal(state.results.length, 1)
+    assert.equal(state.results[0].succeeded, false)
+    assert.match(state.results[0].error, /busy/)
+    state.finish.resolve()
+    await Promise.all([...state.pending, settlement])
+    assert.equal(joined, true)
+    assert.deepEqual(state.results.slice(1).toSorted(operationOrder).map(result => [result.operationId, result.succeeded, result.nativeSettled, result.error]), [
+      [operationId, false, true, 'Cloak channel bindings changed.'],
+      [state.lookup.operationId, false, true, 'Cloak channel bindings changed.'],
+    ])
+    assert.deepEqual(state.fatals, [])
+  })
+})
+
+test('invalid binding configuration retains fatal shutdown and joined cancellation of active media', async t => {
+  const state = await activeBindingOperations(t)
+  assert.equal(state.dispatch({ type: 'binding_targets', targets: [{ ...state.target, channelMode: 'invalid' }] }), false)
+  assert.equal(state.fatals.length, 1)
+  assert.match(state.fatals[0].message, /Invalid Cloak binding target/)
+  assert.equal(state.signals.capture.aborted, true)
+  assert.equal(state.signals.lookup.aborted, true)
+  let joined = false
+  const settlement = state.media.settled().then(() => { joined = true })
+  await state.binding.settled()
+  assert.equal(state.probes.length, 1)
+  assert.equal(joined, false)
+  assert.deepEqual(state.results, [])
+  await state.media.handle({ ...command, operationId: 'after-fatal' })
+  assert.equal(state.results.length, 1)
+  assert.match(state.results[0].error, /closed/)
+  state.finish.resolve()
+  await Promise.all([...state.pending, settlement])
+  assert.equal(joined, true)
+  assert.deepEqual(state.results.slice(1).toSorted(operationOrder).map(result => [result.operationId, result.succeeded, result.nativeSettled]), [
+    [operationId, false, true], [state.lookup.operationId, false, true],
+  ])
+})
 
 test('media commands reject excess fields, invalid modes/durations and malformed user lookup before capture', () => {
   for (const invalid of [{ ...command, mode: 'history' }, { ...command, durationSeconds: 31 },
