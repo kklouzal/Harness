@@ -29,9 +29,9 @@ public sealed class ConversationTransportBoundsTests
         Assert.True(HarnessProviderLimits.MaxConversationRequestBytes
             >= 2L * HarnessProviderLimits.MaxConversationContextContentBytes + 65_536);
         // The encoded visual allowance is unchanged; visual requests add it to text.
-        Assert.Equal(28 * 1024 * 1024, HarnessProviderLimits.MaxVisualInputBytes);
-        Assert.Equal(HarnessProviderLimits.MaxConversationRequestBytes + HarnessProviderLimits.MaxVisualInputBytes,
-            HarnessProviderLimits.MaxVisualRequestBytes);
+        Assert.Equal(28 * 1024 * 1024, HarnessProviderLimits.MaxMediaInputBytes);
+        Assert.Equal(HarnessProviderLimits.MaxConversationRequestBytes + HarnessProviderLimits.MaxMediaInputBytes,
+            HarnessProviderLimits.MaxMediaRequestBytes);
         // Native continuation, auxiliary inputs and the Codex image frame keep their bounds.
         Assert.Equal(FormerTransportBound, HarnessProviderLimits.MaxNativeContextContentBytes);
         Assert.Equal(FormerTransportBound, HarnessProviderLimits.MaxAggregateContextContentBytes);

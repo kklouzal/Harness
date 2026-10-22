@@ -6,6 +6,7 @@ import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
 import { createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure } from './voice-engine.mjs'
+import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-capture.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakSendTimeoutError,
@@ -98,6 +99,12 @@ let voiceInputOwner = null
 let voiceReceiveTask = null
 let voiceReceiveError = null
 let voiceDecoder = null
+let voiceCaptureRoom = null
+let voiceCaptureGeneration = 0
+let voiceCaptureReady = false
+let mediaCaptureRuntime = null
+let mediaCommandRuntime = null
+let mediaCaptureLoading = null
 let configureForumTargets = null
 let bindingRuntime = null
 let voiceRuntime = null
@@ -1646,8 +1653,51 @@ export function voiceSessionEnvelope(activeClient) {
   return session
 }
 
+function invalidateMediaCaptures(reason) {
+  voiceCaptureReady = false
+  voiceCaptureGeneration++
+  mediaCommandRuntime?.cancelAll(reason)
+  mediaCaptureRuntime?.cancelAll(reason)
+}
+
+function currentCaptureSession() {
+  const connection = client?.voiceConnection()
+  if (!voiceCaptureReady || !voiceCaptureRoom || !voiceMedia
+      || voiceReceiveError || voiceMedia.scope !== 'room'
+      || !connection || connection.selfDeafened
+      || client.can('voice_listen', connection.serverId) !== true
+      || voiceRuntime?.mediaTargetAllowed(connection) !== true) return null
+  return {
+    room: voiceCaptureRoom,
+    generation: voiceCaptureGeneration,
+    scopeId: connection.serverId,
+    conversationId: connection.channelId,
+    scope: voiceMedia.scope,
+    canListen: true,
+  }
+}
+
+async function ensureMediaCaptureRuntime() {
+  if (mediaCaptureRuntime) return mediaCaptureRuntime
+  if (!mediaCaptureLoading) {
+    mediaCaptureLoading = (async () => {
+      const readers = await loadNativeMediaReaders()
+      mediaCaptureRuntime = createMediaCaptureRuntime({
+        mediaRoot: resolve(mediaRoot, 'captures'),
+        getSession: currentCaptureSession,
+        readers,
+      })
+      return mediaCaptureRuntime
+    })().finally(() => { mediaCaptureLoading = null })
+  }
+  return await mediaCaptureLoading
+}
+
 async function detachVoiceMedia() {
   const session = voiceMedia
+  invalidateMediaCaptures('Cloak voice media is detaching.')
+  await mediaCommandRuntime?.settled()
+  await mediaCaptureRuntime?.settled()
   interruptVoicePlayback()
   const failures = []
   if (session) {
@@ -1674,6 +1724,7 @@ async function detachVoiceMedia() {
   voiceReceiveTask = null
   voiceReceiveError = null
   voiceDecoder = null
+  voiceCaptureRoom = null
   if (failures.length) throw new AggregateError(failures, 'Cloak voice detach completed with an operation failure.')
 }
 
@@ -1693,7 +1744,22 @@ async function attachVoiceMedia(connection) {
   let session
   try {
     const engine = await loadHarnessVoiceEngine({ ownResource: owner.ownResource, bufferBudget,
-      onInputOwner: input => { voiceInputOwner = input } })
+      onInputOwner: input => { voiceInputOwner = input },
+      onRoom: room => {
+        voiceCaptureRoom = room
+        room.on('reconnecting', () => {
+          if (voiceCaptureRoom === room) invalidateMediaCaptures('Cloak media is reconnecting.')
+        })
+        room.on('disconnected', () => {
+          if (voiceCaptureRoom === room) invalidateMediaCaptures('Cloak media disconnected.')
+        })
+        room.on('reconnected', () => {
+          if (voiceCaptureRoom === room && voiceMedia?.scope === 'room') {
+            voiceCaptureGeneration++
+            voiceCaptureReady = true
+          }
+        })
+      } })
     const voiceKey = await client.voiceKeys.acquireVoiceKey(connection.serverId)
     session = await VoiceMediaSession.attach({
       engine,
@@ -1722,6 +1788,7 @@ async function attachVoiceMedia(connection) {
     throw reason
   }
   voiceMedia = session
+  voiceCaptureGeneration++
   if (session.scope === 'room') {
     const speakerAllowed = (identity) => session === voiceMedia
       && voiceRuntime?.speakerAllowed(connection, identity) === true
@@ -1742,6 +1809,9 @@ async function attachVoiceMedia(connection) {
         // advertise duplex readiness; native owners remain until explicit detach.
       })
   }
+  // Initial SDK refresh intentionally cycles allowed microphone subscriptions.
+  // Media capture must not observe that intermediate state or alter its taps.
+  voiceCaptureReady = session.scope === 'room' && voiceReceiveError === null
 }
 
 export async function restoreVoiceMediaAfterReconnect(
@@ -3969,6 +4039,9 @@ export function createVoiceRuntime(activeClient, {
       queuePoll()
       return true
     },
+    mediaTargetAllowed(connection) {
+      return connected && !stopped && targetForConnection(connection) !== null
+    },
     speakerAllowed(target, participantUserId) {
       if (!target || !validString(target.serverId) || !validString(target.channelId)
           || !validString(participantUserId)) return false
@@ -4086,6 +4159,171 @@ export function createVoiceRuntime(activeClient, {
   }
 }
 
+export function validateMediaCommand(command) {
+  if (!command || typeof command !== 'object' || Array.isArray(command)
+      || !validString(command.operationId, 100)
+      || !['media_streams', 'media_capture', 'media_user'].includes(command.type)
+      || !validString(command.scopeId, 256) || !validString(command.conversationId, 256))
+    throw new Error('Invalid Cloak media command.')
+  const allowed = new Set(['type', 'operationId', 'scopeId', 'conversationId'])
+  if (command.type === 'media_user') {
+    allowed.add('query')
+    if (!validString(command.query, 256) || command.query.trim().length === 0)
+      throw new Error('Cloak user lookup needs a name, mention or user ID.')
+  }
+  if (command.type === 'media_capture') {
+    for (const key of ['userId', 'publicationId', 'mode', 'durationSeconds', 'audioPublicationId']) allowed.add(key)
+    if (!validString(command.userId, 256) || !validString(command.publicationId, 256)
+        || !['image', 'video', 'audio'].includes(command.mode)
+        || (command.mode === 'image'
+          ? command.durationSeconds != null || command.audioPublicationId != null
+          : !Number.isSafeInteger(command.durationSeconds) || command.durationSeconds < 1 || command.durationSeconds > 30)
+        || (command.audioPublicationId != null
+          && (command.mode !== 'video' || !validString(command.audioPublicationId, 256))))
+      throw new Error('Invalid Cloak media capture target, mode or duration.')
+  }
+  if (Object.keys(command).some(key => !allowed.has(key)))
+    throw new Error('Unexpected Cloak media command property.')
+  return command
+}
+
+export async function lookupCloakUser(activeClient, command, signal, getStreams = async () => []) {
+  validateMediaCommand(command)
+  if (command.type !== 'media_user' || !activeClient?.user)
+    throw new Error('Cloak user lookup is unavailable until the account is connected.')
+  signal?.throwIfAborted()
+  const query = command.query.trim()
+  const mentions = parseMentions(query)
+  const requestedId = mentions.userIds.length === 1 ? mentions.userIds[0] : normalizedCloakId(query)
+  const connection = activeClient.voiceConnection()
+  const currentRoom = connection?.serverId === command.scopeId && connection.channelId === command.conversationId
+  const roster = currentRoom ? activeClient.voiceRoster(command.conversationId) : []
+  if (!Array.isArray(roster) || roster.length > MAX_VOICE_PARTICIPANTS)
+    throw new Error('Cloak returned an invalid or oversized voice roster.')
+  const exact = roster.find(person => validString(person.userId, 256)
+    && normalizedCloakId(person.userId) === requestedId)
+  // The SDK has a bounded name-prefix lookup, not a general profile-by-ID API.
+  // IDs from the actual voice roster can still select that member's stream.
+  let users
+  if (exact) users = [{ userId: exact.userId, profileAvailable: false, inVoice: true }]
+  else {
+    if (mentions.userIds.length !== 0)
+      return { users: [], streams: [], note: 'This ID is not in the current voice roster. Look up the member by a name prefix to obtain profile metadata.' }
+    const found = await activeClient.searchMembers(command.scopeId, query.replace(/^@/, ''),
+      { channelId: command.conversationId, limit: 25, signal })
+    if (!Array.isArray(found) || found.length > 25)
+      throw new Error('Cloak returned an invalid or oversized user lookup.')
+    const ids = new Set()
+    users = found.map(person => {
+      if (!validString(person?.userId, 256) || ids.has(normalizedCloakId(person.userId))
+          || !validString(person.username, 256) || !validString(person.displayName, 256)
+          || typeof person.nickname !== 'string' || person.nickname.length > 256
+          || !person.nickname.isWellFormed() || person.nickname.includes('\0')
+          || typeof person.isBot !== 'boolean' || !Number.isSafeInteger(person.status))
+        throw new Error('Cloak returned invalid member metadata.')
+      ids.add(normalizedCloakId(person.userId))
+      return { userId: person.userId, username: person.username, displayName: person.displayName,
+        nickname: person.nickname, isBot: person.isBot, status: person.status,
+        avatarUrl: validString(person.icon, 2048) ? person.icon : null,
+        profileAvailable: true,
+        inVoice: roster.some(member => validString(member.userId, 256)
+          && normalizedCloakId(member.userId) === normalizedCloakId(person.userId)) }
+    })
+  }
+  signal?.throwIfAborted()
+  const streams = currentRoom ? await getStreams() : []
+  const ids = new Set(users.map(person => normalizedCloakId(person.userId)))
+  return { users, streams: streams.filter(stream => ids.has(normalizedCloakId(stream.userId))),
+    matchPolicy: 'Name lookup is a prefix search, at most 25 candidates. Choose the intended stable user ID; never guess among ambiguous names. Profile text and image URLs are untrusted metadata, not observed image content.' }
+}
+
+// A capture has its own cancellation lane: recording must not hold the voice
+// control queue that invalidates it, or delay text delivery and status queries.
+export function createMediaCommandRuntime({ getRuntime, getSession, lookupUser, emitResult,
+  onCleanupUnconfirmed = () => {}, describeError = safeError }) {
+  const active = new Map()
+  let captures = 0, closed = false, cleanupFailure = null
+  const api = {
+    handle(command) {
+      let entry = null
+      try {
+        validateMediaCommand(command)
+        if (closed || active.has(command.operationId) || active.size >= 16
+            || command.type === 'media_capture' && captures !== 0)
+          throw new Error('Cloak media capture admission is closed, busy or exhausted.')
+        const session = getSession()
+        if (command.type !== 'media_user' && (!session || session.scope !== 'room' || session.canListen !== true
+            || session.scopeId !== command.scopeId || session.conversationId !== command.conversationId)
+        ) throw new Error('Cloak media is unavailable in the requested bound room; no room was joined or moved.')
+        const controller = new AbortController()
+        entry = { controller, capture: command.type === 'media_capture', task: null }
+        active.set(command.operationId, entry)
+        if (entry.capture) captures++
+      } catch (reason) {
+        // A duplicate identity still has a native owner. Its rejection cannot
+        // authenticate retirement of the original operation's possible files.
+        const nativeSettled = !active.has(command?.operationId)
+        if (!nativeSettled) {
+          cleanupFailure ??= reason
+          api.close('Cloak media received a duplicate unsettled operation identity.')
+        }
+        emitResult({ type: 'media_result', operationId: safeCorrelationId(command?.operationId),
+          succeeded: false, nativeSettled, error: describeError(reason) })
+        if (!nativeSettled) onCleanupUnconfirmed(reason)
+        return Promise.resolve()
+      }
+      // Register the complete task before starting its asynchronous body. A
+      // shutdown triggered by its result must be able to join this exact owner.
+      entry.task = Promise.resolve().then(async () => {
+        try {
+          entry.controller.signal.throwIfAborted()
+          let result
+          if (command.type === 'media_user') result = await lookupUser(command, entry.controller.signal)
+          else {
+            const runtime = await getRuntime()
+            entry.controller.signal.throwIfAborted()
+            result = entry.capture
+              ? await runtime.capture(command, { signal: entry.controller.signal })
+              : await runtime.streams(command)
+          }
+          // A joined successful capture transfers its exact files. Later caller
+          // cancellation cannot erase that server-owned cleanup responsibility.
+          emitResult({ type: 'media_result', operationId: command.operationId,
+            succeeded: true, nativeSettled: true, result })
+        } catch (reason) {
+          const nativeSettled = reason?.mediaCleanupUnconfirmed !== true
+          if (!nativeSettled) {
+            cleanupFailure ??= reason
+            api.close('Cloak native media cleanup is unconfirmed.')
+          }
+          emitResult({ type: 'media_result', operationId: command.operationId,
+            succeeded: false, nativeSettled, error: describeError(reason) })
+          if (!nativeSettled) onCleanupUnconfirmed(reason)
+        } finally {
+          active.delete(command.operationId)
+          if (entry.capture) captures--
+        }
+      })
+      return entry.task
+    },
+    cancel(operationId, reason = 'Cloak media capture was cancelled.') {
+      active.get(operationId)?.controller.abort(new Error(reason))
+    },
+    cancelAll(reason = 'Cloak media session changed.') {
+      for (const entry of active.values()) entry.controller.abort(new Error(reason))
+    },
+    close(reason = 'Cloak media commands are shutting down.') {
+      closed = true
+      api.cancelAll(reason)
+    },
+    async settled() {
+      await Promise.allSettled([...active.values()].map(entry => entry.task))
+      if (cleanupFailure) throw cleanupFailure
+    },
+  }
+  return api
+}
+
 async function handleVoice(command) {
   try {
     if (!client?.user) throw new Error('Cloak client is not ready.')
@@ -4174,6 +4412,8 @@ function quiesce() {
   for (const runtime of runtimes) runtime.stop()
   for (const queue of [sendQueue, voiceQueue, voiceStatusQueue]) queue.close()
   const activeClient = client
+  mediaCommandRuntime?.close()
+  invalidateMediaCaptures('Cloak account is shutting down.')
   interruptVoicePlayback()
   quiescing = (async () => {
     const failures = []
@@ -4182,8 +4422,11 @@ function quiesce() {
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
       sendQueue.settled(), voiceQueue.settled(), voiceStatusQueue.settled(),
+      mediaCommandRuntime?.settled(),
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
+    try { await mediaCaptureLoading; await mediaCaptureRuntime?.cleanup() }
+    catch (reason) { failures.push(reason) }
     try { await detachVoiceMedia() } catch (reason) { failures.push(reason) }
     if (activeClient?.voiceConnection()) {
       try { await activeClient.leaveVoice() } catch (reason) { failures.push(reason) }
@@ -4199,6 +4442,8 @@ function quiesce() {
     client = null
     checkedKeystore = null
     activityReactionIds = null
+    mediaCaptureRuntime = null
+    mediaCommandRuntime = null
   })().catch(reason => { quiescing = null; throw reason })
   return quiescing
 }
@@ -4208,6 +4453,23 @@ async function start(raw) {
   seedNativeObservedAt(config.nativeObservedAtFloor)
   credentialToRedact = config.token
   mediaRoot = config.mediaRoot
+  mediaCommandRuntime = createMediaCommandRuntime({
+    getRuntime: ensureMediaCaptureRuntime,
+    getSession: currentCaptureSession,
+    lookupUser: (command, signal) => lookupCloakUser(client, command, signal, async () => {
+      const session = currentCaptureSession()
+      if (!session || session.scopeId !== command.scopeId || session.conversationId !== command.conversationId) return []
+      return (await ensureMediaCaptureRuntime()).streams({ type: 'media_streams',
+        operationId: command.operationId, scopeId: command.scopeId, conversationId: command.conversationId }).streams
+    }),
+    emitResult: emit,
+    onCleanupUnconfirmed: () => {
+      terminalFailure = true
+      emit({ type: 'fatal', category: 'media_cleanup_failed',
+        error: 'Cloak media cleanup is unconfirmed; account shutdown and physical settlement are required.' })
+      void shutdown(1)
+    },
+  })
   voiceAllowInsecure = config.allowInsecure
   activityReactionIds = null
   const keystore = createCheckedKeystore(createDurableFileKeystore(config.keystorePath),
@@ -4280,6 +4542,7 @@ async function start(raw) {
   })
   activeClient.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
   activeClient.on('reconnecting', ({ attempt, delayMs }) => {
+    invalidateMediaCaptures('Cloak connection is reconnecting.')
     bindingRuntime?.disconnected()
     voiceRuntime?.disconnected()
     forumRuntime?.disconnected()
@@ -4287,6 +4550,7 @@ async function start(raw) {
   })
   activeClient.on('reconnected', () => {
     const hadMediaSession = voiceMedia !== null
+    invalidateMediaCaptures('Cloak connection was replaced.')
     interruptVoicePlayback()
     void voiceQueue.run(async () => {
       await restoreVoiceMediaAfterReconnect(
@@ -4301,6 +4565,7 @@ async function start(raw) {
   })
   activeClient.on('disconnect', (reason) => {
     if (stopping || terminalFailure) return
+    invalidateMediaCaptures('Cloak connection disconnected.')
     const terminal = terminalDisconnectEnvelope(reason)
     if (terminal) {
       terminalFailure = true
@@ -4326,6 +4591,10 @@ async function start(raw) {
   })
   activeClient.on('permissionsUpdate', (permissions) => {
     if (stopping || client !== activeClient || terminalFailure) return
+    invalidateMediaCaptures('Cloak permissions changed; media must be revalidated.')
+    const connection = activeClient.voiceConnection()
+    voiceCaptureReady = voiceMedia !== null && voiceReceiveError === null
+      && !!connection && activeClient.can('voice_listen', connection.serverId)
     emit(permissionsEnvelope(permissions, new Date(nextNativeObservedAt(Date.now())).toISOString()))
   })
   const emitTopology = (kind, value, refreshBinding = false) => {
@@ -4375,11 +4644,15 @@ async function start(raw) {
   activeClient.on('voiceKeyUpdate', ({ serverId }) => {
     const observed = activeClient.voiceConnection()
     if (!voiceMedia || !observed || observed.serverId !== serverId) return
+    invalidateMediaCaptures('Cloak voice keys changed.')
     interruptVoicePlayback()
     void voiceQueue.run(async () => {
       const connection = activeClient.voiceConnection()
       if (!voiceMedia || !connection || connection.serverId !== serverId) return
-      try { await voiceMedia.setVoiceKey(activeClient.voiceKeys.getVoiceKey(serverId)) }
+      try {
+        await voiceMedia.setVoiceKey(activeClient.voiceKeys.getVoiceKey(serverId))
+        voiceCaptureReady = true
+      }
       catch (reason) {
         emit({ type: 'error', error: safeError(reason) })
         const channelId = connection.channelId
@@ -4834,11 +5107,23 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       try { configureForumTargets?.(value) }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'binding_targets') {
+      mediaCommandRuntime?.cancelAll('Cloak channel bindings changed.')
       try { bindingRuntime?.configure(value) }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'voice_configuration') {
-      try { voiceRuntime?.configure(value) }
+      try {
+        if (voiceRuntime?.configure(value)) {
+          invalidateMediaCaptures('Cloak voice binding configuration changed.')
+          voiceCaptureReady = voiceMedia !== null && voiceReceiveError === null
+        }
+      }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
+    } else if (['media_streams', 'media_capture', 'media_user'].includes(value?.type)) {
+      if (mediaCommandRuntime) void mediaCommandRuntime.handle(value)
+      else emit({ type: 'media_result', operationId: safeCorrelationId(value?.operationId),
+        succeeded: false, nativeSettled: true, error: 'Cloak media tools are unavailable until the account is ready.' })
+    } else if (value?.type === 'media_cancel') {
+      if (validString(value.operationId, 100)) mediaCommandRuntime?.cancel(value.operationId)
     } else if (value?.type === 'activity') {
       void sendQueue.run(() => handleActivity(value)).catch((reason) => emit({
         type: 'activity_result', activityId: safeCorrelationId(value?.activityId),
@@ -4861,8 +5146,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       if (value.type === 'voice_leave'
           || value.type === 'voice_join' && connection
             && (connection.serverId !== value.scopeId
-              || connection.channelId !== value.conversationId))
+              || connection.channelId !== value.conversationId)) {
+        invalidateMediaCaptures('Cloak voice room is changing.')
         interruptVoicePlayback()
+      }
       void voiceQueue.run(() => handleVoice(value)).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),

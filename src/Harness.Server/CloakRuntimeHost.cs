@@ -486,7 +486,7 @@ internal sealed class CloakRuntimeHost(
     ChannelVoiceIngressQueue voiceIngress,
     CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
-    ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport
+    ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -711,6 +711,29 @@ internal sealed class CloakRuntimeHost(
             ?? throw new ChannelAuthenticationUnavailableException(
                 "The Cloak account is not connected.");
         return await process.ResolveChannelAsync(address, cancellationToken);
+    }
+
+    public async Task<CloakMediaUserResult> LookupMediaUserAsync(Guid accountId, ChannelVoiceTarget target, string query, CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        return await process.LookupMediaUserAsync(target, query, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<CloakMediaStream>> ReadMediaStreamsAsync(
+        Guid accountId, ChannelVoiceTarget target, CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        return await process.ReadMediaStreamsAsync(target, cancellationToken);
+    }
+
+    public async Task<CloakCaptureResult> CaptureMediaAsync(
+        Guid accountId, ChannelVoiceTarget target, CloakToolArguments arguments, CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken)
+            ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        return await process.CaptureMediaAsync(target, arguments, cancellationToken);
     }
 
     internal async Task<ChannelVoiceSession> ReadVoiceSessionAsync(

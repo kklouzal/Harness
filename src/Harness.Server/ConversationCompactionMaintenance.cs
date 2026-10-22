@@ -146,8 +146,11 @@ internal sealed class ConversationCompactionMaintenance(
             scopeId = loaded.ScopeId;
             previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "conversation", cancellationToken);
+            var configurationSnapshot = await CompactionPublicationGuard.ConfigurationAsync(
+                _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
+            var effectiveTools = HarnessToolCatalog.ForConversation(loaded.IsSubagent, configurationSnapshot.CloakBound);
             var goalSystemRole = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
-                contextProvider, providerAdapters, roleSupport, cancellationToken);
+                contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
             var goalFrames = GoalGuidance.Retained(loaded.GoalState, contextProvider,
                 loaded.ReasoningEffort, loaded.SystemPrompt, loaded.ActiveCompaction?.Id);
             var projected = ConversationCompactionProjection.Apply(
@@ -161,8 +164,6 @@ internal sealed class ConversationCompactionMaintenance(
 
             var hasExactMetrics = providerAdapters.TryResolveCapability<IProviderPromptMetricsCapability>(
                 contextProvider.Type, out var promptMetrics);
-            if (loaded.IsSubagent && promptMetrics is not null)
-                promptMetrics = new SubagentPromptMetrics(promptMetrics);
             var byteAnalysis = boundaryMeasurement is { UsageUnit: "utf8_bytes", IsExact: false };
             hasExactMetrics &= !byteAnalysis;
             var usesNativeStoragePressure = !hasExactMetrics
@@ -181,8 +182,7 @@ internal sealed class ConversationCompactionMaintenance(
             int contextMaximum;
             int currentUsage;
             var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
-            var configurationFingerprint = await CompactionPublicationGuard.ConfigurationAsync(
-                _connectionString, ownerUserId, conversationId, contextProvider.Id, cancellationToken);
+            var configurationFingerprint = configurationSnapshot.Fingerprint;
             // Retained status frames are current context (and fingerprinted); every
             // post-compaction measurement omits them because adoption retires them.
             var canonicalBefore = byteAnalysis
@@ -200,7 +200,7 @@ internal sealed class ConversationCompactionMaintenance(
                 await HarnessReasoningReplay.MaterializeAsync(prepared, loaded.ReplayPolicy,
                     _connectionString, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
                 return await promptMetrics!.CountPromptTokensAsync(
-                    contextProvider, prepared, HarnessToolChoice.Auto, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+                    contextProvider, prepared, HarnessToolChoice.Auto, effectiveTools, measurementOptions, cancellationToken);
             }
             if (hasExactMetrics)
             {
@@ -907,6 +907,8 @@ internal sealed class ConversationCompactionMaintenance(
         await using var transaction = await connection.BeginTransactionAsync(System.Data.IsolationLevel.Serializable, cancellationToken);
         await using (var fence = new NpgsqlCommand("SET LOCAL lock_timeout='5s'", connection, transaction))
             await fence.ExecuteNonQueryAsync(cancellationToken);
+        await CompactionPublicationGuard.LockCloakCatalogAsync(connection, transaction,
+            ownerUserId, conversationId, cancellationToken);
         await using (var lockConversation = new NpgsqlCommand(
             "SELECT id FROM conversations WHERE id=@conversation AND owner_user_id=@owner FOR UPDATE", connection, transaction))
         {
@@ -945,7 +947,7 @@ internal sealed class ConversationCompactionMaintenance(
             : CreateProjectedTranscript(current.SystemPrompt, current.ActiveCompaction,
                 projected.Messages, projected.Tools, current.GoalLedger, frames, goalSystemRole, current.Skills, current.ReplayPolicy,
                 current.StatusFrames);
-        if (configuration != expectedConfiguration
+        if (configuration.Fingerprint != expectedConfiguration
             || CompactionPublicationGuard.SettingsFingerprint(settings) != expectedSettings
             || CompactionPublicationGuard.PromptFingerprint(canonicalCurrent,
                 current.EvidenceEpoch, current.ReasoningEffort) != expectedContext)

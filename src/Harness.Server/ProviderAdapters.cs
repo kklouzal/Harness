@@ -36,11 +36,13 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
     bool supportsReasoningEffort = false,
     bool supportsImageToolResults = false,
     bool supportsVideoToolResults = false,
+    bool supportsAudioToolResults = false,
     Func<ProviderConfig, CancellationToken, Task<ProviderThinkingProfile>>? resolveProfile = null) : IProviderTurnExecutor
 {
     public string ProviderType { get; } = providerType;
     public bool SupportsImageToolResults => supportsImageToolResults;
     public bool SupportsVideoToolResults => supportsVideoToolResults;
+    public bool SupportsAudioToolResults => supportsAudioToolResults;
     public bool SupportsSamplingSeed => true;
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
@@ -48,13 +50,15 @@ internal sealed class OpenAiHttpProviderTurnExecutor(
     {
         cancellationToken.ThrowIfCancellationRequested();
         if (provider.Type != ProviderType) throw new ArgumentException("Provider type does not match this executor.", nameof(provider));
-        if (resolveProfile is null) return new(supportsImageToolResults, supportsVideoToolResults);
+        if (resolveProfile is null) return new(supportsImageToolResults, supportsVideoToolResults, Audio: supportsAudioToolResults);
         var profile = await resolveProfile(provider, cancellationToken);
         // Backend transport admission is distinct from loaded-model capability.
-        // Explicit native prohibitions produce a tool error before media replay.
+        // Explicit native prohibitions preclude that live input; omitted audio facts
+        // still require validation of the actual waveform before generation.
         return new(supportsImageToolResults && profile.SupportsImages != false,
             supportsVideoToolResults && profile.SupportsVideos != false,
-            profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy);
+            profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy,
+            Audio: supportsAudioToolResults && profile.SupportsAudio != false);
     }
 
     public async Task<HarnessTurnResult> ExecuteTurnAsync(
@@ -141,6 +145,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         : "thinking_budget_tokens";
     protected virtual bool SupportsImages => IsVllm;
     protected virtual bool SupportsVideos => IsVllm;
+    protected virtual bool SupportsAudio => IsVllm;
     protected virtual OpenAiChatTelemetryDialect TelemetryDialect => IsVllm
         ? OpenAiChatTelemetryDialect.Vllm : OpenAiChatTelemetryDialect.LlamaCpp;
     protected abstract OpenAiCompatibleRequestOptions CacheOptionsFor(
@@ -157,7 +162,7 @@ internal abstract class OpenAiCompatibleProviderAdapter(
     }
     public IProviderTurnExecutor TurnExecutor =>
         new OpenAiHttpProviderTurnExecutor(ProviderType, this, supportsReasoningEffort: true,
-            supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos,
+            supportsImageToolResults: SupportsImages, supportsVideoToolResults: SupportsVideos, supportsAudioToolResults: SupportsAudio,
             resolveProfile: contextService.ResolveThinkingProfileAsync);
 
     public async Task<HarnessProviderModelSupport> GetModelSupportAsync(
@@ -168,7 +173,8 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         var profile = await contextService.ResolveThinkingProfileAsync(provider, cancellationToken);
         return new(SupportsImages && profile.SupportsImages != false,
             SupportsVideos && profile.SupportsVideos != false,
-            profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy);
+            profile.ReasoningReplayField is null ? ProviderReasoningReplayPolicy.Unknown : profile.ReplayPolicy,
+            Audio: SupportsAudio && profile.SupportsAudio != false);
     }
 
     public async Task<ProviderHealthStatus> GetHealthAsync(
@@ -296,6 +302,11 @@ internal abstract class OpenAiCompatibleProviderAdapter(
         CancellationToken cancellationToken) =>
         await contextService.ProbeRuntimeSystemMessageAsync(
             provider, IsVllm, Descriptor.DisplayName, cancellationToken);
+
+    public virtual Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider,
+        IReadOnlyList<HarnessToolDefinition> tools, CancellationToken cancellationToken) =>
+        contextService.ProbeRuntimeSystemMessageAsync(
+            provider, IsVllm, Descriptor.DisplayName, cancellationToken, tools);
 
     public Task<int> CountPromptTokensAsync(
         ProviderConfig provider,

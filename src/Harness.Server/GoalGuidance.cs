@@ -312,9 +312,10 @@ internal static class GoalGuidance
         frames.Count > 0 ? Project(messages, frames) : WithSnapshot(messages, initial, systemRole);
 
     internal static async Task<bool> UseSystemRoleAsync(ProviderConfig provider, ProviderAdapterCatalog adapters,
-        RuntimeContextStatusService status, CancellationToken token)
+        RuntimeContextStatusService status, CancellationToken token, IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         if (!adapters.TryResolveCapability<IProviderRuntimeSystemMessageCapability>(provider.Type, out var capability)) return false;
+        if (tools is not null) capability = new ConversationRuntimeSystemMessage(capability!, () => tools);
         try { return await status.IsSupportedAsync(provider, capability!, token); }
         catch (Exception error) when (ProviderCapabilityFailures.IsExpected(error, token)) { return false; }
     }

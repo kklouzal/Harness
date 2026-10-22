@@ -87,7 +87,7 @@ public sealed class OpenAiCompatibleContextServiceTests
     public async Task VisualCountingAllowsLargerPayloadAndUsesProviderRejectionWithoutGeneration()
     {
         var reject = false;
-        var image = new HarnessImageInput("data:image/png;base64," + new string('A', HarnessProviderLimits.MaxVisualInputBytes - 1024));
+        var image = new HarnessImageInput("data:image/png;base64," + new string('A', HarnessProviderLimits.MaxMediaInputBytes - 1024));
         // Transcript text plus encoded media exceeds the text request bound.
         var messages = VllmImageViewTests.Messages(image);
         messages[0] = HarnessMessage.User(new string('t', 5 * 1024 * 1024));

@@ -29,6 +29,7 @@ internal sealed partial class SkillContextSession
             {
                 if (message.Image is { } image) visual += Encoding.UTF8.GetByteCount(image.DataUrl);
                 if (message.Video is { } video) visual += Encoding.UTF8.GetByteCount(video.DataUrl);
+                if (message.Audio is { } audio) visual += Encoding.UTF8.GetByteCount(audio.Data);
             }
             return new(text, visual);
         }

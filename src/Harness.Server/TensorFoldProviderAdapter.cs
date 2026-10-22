@@ -14,6 +14,10 @@ internal sealed class TensorFoldProviderAdapter(
     protected override bool IsVllm => false;
     protected override bool SupportsImages => true;
     protected override bool SupportsVideos => true;
+    // Potential wire support is distinct from acceptance by the actual loaded
+    // model. Every raw-audio item is admitted by the real multimodal counter
+    // before generation; an explicit native capability false precludes it.
+    protected override bool SupportsAudio => true;
     protected override string ThinkingTokenBudgetFieldName => "thinking_budget";
     protected override OpenAiChatTelemetryDialect TelemetryDialect => OpenAiChatTelemetryDialect.TensorFold;
     protected override OpenAiCompatibleRequestOptions CacheOptionsFor(HarnessPromptCaching promptCaching) =>
@@ -53,4 +57,8 @@ internal sealed class TensorFoldProviderAdapter(
         contextService.CountPlainPromptTokensAsync(provider, messages, options, cancellationToken);
     public override Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider, CancellationToken cancellationToken) =>
         contextService.ProbeRuntimeSystemMessageAsync(provider, cancellationToken);
+
+    public override Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider,
+        IReadOnlyList<HarnessToolDefinition> tools, CancellationToken cancellationToken) =>
+        contextService.ProbeRuntimeSystemMessageAsync(provider, cancellationToken, tools);
 }

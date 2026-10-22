@@ -16,7 +16,7 @@ internal static class ToolMediaPreviews
         FROM tool_media_previews preview
         INNER JOIN tool_executions tool ON tool.id=preview.tool_execution_id
         WHERE tool.id=@id AND tool.owner_user_id=@owner
-          AND tool.provider_tool_name='media_view' AND tool.status='succeeded'
+          AND tool.provider_tool_name IN ('media_view','cloak_capture') AND tool.status='succeeded'
         """;
 
     internal static async Task<IResult> MetadataAsync(
@@ -61,6 +61,7 @@ internal static class ToolMediaPreviews
             "image/jpeg" => ".jpg",
             "image/webp" => ".webp",
             "video/mp4" => ".mp4",
+            "audio/wav" => ".wav",
             _ => ".mkv"
         };
         return Results.File(reader.GetFieldValue<byte[]>(0), mediaType,
@@ -73,6 +74,7 @@ internal static class ToolMediaPreviews
     {
         "image/png" or "image/jpeg" or "image/webp" => "image",
         "video/mp4" or "video/x-matroska" => "video",
+        "audio/wav" => "audio",
         _ => null
     };
 }

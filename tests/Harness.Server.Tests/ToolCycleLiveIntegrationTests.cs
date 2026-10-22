@@ -671,7 +671,7 @@ public sealed class ToolCycleLiveIntegrationTests(ITestOutputHelper output)
             Assert.Equal(expected.GetLeftPart(UriPartial.Authority), request.RequestUri!.GetLeftPart(UriPartial.Authority));
             var index = Interlocked.Increment(ref ordinal);
             var bytes = request.Content is null ? [] : await request.Content.ReadAsByteArrayAsync(token);
-            Assert.InRange(bytes.LongLength, 0, HarnessProviderLimits.MaxVisualRequestBytes);
+            Assert.InRange(bytes.LongLength, 0, HarnessProviderLimits.MaxMediaRequestBytes);
             await SaveBytesAsync($"http-{index:D4}-request.bin", bytes);
             Event(new { phase = "prepared", index, lane, method = request.Method.Method, url = request.RequestUri.AbsoluteUri, requestBytes = bytes.Length });
             if (lane == OpenAiChatTransport.HttpClientName)

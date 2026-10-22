@@ -59,7 +59,8 @@ internal sealed class RuntimeContextStatusService(
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentNullException.ThrowIfNull(capability);
-        var identity = ProviderIdentity.From(provider);
+        var probeTools = capability.RuntimeSystemMessageTools;
+        var identity = ProviderIdentity.From(provider, probeTools);
         Lazy<Task<bool>> probe;
         lock (supportGate)
         {
@@ -67,7 +68,7 @@ internal sealed class RuntimeContextStatusService(
             {
                 probe = new(
                     () => capability.ProbeRuntimeSystemMessageAsync(
-                        provider, CancellationToken.None),
+                        provider, probeTools, CancellationToken.None),
                     LazyThreadSafetyMode.ExecutionAndPublication);
                 support.Add(identity, probe);
                 supportOrder.AddLast(identity);
@@ -156,13 +157,15 @@ internal sealed class RuntimeContextStatusService(
         string Type,
         string BaseUrl,
         string Model,
-        string ConfigurationJson)
+        string ConfigurationJson,
+        string ToolFingerprint)
     {
-        internal static ProviderIdentity From(ProviderConfig provider) => new(
+        internal static ProviderIdentity From(ProviderConfig provider, IReadOnlyList<HarnessToolDefinition> tools) => new(
             provider.Id,
             provider.Type,
             provider.BaseUrl?.AbsoluteUri ?? string.Empty,
             provider.Model,
-            provider.ConfigurationJson);
+            provider.ConfigurationJson,
+            HarnessToolCatalog.ContinuationFingerprint(provider, "runtime-system-message", "", tools));
     }
 }

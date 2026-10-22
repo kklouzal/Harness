@@ -853,7 +853,11 @@ internal sealed class CloakBridgeLauncher(
                 && pair.Value.AccountId == account.Id && pair.Value.Process is not null);
             // Credential verification is the second legitimate owner. Never
             // mistake the live runtime's staged inputs for orphaned files.
-            if (!anotherOwner) spools.SweepOrphans(account.Id);
+            if (!anotherOwner)
+            {
+                spools.SweepOrphans(account.Id);
+                CloakMediaFiles.SweepOrphans(mediaRoot);
+            }
             reservation.Proof = new CloakSettlementFile(mediaRoot);
             reservation.Proof.Initialize();
             start.ArgumentList.Add(reservation.Proof.Path);
@@ -991,6 +995,15 @@ internal sealed class CloakBridgeProcess(
         internal bool NativeFinished;
     }
     private readonly Dictionary<Guid, DownloadSpool> _downloadSpools = [];
+    private sealed class MediaOperation(string[] paths)
+    {
+        internal string[] Paths { get; } = paths;
+        internal TaskCompletionSource<JsonElement> Completion { get; } = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal bool Dispatched;
+        internal bool CallerFinished;
+        internal bool NativeFinished;
+    }
+    private readonly Dictionary<Guid, MediaOperation> _pendingMedia = [];
     private readonly object _gate = new();
     private readonly CancellationTokenSource _closing = new();
     private Task? _reader;
@@ -1045,7 +1058,7 @@ internal sealed class CloakBridgeProcess(
         // timeout of a caller is not an assertion that SDK work was canceled.
         if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
             + _pendingTyping.Count + _pendingActivity.Count
-            + _pendingChannelResolution.Count + _pendingAttachments.Count >= 64)
+            + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count >= 64)
             throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
 
@@ -1066,7 +1079,7 @@ internal sealed class CloakBridgeProcess(
                     "The Cloak bridge stopped before dispatch.");
             if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
                 + _pendingTyping.Count + _pendingActivity.Count
-                + _pendingChannelResolution.Count + _pendingAttachments.Count >= 64)
+                + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
             _pending.Add(delivery.Id, completion);
@@ -1220,16 +1233,19 @@ internal sealed class CloakBridgeProcess(
         {
             var name = Path.GetFileName(path);
             var extension = Path.GetExtension(name);
-            if (!string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), Path.GetFullPath(mediaRoot), StringComparison.Ordinal)
-                || extension is not (".outbound" or ".audio" or ".attachment")
-                || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), extension == ".attachment" ? "D" : "N", out _))
+            var capture = string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), Path.Combine(Path.GetFullPath(mediaRoot), "captures"), StringComparison.Ordinal)
+                && extension is ".png" or ".mp4" or ".wav";
+            if ((!capture && !string.Equals(Path.GetDirectoryName(Path.GetFullPath(path)), Path.GetFullPath(mediaRoot), StringComparison.Ordinal))
+                || (!capture && extension is not (".outbound" or ".audio" or ".attachment"))
+                || !Guid.TryParseExact(Path.GetFileNameWithoutExtension(name), capture || extension == ".attachment" ? "D" : "N", out _))
                 throw new ChannelProtocolException("Cloak spool cleanup rejected a path outside its exact generated account ownership.");
             lock (_gate) _cleanupSpools.Add(path);
             try
             {
                 CloakSpoolOwnership.Lease? serverSpool;
                 lock (_gate) _serverSpools.TryGetValue(path, out serverSpool);
-                if (serverSpool is null) File.Delete(path);
+                if (capture) CloakMediaFiles.DeleteOwned(mediaRoot, path);
+                else if (serverSpool is null) File.Delete(path);
                 else serverSpool.Finish();
                 lock (_gate) { _cleanupSpools.Remove(path); _serverSpools.Remove(path); }
             }
@@ -1645,6 +1661,104 @@ internal sealed class CloakBridgeProcess(
         }
     }
 
+    internal async Task<CloakMediaUserResult> LookupMediaUserAsync(ChannelVoiceTarget target, string query, CancellationToken cancellationToken)
+    {
+        var result = await MediaOperationAsync(target, null, cancellationToken, query: query);
+        return CloakMediaFiles.ParseUsers(result);
+    }
+
+    internal async Task<IReadOnlyList<CloakMediaStream>> ReadMediaStreamsAsync(
+        ChannelVoiceTarget target, CancellationToken cancellationToken)
+    {
+        var result = await MediaOperationAsync(target, null, cancellationToken);
+        return CloakMediaFiles.ParseStreams(result);
+    }
+
+    internal async Task<CloakCaptureResult> CaptureMediaAsync(
+        ChannelVoiceTarget target, CloakToolArguments arguments, CancellationToken cancellationToken)
+    {
+        var operationId = Guid.NewGuid();
+        CloakCaptureResult? captured = null;
+        await MediaOperationAsync(target, arguments, cancellationToken, operationId,
+            async (result, token) =>
+            {
+                var metadata = CloakMediaFiles.ParseCaptureMetadata(result, arguments);
+                captured = new(await CloakMediaFiles.ReadAsync(mediaRoot, operationId, arguments, result, token), metadata);
+            });
+        return captured ?? throw new ChannelProtocolException("Cloak returned no capture files.");
+    }
+
+    private async Task<JsonElement> MediaOperationAsync(ChannelVoiceTarget target, CloakToolArguments? arguments,
+        CancellationToken cancellationToken, Guid? requestedOperationId = null, Func<JsonElement, CancellationToken, Task>? consume = null,
+        string? query = null)
+    {
+        using var operation = EnterOperation(cancellationToken);
+        cancellationToken = operation.Token;
+        var operationId = requestedOperationId ?? Guid.NewGuid();
+        var state = new MediaOperation(arguments is null ? [] : CloakMediaFiles.ExpectedPaths(mediaRoot, operationId, arguments));
+        lock (_gate)
+        {
+            CheckPendingAdmission();
+            if (_pendingMedia.Count >= 4)
+                throw new ChannelAuthenticationUnavailableException("Cloak already has four unresolved media operations; no capture was started.");
+            _pendingMedia.Add(operationId, state);
+        }
+        Exception? primary = null;
+        try
+        {
+            var command = new Dictionary<string, object?>
+            {
+                ["type"] = query is not null ? "media_user" : arguments is null ? "media_streams" : "media_capture",
+                ["operationId"] = operationId,
+                ["scopeId"] = target.ScopeId,
+                ["conversationId"] = target.ConversationId
+            };
+            if (query is not null) command["query"] = query;
+            if (arguments is not null)
+            {
+                command["userId"] = arguments.UserId;
+                command["publicationId"] = arguments.PublicationId;
+                command["mode"] = arguments.Mode;
+                if (arguments.Mode != "image") command["durationSeconds"] = arguments.DurationSeconds ?? 5;
+                if (arguments.AudioPublicationId is not null) command["audioPublicationId"] = arguments.AudioPublicationId;
+            }
+            await WriteAsync(command, cancellationToken, beforeWrite: () => state.Dispatched = true);
+            var result = await state.Completion.Task.WaitAsync(TimeSpan.FromSeconds(45), cancellationToken);
+            if (consume is not null) await consume(result, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            return result;
+        }
+        catch (Exception exception)
+        {
+            primary = exception;
+            // Abort is a request only. Matching completion or physical process
+            // settlement still owns every possible native output path.
+            if (state.Dispatched && !state.Completion.Task.IsCompleted)
+            {
+                using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                try { await WriteAsync(new { type = "media_cancel", operationId }, deadline.Token); }
+                catch (Exception cancel) when (cancel is OperationCanceledException or IOException or ChannelAuthenticationUnavailableException)
+                {
+                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Cloak media cancellation was not acknowledged for operation {OperationId}; file ownership remains held.", operationId);
+                }
+            }
+            throw;
+        }
+        finally
+        {
+            bool cleanup;
+            lock (_gate)
+            {
+                state.CallerFinished = true;
+                cleanup = !state.Dispatched || state.NativeFinished;
+                if (cleanup) _pendingMedia.Remove(operationId);
+            }
+            try { if (cleanup) await DeleteOutboundSpoolsAsync(state.Paths); }
+            catch (Exception failure) when (primary is not null)
+            { throw new AggregateException("Cloak media operation and owned capture cleanup failed.", primary, failure); }
+        }
+    }
+
     internal Task<ChannelVoiceSession> ReadVoiceSessionAsync(
         CancellationToken cancellationToken) =>
         VoiceOperationAsync("voice_status", null, cancellationToken);
@@ -1875,6 +1989,39 @@ internal sealed class CloakBridgeProcess(
                     completion?.TrySetResult(attachmentResult!);
                     if (cleanup is not null) await DeleteOutboundSpoolsAsync([cleanup]);
                 }
+                else if (type == "media_result")
+                {
+                    if (!value.TryGetProperty("operationId", out var mediaId) || mediaId.ValueKind != JsonValueKind.String
+                        || !Guid.TryParseExact(mediaId.GetString(), "D", out var operationId))
+                        throw new ChannelProtocolException("Cloak returned a malformed media operation identity.");
+                    MediaOperation? state;
+                    string[] cleanup = [];
+                    lock (_gate) _pendingMedia.TryGetValue(operationId, out state);
+                    if (state is not null)
+                    {
+                        // Only an admitted exact operation authenticates a native
+                        // completion. Unknown IDs cannot authorize unlink.
+                        if (!value.TryGetProperty("nativeSettled", out var nativeSettled) || nativeSettled.ValueKind != JsonValueKind.True)
+                            throw new ChannelAuthenticationUnavailableException("Cloak reported unconfirmed native media cleanup; the owned process must physically settle before capture files can retire.");
+                        if (!value.TryGetProperty("succeeded", out var succeeded)
+                            || succeeded.ValueKind is not (JsonValueKind.True or JsonValueKind.False))
+                            throw new ChannelProtocolException("Cloak returned a malformed media completion.");
+                        JsonElement mediaResult = default;
+                        if (succeeded.GetBoolean() && (!value.TryGetProperty("result", out mediaResult)
+                            || mediaResult.ValueKind != JsonValueKind.Object))
+                            throw new ChannelProtocolException("Cloak returned no media result.");
+                        lock (_gate)
+                        {
+                            state.NativeFinished = true;
+                            if (state.CallerFinished) { cleanup = state.Paths; _pendingMedia.Remove(operationId); }
+                        }
+                        if (succeeded.GetBoolean()) state.Completion.TrySetResult(mediaResult.Clone());
+                        else state.Completion.TrySetException(new ChannelProtocolException(
+                            value.TryGetProperty("error", out var error) && error.ValueKind == JsonValueKind.String
+                                ? CloakBridgeLauncher.Bound(error.GetString()!, 1000) : "Cloak media capture failed."));
+                        await DeleteOutboundSpoolsAsync(cleanup);
+                    }
+                }
                 await onEvent(value);
             }
         }
@@ -1896,6 +2043,7 @@ internal sealed class CloakBridgeProcess(
             catch (Exception exception) { cleanupFailure = exception; }
             string[][] spools;
             string[] downloads;
+            string[] media;
             lock (_gate)
             {
                 spools = cleanupFailure is null ? _pendingSpools.Values.ToArray() : [];
@@ -1918,6 +2066,13 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pendingAttachments.Values)
                     completion.TrySetResult(new(false, true, null,
                         "The Cloak bridge stopped before downloading the attachment."));
+                media = cleanupFailure is null ? _pendingMedia.Values.Where(item => item.CallerFinished).SelectMany(item => item.Paths).ToArray() : [];
+                foreach (var pair in _pendingMedia.ToArray())
+                {
+                    if (cleanupFailure is null) pair.Value.NativeFinished = true;
+                    pair.Value.Completion.TrySetException(new ChannelAuthenticationUnavailableException("The Cloak bridge stopped before completing media capture."));
+                    if (cleanupFailure is null && pair.Value.CallerFinished) _pendingMedia.Remove(pair.Key);
+                }
                 downloads = cleanupFailure is null
                     ? _downloadSpools.Values.Where(spool => spool.CallerFinished).Select(spool => spool.Path).ToArray() : [];
                 if (cleanupFailure is null)
@@ -1933,6 +2088,7 @@ internal sealed class CloakBridgeProcess(
             }
             foreach (var paths in spools) await DeleteOutboundSpoolsAsync(paths);
             await DeleteOutboundSpoolsAsync(downloads);
+            await DeleteOutboundSpoolsAsync(media);
             if (cleanupFailure is not null)
                 throw new ChannelAuthenticationUnavailableException(
                     "Cloak output supervision ended with unconfirmed process settlement; owned spools are retained.", cleanupFailure);
@@ -2326,9 +2482,10 @@ internal sealed class CloakBridgeProcess(
             lock (_gate) { spools = _pendingSpools.Values.ToArray(); _pendingSpools.Clear(); }
             foreach (var paths in spools) await DeleteOutboundSpoolsAsync(paths, notify: false);
             string[] cleanup;
-            lock (_gate) cleanup = _cleanupSpools.Concat(_downloadSpools.Values.Select(spool => spool.Path)).ToArray();
+            lock (_gate) cleanup = _cleanupSpools.Concat(_downloadSpools.Values.Select(spool => spool.Path))
+                .Concat(_pendingMedia.Values.SelectMany(item => item.Paths)).ToArray();
             await DeleteOutboundSpoolsAsync(cleanup, notify: false);
-            lock (_gate) { _downloadSpools.Clear(); _pendingAttachments.Clear(); }
+            lock (_gate) { _downloadSpools.Clear(); _pendingAttachments.Clear(); _pendingMedia.Clear(); }
             settlement.Dispose();
             lock (_gate)
             {

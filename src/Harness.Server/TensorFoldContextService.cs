@@ -88,7 +88,7 @@ internal sealed class TensorFoldContextService(
             }, tools: tools, thinkingControl: control,
             thinkingTokenBudget: thinkingTokenBudget, thinkingTokenBudgetFieldName: "thinking_budget",
             thinkingProfile: profile, providerType: provider.Type);
-        return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasVisualInput));
+        return await CountAsync(provider, payload, cancellationToken, messages.Any(message => message.HasMediaInput));
     }
 
     internal async Task<int> CountPlainPromptTokensAsync(
@@ -108,7 +108,8 @@ internal sealed class TensorFoldContextService(
     }
 
     internal async Task<bool> ProbeRuntimeSystemMessageAsync(
-        ProviderConfig provider, CancellationToken cancellationToken)
+        ProviderConfig provider, CancellationToken cancellationToken,
+        IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         const string first = "HARNESS_TENSORFOLD_SYSTEM_BEGIN";
         const string late = "HARNESS_TENSORFOLD_SYSTEM_LATE";
@@ -123,7 +124,7 @@ internal sealed class TensorFoldContextService(
             HarnessMessage.GoalGuidance(afterTools, systemRole: true)
         };
         var serialized = OpenAiCompatibleRequestBuilder.SerializeChatRequest(
-            provider.Model, messages, false, 1, providerType: provider.Type);
+            provider.Model, messages, false, 1, tools: tools, providerType: provider.Type);
         var payload = JsonSerializer.Deserialize<Dictionary<string, JsonElement>>(serialized)!;
         payload["return_prompt"] = JsonSerializer.SerializeToElement(true);
         JsonDocument document;

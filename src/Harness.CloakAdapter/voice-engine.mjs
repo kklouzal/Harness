@@ -6,7 +6,7 @@ const FFI_VERSION = '0.12.73'
 // Upstream's pinned setKey omits its required key argument. Use Cloak's engine
 // injection seam, never modify vendor files/prototypes. roomHandle is a known
 // TypeScript-private runtime field: exact pins and guards make drift fail closed.
-export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inputOwner = null } = {}) {
+export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inputOwner = null, onRoom = () => {} } = {}) {
   if (typeof rtc?.Room !== 'function'
       || !['FfiRequest', 'FfiResponse', 'E2eeRequest', 'SetKeyRequest']
         .every(name => typeof ffi?.[name] === 'function')
@@ -18,7 +18,10 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
     #provider = null
     #disconnecting = null
     #disconnected = false
-    constructor() { ownResource(this, 'room') }
+    constructor() {
+      ownResource(this, 'room')
+      onRoom(this)
+    }
     get localParticipant() { return this.#room.localParticipant }
     get remoteParticipants() { return this.#room.remoteParticipants }
     get e2eeManager() {

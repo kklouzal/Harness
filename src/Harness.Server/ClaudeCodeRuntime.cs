@@ -423,6 +423,8 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
 
         private static object[] Input(HarnessTurnRequest request)
         {
+            if (request.Messages.Any(message => message.Audio is not null))
+                throw new UnsupportedProviderCapabilityException(ClaudeCodeProviderAdapter.ProviderTypeName, "AudioInput");
             if (request.Messages.Any(message => message.Video is not null))
                 throw new UnsupportedProviderCapabilityException(ClaudeCodeProviderAdapter.ProviderTypeName, "VideoInput");
             var messages = SkillContextProjection.ForProvider(request.Messages);
@@ -660,7 +662,8 @@ internal sealed class ClaudeCodeRuntime(ClaudeCodeSettings settings, IClaudeCode
                     if (run.ToolCompositionCallback is { } finished) await finished(false);
                 }
                 if (output is null || !TextBounds.IsPersistable(output.Content)
-                    || Encoding.UTF8.GetByteCount(output.Content) > HarnessProviderLimits.MaxProviderRequestBytes || output.Video is not null)
+                    || Encoding.UTF8.GetByteCount(output.Content) > HarnessProviderLimits.MaxProviderRequestBytes
+                    || output.Video is not null || output.Audio is not null)
                     throw ClaudeCodeProtocol.Failure("invalid native tool output");
                 var content = new List<object> { new { type = "text", text = output.Content } };
                 if (output.Image is { } image) content.Add(ClaudeCodeProtocol.Image(image));

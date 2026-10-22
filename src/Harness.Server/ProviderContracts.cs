@@ -10,7 +10,7 @@ internal enum ProviderReasoningReplayPolicy
 }
 
 internal sealed record HarnessProviderModelSupport(bool Images, bool Videos,
-    ProviderReasoningReplayPolicy ReplayPolicy = ProviderReasoningReplayPolicy.Unknown)
+    ProviderReasoningReplayPolicy ReplayPolicy = ProviderReasoningReplayPolicy.Unknown, bool Audio = false)
 {
     internal static HarnessProviderModelSupport Validate(HarnessProviderModelSupport? support) =>
         support is not null && Enum.IsDefined(support.ReplayPolicy) ? support
@@ -20,10 +20,11 @@ internal sealed record HarnessProviderModelSupport(bool Images, bool Videos,
 internal interface IProviderTurnExecutor
 {
     string ProviderType { get; }
-    // True only when the executor can deliver visual tool output and account for
+    // True only when the executor can deliver media tool output and account for
     // its context through its native continuation or multimodal admission path.
     bool SupportsImageToolResults => false;
     bool SupportsVideoToolResults => false;
+    bool SupportsAudioToolResults => false;
     bool SupportsGoalGuidance => false;
     // True when the provider's wire request carries HarnessTurnRequest.SamplingSeed.
     // Otherwise ValidateCore refuses a seed instead of ignoring it.
@@ -35,7 +36,7 @@ internal interface IProviderTurnExecutor
         ProviderConfig provider, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        return Task.FromResult(new HarnessProviderModelSupport(SupportsImageToolResults, SupportsVideoToolResults));
+        return Task.FromResult(new HarnessProviderModelSupport(SupportsImageToolResults, SupportsVideoToolResults, Audio: SupportsAudioToolResults));
     }
 
     Task<HarnessTurnResult> ExecuteTurnAsync(

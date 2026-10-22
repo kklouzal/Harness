@@ -31,6 +31,7 @@ internal sealed record ProviderThinkingProfile(
     bool? SupportsStructuredOutput = null,
     bool? SupportsImages = null,
     bool? SupportsVideos = null,
+    bool? SupportsAudio = null,
     bool? SupportsExactChatCounting = null,
     bool RequiresNativeHarmonyReplay = false,
     VllmPromptPreparation PromptPreparation = VllmPromptPreparation.Unqualified)
@@ -241,7 +242,8 @@ internal static class ProviderThinkingProfiles
                 {
                     SupportsStructuredOutput = ReadBoolean(capabilities, "structured_output"),
                     SupportsImages = ReadBoolean(capabilities, "vision"),
-                    SupportsVideos = ReadBoolean(capabilities, "video")
+                    SupportsVideos = ReadBoolean(capabilities, "video"),
+                    SupportsAudio = ReadBoolean(capabilities, "audio")
                 };
             }
             // TensorFold 0.6.1's explicit coerce_effort contract maps these
@@ -267,6 +269,8 @@ internal static class ProviderThinkingProfiles
             };
         if (providerType == ProviderTypes.Vllm)
         {
+            if (root.TryGetProperty("capabilities", out var inputCapabilities) && inputCapabilities.ValueKind == JsonValueKind.Object)
+                profile = profile with { SupportsAudio = ReadBoolean(inputCapabilities, "audio") };
             // Chat Completions normalizes the deprecated reasoning_content
             // input alias; /tokenize does not. chat_utils consumes reasoning and
             // supplies both aliases to HF templates. One wire field works for

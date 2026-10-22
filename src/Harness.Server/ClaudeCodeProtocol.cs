@@ -10,7 +10,7 @@ internal static class ClaudeCodeProtocol
 {
     internal const string ServerName = "harness";
     internal const string ToolPrefix = "mcp__harness__";
-    internal const int MaxFrameBytes = HarnessProviderLimits.MaxVisualRequestBytes;
+    internal const int MaxFrameBytes = HarnessProviderLimits.MaxMediaRequestBytes;
     internal static readonly string[] EffortLevels = ["low", "medium", "high", "xhigh", "max"];
 
     internal static ClaudeCodeCatalog Catalog(JsonElement value)
@@ -80,7 +80,7 @@ internal static class ClaudeCodeProtocol
     internal static object Image(HarnessImageInput image)
     {
         var value = image.DataUrl;
-        if (value.Length > HarnessProviderLimits.MaxVisualInputBytes || !value.StartsWith("data:", StringComparison.Ordinal))
+        if (value.Length > HarnessProviderLimits.MaxMediaInputBytes || !value.StartsWith("data:", StringComparison.Ordinal))
             throw Failure("invalid native image");
         var marker = value.IndexOf(";base64,", StringComparison.Ordinal);
         if (marker < 5) throw Failure("invalid native image encoding");

@@ -39,7 +39,7 @@ public sealed class VllmVideoViewTests
         messages[0] = messages[0].WithSource(input);
         Assert.True(RuntimeStatusFrames.TryProject(messages, "status", false, input, out var projected));
         Assert.Same(messages[2].Video, projected[2].Video);
-        var restored = messages.Select(message => message.HasVisualInput
+        var restored = messages.Select(message => message.HasMediaInput
             ? HarnessMessage.ToolResult(message.ToolCallId!, message.Content!) : message).ToList();
         MediaViewTool.PreservePendingMedia(messages, restored);
         Assert.Same(messages[2].Video, restored[2].Video);
@@ -47,7 +47,7 @@ public sealed class VllmVideoViewTests
         Assert.DoesNotContain("base64", JsonSerializer.Serialize(messages));
         Assert.Throws<ProviderProtocolException>(() => MediaViewTool.PreservePendingMedia(messages, []));
         MediaViewTool.ReleaseMedia(restored);
-        Assert.All(restored, message => Assert.False(message.HasVisualInput));
+        Assert.All(restored, message => Assert.False(message.HasMediaInput));
         Assert.Equal("video receipt", restored[2].Content);
         Assert.Equal(4, OpenAiChatMessageTranslator.Translate(restored).Length);
     }
@@ -62,10 +62,10 @@ public sealed class VllmVideoViewTests
         Assert.Throws<IOException>(() => budget.Reserve(new HarnessVideoInput("A")));
         // Media within the encoded allowance plus multi-MiB transcript text exceeds
         // the text request bound; the request uses the visual envelope instead.
-        var video = new string('A', HarnessProviderLimits.MaxVisualInputBytes - 1024);
+        var video = new string('A', HarnessProviderLimits.MaxMediaInputBytes - 1024);
         var messages = Messages(new("data:video/mp4;base64," + video), includeImage: false);
         messages[0] = HarnessMessage.User(new string('t', 5 * 1024 * 1024));
         var bytes = OpenAiCompatibleRequestBuilder.SerializeChatRequest("video-model", messages, true, 64);
-        Assert.InRange(bytes.Length, HarnessProviderLimits.MaxConversationRequestBytes + 1, HarnessProviderLimits.MaxVisualRequestBytes);
+        Assert.InRange(bytes.Length, HarnessProviderLimits.MaxConversationRequestBytes + 1, HarnessProviderLimits.MaxMediaRequestBytes);
     }
 }

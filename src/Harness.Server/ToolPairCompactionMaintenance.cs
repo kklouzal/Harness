@@ -55,11 +55,13 @@ internal sealed class ToolPairCompactionMaintenance(
             scopeId = loaded.ScopeId;
             previousFailure = await ConversationMaintenanceFailures.ReadVersionAsync(
                 _connectionString, ownerUserId, conversationId, loaded.ScopeId, "toolPair", cancellationToken);
+            var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, _connectionString,
+                ownerUserId, conversationId, cancellationToken);
             if (loaded.GoalFrames.Count == 0 && loaded.GoalLedger is not null)
                 loaded = loaded with
                 {
                     GoalSystemRole = await GoalGuidance.UseSystemRoleAsync(
-                    contextProvider, providerAdapters, roleSupport, cancellationToken)
+                    contextProvider, providerAdapters, roleSupport, cancellationToken, effectiveTools)
                 };
             if (!loaded.Tools.Any(tool => tool.PairSummary is null
                                          && tool.Status is not ("pending" or "running")))
@@ -79,7 +81,6 @@ internal sealed class ToolPairCompactionMaintenance(
                     loaded.Provider.Type, out var providerAdapter))
             {
                 phase = "measurement";
-                if (loaded.IsSubagent) providerAdapter = new SubagentPromptMetrics(providerAdapter!);
                 var measurementOptions = new HarnessPromptMeasurementOptions(loaded.ReasoningEffort);
                 async Task<int> CountPromptAsync(IReadOnlyList<HarnessMessage> input)
                 {
@@ -87,7 +88,7 @@ internal sealed class ToolPairCompactionMaintenance(
                     await HarnessReasoningReplay.MaterializeAsync(prepared, loaded.ReplayPolicy,
                         _connectionString, ownerUserId, conversationId, loaded.ScopeId, cancellationToken);
                     return await providerAdapter!.CountPromptTokensAsync(
-                        loaded.Provider, prepared, HarnessToolChoice.Auto, HarnessToolCatalog.All, measurementOptions, cancellationToken);
+                        loaded.Provider, prepared, HarnessToolChoice.Auto, effectiveTools, measurementOptions, cancellationToken);
                 }
                 var metadata = ProviderResultContract.Validate(
                     await providerAdapter!.GetOrchestrationMetadataAsync(

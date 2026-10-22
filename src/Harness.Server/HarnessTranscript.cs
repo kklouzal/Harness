@@ -101,9 +101,9 @@ internal static class HarnessProviderLimits
     // measured 1.06-1.25x for code, docs, logs and JSON, 1.62x for emoji and 2.0x
     // for CJK text; the tool catalogue adds about 27 KB.
     internal const int MaxConversationRequestBytes = 33_554_432;
-    // Encoded visual input has its own transport allowance beside the text request.
-    internal const int MaxVisualInputBytes = 29_360_128;
-    internal const int MaxVisualRequestBytes = MaxConversationRequestBytes + MaxVisualInputBytes;
+    // Encoded media input has its own transport allowance beside the text request.
+    internal const int MaxMediaInputBytes = 29_360_128;
+    internal const int MaxMediaRequestBytes = MaxConversationRequestBytes + MaxMediaInputBytes;
     internal const int MaxProviderStreamBytes = 67_108_864;
     // Upper bound for every configurable provider request timeout and for the
     // provider snapshots retained with runs, compactions and goal accounting.
@@ -168,6 +168,23 @@ internal static class HarnessToolCatalog
                 ? tool with { Description = AskUserTool.ChildDescription }
                 : tool).ToArray());
 
+    // Known definitions support schema admission without advertising channel
+    // capabilities to conversations that are not currently bound to Cloak.
+    internal static readonly IReadOnlyList<HarnessToolDefinition> KnownTools =
+        Array.AsReadOnly(All.Concat(CloakTools.Definitions).ToArray());
+    private static readonly IReadOnlyList<HarnessToolDefinition> CloakForegroundTools = KnownTools;
+    private static readonly IReadOnlyList<HarnessToolDefinition> CloakChildTools =
+        Array.AsReadOnly(ChildTools.Concat(CloakTools.Definitions).ToArray());
+
+    internal static IReadOnlyList<HarnessToolDefinition> ForConversation(bool isSubagent, bool cloakBound) =>
+        (isSubagent, cloakBound) switch
+        {
+            (true, true) => CloakChildTools,
+            (true, false) => ChildTools,
+            (false, true) => CloakForegroundTools,
+            _ => All
+        };
+
     internal static string ContinuationFingerprint(
         ProviderConfig provider,
         string providerScope,
@@ -195,7 +212,8 @@ internal static class HarnessToolCatalog
 internal sealed record HarnessToolResult(string Content, bool Success, bool ContextCheckpointRequested = false,
     [property: System.Text.Json.Serialization.JsonIgnore] HarnessImageInput? Image = null,
     [property: System.Text.Json.Serialization.JsonIgnore] HarnessVideoInput? Video = null,
-    [property: System.Text.Json.Serialization.JsonIgnore] HarnessMediaSnapshot? MediaPreview = null);
+    [property: System.Text.Json.Serialization.JsonIgnore] HarnessMediaSnapshot? MediaPreview = null,
+    [property: System.Text.Json.Serialization.JsonIgnore] HarnessAudioInput? Audio = null);
 
 internal sealed record HarnessOutputItem(bool Reasoning, string Content);
 
@@ -337,7 +355,9 @@ internal sealed record HarnessMessage
     internal HarnessImageInput? Image { get; private init; }
     [System.Text.Json.Serialization.JsonIgnore]
     internal HarnessVideoInput? Video { get; private init; }
-    internal bool HasVisualInput => Image is not null || Video is not null;
+    [System.Text.Json.Serialization.JsonIgnore]
+    internal HarnessAudioInput? Audio { get; private init; }
+    internal bool HasMediaInput => Image is not null || Video is not null || Audio is not null;
 
     internal static HarnessMessage Instruction(string content) =>
         new(HarnessMessageKind.Instruction, RequireContent(content), null, []);
@@ -352,12 +372,13 @@ internal sealed record HarnessMessage
         new(HarnessMessageKind.SkillGuidance, RequireContent(content), null, []) { Skill = skill, OptionalSkill = optional, GuidanceCreatedAt = skill?.CreatedAt };
 
     internal HarnessMessage WithSource(Guid id) =>
-        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
+        new(Kind, Content, ToolCallId, ToolCalls) { SourceMessageId = id, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
 
     internal HarnessMessage WithContent(string content) =>
-        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
+        new(Kind, RequireContent(content), ToolCallId, ToolCalls) { SourceMessageId = SourceMessageId, ReasoningContent = ReasoningContent, ReasoningSource = ReasoningSource, Image = Image, Video = Video, Audio = Audio, Skill = Skill, OptionalSkill = OptionalSkill, GoalDeliveryId = GoalDeliveryId, GoalSystemRole = GoalSystemRole, PendingGoalGuidance = PendingGoalGuidance, GuidanceCreatedAt = GuidanceCreatedAt, RuntimeStatusFrame = RuntimeStatusFrame };
 
     internal HarnessMessage WithoutReasoning() => this with { ReasoningContent = null };
+    internal HarnessMessage WithoutMedia() => this with { Image = null, Video = null, Audio = null };
 
     internal HarnessMessage WithReasoningSource(HarnessReasoningReference? reference)
     {
@@ -398,7 +419,7 @@ internal sealed record HarnessMessage
         return new(HarnessMessageKind.Assistant, content, null, calls) { ReasoningContent = reasoningContent };
     }
 
-    internal static HarnessMessage ToolResult(string toolCallId, string content, HarnessImageInput? image = null, HarnessVideoInput? video = null)
+    internal static HarnessMessage ToolResult(string toolCallId, string content, HarnessImageInput? image = null, HarnessVideoInput? video = null, HarnessAudioInput? audio = null)
     {
         if (string.IsNullOrWhiteSpace(toolCallId))
             throw new ArgumentException("A tool result requires a call ID.", nameof(toolCallId));
@@ -407,7 +428,7 @@ internal sealed record HarnessMessage
             RequireContent(content),
             toolCallId,
             [])
-        { Image = image, Video = video };
+        { Image = image, Video = video, Audio = audio };
     }
 
     internal static HarnessMessage FromStoredText(string role, string content, string? reasoningContent = null)
@@ -573,11 +594,11 @@ internal static class HarnessReasoningReplaySql
 internal static class HarnessReasoningReplay
 {
     // Match the provider's user-role boundaries, including guidance carriers and
-    // the visual supplement emitted only after all sibling tool results.
+    // the media supplement emitted only after all sibling tool results.
     internal static int LastUserBoundary(IReadOnlyList<HarnessMessage> messages)
     {
         var last = -1;
-        var pendingVisual = false;
+        var pendingMedia = false;
         for (var index = 0; index < messages.Count; index++)
         {
             var message = messages[index];
@@ -585,11 +606,11 @@ internal static class HarnessReasoningReplay
                 || message.Kind == HarnessMessageKind.GoalGuidance && !message.GoalSystemRole
                 || message.Kind == HarnessMessageKind.SkillGuidance && message.Skill?.SystemRole != true)
                 last = index;
-            pendingVisual |= message.HasVisualInput;
-            if (pendingVisual && (index + 1 == messages.Count || messages[index + 1].Kind != HarnessMessageKind.ToolResult))
+            pendingMedia |= message.HasMediaInput;
+            if (pendingMedia && (index + 1 == messages.Count || messages[index + 1].Kind != HarnessMessageKind.ToolResult))
             {
                 last = index;
-                pendingVisual = false;
+                pendingMedia = false;
             }
         }
         return last;

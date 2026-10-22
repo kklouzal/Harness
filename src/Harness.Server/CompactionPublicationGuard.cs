@@ -4,6 +4,50 @@ using Npgsql;
 
 internal static class CompactionPublicationGuard
 {
+    internal static async Task LockCloakCatalogAsync(NpgsqlConnection connection, NpgsqlTransaction transaction,
+        Guid owner, Guid conversation, CancellationToken token)
+    {
+        // Management takes owner -> account -> binding before touching a
+        // conversation; native fact writers take account -> binding -> child.
+        // Fence even currently ineligible routes before the conversation lock.
+        // Channel account type is fixed at creation by the management API. The
+        // owner fence also prevents a new/rebound management route appearing
+        // between this predicate read and publication.
+        const string sql = """
+            SELECT id FROM users WHERE id=@owner FOR NO KEY UPDATE;
+            SELECT account.id FROM channel_accounts account
+            WHERE account.owner_user_id=@owner AND account.type='cloak' AND EXISTS (
+                SELECT 1 FROM channel_bindings binding
+                WHERE binding.owner_user_id=account.owner_user_id AND binding.account_id=account.id
+                  AND (binding.conversation_id=@conversation OR EXISTS (
+                    SELECT 1 FROM channel_binding_subconversations child
+                    WHERE child.owner_user_id=binding.owner_user_id AND child.binding_id=binding.id
+                      AND child.conversation_id=@conversation)))
+            ORDER BY account.id FOR SHARE;
+            SELECT binding.id FROM channel_bindings binding
+            WHERE binding.owner_user_id=@owner
+              AND EXISTS (SELECT 1 FROM channel_accounts account WHERE account.id=binding.account_id
+                AND account.owner_user_id=binding.owner_user_id AND account.type='cloak')
+              AND (binding.conversation_id=@conversation OR EXISTS (
+                SELECT 1 FROM channel_binding_subconversations child
+                WHERE child.owner_user_id=binding.owner_user_id AND child.binding_id=binding.id
+                  AND child.conversation_id=@conversation))
+            ORDER BY binding.id FOR SHARE;
+            SELECT id FROM channel_binding_subconversations
+            WHERE owner_user_id=@owner AND conversation_id=@conversation
+              AND EXISTS (SELECT 1 FROM channel_bindings binding JOIN channel_accounts account
+                ON account.id=binding.account_id AND account.owner_user_id=binding.owner_user_id
+                WHERE binding.id=channel_binding_subconversations.binding_id
+                  AND binding.owner_user_id=@owner AND account.type='cloak')
+            ORDER BY id FOR SHARE;
+            """;
+        await using var command = new NpgsqlCommand(sql, connection, transaction);
+        command.Parameters.AddWithValue("owner", owner);
+        command.Parameters.AddWithValue("conversation", conversation);
+        await using var reader = await command.ExecuteReaderAsync(token);
+        do { while (await reader.ReadAsync(token)) { } } while (await reader.NextResultAsync(token));
+    }
+
     internal static string PromptFingerprint(IReadOnlyList<HarnessMessage> messages, long epoch,
         string? reasoningEffort = null) => Hash(new
         {
@@ -33,7 +77,7 @@ internal static class CompactionPublicationGuard
 
     // Database-only configuration fence. Name/order/timestamps/transport timing
     // are excluded: they are not part of the counted prompt or summary policy.
-    internal static async Task<string> ConfigurationAsync(string connectionString,
+    internal static async Task<(string Fingerprint, bool CloakBound)> ConfigurationAsync(string connectionString,
         Guid owner, Guid conversation, Guid contextProvider, CancellationToken token,
         NpgsqlConnection? existing = null, NpgsqlTransaction? transaction = null)
     {
@@ -71,8 +115,14 @@ internal static class CompactionPublicationGuard
             while (await reader.ReadAsync(token)) parts.Add(reader.GetString(0));
         } while (await reader.NextResultAsync(token));
         await reader.DisposeAsync();
+        // Tool definitions are part of exact prompt measurement. Reuse the
+        // execution service's routing predicate so a channel/account change
+        // cannot publish a summary counted with a different effective catalog.
+        var bindings = await CloakToolService.ReadBindingsAsync(connectionString, owner, conversation,
+            token, connection, current);
+        parts.Add(JsonSerializer.Serialize(bindings));
         if (snapshot is not null) await snapshot.CommitAsync(token);
-        return Hash(parts);
+        return (Hash(parts), bindings.Count > 0);
     }
 
     private static string Hash<T>(T value) => Convert.ToHexString(

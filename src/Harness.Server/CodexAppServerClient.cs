@@ -18,7 +18,7 @@ internal sealed class CodexAppServerClient(ICodexAppServerProcessFactory process
     // file ceiling does not imply every raw file fits its Base64/frame envelope.
     // A frame carries one tool response, never the conversation transcript.
     internal const int MaxImageMessageBytes =
-        HarnessProviderLimits.MaxProviderRequestBytes + HarnessProviderLimits.MaxVisualInputBytes;
+        HarnessProviderLimits.MaxProviderRequestBytes + HarnessProviderLimits.MaxMediaInputBytes;
     internal const int MaxMessageBytes = 1_048_576;
     internal const int MaxStderrBytes = 8_192;
     internal const int MaxErrorLength = 1_000;

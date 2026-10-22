@@ -20,6 +20,10 @@
              Link="CloakAdapter/voice-engine.mjs"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/media-capture.mjs"
+             Link="CloakAdapter/media-capture.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../Harness.CloakAdapter/keystore.mjs"
              Link="CloakAdapter/keystore.mjs"
              CopyToOutputDirectory="PreserveNewest"

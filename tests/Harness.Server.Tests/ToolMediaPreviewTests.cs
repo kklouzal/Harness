@@ -12,9 +12,59 @@ namespace Harness.Server.Tests;
 public sealed partial class RunWorkerPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task CloakPreviewStorageAccepts25MiBAndRejectsOversizeWithoutCompletingTheTool()
+    {
+        var fixture = await CreateFixture();
+        try
+        {
+            var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
+            var tool = Guid.NewGuid();
+            await using var connection = new NpgsqlConnection(fixture.ConnectionString);
+            await connection.OpenAsync();
+            await using (var insert = new NpgsqlCommand("""
+                INSERT INTO tool_executions (id,owner_user_id,agent_id,conversation_id,run_id,
+                    sequence,run_sequence,provider_call_id,provider_turn_id,provider_tool_name,
+                    provider_arguments_json,command,status,started_at)
+                VALUES (@tool,@owner,@agent,@conversation,@run,1,1,'capture-preview',@turn,
+                    'cloak_capture','{}','cloak_capture','running',clock_timestamp());
+                """, connection))
+            {
+                insert.Parameters.AddWithValue("tool", tool);
+                insert.Parameters.AddWithValue("owner", fixture.UserId);
+                insert.Parameters.AddWithValue("agent", fixture.AgentId);
+                insert.Parameters.AddWithValue("conversation", fixture.ConversationId);
+                insert.Parameters.AddWithValue("run", fixture.RunId);
+                insert.Parameters.AddWithValue("turn", Guid.NewGuid());
+                await insert.ExecuteNonQueryAsync();
+            }
+            // This is the storage-size boundary; media decoding and provenance
+            // admission are exercised by the capture and media input fixtures.
+            var oversized = new byte[25 * 1024 * 1024 + 1];
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => RunWorker.PersistStructuredToolCompletedAsync(
+                fixture.ConnectionString, claim, tool, "capture receipt", "succeeded", null, CancellationToken.None,
+                mediaPreview: new(oversized, "image/png", SHA256.HashData(oversized))));
+            Assert.Equal("tool_media_previews_content_check", failure.ConstraintName);
+            await using (var status = new NpgsqlCommand("SELECT status FROM tool_executions WHERE id=@tool", connection))
+            {
+                status.Parameters.AddWithValue("tool", tool);
+                Assert.Equal("running", await status.ExecuteScalarAsync());
+            }
+            var exact = oversized[..^1];
+            await RunWorker.PersistStructuredToolCompletedAsync(fixture.ConnectionString, claim, tool,
+                "capture receipt", "succeeded", null, CancellationToken.None,
+                mediaPreview: new(exact, "image/png", SHA256.HashData(exact)));
+            var result = await ToolMediaPreviews.MetadataAsync(tool, new DefaultHttpContext().Response,
+                PostgresTestSupport.Configuration(fixture.ConnectionString, "unused", "unused"),
+                new CurrentIdentity(new CurrentUser(fixture.UserId, "Owner")), CancellationToken.None);
+            Assert.Equal(exact.Length, Assert.IsType<Ok<ToolMediaPreviewMetadata>>(result).Value!.ByteLength);
+        }
+        finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+
+    [PostgreSqlFact]
     public async Task MediaPreviewsServeExactSnapshotsWithRangesOwnershipAndCascadeWithoutAttachments()
     {
-        foreach (var format in new[] { "png", "mp4", "webm" })
+        foreach (var format in new[] { "png", "mp4", "webm", "wav" })
         {
             var fixture = await CreateFixture();
             var workspace = Workspace(fixture);
@@ -22,8 +72,15 @@ public sealed partial class RunWorkerPostgreSqlTests
             {
                 await ConfigureCodexProvider(fixture);
                 var bytes = format == "png" ? GeneratedImageSanitizerTests.CreatePng(false, 512)
+                    : format == "wav" ? WaveAudioValidationTests.Wave(channels: 2)
                     : MediaViewVideoTests.ClipBytes(format);
-                var mediaType = format == "png" ? "image/png" : format == "mp4" ? "video/mp4" : "video/x-matroska";
+                var mediaType = format switch
+                {
+                    "png" => "image/png",
+                    "mp4" => "video/mp4",
+                    "wav" => "audio/wav",
+                    _ => "video/x-matroska"
+                };
                 var source = Path.Combine(workspace.EnsureAgentWorkspace(fixture.AgentId), "viewed.bin");
                 await File.WriteAllBytesAsync(source, bytes);
                 var executor = new DelegateTurnExecutor(async (_, request, token) =>
@@ -33,11 +90,12 @@ public sealed partial class RunWorkerPostgreSqlTests
                     Assert.True(result.Success);
                     Assert.Null(result.MediaPreview); // UI bytes never cross the provider callback contract.
                     Assert.Equal($"data:{mediaType};base64,{Convert.ToBase64String(bytes)}",
-                        result.Image?.DataUrl ?? result.Video?.DataUrl);
+                        result.Image?.DataUrl ?? result.Video?.DataUrl
+                            ?? (result.Audio is null ? null : $"data:audio/{result.Audio.Format};base64,{result.Audio.Data}"));
                     await File.WriteAllBytesAsync(source, [9, 8, 7], token);
                     return new HarnessTurnResult("preview-thread", "preview-turn", "Observed.", null, [],
                         new(null, null, null), HarnessFinishReason.Completed);
-                }, supportsImageToolResults: true, supportsVideoToolResults: true);
+                }, supportsImageToolResults: true, supportsVideoToolResults: true, supportsAudioToolResults: true);
                 var claim = (await RunWorker.ClaimAsync(fixture.ConnectionString))!;
                 await ExecuteClaimedRunAsync(fixture.ConnectionString, null, workspace, null, claim,
                     providerTurnExecutor: executor,
@@ -56,7 +114,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                 var details = await metadata.Content.ReadFromJsonAsync<ToolMediaPreviewMetadata>();
                 Assert.Equal(mediaType, details!.MediaType);
                 Assert.Equal(bytes.Length, details.ByteLength);
-                Assert.Equal(format == "png" ? "image" : "video", details.Kind);
+                Assert.Equal(format == "png" ? "image" : format == "wav" ? "audio" : "video", details.Kind);
                 using var ranged = new HttpRequestMessage(HttpMethod.Get, endpoint + "/content");
                 ranged.Headers.Range = new RangeHeaderValue(0, 3);
                 using var preview = await client.SendAsync(ranged);
@@ -150,5 +208,73 @@ public sealed partial class RunWorkerPostgreSqlTests
                 config, identity, CancellationToken.None));
         }
         finally { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+    }
+}
+
+public sealed class ToolMediaPreviewMigrationTests
+{
+    [PostgreSqlFact]
+    public async Task KnownLegacyPreviewLimitUpgradesIdempotentlyInAnIsolatedSchema()
+    {
+        var source = PostgreSqlFactAttribute.ConnectionString!;
+        var schema = $"harness_cloak_preview_{Guid.NewGuid():N}";
+        await using var admin = new NpgsqlConnection(source);
+        await admin.OpenAsync();
+        await using (var create = new NpgsqlCommand($"CREATE SCHEMA \"{schema}\"", admin))
+            await create.ExecuteNonQueryAsync();
+        var connectionString = new NpgsqlConnectionStringBuilder(source) { SearchPath = $"{schema},public" }.ConnectionString;
+        try
+        {
+            var configuration = PostgresTestSupport.Configuration(connectionString, $"preview-{Guid.NewGuid():N}", "Preview Migration");
+            await DatabaseInitializer.InitializeAsync(configuration);
+            await using var isolated = new NpgsqlConnection(connectionString);
+            await isolated.OpenAsync();
+            await using (var owner = new NpgsqlCommand("SELECT n.nspname FROM pg_class c JOIN pg_namespace n ON n.oid=c.relnamespace WHERE c.oid='tool_media_previews'::regclass", isolated))
+                Assert.Equal(schema, await owner.ExecuteScalarAsync());
+            await using (var legacy = new NpgsqlCommand("""
+                ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_content_check;
+                ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_content_check
+                    CHECK(octet_length(content) BETWEEN 1 AND 10485760);
+                ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_media_type_check;
+                ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_media_type_check
+                    CHECK(media_type IN ('image/png','image/jpeg','image/webp','video/mp4','video/x-matroska'));
+                """, isolated)) await legacy.ExecuteNonQueryAsync();
+            for (var pass = 0; pass < 2; pass++)
+            {
+                await DatabaseInitializer.InitializeAsync(configuration);
+                await using var definition = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_content_check'", isolated);
+                var sql = Assert.IsType<string>(await definition.ExecuteScalarAsync());
+                Assert.Contains("26214400", sql);
+                Assert.DoesNotContain("10485760", sql);
+                await using var types = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_media_type_check'", isolated);
+                Assert.Contains("audio/wav", Assert.IsType<string>(await types.ExecuteScalarAsync()));
+            }
+            // An independent bound or extra predicate containing the same
+            // decimal digits must never be mistaken for our legacy definition.
+            foreach (var custom in new[]
+            {
+                "octet_length(content) BETWEEN 1 AND 104857600",
+                "octet_length(content) BETWEEN 1 AND 10485760 AND octet_length(sha256)=32"
+            })
+            {
+                await using (var replace = new NpgsqlCommand($"ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_content_check; ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_content_check CHECK ({custom})", isolated))
+                    await replace.ExecuteNonQueryAsync();
+                await using var definition = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_content_check'", isolated);
+                var before = Assert.IsType<string>(await definition.ExecuteScalarAsync());
+                await DatabaseInitializer.InitializeAsync(configuration);
+                Assert.Equal(before, await definition.ExecuteScalarAsync());
+            }
+            await using (var customTypes = new NpgsqlCommand("ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_media_type_check; ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_media_type_check CHECK (media_type IN ('image/png','image/webp'))", isolated))
+                await customTypes.ExecuteNonQueryAsync();
+            await using var typeDefinition = new NpgsqlCommand("SELECT pg_get_constraintdef(oid) FROM pg_constraint WHERE conrelid='tool_media_previews'::regclass AND conname='tool_media_previews_media_type_check'", isolated);
+            var customTypeDefinition = Assert.IsType<string>(await typeDefinition.ExecuteScalarAsync());
+            await DatabaseInitializer.InitializeAsync(configuration);
+            Assert.Equal(customTypeDefinition, await typeDefinition.ExecuteScalarAsync());
+        }
+        finally
+        {
+            await using var drop = new NpgsqlCommand($"DROP SCHEMA \"{schema}\" CASCADE", admin);
+            await drop.ExecuteNonQueryAsync();
+        }
     }
 }

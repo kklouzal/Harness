@@ -15,15 +15,17 @@ test('collapsed, failed, running and unrelated tools do not mount a preview', ()
   ]) assert.equal(renderToStaticMarkup(createElement(ToolMediaPreview, props)), '')
 })
 
-test('expanded media_view mounts lazy metadata loading while generation keeps its existing preview', () => {
-  const html = renderToStaticMarkup(createElement(ToolMediaPreview, { tool, expanded: true }))
-  assert.match(html, /Loading viewed media/)
-  assert.doesNotMatch(html, /<img|<video|src=/)
+test('expanded media views and Cloak captures mount lazy metadata while generation keeps its existing preview', () => {
+  for (const providerToolName of ['media_view', 'cloak_capture']) {
+    const html = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName }, expanded: true }))
+    assert.match(html, /Loading viewed media/)
+    assert.doesNotMatch(html, /<img|<video|src=/)
+  }
   const generated = renderToStaticMarkup(createElement(ToolMediaPreview, { tool: { ...tool, providerToolName: 'image_generate' }, expanded: true }))
   assert.match(generated, /\/api\/tool-executions\/view-id\/image/)
 })
 
-test('image and video previews use only the exact local tool snapshot with a download fallback', () => {
+test('image, video and audio previews use only the exact local snapshot with a download fallback', () => {
   const image = renderToStaticMarkup(createElement(ViewedMediaContent, { id: 'view/id', media: { kind: 'image', mediaType: 'image/png', byteLength: 10 } }))
   assert.match(image, /src="\/api\/tool-executions\/view%2Fid\/media\/content"/)
   assert.match(image, /loading="lazy"/)
@@ -35,15 +37,25 @@ test('image and video previews use only the exact local tool snapshot with a dow
   assert.match(video, /preload="metadata"/)
   assert.doesNotMatch(video, /autoplay/i)
   assert.match(video, /\/media\/content\?download=true/)
+  const audio = renderToStaticMarkup(createElement(ViewedMediaContent, { id: 'audio-id', media: { kind: 'audio', mediaType: 'audio/wav', byteLength: 100 } }))
+  assert.match(audio, /<audio/)
+  assert.match(audio, /controls=""/)
+  assert.match(audio, /preload="metadata"/)
+  assert.match(audio, /src="\/api\/tool-executions\/audio-id\/media\/content"/)
+  assert.doesNotMatch(audio, /autoplay/i)
 })
 
 test('metadata rejects mismatched types, executable formats and invalid sizes', () => {
   for (const metadata of [null, {},
     { kind: 'image', mediaType: 'video/mp4', byteLength: 1 },
     { kind: 'image', mediaType: 'image/svg+xml', byteLength: 1 },
+    { kind: 'audio', mediaType: 'audio/wav; executable=true', byteLength: 100 },
+    { kind: 'audio', mediaType: 'video/mp4', byteLength: 100 },
     { kind: 'video', mediaType: 'video/mp4', byteLength: 0 },
-    { kind: 'video', mediaType: 'video/mp4', byteLength: 10 * 1024 * 1024 + 1 },
+    { kind: 'video', mediaType: 'video/mp4', byteLength: 25 * 1024 * 1024 + 1 },
   ]) assert.throws(() => parseViewedMedia(metadata))
+  assert.equal(parseViewedMedia({ kind: 'video', mediaType: 'video/mp4', byteLength: 25 * 1024 * 1024 }).byteLength, 25 * 1024 * 1024)
+  assert.equal(parseViewedMedia({ kind: 'audio', mediaType: 'audio/wav', byteLength: 100 }).kind, 'audio')
 })
 
 test('metadata fetch is scoped to tool id, uncached, cancellable and distinguishes absent snapshots', async () => {

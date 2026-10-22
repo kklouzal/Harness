@@ -92,6 +92,68 @@ Settings shows runtime state and pending/failed/indeterminate counts. Web-origin
 
 Voice is an independent binding mode for a scoped group channel. Text ingress/outbox exclude it. One account can occupy one active voice room; joining another leaves the old membership first. Disabling/deleting/changing a live binding performs the corresponding leave, and account shutdown clears its active connection.
 
+### Agent tools in a bound conversation
+
+An enabled, available Cloak binding adds three tools to its current canonical
+conversation. Unbound conversations do not advertise them. Child conversations
+are checked against their own binding rather than inheriting a parent's channel.
+Each call checks current account/binding/route authorization; a stale native
+session catalog cannot grant access after unbinding.
+
+| Tool | Use |
+|---|---|
+| `cloak_user` | Resolve a person's name prefix, mention or current voice-roster ID to stable user identity and available stream publications. Multiple candidates remain ambiguous. |
+| `cloak_streams` | List actual published camera, screenshare, microphone and screenshare-audio sources in the currently joined bound voice room. Discovery records no media. |
+| `cloak_capture` | Select an exact binding, user and publication, then capture a new image or a short video/audio interval. |
+
+For a request such as “look at that user's screen,” use `cloak_user` to
+identify the person and their screen publication, then `cloak_capture` with
+`mode: image`. Use `mode: video` for motion and sound, or `mode: audio` for sound
+alone, including music and sound effects.
+Video/audio clips accept `duration_seconds` from 1 to 30, defaulting to 5; images
+omit duration. Capture starts when the call runs: there is no retrospective
+footage, rolling buffer or automatic recording. No tool joins or moves the bot
+to another room. The bot must already have a current bound room with the
+platform's listening permission and a room-scope decryption key.
+
+Video captures sample up to 30 frames per second at the admitted source
+dimensions; they do not guarantee every source frame. PNG/MP4/WAV files are
+bounded to 25 MiB each. Video includes the same user's available matching stream
+audio by default: screenshare audio for a screenshare, or microphone audio for a
+camera. Set `include_audio: false` for video alone. An explicit
+`audio_publication_id` can select the companion; ambiguous sources require a
+choice, and missing or muted stream audio is reported explicitly.
+
+Sound is preserved as decoded 48 kHz stereo PCM in a WAV. Video captured with
+audio also muxes that sound losslessly as FLAC into the MP4, retaining the WAV for model
+input. Both modalities use a common receiver-monotonic recording window. The
+pinned media API does not expose a shared original audio/video clock, so this
+does not promise exact source synchronization. Missing sound is not replaced
+with invented silence or a speech transcript.
+
+The current conversation model and provider determine which captured modalities
+can be analyzed. Supported raw audio and video are supplied as actual media,
+with the same bytes used for exact admission and generation. For HTTP models
+whose metadata omits audio support, actual multimodal preprocessing/tokenization
+must admit the media before generation. A rejected modality does not suppress
+independently admitted media. Files and previews remain available when a model
+cannot consume a modality; the receipt states what was supplied or unavailable.
+There is no automatic model switch or transcription substitute for sound.
+
+Captures remain private workspace artifacts unless the agent explicitly attaches
+a file in its reply. Model media is supplied for the live step, and image/video
+and WAV previews use the existing tool preview. The model must record observations
+or re-view the file when the original media leaves context. A profile image URL is metadata and
+does not imply image inspection. Profile picture fetching and additional user
+actions are separate future capabilities.
+
+The channel's Allowed Users list still controls incoming messages and automatic
+speech ingress. Explicit user lookup and capture targets instead follow the
+bot's platform visibility in the bound channel. Account, binding, room, key or
+permission changes cancel active captures. Failed native cleanup retains file
+ownership and makes the account unavailable until physical bridge settlement;
+a timeout alone never authorizes deletion beneath a recorder.
+
 A voice-follow target can drive membership across enabled discovered voice bindings. Following a user into a room does **not** authorize that person’s audio as an allowed speaker. Manual joins/leaves and moderator removals override immediate refollow behavior until the documented lifecycle permits it again. Reconnect uses fresh roster/credential state; old asynchronous results cannot preserve an obsolete room.
 
 The bridge attaches encrypted LiveKit media and reports publish/listen readiness only from actual supported attachment. It uses the required connection reporter and pinned guarded compatibility handling. Text and media operations have separate serialization so long playback does not block ordinary messaging. Room/key/scope changes stop active pumps before their ordered control actions. Short-lived media credentials never leave the bridge in logs/API output.

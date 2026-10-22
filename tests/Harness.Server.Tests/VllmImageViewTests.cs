@@ -53,7 +53,7 @@ public sealed class VllmImageViewTests
         const string prefix = "data:image/png;base64,";
         // A file ceiling is not wire admission. Select the largest canonical
         // Base64 body fitting half the independent encoded group allowance.
-        var encodedPerImage = HarnessProviderLimits.MaxVisualInputBytes / 2;
+        var encodedPerImage = HarnessProviderLimits.MaxMediaInputBytes / 2;
         var rawBytes = (encodedPerImage - prefix.Length) / 4 * 3;
         Assert.InRange(rawBytes, 1, MediaViewTool.MaxBytes);
         var image = new HarnessImageInput(prefix + Convert.ToBase64String(
@@ -63,7 +63,7 @@ public sealed class VllmImageViewTests
         budget.Reserve(image);
         Assert.Throws<IOException>(() => budget.Reserve(image));
         Assert.True(OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", Messages(image), true, 64).Length
-            < HarnessProviderLimits.MaxVisualRequestBytes);
+            < HarnessProviderLimits.MaxMediaRequestBytes);
         var small = new HarnessImageInput("data:image/png;base64,AAAA");
         budget = new MediaViewBudget();
         for (var count = 0; count < 100; count++) budget.Reserve(small);
@@ -76,7 +76,7 @@ public sealed class VllmImageViewTests
         Assert.Equal(25 * 1024 * 1024, MediaViewTool.MaxBytes);
         var image = new HarnessImageInput("data:image/png;base64," + Convert.ToBase64String(
             Enumerable.Repeat((byte)251, MediaViewTool.MaxBytes).ToArray()));
-        Assert.True(image.DataUrl.Length > HarnessProviderLimits.MaxVisualInputBytes);
+        Assert.True(image.DataUrl.Length > HarnessProviderLimits.MaxMediaInputBytes);
         Assert.Throws<IOException>(() => new MediaViewBudget().Reserve(image));
         // The visual wire limit is the conversation request bound plus the
         // unchanged encoded allowance, so one ceiling-sized file fits the wire
@@ -88,7 +88,7 @@ public sealed class VllmImageViewTests
             HarnessMessage.ToolResult("first", "visual receipt", image),
             HarnessMessage.ToolResult("second", "visual receipt", image)
         ];
-        Assert.True(2L * image.DataUrl.Length > HarnessProviderLimits.MaxVisualRequestBytes);
+        Assert.True(2L * image.DataUrl.Length > HarnessProviderLimits.MaxMediaRequestBytes);
         Assert.Throws<InvalidOperationException>(() =>
             OpenAiCompatibleRequestBuilder.SerializeChatRequest("qwen", twoImages, true, 64));
         Assert.Throws<InvalidOperationException>(() =>
@@ -103,5 +103,5 @@ public sealed class VllmImageViewTests
     [InlineData("unknown", false)]
     [InlineData(null, false)]
     public void OldOrUnknownTokenizersAreNotAssumedMultimodal(string? version, bool expected) =>
-        Assert.Equal(expected, OpenAiCompatibleContextService.SupportsVllmImageCounting(version));
+        Assert.Equal(expected, OpenAiCompatibleContextService.SupportsVllmMultimodalCounting(version));
 }

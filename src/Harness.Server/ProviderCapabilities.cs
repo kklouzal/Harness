@@ -286,9 +286,17 @@ internal interface IProviderPromptCachingCapability;
 internal interface IProviderRunSteeringCapability;
 internal interface IProviderRuntimeSystemMessageCapability
 {
+    IReadOnlyList<HarnessToolDefinition> RuntimeSystemMessageTools => HarnessToolCatalog.All;
+
     Task<bool> ProbeRuntimeSystemMessageAsync(
         ProviderConfig provider,
         CancellationToken cancellationToken);
+
+    Task<bool> ProbeRuntimeSystemMessageAsync(ProviderConfig provider,
+        IReadOnlyList<HarnessToolDefinition> tools, CancellationToken cancellationToken) =>
+        ReferenceEquals(tools, HarnessToolCatalog.All)
+            ? ProbeRuntimeSystemMessageAsync(provider, cancellationToken)
+            : throw new UnsupportedProviderCapabilityException(provider.Type, "Runtime-system probe with selected tools");
 }
 
 internal sealed record ProviderAuthenticationStatus(

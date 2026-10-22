@@ -45,7 +45,8 @@ internal sealed class OpenAiCompatibleContextService
         ProviderConfig provider,
         bool isVllm,
         string providerLabel,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        IReadOnlyList<HarnessToolDefinition>? tools = null)
     {
         ArgumentNullException.ThrowIfNull(provider);
         ArgumentException.ThrowIfNullOrWhiteSpace(providerLabel);
@@ -62,8 +63,8 @@ internal sealed class OpenAiCompatibleContextService
         ];
         var requestBytes = isVllm
             ? OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
-                provider.Model, messages, "auto")
-            : OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages);
+                provider.Model, messages, "auto", tools)
+            : OpenAiCompatibleRequestBuilder.SerializeApplyTemplateRequest(messages, tools: tools);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
         timeout.CancelAfter(MinimumTimeout(CapabilityTimeout, provider.RequestTimeout));
         try
@@ -404,7 +405,7 @@ internal sealed class OpenAiCompatibleContextService
             () => OpenAiCompatibleRequestBuilder.SerializeVllmTokenizeRequest(
                 provider.Model, messages, toolChoice, tools, control, profile),
             cancellationToken, MaxContextMeasurementResponseBytes,
-            images: messages.Any(message => message.HasVisualInput));
+            images: messages.Any(message => message.HasMediaInput));
     }
 
     internal async Task<int> CountPlainVllmPromptTokensAsync(
@@ -446,14 +447,14 @@ internal sealed class OpenAiCompatibleContextService
             if (images)
             {
                 // Older /tokenize implementations returned text placeholders rather
-                // than expanded visual tokens. Keep their text-only support intact.
+                // than expanded multimodal tokens. Keep their text-only support intact.
                 using var version = await SendJsonAsync(providerSettings, HttpMethod.Get, "version", null,
                     4096, timeout.Token, "vLLM");
                 if (!version.RootElement.TryGetProperty("version", out var value)
                     || value.ValueKind != JsonValueKind.String
-                    || !SupportsVllmImageCounting(ReadText(value)))
+                    || !SupportsVllmMultimodalCounting(ReadText(value)))
                     throw new ProviderContextDiagnosticException(
-                        "Visual tools require vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
+                        "Media tools require vLLM 0.27.1 or newer with multimodal /tokenize support; no generation request was sent.");
             }
             var requestBytes = serializeRequest();
             using var document = await SendJsonAsync(
@@ -487,7 +488,7 @@ internal sealed class OpenAiCompatibleContextService
         }
     }
 
-    internal static bool SupportsVllmImageCounting(string? version) =>
+    internal static bool SupportsVllmMultimodalCounting(string? version) =>
         version is { Length: > 0 and <= 100 }
         && Version.TryParse(version.Split('+', '-')[0], out var parsed)
         && parsed >= new Version(0, 27, 1);
@@ -543,8 +544,8 @@ internal sealed class OpenAiCompatibleContextService
         ThinkingControl? thinkingControl = null,
         ProviderThinkingProfile? thinkingProfile = null)
     {
-        if (messages.Any(message => message.HasVisualInput))
-            throw new ProviderContextDiagnosticException("llama.cpp visual token measurement is not supported by this adapter.");
+        if (messages.Any(message => message.HasMediaInput))
+            throw new ProviderContextDiagnosticException("llama.cpp multimodal token measurement is not supported by this adapter.");
         try
         {
             using var templateTimeout = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
@@ -868,7 +869,7 @@ internal sealed class OpenAiCompatibleContextService
         {
             // Backstop only: each request kind is first bounded where it is built
             // (main-conversation or private/auxiliary request bound).
-            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxVisualRequestBytes : HarnessProviderLimits.MaxConversationRequestBytes;
+            var maximumRequestBytes = visualInput ? HarnessProviderLimits.MaxMediaRequestBytes : HarnessProviderLimits.MaxConversationRequestBytes;
             if (promptMeasurement && requestBytes.Length > maximumRequestBytes)
                 throw new ProviderPromptMeasurementTooLargeException(
                     $"{providerLabel} prompt-measurement request exceeded the provider request limit.");
@@ -883,7 +884,7 @@ internal sealed class OpenAiCompatibleContextService
             if (visualInput)
                 throw new ProviderContextDiagnosticException(
                     $"{providerLabel} rejected multimodal context measurement (HTTP {(int)response.StatusCode}); no generation request was sent. " +
-                    "The live provider validates model support, image count, dimensions and context capacity; its configured limits are not advertised by the standard model API.")
+                    "The live provider validates model modalities, media limits and context capacity; its configured limits are not advertised by the standard model API.")
                 { StatusCode = response.StatusCode };
             throw new ProviderContextDiagnosticException($"{providerLabel} {endpoint} failed (HTTP {(int)response.StatusCode}).")
             { StatusCode = response.StatusCode };

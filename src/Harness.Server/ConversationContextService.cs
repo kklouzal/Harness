@@ -28,7 +28,8 @@ internal sealed class ConversationContextService(
             throw new ProviderContextUnavailableException(
                 "The selected provider does not expose exact prompt counting.");
         }
-        if (loaded.IsSubagent) adapter = new SubagentPromptMetrics(adapter!);
+        var effectiveTools = await ConversationToolCatalog.ResolveAsync(loaded.IsSubagent, configuration.GetConnectionString("Postgres")!,
+            ownerUserId, conversationId, cancellationToken);
         var capability = ProviderResultContract.Validate(
             await adapter!.GetMetadataAsync(loaded.Provider, cancellationToken)).Capability;
         if (capability.ContextMaximum is not int contextMaximum)
@@ -44,7 +45,7 @@ internal sealed class ConversationContextService(
 
         var retainedSkills = loaded.Skills;
         var useSystem = loaded.GoalLedger is not null && await GoalGuidance.UseSystemRoleAsync(
-            loaded.Provider, providerAdapters, roleSupport, cancellationToken);
+            loaded.Provider, providerAdapters, roleSupport, cancellationToken, effectiveTools);
         var retainedGoals = GoalGuidance.Retained(loaded.GoalState, loaded.Provider,
             loaded.ReasoningEffort, loaded.SystemPrompt, loaded.Compaction?.Id);
         // Retained status frames are real context; the next run adds its own.
@@ -60,7 +61,7 @@ internal sealed class ConversationContextService(
         var currentPromptTokens = ProviderResultContract.ValidatePromptTokenCount(
             await adapter.CountPromptTokensAsync(
                 loaded.Provider, currentMessages, HarnessToolChoice.Auto,
-                HarnessToolCatalog.All, new(loaded.ReasoningEffort), cancellationToken));
+                effectiveTools, new(loaded.ReasoningEffort), cancellationToken));
         var promptTokens = currentPromptTokens;
         if (candidateUserMessage is not null)
         {
@@ -77,7 +78,7 @@ internal sealed class ConversationContextService(
             promptTokens = ProviderResultContract.ValidatePromptTokenCount(
                 await adapter.CountPromptTokensAsync(
                     loaded.Provider, candidateMessages, HarnessToolChoice.Auto,
-                    HarnessToolCatalog.All, new(loaded.ReasoningEffort), cancellationToken));
+                    effectiveTools, new(loaded.ReasoningEffort), cancellationToken));
         }
 
         return new(

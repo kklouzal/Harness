@@ -118,6 +118,10 @@ internal static class ToolCallNormalizer
     // resolved only within the advertised catalog and only when unique.
     internal static NameResolution ResolveName(string name, IReadOnlyList<HarnessToolDefinition> advertised)
     {
+        // Conversation-scoped capabilities must actually be advertised. A stale
+        // native call still receives a matching failed receipt through admission.
+        if (CloakTools.IsKnown(name) && !advertised.Any(tool => tool.Name == name))
+            return new(NameMatch.Unknown, null, [], $"'{name}' is unavailable because this conversation is not currently bound to an enabled Cloak channel.");
         var exact = advertised.FirstOrDefault(tool => tool.Name == name)
                     ?? HarnessToolCatalog.All.FirstOrDefault(tool => tool.Name == name);
         if (exact is not null) return new(NameMatch.Exact, exact, [], null);
@@ -716,10 +720,10 @@ internal static class ToolCallNormalizer
 
     private static IReadOnlyDictionary<string, ToolSchema> CompileForeground()
     {
-        var violations = ToolArgumentAliases.Validate(HarnessToolCatalog.All, ToolArgumentAliases.ByTool);
+        var violations = ToolArgumentAliases.Validate(HarnessToolCatalog.KnownTools, ToolArgumentAliases.ByTool);
         if (violations.Count > 0)
             throw new InvalidOperationException("Invalid tool argument aliases: " + string.Join(" ", violations));
-        return HarnessToolCatalog.All.ToDictionary(tool => tool.Name,
+        return HarnessToolCatalog.KnownTools.ToDictionary(tool => tool.Name,
             tool => Compile(tool.InputSchema, ToolArgumentAliases.For(tool.Name)), StringComparer.Ordinal);
     }
 }

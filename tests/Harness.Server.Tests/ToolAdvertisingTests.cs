@@ -28,7 +28,7 @@ public sealed class ToolAdvertisingTests
             ("attach_file", "attachment", "{\"path\":\"out/report.md\"}"),
             ("tts", "spoken output", "{\"text\":\"Here are the verified results.\"}"),
             ("image_generate", "Create or transform", "{\"prompt\":\"A blue ceramic cup on a wooden table\",\"negative_prompt\":\"blur, watermark\"}"),
-            ("media_view", "visual input", "{\"path\":\"out/screenshot.png\"}"),
+            ("media_view", "actual media input", "{\"path\":\"out/screenshot.png\"}"),
             ("skill_lookup", "unfamiliar work", "{\"query\":\"PostgreSQL migration failure recovery\"}"),
             ("memory_search", "past decisions", "{\"query\":\"Preferred test deployment environment\"}"),
             ("memory_get", "verify an edit receipt", "{\"id\":\"memory:" + id + "\"}"),
@@ -146,11 +146,13 @@ public sealed class ToolAdvertisingTests
     }
 
     [Theory]
-    [InlineData(false)]
-    [InlineData(true)]
-    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child)
+    [InlineData(false, false)]
+    [InlineData(true, false)]
+    [InlineData(false, true)]
+    [InlineData(true, true)]
+    public async Task NativeAdapterCarriesEveryDefinitionWithoutSilentDeferredLoading(bool child, bool cloakBound)
     {
-        var tools = child ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All;
+        var tools = HarnessToolCatalog.ForConversation(child, cloakBound);
         var runtime = new CaptureRuntime();
         var adapter = new CodexProviderAdapter(runtime, new("/test/codex", "/test/state", "codex-cli 0.162.1"), new TestCodexAuthenticationScopeStore());
         var provider = new ProviderConfig(Guid.NewGuid(), Guid.NewGuid(), "Codex", ProviderTypes.Codex,

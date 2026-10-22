@@ -140,6 +140,8 @@ builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();
+builder.Services.AddSingleton<ICloakMediaTransport>(sp => sp.GetRequiredService<CloakRuntimeHost>());
+builder.Services.AddSingleton<ICloakToolService, CloakToolService>();
 builder.Services.AddSingleton<IChannelRuntimeTransport>(sp =>
     sp.GetRequiredService<CloakRuntimeHost>());
 builder.Services.AddSingleton<ChannelRuntimeTransportCatalog>();

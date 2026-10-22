@@ -279,7 +279,9 @@ internal static class CodexAppServerProtocol
         internal static DynamicToolCallOutputContentItem FromImage(HarnessImageInput image) => new("inputImage", null, image.DataUrl);
 
         internal static IReadOnlyList<DynamicToolCallOutputContentItem> FromResult(HarnessToolResult result) =>
-            result.Video is not null
+            result.Audio is not null
+                ? throw new ProviderProtocolException("Codex dynamic tool output does not support raw audio input.")
+                : result.Video is not null
                 ? throw new ProviderProtocolException("Codex dynamic tool output does not support native video input.")
                 : result.Image is null ? [FromText(result.Content)] : [FromText(result.Content), FromImage(result.Image)];
     }

@@ -519,6 +519,8 @@ internal static class CodexMessageTranslator
         bool contextCheckpointResume = false)
     {
         ArgumentNullException.ThrowIfNull(messages);
+        if (messages.Any(message => message.Audio is not null))
+            throw new UnsupportedProviderCapabilityException(ProviderTypes.Codex, "AudioInput");
         HarnessTranscript.Validate(messages);
         // Native guidance is always user-role input, never forged assistant or
         // developer authority. Merge beside the actual live user copy where possible.

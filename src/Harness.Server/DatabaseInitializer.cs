@@ -5218,10 +5218,38 @@ internal sealed class DatabaseInitializer(
         CREATE TABLE IF NOT EXISTS tool_media_previews (
             tool_execution_id uuid PRIMARY KEY REFERENCES tool_executions (id) ON DELETE CASCADE,
             media_type text NOT NULL CHECK (media_type IN (
-                'image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/x-matroska')),
-            content bytea NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 10485760),
+                'image/png', 'image/jpeg', 'image/webp', 'video/mp4', 'video/x-matroska', 'audio/wav')),
+            content bytea NOT NULL CHECK (octet_length(content) BETWEEN 1 AND 26214400),
             sha256 bytea NOT NULL CHECK (octet_length(sha256) = 32)
         );
+
+        -- Match the existing 25 MiB visual file contract for both media_view and
+        -- on-demand Cloak captures. Upgrade only the known prior size constraint;
+        -- an independently configured constraint is not silently replaced.
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                       WHERE conrelid='tool_media_previews'::regclass
+                         AND conname='tool_media_previews_content_check'
+                         AND pg_get_constraintdef(oid) =
+                             'CHECK (((octet_length(content) >= 1) AND (octet_length(content) <= 10485760)))') THEN
+                ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_content_check;
+                ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_content_check
+                    CHECK (octet_length(content) BETWEEN 1 AND 26214400);
+            END IF;
+        END $$;
+
+        DO $$ BEGIN
+            IF EXISTS (SELECT 1 FROM pg_constraint
+                       WHERE conrelid='tool_media_previews'::regclass
+                         AND conname='tool_media_previews_media_type_check'
+                         AND pg_get_constraintdef(oid) =
+                             $legacy_preview_types$CHECK ((media_type = ANY (ARRAY['image/png'::text, 'image/jpeg'::text, 'image/webp'::text, 'video/mp4'::text, 'video/x-matroska'::text])))$legacy_preview_types$) THEN
+                ALTER TABLE tool_media_previews DROP CONSTRAINT tool_media_previews_media_type_check;
+                ALTER TABLE tool_media_previews ADD CONSTRAINT tool_media_previews_media_type_check
+                    CHECK (media_type IN ('image/png', 'image/jpeg', 'image/webp',
+                        'video/mp4', 'video/x-matroska', 'audio/wav'));
+            END IF;
+        END $$;
 
         CREATE TABLE IF NOT EXISTS message_attachments (
             id uuid PRIMARY KEY,

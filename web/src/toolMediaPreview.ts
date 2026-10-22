@@ -3,17 +3,18 @@ import type { ToolExecution } from './appTypes.ts'
 import { GeneratedToolImage } from './generatedToolImage.ts'
 
 type PreviewTool = Pick<ToolExecution, 'id' | 'providerToolName' | 'status'>
-export type ViewedMedia = { kind: 'image' | 'video'; mediaType: string; byteLength: number }
+export type ViewedMedia = { kind: 'image' | 'video' | 'audio'; mediaType: string; byteLength: number }
 
 export function parseViewedMedia(value: unknown): ViewedMedia {
   if (!value || typeof value !== 'object') throw new Error('Invalid media preview metadata.')
   const media = value as Record<string, unknown>
   const images = ['image/png', 'image/jpeg', 'image/webp']
   const videos = ['video/mp4', 'video/x-matroska']
+  const audio = ['audio/wav']
   if (typeof media.mediaType !== 'string'
-    || !(media.kind === 'image' ? images : media.kind === 'video' ? videos : []).includes(media.mediaType)
+    || !(media.kind === 'image' ? images : media.kind === 'video' ? videos : media.kind === 'audio' ? audio : []).includes(media.mediaType)
     || typeof media.byteLength !== 'number' || !Number.isSafeInteger(media.byteLength)
-    || media.byteLength < 1 || media.byteLength > 10 * 1024 * 1024) throw new Error('Invalid media preview metadata.')
+    || media.byteLength < 1 || media.byteLength > 25 * 1024 * 1024) throw new Error('Invalid media preview metadata.')
   return { kind: media.kind as ViewedMedia['kind'], mediaType: media.mediaType, byteLength: media.byteLength }
 }
 
@@ -27,7 +28,7 @@ export async function loadViewedMedia(id: string, signal: AbortSignal, fetcher: 
 export function ToolMediaPreview({ tool, expanded }: { tool: PreviewTool; expanded: boolean }) {
   if (!expanded || tool.status !== 'succeeded') return null
   if (tool.providerToolName === 'image_generate') return createElement(GeneratedToolImage, { tool, expanded })
-  if (tool.providerToolName !== 'media_view') return null
+  if (tool.providerToolName !== 'media_view' && tool.providerToolName !== 'cloak_capture') return null
   return createElement(ViewedMediaPreview, { key: tool.id, id: tool.id })
 }
 
@@ -58,8 +59,11 @@ export function ViewedMediaContent({ id, media }: { id: string; media: ViewedMed
     ? createElement('p', { className: 'tool-phase-note' }, 'Your browser could not display this media. You can download the saved file.')
     : media.kind === 'image'
       ? createElement('img', { className: 'attachment-image', alt: 'Viewed image', loading: 'lazy', src: source, onError: () => setFailed(true) })
-      : createElement('video', { className: 'attachment-video', 'aria-label': 'Viewed video', controls: true, playsInline: true,
-        preload: 'metadata', src: source, onError: () => setFailed(true) })
+      : media.kind === 'audio'
+        ? createElement('audio', { className: 'attachment-audio', 'aria-label': 'Captured audio', controls: true,
+          preload: 'metadata', src: source, onError: () => setFailed(true) })
+        : createElement('video', { className: 'attachment-video', 'aria-label': 'Viewed video', controls: true, playsInline: true,
+          preload: 'metadata', src: source, onError: () => setFailed(true) })
   return createElement('div', null, content,
     createElement('a', { href: `${source}?download=true`, download: true }, 'Download viewed media'))
 }

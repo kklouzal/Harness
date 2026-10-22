@@ -37,7 +37,8 @@ internal sealed class RunWorker(
     SkillStore? skills = null,
     SkillProviderActivity? skillActivity = null,
     SubagentStore? subagents = null,
-    WebSearchService? webSearch = null) : BackgroundService
+    WebSearchService? webSearch = null,
+    ICloakToolService? cloakTools = null) : BackgroundService
 {
     internal const int MaxAssistantContentBytes = HarnessProviderLimits.MaxAssistantContentBytes;
     internal const int MaxReasoningContentBytes = HarnessProviderLimits.MaxReasoningContentBytes;
@@ -164,7 +165,7 @@ internal sealed class RunWorker(
                     conversationWakeStore,
                     assistantAttachments,
                     goalLedgerObserver,
-                    contextStatusService, skills, skillActivity, subagents, webSearch);
+                    contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -469,14 +470,19 @@ internal sealed class RunWorker(
         SkillStore? skillStore = null,
         SkillProviderActivity? skillActivity = null,
         SubagentStore? subagents = null,
-        WebSearchService? webSearch = null)
+        WebSearchService? webSearch = null,
+        ICloakToolService? cloakTools = null)
     {
+        var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
+        await toolCatalog.RefreshAsync(cancellationToken);
         if (claim.IsSubagent)
         {
             goalLedgerObserver = null; // Delegated instructions already define the bounded task.
-            if (providerPromptMetrics is not null)
-                providerPromptMetrics = new SubagentPromptMetrics(providerPromptMetrics);
         }
+        if (providerPromptMetrics is not null && (claim.IsSubagent || cloakTools is not null))
+            providerPromptMetrics = new ConversationPromptMetrics(providerPromptMetrics, () => toolCatalog.Tools);
+        if (providerRuntimeSystemMessage is not null && (claim.IsSubagent || cloakTools is not null))
+            providerRuntimeSystemMessage = new ConversationRuntimeSystemMessage(providerRuntimeSystemMessage, () => toolCatalog.Tools);
         var provider = new ProviderConfig(
             claim.ProviderId,
             claim.OwnerUserId,
@@ -607,7 +613,7 @@ internal sealed class RunWorker(
                 goalLedgerObserver,
                 ledgerRefresh,
                 contextTools,
-                conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch);
+                conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -700,6 +706,7 @@ internal sealed class RunWorker(
 
         while (true)
         {
+            if (await toolCatalog.RefreshAsync(cancellationToken)) preparedMaxCompletionTokens = null;
             const HarnessToolChoice toolChoice = HarnessToolChoice.Auto;
             int maxCompletionTokens;
             if (preparedMaxCompletionTokens is int prepared)
@@ -738,7 +745,7 @@ internal sealed class RunWorker(
                     new HarnessTurnRequest(
                         messages,
                         provider.Model,
-                        Tools: claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All,
+                        Tools: toolCatalog.Tools,
                         ContentDeltaCallback: delta =>
                         {
                             ProviderResultContract.AccumulateStreamingDelta(
@@ -898,7 +905,7 @@ internal sealed class RunWorker(
                 // is never executed (see TextualToolCall). Native inline providers return
                 // structured calls only, so their terminal path has no equivalent.
                 if (TextualToolCall.Detect(turn.AssistantContent,
-                        claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All) is { } textualCall)
+                        toolCatalog.Tools) is { } textualCall)
                 {
                     var exhausted = ++textualToolCallCorrections > TextualToolCall.MaxCorrectionsPerRun;
                     LogTextualToolCall(logger, claim, textualCall, textualToolCallCorrections, exhausted);
@@ -958,7 +965,7 @@ internal sealed class RunWorker(
 
             var parsedCalls = turn.ToolCalls
                 .Select(toolCall => ParseProviderToolCall(toolCall, providerLabel,
-                    claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All))
+                    toolCatalog.Tools))
                 .ToList();
             var acceptedCalls = parsedCalls.Select(parsedCall =>
                 parsedCall with { ExecutionId = Guid.NewGuid() }).ToArray();
@@ -1026,7 +1033,8 @@ internal sealed class RunWorker(
                 timeProvider ?? TimeProvider.System,
                 conversationWakeStore,
                 assistantAttachments,
-                contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch);
+                contextTools, modelSupport.Images, new MediaViewBudget(), modelSupport.Videos, skillStore, messages, subagents, WebSearch: webSearch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+                PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools);
 
             for (var callIndex = 0; callIndex < acceptedCalls.Length; callIndex++)
             {
@@ -1082,7 +1090,7 @@ internal sealed class RunWorker(
                 messages.Add(HarnessMessage.ToolResult(
                     parsedCall.Call.ProviderCallId,
                     replays[callIndex].ResultContent(ModelFacingResult(parsedCall, result.Content)),
-                    result.Image, result.Video).WithSource(parsedCall.ExecutionId));
+                    result.Image, result.Video, result.Audio).WithSource(parsedCall.ExecutionId));
             }
 
             // Native steering owns wake delivery for steering-capable providers. Keeping
@@ -1209,7 +1217,8 @@ internal sealed class RunWorker(
         GoalLedgerRefreshSession? ledgerRefresh,
         ContextToolSession contextTools,
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
-        SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch)
+        SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
+        ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1225,7 +1234,7 @@ internal sealed class RunWorker(
                 provider,
                 continuationScope ?? throw new InvalidOperationException(
                     "Native continuation scope was unavailable."),
-                systemPrompt, claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All)
+                systemPrompt, toolCatalog.Tools)
             : null;
         if (continuationId is not null
             && !string.Equals(
@@ -1312,7 +1321,8 @@ internal sealed class RunWorker(
             timeProvider ?? TimeProvider.System,
             conversationWakeStore,
             assistantAttachments,
-            contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch);
+            contextTools, modelSupport.Images, SupportsVideoToolResults: modelSupport.Videos, Skills: skillStore, Subagents: subagents, WebSearch: webSearch, CloakTools: cloakTools, SupportsAudioToolResults: modelSupport.Audio,
+            PromptMetrics: providerPromptMetrics, AdvertisedTools: toolCatalog.Tools, NativeContinuation: supportsNativeContinuation);
         async Task<GoalGuidanceOffer?> PrepareNativeGuidanceAsync(CancellationToken token)
         {
             if (pendingTerminalContent is not null || contextTools.Pending is not null) return null;
@@ -1424,6 +1434,39 @@ internal sealed class RunWorker(
 
         while (true)
         {
+            if (await toolCatalog.RefreshAsync(cancellationToken))
+            {
+                preparedMaxCompletionTokens = null;
+                if (supportsNativeContinuation)
+                {
+                    continuationFingerprint = HarnessToolCatalog.ContinuationFingerprint(provider,
+                        continuationScope!, systemPrompt, toolCatalog.Tools);
+                    if (continuationId is not null)
+                    {
+                        await ClearProviderContinuationAsync(connectionString, claim, continuationId, cancellationToken);
+                        continuationId = null;
+                        context = await LoadContextAsync(connectionString, claim, cancellationToken,
+                            replayPolicy: context.ReplayPolicy,
+                            maximumContentBytes: HarnessProviderLimits.MaxNativeContextContentBytes);
+                        contextTools.Context = context;
+                        messages = context.Messages.ToList();
+                        if (skillStore is not null)
+                        {
+                            skillSession = await SkillContextSession.CreateAsync(connectionString, skillStore, claim, provider,
+                                context.AgentId, context.Compaction?.Id,
+                                context.CurrentRunMessages.LastOrDefault(message => message.Kind == HarnessMessageKind.User)?.Content ?? "",
+                                cancellationToken, true, null, continuationScope, context.Messages, timeProvider);
+                            messages = await PrepareSkillsAsync(skillSession, messages, goalLedgerProjection, logger,
+                                claim.Id, cancellationToken, nativeInputOnly: true);
+                        }
+                        goalSession = goalLedgerObserver is null || claim.IsSubagent ? null : await CreateGoalSessionAsync(
+                            connectionString, claim, provider, providerPromptMetrics, context, true,
+                            null, continuationScope, true, logger, timeProvider, cancellationToken);
+                        messages = await PrepareGoalInputAsync(goalSession, messages, false, false,
+                            goalLedgerObserver, logger, claim, cancellationToken);
+                    }
+                }
+            }
             int? maxCompletionTokens = null;
             if (!supportsNativeContinuation)
             {
@@ -1539,7 +1582,7 @@ internal sealed class RunWorker(
                 {
                     parsedCall = ParseProviderToolCall(
                         invocation.Call, providerDisplayName,
-                        claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All) with
+                        toolCatalog.Tools) with
                     {
                         ExecutionId = Guid.NewGuid()
                     };
@@ -1631,7 +1674,7 @@ internal sealed class RunWorker(
                     return new HarnessToolResult(
                         ModelFacingResult(parsedCall, toolResult.Content), toolResult.Success,
                         ContextCheckpointRequested: contextTools.Pending?.ExecutionId == parsedCall.ExecutionId,
-                        Image: toolResult.Image, Video: toolResult.Video);
+                        Image: toolResult.Image, Video: toolResult.Video, Audio: toolResult.Audio);
                 }
                 finally
                 {
@@ -1659,7 +1702,7 @@ internal sealed class RunWorker(
                         messages,
                         provider.Model,
                         continuationId,
-                        Tools: claim.IsSubagent ? HarnessToolCatalog.ChildTools : HarnessToolCatalog.All,
+                        Tools: toolCatalog.Tools,
                         ReasoningEffort: claim.ProviderReasoningEffort,
                         ToolCallback: (call, callbackCancellationToken) =>
                             AdmitToolAsync(new HarnessToolInvocation(call, []), callbackCancellationToken),
@@ -2175,6 +2218,12 @@ internal sealed class RunWorker(
                 ? new ParsedToolCall(call, null, null, null, null, null, null, SkillLookup: arguments)
                 : Malformed(error);
         }
+        if (CloakTools.IsKnown(call.Name))
+        {
+            return CloakTools.TryParseArguments(call.Name, call.ArgumentsJson, out var arguments, out var error)
+                ? new ParsedToolCall(call, null, null, null, null, null, null, Cloak: arguments)
+                : Malformed(error);
+        }
         if (call.Name == MediaViewTool.Name)
         {
             return MediaViewTool.TryParseArguments(call.ArgumentsJson, out var path, out var error)
@@ -2348,6 +2397,152 @@ internal sealed class RunWorker(
         }
     }
 
+    private static bool ExpectedMediaAdmissionFailure(Exception exception) => exception is
+        ProviderContextUnavailableException or ProviderUnavailableException or ProviderProtocolException
+        or UnsupportedProviderCapabilityException or IOException or TimeoutException;
+
+    private static async Task CountActualMediaAsync(ToolExecutionContext context, ParsedToolCall call,
+        HarnessToolResult result, CancellationToken cancellationToken)
+    {
+        if (result.Audio is not null && !context.SupportsAudioToolResults)
+            throw new UnsupportedProviderCapabilityException(context.Provider.Type, "Raw audio input");
+        var metrics = context.PromptMetrics ?? throw new UnsupportedProviderCapabilityException(
+            context.Provider.Type, "Exact multimodal audio admission");
+        // Validate actual bytes through selected-model multimodal preprocessing,
+        // not tokenizer placeholders or model names. No generation or durable
+        // synthetic turn is created; whole-context admission follows separately.
+        HarnessMessage[] input =
+        [
+            HarnessMessage.Instruction("Harness actual-media admission check."),
+            HarnessMessage.User("Inspect the supplied media."),
+            HarnessMessage.Assistant(null, [new(call.Call.ProviderCallId, call.Call.Name, call.Call.ArgumentsJson)]),
+            HarnessMessage.ToolResult(call.Call.ProviderCallId, result.Content, result.Image, result.Video, result.Audio)
+        ];
+        ProviderResultContract.ValidatePromptTokenCount(await metrics.CountPromptTokensAsync(context.Provider,
+            input, HarnessToolChoice.Auto, context.AdvertisedTools ?? HarnessToolCatalog.All,
+            new(context.Claim.ProviderReasoningEffort), cancellationToken));
+    }
+
+    private static async Task<HarnessToolResult> AdmitMediaResultAsync(ToolExecutionContext context,
+        ParsedToolCall call, HarnessToolResult result, bool retainCapture, CancellationToken cancellationToken)
+    {
+        var budget = context.MediaBudget ?? new MediaViewBudget();
+        var reserved = 0;
+        try
+        {
+            reserved = budget.Reserve(result);
+            if (result.Audio is not null && !context.NativeContinuation)
+                await CountActualMediaAsync(context, call, result, cancellationToken);
+            if (result.Audio is not null)
+            {
+                var accepted = System.Text.Json.Nodes.JsonNode.Parse(result.Content)?.AsObject()
+                    ?? throw new ProviderProtocolException("Media viewing returned an invalid structured receipt.");
+                accepted["media_input_admission"] = JsonSerializer.SerializeToNode(new
+                {
+                    status = "accepted",
+                    scope = context.NativeContinuation ? "native provider input/accounting contract" : "selected model actual multimodal preprocessing and token accounting",
+                    analysis_quality_proven = false
+                });
+                result = result with { Content = accepted.ToJsonString() };
+            }
+            return result;
+        }
+        catch (Exception original) when (!cancellationToken.IsCancellationRequested && ExpectedMediaAdmissionFailure(original))
+        {
+            // No request consumes a failed reservation. Callbacks are serialized;
+            // release this reservation once without affecting admitted siblings.
+            budget.Release(reserved);
+            Exception? visualFailure = null;
+            HarnessToolResult? subset = null;
+            Exception? audioFailure = null;
+            var statusCode = (original as ProviderContextDiagnosticException)?.StatusCode;
+            if (result.Audio is not null && (result.Image is not null || result.Video is not null)
+                && statusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity)
+            {
+                // A rejected combination is not proof that every modality is
+                // unsupported. Qualify the visual subset on the SAME model and
+                // retain the original raw sound and its exact rejection outcome.
+                var candidate = result with { Audio = null };
+                var visualReservation = 0;
+                try
+                {
+                    visualReservation = budget.Reserve(candidate);
+                    await CountActualMediaAsync(context, call, candidate, cancellationToken);
+                    subset = candidate;
+                }
+                catch (Exception subsetFailure) when (!cancellationToken.IsCancellationRequested && ExpectedMediaAdmissionFailure(subsetFailure))
+                {
+                    budget.Release(visualReservation);
+                    visualFailure = subsetFailure;
+                }
+            }
+            if (subset is null && visualFailure is ProviderContextDiagnosticException
+                { StatusCode: System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity })
+            {
+                // An audio-only model can reject the video subset as well.
+                // Qualify actual raw sound separately; never infer its support
+                // from model names or treat a transient subset failure as a limit.
+                var candidate = result with { Image = null, Video = null };
+                var audioReservation = 0;
+                try
+                {
+                    audioReservation = budget.Reserve(candidate);
+                    await CountActualMediaAsync(context, call, candidate, cancellationToken);
+                    subset = candidate;
+                }
+                catch (Exception subsetFailure) when (!cancellationToken.IsCancellationRequested && ExpectedMediaAdmissionFailure(subsetFailure))
+                {
+                    budget.Release(audioReservation);
+                    audioFailure = subsetFailure;
+                }
+            }
+            if (subset is null && !retainCapture)
+            {
+                if (visualFailure is null) throw;
+                throw new ProviderContextDiagnosticException(
+                    TextBounds.BoundDiagnostic(original.Message, 500) + " Visual-only admission also failed: "
+                    + TextBounds.BoundDiagnostic(visualFailure.Message, 500)
+                    + (audioFailure is null ? "" : " Audio-only admission also failed: " + TextBounds.BoundDiagnostic(audioFailure.Message, 500)),
+                    audioFailure is null ? new AggregateException(original, visualFailure) : new AggregateException(original, visualFailure, audioFailure))
+                { StatusCode = statusCode };
+            }
+            var status = subset?.Audio is not null ? "audio_only_accepted" : subset is not null ? "visual_only_accepted"
+                : original is ProviderProtocolException ? "invalid_response"
+                : statusCode is System.Net.HttpStatusCode.BadRequest or System.Net.HttpStatusCode.UnprocessableEntity
+                ? "rejected" : statusCode == System.Net.HttpStatusCode.RequestEntityTooLarge
+                ? "provider_budget_rejected" : reserved == 0 && original is IOException ? "transport_budget_exceeded" : "unavailable";
+            var payload = System.Text.Json.Nodes.JsonNode.Parse(result.Content)?.AsObject()
+                ?? throw new ProviderProtocolException("Media inspection returned an invalid structured receipt.");
+            payload["model_image_input"] = subset?.Image is not null;
+            payload["model_video_input"] = subset?.Video is not null;
+            payload["model_audio_input"] = subset?.Audio is not null;
+            if (subset?.Audio is null) payload["audio_input"] = null;
+            payload["audio_status"] = subset?.Audio is not null
+                ? "The current model admitted raw sound alone; the requested visual combination was rejected."
+                : "Raw sound was retained, but the requested audio-containing input was not admitted. This does not prove that audio alone is unsupported.";
+            if (subset?.Image is null && subset?.Video is null) payload["visual_input"] = null;
+            payload["media_input_admission"] = JsonSerializer.SerializeToNode(new
+            {
+                status,
+                http_status = statusCode is null ? (int?)null : (int)statusCode.Value,
+                error_type = original.GetType().Name,
+                error = TextBounds.BoundDiagnostic(original.Message, 500),
+                captured_files_retained = retainCapture,
+                source_files_retained = true,
+                generation_sent = false,
+                visual_only_error = visualFailure is null ? null : TextBounds.BoundDiagnostic(visualFailure.Message, 500),
+                audio_only_error = audioFailure is null ? null : TextBounds.BoundDiagnostic(audioFailure.Message, 500),
+                note = subset?.Audio is not null
+                    ? "The same model admitted raw sound alone. Video remains available with its rejection diagnostics; no transcript or other model replaced sound."
+                    : subset is not null ? "The same model admitted the visual subset; raw audio remains available for a separate inspection. No transcript or other model replaced sound."
+                    : "The requested media inputs were not admitted to the current model. Files remain available; no transcript substitutes for audio."
+            });
+            if (context.Logger?.IsEnabled(LogLevel.Warning) == true)
+                context.Logger.LogWarning("Media input admission {Status} for run {RunId}; source files were retained", status, context.Claim.Id);
+            return result with { Content = payload.ToJsonString(), Image = subset?.Image, Video = subset?.Video, Audio = subset?.Audio };
+        }
+    }
+
     private static async Task<ExecutedToolResult> ExecuteAcceptedToolAsync(
         ToolExecutionContext context,
         ParsedToolCall call,
@@ -2369,6 +2564,21 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Subagents cannot invoke subagent controls or create nested subagents.");
             if (context.Claim.IsSubagent && call.YieldUntil is not null)
                 throw new InvalidOperationException("A subagent cannot schedule its own continuation. Finish the assigned work or return a final summary explaining what is blocked.");
+            if (call.Cloak is not null)
+            {
+                var service = context.CloakTools ?? throw new InvalidOperationException("Cloak tools are unavailable for this conversation.");
+                var captured = await service.ExecuteAsync(context.Claim, context.AgentId, call.ExecutionId,
+                    context.Workspace, call.Call.Name, call.Cloak, context.SupportsImageToolResults,
+                    context.SupportsVideoToolResults, context.SupportsAudioToolResults, cancellationToken);
+                captured = await AdmitMediaResultAsync(context, call, captured, retainCapture: true, cancellationToken);
+                EnsureProviderToolResultBound(captured.Content);
+                await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
+                    call.ExecutionId, captured.Content, captured.Success ? "succeeded" : "execution_failed",
+                    captured.Success ? null : "Cloak capture/discovery failed; see the tool receipt.", cancellationToken,
+                    mediaPreview: captured.MediaPreview);
+                NotifyChanged();
+                return new(captured.Content, captured.Success, Image: captured.Image, Video: captured.Video, Audio: captured.Audio);
+            }
             if (call.WebSearch is not null)
             {
                 var search = context.WebSearch ?? throw new WebSearchException("not_configured",
@@ -2750,15 +2960,14 @@ internal sealed class RunWorker(
             else if (call.MediaViewPath is not null)
             {
                 var viewed = await MediaViewTool.ReadAsync(call.MediaViewPath, context.Workspace,
-                    context.SupportsImageToolResults, context.SupportsVideoToolResults, cancellationToken);
-                if (viewed.Image is { } image) context.MediaBudget?.Reserve(image);
-                if (viewed.Video is { } video) context.MediaBudget?.Reserve(video);
+                    context.SupportsImageToolResults, context.SupportsVideoToolResults, cancellationToken, context.SupportsAudioToolResults);
+                viewed = await AdmitMediaResultAsync(context, call, viewed, retainCapture: false, cancellationToken);
                 EnsureProviderToolResultBound(viewed.Content);
                 await PersistStructuredToolCompletedAsync(context.ConnectionString, context.Claim,
                     call.ExecutionId, viewed.Content, "succeeded", null, cancellationToken,
                     mediaPreview: viewed.MediaPreview ?? throw new InvalidOperationException("Media viewing produced no preview snapshot."));
                 NotifyChanged();
-                return new(viewed.Content, true, Image: viewed.Image, Video: viewed.Video);
+                return new(viewed.Content, true, Image: viewed.Image, Video: viewed.Video, Audio: viewed.Audio);
             }
             else if (call.ImageGeneration is not null)
             {
@@ -4497,7 +4706,7 @@ internal sealed class RunWorker(
     {
         // Preview insertion is part of the same statement as completion. Ordinary
         // tool results avoid touching the preview table altogether.
-        var previewGuard = mediaPreview is null ? "" : "AND provider_tool_name='media_view' AND @status='succeeded'";
+        var previewGuard = mediaPreview is null ? "" : "AND provider_tool_name IN ('media_view', 'cloak_capture') AND @status='succeeded'";
         var previewSql = mediaPreview is null ? "" : """
             , preview_saved AS (
                 INSERT INTO tool_media_previews (tool_execution_id, media_type, content, sha256)
@@ -5382,6 +5591,7 @@ internal sealed class RunWorker(
         SkillLookupTool.Arguments? SkillLookup = null,
         SubagentTools.Arguments? Subagent = null,
         WebSearchTool.Arguments? WebSearch = null,
+        CloakToolArguments? Cloak = null,
         ToolCallCorrection? Correction = null);
     private sealed record ExecutedToolResult(
         string Content,
@@ -5389,7 +5599,8 @@ internal sealed class RunWorker(
         UserQuestion? Question = null,
         string? TerminalContent = null,
         HarnessImageInput? Image = null,
-        HarnessVideoInput? Video = null);
+        HarnessVideoInput? Video = null,
+        HarnessAudioInput? Audio = null);
     private sealed record CronToolExecutionResult(string Content, bool Success, string? Error);
     private sealed record MemorySearchPayload(string Id, string Snippet);
     private sealed record ToolExecutionContext(
@@ -5420,7 +5631,12 @@ internal sealed class RunWorker(
         IReadOnlyList<HarnessMessage>? CurrentPrompt = null,
         SubagentStore? Subagents = null,
         IReadOnlySet<SkillRevisionIdentity>? KnownSkillRevisions = null,
-        WebSearchService? WebSearch = null);
+        WebSearchService? WebSearch = null,
+        ICloakToolService? CloakTools = null,
+        bool SupportsAudioToolResults = false,
+        IProviderPromptMetricsCapability? PromptMetrics = null,
+        IReadOnlyList<HarnessToolDefinition>? AdvertisedTools = null,
+        bool NativeContinuation = false);
 
     private sealed class ContextToolSession(
         ContextStatusService? statusService, RunContext context, bool nativeContinuation, TimeProvider timeProvider,

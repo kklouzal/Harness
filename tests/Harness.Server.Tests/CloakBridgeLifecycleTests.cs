@@ -7,7 +7,7 @@ using Xunit;
 
 namespace Harness.Server.Tests;
 
-public sealed class CloakBridgeLifecycleTests(CloakSupervisorFixture native) : IClassFixture<CloakSupervisorFixture>
+public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture native) : IClassFixture<CloakSupervisorFixture>
 {
     [Fact]
     public async Task RetainedProofInodeCannotAuthorizeDeletingAReplacementName()

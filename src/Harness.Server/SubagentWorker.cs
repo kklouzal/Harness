@@ -23,9 +23,10 @@ internal sealed class SubagentWorker(SubagentStore store, DatabaseInitialization
     }
 }
 
-// Bind once per child run, so every admission/recount uses the same tools as
-// execution without adding tool-policy arguments to the compaction pipeline.
-internal sealed class SubagentPromptMetrics(IProviderPromptMetricsCapability inner) : IProviderPromptMetricsCapability
+// Generation and all foreground exact measurements share one boundary snapshot.
+// Auxiliary plain completions retain their independent tool-free contract.
+internal sealed class ConversationPromptMetrics(IProviderPromptMetricsCapability inner,
+    Func<IReadOnlyList<HarnessToolDefinition>> effectiveTools) : IProviderPromptMetricsCapability
 {
     public Task<HarnessProviderModelSupport> GetModelSupportAsync(ProviderConfig provider, CancellationToken token) =>
         inner.GetModelSupportAsync(provider, token);
@@ -35,11 +36,14 @@ internal sealed class SubagentPromptMetrics(IProviderPromptMetricsCapability inn
         inner.GetOrchestrationMetadataAsync(provider, token);
     public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice choice, CancellationToken token) =>
-        inner.CountPromptTokensAsync(provider, messages, choice, HarnessToolCatalog.ChildTools, token);
+        inner.CountPromptTokensAsync(provider, messages, choice, effectiveTools(), token);
+    public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
+        HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools, CancellationToken token) =>
+        inner.CountPromptTokensAsync(provider, messages, choice, effectiveTools(), token);
     public Task<int> CountPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         HarnessToolChoice choice, IReadOnlyList<HarnessToolDefinition> tools,
         HarnessPromptMeasurementOptions options, CancellationToken token) =>
-        inner.CountPromptTokensAsync(provider, messages, choice, HarnessToolCatalog.ChildTools, options, token);
+        inner.CountPromptTokensAsync(provider, messages, choice, effectiveTools(), options, token);
     public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,
         CancellationToken token) => inner.CountPlainPromptTokensAsync(provider, messages, token);
     public Task<int> CountPlainPromptTokensAsync(ProviderConfig provider, IReadOnlyList<HarnessMessage> messages,

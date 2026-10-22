@@ -21,6 +21,11 @@ internal sealed class WaveAudioValidation
     private int _frameAlignment;
     private long _audioBytes;
 
+    // After Complete succeeds, a nonzero frame alignment certifies recognized
+    // PCM/IEEE-float payload framing. Opaque codecs deliberately have no such
+    // decoded-size proof; existing speech streaming still accepts them.
+    internal bool IsUncompressed => _frameAlignment != 0;
+
     internal void Consume(ReadOnlySpan<byte> bytes)
     {
         if (bytes.Length > ProviderSpeechContract.MaxAudioBytes - _total)

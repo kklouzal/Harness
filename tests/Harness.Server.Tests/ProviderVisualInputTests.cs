@@ -9,7 +9,7 @@ public sealed class ProviderVisualInputTests
     public async Task ChildPromptMetricsRetainsTheSelectedModelReplayContract()
     {
         var inner = new ModelSupportMetrics();
-        IProviderPromptMetricsCapability child = new SubagentPromptMetrics(inner);
+        IProviderPromptMetricsCapability child = new ConversationPromptMetrics(inner, () => HarnessToolCatalog.ChildTools);
         var provider = TensorFoldContextServiceTests.Provider();
         Assert.Same(inner.Support, await child.GetModelSupportAsync(provider, TestContext.Current.CancellationToken));
         Assert.Same(provider, inner.Provider);
@@ -91,7 +91,7 @@ public sealed partial class RunWorkerPostgreSqlTests
                     return new(null, null, null, null, [call], new(null, null, null), HarnessFinishReason.ToolCalls);
                 var receipt = Assert.Single(request.Messages, message => message.ToolCallId == call.CallId);
                 Assert.Contains("No media was read or sent", receipt.Content);
-                Assert.All(request.Messages, message => Assert.False(message.HasVisualInput));
+                Assert.All(request.Messages, message => Assert.False(message.HasMediaInput));
                 return new(null, null, "Image viewing unavailable.", null, [], new(null, null, null), HarnessFinishReason.Completed);
             }, supportsImageToolResults: true, supportsVideoToolResults: true);
             var executor = new RestrictedVisualExecutor(inner);

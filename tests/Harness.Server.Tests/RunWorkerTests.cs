@@ -6423,7 +6423,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         CronJobWakeSignal? cronJobWakeSignal = null,
         TimeProvider? timeProvider = null,
         ConversationWakeStore? conversationWakeStore = null,
-        AssistantAttachmentService? assistantAttachments = null)
+        AssistantAttachmentService? assistantAttachments = null,
+        ICloakToolService? cloakTools = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6465,7 +6466,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage,
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
             conversationWakeStore: conversationWakeStore,
-            assistantAttachments: assistantAttachments);
+            assistantAttachments: assistantAttachments, cloakTools: cloakTools);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime
@@ -6896,6 +6897,7 @@ public sealed partial class RunWorkerPostgreSqlTests
         public int CountCalls { get; private set; }
         public int ImageCountCalls { get; private set; }
         public int VideoCountCalls { get; private set; }
+        public int AudioCountCalls { get; private set; }
         internal List<string?> MeasuredEfforts { get; } = [];
 
         public Task<int> CountPromptTokensAsync(ProviderConfig provider,
@@ -6929,6 +6931,7 @@ public sealed partial class RunWorkerPostgreSqlTests
             CountCalls++;
             if (messages.Any(message => message.Image is not null)) ImageCountCalls++;
             if (messages.Any(message => message.Video is not null)) VideoCountCalls++;
+            if (messages.Any(message => message.Audio is not null)) AudioCountCalls++;
             return Task.FromResult(messages.Any(message =>
                 message.Kind == HarnessMessageKind.RuntimeInstruction) ? 120 : 100);
         }
@@ -6957,12 +6960,14 @@ public sealed partial class RunWorkerPostgreSqlTests
         string providerType = ProviderTypes.Codex,
         bool supportsImageToolResults = false,
         bool supportsVideoToolResults = false,
-        bool supportsSamplingSeed = false)
+        bool supportsSamplingSeed = false,
+        bool supportsAudioToolResults = false)
         : IProviderTurnExecutor
     {
         public string ProviderType => providerType;
         public bool SupportsImageToolResults => supportsImageToolResults;
         public bool SupportsVideoToolResults => supportsVideoToolResults;
+        public bool SupportsAudioToolResults => supportsAudioToolResults;
         public bool SupportsSamplingSeed => supportsSamplingSeed;
 
         public Task<HarnessTurnResult> ExecuteTurnAsync(
