@@ -18,12 +18,19 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
     #provider = null
     #disconnecting = null
     #disconnected = false
+    #mediaGap = false
     constructor() {
       ownResource(this, 'room')
       onRoom(this)
     }
     get localParticipant() { return this.#room.localParticipant }
     get remoteParticipants() { return this.#room.remoteParticipants }
+    get mediaConnected() { return !this.#mediaGap && this.#room.connectionState === ffi.ConnectionState.CONN_CONNECTED }
+    markMediaGap() { this.#mediaGap = true }
+    refreshMediaTransport() {
+      this.#mediaGap = this.#room.connectionState !== ffi.ConnectionState.CONN_CONNECTED
+      return this.mediaConnected
+    }
     get e2eeManager() {
       return this.#provider ? { keyProvider: this.#provider } : undefined
     }
@@ -70,6 +77,7 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
       }
     }
     disconnect() {
+      this.#mediaGap = true
       this.#provider = null
       if (this.#disconnected) return Promise.resolve()
       if (this.#disconnecting) return this.#disconnecting
@@ -116,6 +124,18 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
     throw new Error('Unsupported Cloak bounded native-input contract.')
   const streams = new Set()
   const frames = new Map()
+  const ownedSources = new WeakSet()
+  const sourcesByConsumer = new WeakMap()
+  let requestingSource = null
+  const releaseFrame = data => {
+    const metadata = frames.get(data)
+    if (!metadata) return
+    frames.delete(data)
+    budget.release(metadata.bytes)
+    metadata.sourceId.frameData.delete(data)
+    if (metadata.sourceId.frameCount === 0)
+      for (const notify of [...metadata.sourceId.drainObservers]) notify()
+  }
   let closing = false, failureReason = null, rejectFailure
   const failure = new Promise((_, reject) => { rejectFailure = reject })
   // Attach may fail before a consumer exists. The owner still retains the
@@ -145,13 +165,31 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
         source = new Source(track, { ...options, frameSizeMs: 20 })
       }
       catch (reason) { fail(reason); throw reason }
-      let canceling = null, canceled = false, controllerClosed = false, cancellationFailure = null
+      let canceling = null, canceled = false, controllerClosed = false, sourceEnded = false, cancellationFailure = null
+      let streamController
+      const queuedFrames = new Set()
+      const reads = new Set()
       const owned = {
+        frameData: new Set(),
+        get frameCount() { return this.frameData.size },
+        drainObservers: new Set(),
         cancel() {
           if (canceled) return Promise.resolve()
           if (canceling) return canceling
           if (cancellationFailure) return Promise.reject(cancellationFailure)
-          canceling = Promise.resolve().then(() => source.cancel()).then(() => {
+          controllerClosed = true
+          // Owner shutdown can reach us without reader.cancel(). Error that
+          // queue too, so native settlement never frees still-readable frames.
+          streamController?.error(new Error('Cloak native reader admission is closing.'))
+          canceling = Promise.resolve().then(() => sourceEnded ? undefined : source.cancel()).then(async () => {
+            // ReadableStream cancellation closes its queue before calling us.
+            // Reads already fulfilled still own their frames; let their handoff
+            // observers run before retiring only the unreachable queued frames.
+            await Promise.all([...reads])
+            for (const data of queuedFrames) {
+              releaseFrame(data)
+            }
+            queuedFrames.clear()
             canceled = true
             streams.delete(owned)
           }).catch(reason => {
@@ -166,9 +204,16 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
           return canceling
         },
       }
+      ownedSources.add(owned)
+      if (requestingSource !== null) {
+        const consumerSources = sourcesByConsumer.get(requestingSource) ?? new Set()
+        consumerSources.add(owned)
+        sourcesByConsumer.set(requestingSource, consumerSources)
+      }
       streams.add(owned)
       this.#stream = new ReadableStream({
         start(controller) {
+          streamController = controller
           source.start({
             enqueue(frame) {
               if (controllerClosed || canceled) return
@@ -182,9 +227,11 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
                 if (!Number.isSafeInteger(receivedAt) || !Number.isFinite(new Date(receivedAt).getTime()))
                   throw new Error('Cloak native input receiver clock is invalid.')
                 const metadata = { bytes: frame.data.byteLength, epoch: getEpoch(), receivedAt,
-                  identity, speakerEpoch: getSpeakerEpoch(identity) }
+                  identity, speakerEpoch: getSpeakerEpoch(identity), sourceId: owned, consumerOwned: false }
                 budget.reserve(frame.data.byteLength)
                 frames.set(frame.data, metadata)
+                owned.frameData.add(frame.data)
+                queuedFrames.add(frame.data)
                 controller.enqueue(frame)
               } catch (reason) {
                 controllerClosed = true
@@ -193,6 +240,11 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
               }
             },
             close() {
+              // Pinned AudioStreamSource.teardown closes only after removing
+              // its FFI listener and disposing its native handle. Buffered
+              // frames remain readable; only active reader admission retires.
+              sourceEnded = true
+              if (!canceling) streams.delete(owned)
               if (!controllerClosed) { controllerClosed = true; controller.close() }
             },
             error(reason) {
@@ -203,19 +255,72 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
         },
         cancel() { controllerClosed = true; return owned.cancel() },
       })
+      this.getReader = () => {
+        const reader = this.#stream.getReader()
+        return {
+          get closed() { return reader.closed },
+          read() {
+            const result = reader.read().then(item => {
+              if (!item.done) queuedFrames.delete(item.value.data)
+              return item
+            })
+            const settled = result.then(() => {}, () => {})
+            reads.add(settled)
+            void settled.then(() => reads.delete(settled))
+            return result
+          },
+          cancel: reason => reader.cancel(reason),
+          releaseLock: () => reader.releaseLock(),
+        }
+      }
     }
-    getReader() { return this.#stream.getReader() }
   }
   return {
     AudioStream, failure,
+    readFromSource(sourceId, read) {
+      if (requestingSource !== null) throw new Error('Cloak native source opening is unexpectedly reentrant.')
+      requestingSource = sourceId
+      // SDK0.6.1 opens its injected AudioStream synchronously in tap.next/pull.
+      // This preparation binding ends before the asynchronous read settles.
+      try { return read() }
+      finally { requestingSource = null }
+    },
+    claimFrame(data) {
+      const metadata = frames.get(data)
+      if (!metadata) throw new Error('Cloak voice handoff has no native input reservation.')
+      metadata.consumerOwned = true
+    },
+    async retireSourceHandoffs(sourceId) {
+      const nativeSources = sourcesByConsumer.get(sourceId)
+      if (!nativeSources) return
+      const results = await Promise.allSettled([...nativeSources].map(source => source.cancel()))
+      const errors = results.filter(result => result.status === 'rejected').map(result => result.reason)
+      if (errors.length) throw new AggregateError(errors, 'Cloak native source handoff cleanup is unconfirmed.')
+      // Public tap return and its pending read joined before this call. The SDK
+      // can no longer publish an unclaimed handoff discarded during unsubscribe.
+      for (const source of nativeSources)
+        for (const data of source.frameData)
+          if (!frames.get(data).consumerOwned) releaseFrame(data)
+      sourcesByConsumer.delete(sourceId)
+    },
     frameMetadata(data) {
       const metadata = frames.get(data)
       if (!metadata) throw new Error('Cloak voice frame has no native input reservation.')
       return metadata
     },
-    releaseFrame(data) {
-      const metadata = frames.get(data)
-      if (metadata !== undefined) { frames.delete(data); budget.release(metadata.bytes) }
+    releaseFrame,
+    sourceHasFrames(sourceId) {
+      if (!ownedSources.has(sourceId)) throw new Error('Cloak native source identity is not owned.')
+      return sourceId.frameCount !== 0
+    },
+    observeSourceDrain(sourceId, callback) {
+      if (!ownedSources.has(sourceId) || typeof callback !== 'function')
+        throw new Error('Cloak native source drain observation is invalid.')
+      let observing = true
+      const notify = () => { if (observing) callback() }
+      if (sourceId.frameCount === 0) queueMicrotask(notify)
+      else sourceId.drainObservers.add(notify)
+      return () => { observing = false; sourceId.drainObservers.delete(notify) }
     },
     async cleanup() {
       closing = true
@@ -225,21 +330,57 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
     },
     releaseJoinedFrames() {
       if (streams.size !== 0) throw new Error('Cloak input cannot release frames before native-reader cleanup settles.')
-      for (const metadata of frames.values()) budget.release(metadata.bytes)
-      frames.clear()
+      for (const data of frames.keys()) releaseFrame(data)
     },
   }
 }
 
 export async function* observeVoiceInputFailure(frames, failure) {
   const iterator = frames[Symbol.asyncIterator]()
+  let rejectPending = null
+  let failed = false
+  let failureReason
+  let primary, hasPrimary = false
+  // One owner-failure subscription for the whole consumer, not one retained
+  // reaction on the same pending failure promise for each healthy PCM frame.
+  const onFailure = reason => {
+    failed = true
+    failureReason = reason
+    rejectPending?.(reason)
+  }
+  void Promise.resolve(failure).then(
+    () => onFailure(new Error('Cloak native input failure channel resolved unexpectedly.')),
+    onFailure)
   try {
     while (true) {
-      const item = await Promise.race([iterator.next(), failure])
+      if (failed) throw failureReason
+      const item = await new Promise((resolve, reject) => {
+        rejectPending = reject
+        Promise.resolve().then(() => iterator.next()).then(resolve, reject)
+      }).finally(() => { rejectPending = null })
       if (item.done) return
       yield item.value
     }
-  } finally { await iterator.return?.() }
+  } catch (error) { primary = error; hasPrimary = true; throw error }
+  finally {
+    rejectPending = null
+    try { await iterator.return?.() }
+    catch (cleanup) {
+      if (hasPrimary) throw new AggregateError([primary, cleanup], 'Cloak receive and public/native source cleanup failed.')
+      throw cleanup
+    }
+  }
+}
+
+export function bindVoiceTransportEvents(room, onUnavailable, onAvailable) {
+  const unavailable = () => { room.markMediaGap(); onUnavailable() }
+  const refresh = () => { if (room.refreshMediaTransport()) onAvailable(); else onUnavailable() }
+  room.on('reconnecting', unavailable)
+  room.on('disconnected', unavailable)
+  // The FFI's reconnected and connection-state updates have separate events.
+  // Either order must recover immediately once current native state is ready.
+  room.on('reconnected', refresh)
+  room.on('connectionStateChanged', refresh)
 }
 
 export function createVoiceResourceOwner() {
@@ -247,6 +388,15 @@ export function createVoiceResourceOwner() {
   let cleanup = null
   let closing = false
   return {
+    async waitForPlayout() {
+      const source = resources.get('source')
+      const room = resources.get('room')
+      if (closing || !room?.mediaConnected || typeof source?.waitForPlayout !== 'function')
+        throw new Error('Cloak native playback source is unavailable or cannot prove playout settlement.')
+      await source.waitForPlayout()
+      if (closing || !room.mediaConnected)
+        throw new Error('Cloak native voice transport changed before playout completed.')
+    },
     ownResource(resource, kind) {
       if (closing || !['room', 'source'].includes(kind) || resources.has(kind))
         throw new Error('Cloak voice native-resource admission is closed or exhausted.')
@@ -268,6 +418,13 @@ export function createVoiceResourceOwner() {
       return cleanup
     },
   }
+}
+
+export async function playAndDrainVoiceResource(player, resource, owner) {
+  await player.play(resource)
+  // captureFrame completion admits PCM to the source queue. Only the owned
+  // source's supported playout wait establishes that its queue has drained.
+  await owner.waitForPlayout()
 }
 
 export async function loadHarnessVoiceEngine(options = {}) {

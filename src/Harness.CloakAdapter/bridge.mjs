@@ -5,9 +5,10 @@ import { spawn } from 'node:child_process'
 import { lstat, readFile, unlink, writeFile } from 'node:fs/promises'
 import { dirname, relative, resolve } from 'node:path'
 import { TextDecoder } from 'node:util'
-import { createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure } from './voice-engine.mjs'
+import { bindVoiceTransportEvents, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure, playAndDrainVoiceResource } from './voice-engine.mjs'
 import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-capture.mjs'
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
+import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
   ChannelType, Client, CloakActionError, CloakComponentError, CloakEmbedError, CloakSendTimeoutError,
@@ -99,6 +100,7 @@ let voiceMedia = null
 let voiceNativeOwner = null
 let voiceInputOwner = null
 let voiceReceiveTask = null
+let voiceReceiveFrames = null
 let voiceReceiveError = null
 let voiceDecoder = null
 let voiceCaptureRoom = null
@@ -1674,6 +1676,13 @@ export function validateVoicePlaybackTarget(command, connection) {
     throw new Error('Cloak voice playback target is no longer connected.')
 }
 
+export function voiceMediaReadiness(media, receiveError, room) {
+  const mediaReady = media !== null && receiveError === null && room?.mediaConnected === true
+  const canListen = mediaReady && media.scope === 'room'
+  return { mediaReady, canListen, canSpeak: mediaReady,
+    mediaState: !mediaReady ? 'unavailable' : canListen ? 'duplexReady' : 'publishReady' }
+}
+
 export function voiceSessionEnvelope(activeClient) {
   const connection = activeClient.voiceConnection()
   if (!connection) return { status: 'disconnected' }
@@ -1693,8 +1702,7 @@ export function voiceSessionEnvelope(activeClient) {
       throw new Error('Cloak returned an invalid voice participant.')
     participantIds.add(participant.userId)
   }
-  const mediaReady = voiceMedia !== null && voiceReceiveError === null
-  const canListen = mediaReady && voiceMedia?.scope === 'room'
+  const readiness = voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom)
   const session = {
     status: 'connected',
     scopeId: connection.serverId,
@@ -1708,11 +1716,7 @@ export function voiceSessionEnvelope(activeClient) {
       serverDeafened: participant.serverDeafened,
       reconnecting: participant.reconnecting,
     })),
-    mediaReady,
-    mediaState: !mediaReady ? 'unavailable'
-      : canListen ? 'duplexReady' : 'publishReady',
-    canListen,
-    canSpeak: mediaReady,
+    ...readiness,
   }
   try {
     // Reserve the largest valid operation-id wrapper used by handleVoice so an
@@ -1754,6 +1758,7 @@ function invalidateVoiceContext() {
 function currentCaptureSession() {
   const connection = client?.voiceConnection()
   if (!voiceCaptureReady || !voiceCaptureRoom || !voiceMedia
+      || !voiceCaptureRoom.mediaConnected
       || voiceReceiveError || voiceMedia.scope !== 'room'
       || !connection || connection.selfDeafened
       || client.can('voice_listen', connection.serverId) !== true
@@ -1787,6 +1792,7 @@ async function ensureMediaCaptureRuntime() {
 async function detachVoiceMedia() {
   const session = voiceMedia
   invalidateVoiceContext()
+  const framesClosed = voiceReceiveFrames?.close().then(() => null, reason => reason)
   invalidateMediaCaptures('Cloak voice media is detaching.')
   await mediaCommandRuntime?.settled()
   await mediaCaptureRuntime?.settled()
@@ -1802,6 +1808,8 @@ async function detachVoiceMedia() {
     voiceReceiveError = reason
     throw new AggregateError([...failures, reason], 'Cloak voice cleanup is unconfirmed; the session remains owned.')
   }
+  const frameCloseFailure = await framesClosed
+  if (frameCloseFailure) failures.push(frameCloseFailure)
   try { await voiceReceiveTask } catch (reason) { failures.push(reason) }
   try { await voiceInputOwner?.cleanup() }
   catch (reason) {
@@ -1814,6 +1822,7 @@ async function detachVoiceMedia() {
   voiceNativeOwner = null
   voiceInputOwner = null
   voiceReceiveTask = null
+  voiceReceiveFrames = null
   voiceReceiveError = null
   voiceDecoder = null
   voiceCaptureRoom = null
@@ -1842,24 +1851,20 @@ async function attachVoiceMedia(connection) {
       onInputOwner: input => { voiceInputOwner = input },
       onRoom: room => {
         voiceCaptureRoom = room
-        room.on('reconnecting', () => {
+        bindVoiceTransportEvents(room, () => {
           if (voiceCaptureRoom === room) {
             invalidateVoiceContext()
+            interruptVoicePlayback()
             invalidateMediaCaptures('Cloak media is reconnecting.')
           }
-        })
-        room.on('disconnected', () => {
-          if (voiceCaptureRoom === room) {
-            invalidateVoiceContext()
-            invalidateMediaCaptures('Cloak media disconnected.')
-          }
-        })
-        room.on('reconnected', () => {
+        }, () => {
           if (voiceCaptureRoom === room && voiceMedia?.scope === 'room') {
-            voiceCaptureGeneration++
+            if (!voiceContextReceiving) {
+              voiceCaptureGeneration++
+              voiceContextEpoch = {}
+              voiceContextReceiving = true
+            }
             voiceCaptureReady = true
-            voiceContextEpoch = {}
-            voiceContextReceiving = true
             voiceRuntime?.refreshContextRoster()
           }
         })
@@ -1898,20 +1903,32 @@ async function attachVoiceMedia(connection) {
   voiceRuntime?.refreshContextRoster()
   voiceContext?.publish()
   if (session.scope === 'room') {
+    const inputOwner = voiceInputOwner
     const speakerAllowed = (identity) => session === voiceMedia
       && voiceContextReceiving
+      && voiceCaptureRoom?.mediaConnected === true
       && voiceRuntime?.speakerAllowed(connection, identity) === true
-    // audio() includes tracks that subscribed while attach() was still in
-    // progress as well as tracks published later. Registering an `audio`
-    // listener here can miss those already-live tracks because SDK events are
-    // not replayed to listeners added after attach() returns.
-    try { await refreshAllowedVoiceSubscriptions(session, speakerAllowed) }
+    const receiver = createVoiceFrameReceiver(session, { releaseFrame: data => inputOwner.releaseFrame(data),
+      claimFrame: data => inputOwner.claimFrame(data),
+      readFromSource: (sourceId, read) => inputOwner.readFromSource(sourceId, read),
+      retireSourceHandoffs: sourceId => inputOwner.retireSourceHandoffs(sourceId) })
+    voiceReceiveFrames = receiver
+    // The public listener is installed before cycling all current eligible
+    // native participants, including peers whose frame-key install is pending.
+    // SDK false-subscribe synchronously ends its old tap; replacements/future
+    // taps therefore arrive on our listener, without the SDK's retained races.
+    try {
+      await refreshAllowedVoiceSubscriptions(session, speakerAllowed,
+        [...voiceCaptureRoom.remoteParticipants.values()].map(participant => participant.identity))
+    }
     catch (reason) { await detachVoiceMedia(); throw reason }
-    const inputOwner = voiceInputOwner
-    voiceReceiveTask = consumeVoiceFrames(observeVoiceInputFailure(session.audio(), inputOwner.failure), speakerAllowed,
+    voiceReceiveTask = consumeVoiceFrames(observeVoiceInputFailure(receiver, inputOwner.failure), speakerAllowed,
       (identity, pcm, timing) => spoolVoiceUtterance(session, connection, identity, pcm, bufferBudget, timing),
       { bufferBudget, inputOwner, speakerVersion: () => voiceRuntime?.speakerVersion,
         speakerEpoch: identity => voiceRuntime?.speakerEpoch(identity) ?? null,
+        isSpeakerMuted: identity => voiceRuntime?.speakerMuted(identity) === true,
+        enqueueControl: event => receiver.control(event),
+        muteObservedAt: sourceId => receiver.muteObservedAt(sourceId),
         streamVersion: () => voiceContextEpoch,
         registerInvalidation: callback => { voiceSpeakerInvalidation = callback } })
       .catch((reason) => {
@@ -2422,13 +2439,19 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
   speakerEpoch = () => null,
   registerInvalidation = null,
   now = () => Math.trunc(performance.timeOrigin + performance.now()),
+  isSpeakerMuted = () => false,
+  muteObservedAt = () => null,
+  enqueueControl = null,
+  setTimer = (operation, delay) => globalThis.setTimeout(operation, delay),
+  clearTimer = timer => globalThis.clearTimeout(timer),
 } = {}) {
   if (!frames || typeof frames[Symbol.asyncIterator] !== 'function'
       || typeof speakerAllowed !== 'function' || typeof onUtterance !== 'function'
       || !(bufferBudget instanceof PcmBufferBudget)
       || [speakerVersion, streamVersion, speakerEpoch].some(value => typeof value !== 'function')
       || registerInvalidation !== null && typeof registerInvalidation !== 'function'
-      || typeof now !== 'function') {
+      || [now, isSpeakerMuted, muteObservedAt, setTimer, clearTimer].some(value => typeof value !== 'function')
+      || enqueueControl !== null && typeof enqueueControl !== 'function') {
     throw new Error('Invalid Cloak voice frame consumer.')
   }
   // Roster revisions prune departed identities before processing another frame.
@@ -2437,10 +2460,18 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
   let version = speakerVersion()
   let stream = streamVersion()
   let receivedAt = 0
+  const clearMute = state => {
+    if (state.muteTimer !== null) clearTimer(state.muteTimer)
+    state.muteTimer = null
+    state.stopDrain?.()
+    state.stopDrain = null
+    state.muteVersion = {}
+  }
+  const discard = state => { clearMute(state); state.segmenter.discard() }
   const prune = () => {
     for (const [identity, state] of segmenters) {
       if (!state.invalid && speakerAllowed(identity)) continue
-      state.segmenter.discard()
+      discard(state)
       segmenters.delete(identity)
     }
   }
@@ -2461,11 +2492,63 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     }
     finally { bufferBudget.release(pcm.byteLength) }
   }
+  const scheduleMute = (identity, state, mutedAt = null) => {
+    if (!isSpeakerMuted(identity) || !state.segmenter.active || !enqueueControl || !state.nativeSourceId) {
+      if (state.muteTimer !== null || state.stopDrain || state.mutedAt !== null) clearMute(state)
+      state.mutedAt = null
+      return
+    }
+    clearMute(state)
+    state.mutedAt = muteObservedAt(state.sourceId) ?? mutedAt ?? state.mutedAt ?? now()
+    const remaining = (state.segmenter.trailingSilenceSamples - state.segmenter.active.silenceSamples)
+      * 1_000 / state.segmenter.sampleRate
+    state.muteDeadline = Math.max(state.mutedAt, state.lastReceivedAt) + remaining
+    const version = state.muteVersion
+    state.muteTimer = setTimer(() => {
+      state.muteTimer = null
+      enqueueControl({ kind: 'source_mute_deadline', identity, sourceId: state.sourceId, version })
+    }, Math.max(0, Math.ceil(state.muteDeadline - now())))
+    state.muteTimer?.unref?.()
+  }
   try {
   for await (const item of frames) {
     try {
     const identity = item?.identity
     if (!validString(identity)) throw new Error('Cloak voice delivered an invalid identity.')
+    if (item.kind === 'source_mute_changed' || item.kind === 'source_mute_deadline') {
+      const state = segmenters.get(identity)
+      if (!state || state.sourceId !== item.sourceId) continue
+      if (item.kind === 'source_mute_changed') scheduleMute(identity, state, item.receivedAt)
+      else if (item.version === state.muteVersion && isSpeakerMuted(identity) && !state.invalid
+          && streamVersion() === stream && speakerAllowed(identity) && state.segmenter.active) {
+        if (now() < state.muteDeadline) { scheduleMute(identity, state); continue }
+        if (inputOwner.sourceHasFrames(state.nativeSourceId)) {
+          state.stopDrain?.()
+          state.stopDrain = inputOwner.observeSourceDrain(state.nativeSourceId, () => {
+            state.stopDrain?.(); state.stopDrain = null
+            enqueueControl({ ...item })
+          })
+        } else {
+          clearMute(state)
+          receivedAt = now()
+          const pcm = state.segmenter.finish()
+          if (pcm) await consume(identity, state, pcm)
+        }
+      }
+      continue
+    }
+    if (item.kind === 'source_end') {
+      const state = segmenters.get(identity)
+      if (!state || state.sourceId !== item.sourceId) continue
+      segmenters.delete(identity)
+      clearMute(state)
+      if (!state.invalid && streamVersion() === stream && speakerAllowed(identity)) {
+        receivedAt = item.receivedAt
+        const pcm = state.segmenter.finish()
+        if (pcm) await consume(identity, state, pcm)
+      } else discard(state)
+      continue
+    }
     const metadata = inputOwner?.frameMetadata?.(item?.frame?.data)
     const nextStream = streamVersion()
     if (metadata && metadata.epoch !== nextStream) continue
@@ -2477,39 +2560,45 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
       throw new Error('Cloak voice receiver clock is invalid.')
     const nextVersion = speakerVersion()
     if (nextStream !== stream) {
-      for (const state of segmenters.values()) state.segmenter.discard()
+      for (const state of segmenters.values()) discard(state)
       segmenters.clear()
       stream = nextStream
     }
     if (nextVersion !== version) { prune(); version = nextVersion }
     else if (segmenters.get(identity)?.invalid) {
-      segmenters.get(identity).segmenter.discard()
+      discard(segmenters.get(identity))
       segmenters.delete(identity)
     }
     if (!speakerAllowed(identity)) {
-      segmenters.get(identity)?.segmenter.discard()
+      if (segmenters.has(identity)) discard(segmenters.get(identity))
       segmenters.delete(identity)
       continue
     }
     let state = segmenters.get(identity)
+    if (state && state.sourceId !== item.sourceId) {
+      throw new Error('Cloak voice source changed without its ordered completion fence.')
+    }
     if (!state) {
       if (segmenters.size >= 64) prune()
       if (segmenters.size >= 64) throw new Error('Cloak voice segmenter admission is full.')
-      state = { startedAt: receivedAt, segmenter: null }
+      state = { startedAt: receivedAt, segmenter: null, sourceId: item.sourceId,
+        nativeSourceId: metadata?.sourceId, lastReceivedAt: receivedAt,
+        muteTimer: null, stopDrain: null, mutedAt: null, muteVersion: {} }
       state.segmenter = new PcmUtteranceSegmenter({ bufferBudget,
         sourceFramesReserved: inputOwner !== null,
         onSpeechStarted: () => { state.startedAt = receivedAt },
       })
       segmenters.set(identity, state)
     }
+    state.lastReceivedAt = receivedAt
     for (const pcm of state.segmenter.push(item.frame)) {
       await consume(identity, state, pcm)
       if (state.invalid) break
     }
     if (state.invalid) {
-      state.segmenter.discard()
+      discard(state)
       segmenters.delete(identity)
-    }
+    } else scheduleMute(identity, state)
     } finally { inputOwner?.releaseFrame(item?.frame?.data) }
   }
   receivedAt = now()
@@ -2518,23 +2607,25 @@ export async function consumeVoiceFrames(frames, speakerAllowed, onUtterance, {
     if (!state.invalid && speakerAllowed(identity)) {
       const pcm = state.segmenter.finish()
       if (pcm) await consume(identity, state, pcm)
-    } else state.segmenter.discard()
+    } else discard(state)
   }
   } finally {
-    for (const state of segmenters.values()) state.segmenter.discard()
+    for (const state of segmenters.values()) discard(state)
     segmenters.clear()
     registerInvalidation?.(null)
   }
 }
 
-export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed) {
+export async function refreshAllowedVoiceSubscriptions(session, speakerAllowed, participantIdentities = []) {
   if (!session || !Array.isArray(session.installedIdentities)
       || !validString(session.identity) || typeof session.setSubscribed !== 'function'
-      || typeof speakerAllowed !== 'function') {
+      || typeof speakerAllowed !== 'function' || !Array.isArray(participantIdentities)
+      || participantIdentities.length > MAX_VOICE_PARTICIPANTS
+      || participantIdentities.some(identity => !validString(identity))) {
     throw new Error('Invalid Cloak voice subscription refresh.')
   }
   const failures = []
-  for (const identity of session.installedIdentities) {
+  for (const identity of new Set([...session.installedIdentities, ...participantIdentities])) {
     if (identity === session.identity || !speakerAllowed(identity)) continue
     // A participant can already have subscribed while VoiceMediaSession.attach
     // is wiring its receive callback. Re-subscribing the current authorized
@@ -4089,7 +4180,8 @@ export function createVoiceRuntime(activeClient, {
         if (!validString(participant?.userId)) throw new Error('Cloak returned an invalid voice context participant.')
         const identity = normalizedCloakId(participant.userId)
         if (identity !== normalizedCloakId(activeClient.user?.id ?? ''))
-          speakers.set(identity, current === contextConnection ? contextSpeakers.get(identity) ?? {} : {})
+          speakers.set(identity, { epoch: current === contextConnection ? contextSpeakers.get(identity)?.epoch ?? {} : {},
+            muted: participant.muted === true || participant.serverMuted === true })
       }
     }
     contextConnection = current
@@ -4302,8 +4394,9 @@ export function createVoiceRuntime(activeClient, {
     refreshContextRoster,
     get speakerVersion() { return speakerVersion },
     speakerEpoch(identity) {
-      return validString(identity) ? contextSpeakers.get(normalizedCloakId(identity)) ?? null : null
+      return validString(identity) ? contextSpeakers.get(normalizedCloakId(identity))?.epoch ?? null : null
     },
+    speakerMuted(identity) { return contextSpeakers.get(normalizedCloakId(identity))?.muted === true },
     speakerAllowed(target, participantUserId) {
       if (!target || !validString(target.serverId) || !validString(target.channelId)
           || !validString(participantUserId)) return false
@@ -4682,17 +4775,22 @@ async function handleVoice(command) {
       voiceRuntime?.manualLeave()
       await leaveVoiceSession(client)
     } else if (command.type === 'voice_play') {
-      if (!voiceMedia || voiceReceiveError) throw new Error('Cloak voice media is unavailable or its receive stream failed.')
+      if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
+        throw new Error('Cloak voice media is unavailable, disconnected or its receive stream failed.')
       const audioPath = await validateVoiceAudioPath(command.audioPath)
       // Synthesis and spool validation can outlive a manual move or auto-follow.
       // Bind playback to its source room with no await before starting the player.
       validateVoicePlaybackTarget(command, client.voiceConnection())
-      if (!voiceMedia) throw new Error('Cloak voice media is not attached.')
+      if (!voiceMediaReadiness(voiceMedia, voiceReceiveError, voiceCaptureRoom).mediaReady)
+        throw new Error('Cloak voice media is not attached and connected.')
       const generation = voicePlaybackInterlock.begin()
       const decoder = createOwnedFfmpegResource(audioPath)
       voiceDecoder = decoder
+      const playbackOwner = voiceNativeOwner
       let playbackError = null
-      try { await voiceMedia.player.play(decoder.resource) }
+      try {
+        await playAndDrainVoiceResource(voiceMedia.player, decoder.resource, playbackOwner)
+      }
       catch (reason) { playbackError = reason }
       try { decoder.stop(); await decoder.settled() }
       catch (cleanup) { throw new AggregateError(playbackError ? [playbackError, cleanup] : [cleanup], 'Cloak playback cleanup is unconfirmed.') }
@@ -4841,6 +4939,7 @@ async function start(raw) {
     enqueue: (operation) => voiceQueue.run(operation),
     onContextChanged: () => {
       voiceSpeakerInvalidation?.()
+      voiceReceiveFrames?.refreshMuteState(identity => voiceRuntime?.speakerMuted(identity) === true)
       voiceContext?.publish()
     },
     contextAccess: connection => mediaCommandAuthorized(activeClient, bindingRuntime, {
@@ -4851,6 +4950,7 @@ async function start(raw) {
     getConnection: () => activeClient.voiceConnection(),
     readSession: () => voiceSessionEnvelope(activeClient),
     allowed: connection => voiceContextReceiving
+      && voiceCaptureRoom?.mediaConnected === true
       && voiceRuntime?.contextTargetAllowed(connection) === true,
     emitEvent: emit,
   })

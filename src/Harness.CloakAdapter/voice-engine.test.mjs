@@ -3,9 +3,11 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
+import { EventEmitter } from 'node:events'
 import * as ffi from '@livekit/rtc-ffi-bindings'
 import { KeyProvider } from '@livekit/rtc-node'
-import { createHarnessVoiceEngine, createVoiceInputOwner, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure } from './voice-engine.mjs'
+import { VoicePlayer } from '@cloak-software/bot-sdk'
+import { bindVoiceTransportEvents, createHarnessVoiceEngine, createVoiceInputOwner, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure, playAndDrainVoiceResource } from './voice-engine.mjs'
 import { PcmBufferBudget } from './bridge.mjs'
 
 function fixture({ handle = 42n, failDisconnect = false, failConnect = false, response } = {}) {
@@ -201,7 +203,8 @@ test('stalled native consumer cannot grow beyond shared byte budget or turn over
   sources[0].controller.enqueue(makeFrame())
   await assert.rejects(owner.failure, reason => reason.resourceLimit === true)
   await assert.rejects(reader.read(), /receive stream failed/)
-  assert.equal(budget.retainedBytes, 1280)
+  // The errored web queue is unreachable after actual native cancellation.
+  assert.equal(budget.retainedBytes, 0)
   await owner.cleanup()
   owner.releaseJoinedFrames()
   assert.equal(budget.retainedBytes, 0)
@@ -284,4 +287,154 @@ test('actual pinned native input/source injection loads offline without opening 
   await owner.cleanup()
   owner.releaseJoinedFrames()
   assert.equal(budget.retainedBytes, 0)
+})
+
+test('healthy voice frames retain one failure subscription for the complete reader lifetime', async () => {
+  let subscriptions = 0, rejectFailure, returned = false
+  const failure = { then(resolve, reject) { subscriptions++; rejectFailure = reject } }
+  const frames = { [Symbol.asyncIterator]() { return {
+    next: async () => ({ done: false, value: 'frame' }),
+    return: async () => { returned = true; return { done: true } },
+  } } }
+  const observed = observeVoiceInputFailure(frames, failure)
+  for (let frame = 0; frame < 1_000; frame++) assert.equal((await observed.next()).value, 'frame')
+  assert.equal(subscriptions, 1)
+  rejectFailure(new Error('native failed after healthy traffic'))
+  await assert.rejects(observed.next(), /native failed after healthy traffic/)
+  assert.equal(returned, true)
+})
+
+test('normal native EOF retires reader admission while preserving its queued PCM', async () => {
+  const sources = []
+  class Source {
+    start(controller) { sources.push(controller) }
+    cancel() { assert.fail('the native EOS close already proves native teardown') }
+  }
+  const budget = new PcmBufferBudget()
+  const owner = createVoiceInputOwner(Source, budget)
+  for (let index = 0; index < 100; index++) {
+    const stream = new owner.AudioStream({}, { sampleRate: 16_000, numChannels: 1 })
+    const pcm = { data: new Int16Array(320), sampleRate: 16_000, channels: 1, samplesPerChannel: 320 }
+    const controller = sources[index]
+    controller.enqueue(pcm)
+    controller.close()
+    assert.equal(budget.retainedBytes, 640)
+    const reader = stream.getReader()
+    assert.equal((await reader.read()).value, pcm)
+    assert.equal((await reader.read()).done, true)
+    assert.equal(budget.retainedBytes, 640)
+    owner.releaseFrame(pcm.data)
+    reader.releaseLock()
+  }
+  await owner.cleanup()
+  owner.releaseJoinedFrames()
+  assert.equal(budget.retainedBytes, 0)
+})
+
+test('cancellation joins native teardown then releases queued frames while retaining pending read handoffs', async () => {
+  let releaseCancel
+  const fixture = inputFixture({ cancel: () => new Promise(resolve => { releaseCancel = resolve }) })
+  const reader = fixture.stream().getReader()
+  const first = fixture.makeFrame(), queued = fixture.makeFrame()
+  fixture.sources[0].controller.enqueue(first)
+  fixture.sources[0].controller.enqueue(queued)
+  const read = reader.read()
+  const canceled = reader.cancel()
+  assert.equal((await read).value, first)
+  while (!releaseCancel) await Promise.resolve()
+  assert.equal(fixture.budget.retainedBytes, 1_280)
+  releaseCancel()
+  await canceled
+  assert.equal(fixture.budget.retainedBytes, 640)
+  assert.equal(fixture.owner.frameMetadata(first.data).bytes, 640)
+  assert.throws(() => fixture.owner.frameMetadata(queued.data), /no native input reservation/)
+  fixture.owner.releaseFrame(first.data)
+  await fixture.owner.cleanup()
+  fixture.owner.releaseJoinedFrames()
+  assert.equal(fixture.budget.retainedBytes, 0)
+})
+
+test('native playback completion waits for the owned source queue after SDK frame capture ends', async () => {
+  const owner = createVoiceResourceOwner()
+  let releaseDrain, drainStarted
+  const drain = new Promise(resolve => { releaseDrain = resolve })
+  const started = new Promise(resolve => { drainStarted = resolve })
+  const source = { captureFrame: async () => {}, waitForPlayout: async () => { drainStarted(); await drain }, close: async () => {} }
+  owner.ownResource({ mediaConnected: true, disconnect: async () => {} }, 'room')
+  owner.ownResource(source, 'source')
+  const player = new VoicePlayer({ source, sampleRate: 48_000, channels: 1,
+    makeFrame: (data, sampleRate, channels, samplesPerChannel) => ({ data, sampleRate, channels, samplesPerChannel }) })
+  let sdkEnded = false, completed = false
+  player.on('end', () => { sdkEnded = true })
+  const resource = { pcm: { async *[Symbol.asyncIterator]() { yield new Int16Array(960) } }, sampleRate: 48_000, channels: 1 }
+  const work = playAndDrainVoiceResource(player, resource, owner).then(() => { completed = true })
+  await started
+  assert.equal(sdkEnded, true)
+  assert.equal(completed, false)
+  releaseDrain()
+  await work
+  assert.equal(completed, true)
+  await owner.cleanup()
+  await assert.rejects(owner.waitForPlayout(), /cannot prove playout settlement/)
+})
+
+test('owned playout fails when the public native connection state changes while queued audio drains', async () => {
+  const owner = createVoiceResourceOwner()
+  let nativeRoom, release, started
+  const draining = new Promise(resolve => { started = resolve })
+  const drained = new Promise(resolve => { release = resolve })
+  class Room {
+    constructor() { nativeRoom = this; this.connectionState = ffi.ConnectionState.CONN_CONNECTED }
+    async disconnect() {}
+  }
+  const injected = createHarnessVoiceEngine({ Room }, ffi, { ownResource: owner.ownResource })
+  const room = new injected.Room()
+  assert.equal(room.mediaConnected, true)
+  owner.ownResource({ waitForPlayout: async () => { started(); await drained }, close: async () => {} }, 'source')
+  const work = owner.waitForPlayout()
+  await draining
+  nativeRoom.connectionState = ffi.ConnectionState.CONN_DISCONNECTED
+  assert.equal(room.mediaConnected, false)
+  release()
+  await assert.rejects(work, /transport changed before playout/)
+  await owner.cleanup()
+})
+
+test('native receive failures retain simultaneous fallible source cleanup diagnosis', async () => {
+  const primary = new Error('native failure'), cleanup = new Error('source cleanup failure')
+  const frames = { [Symbol.asyncIterator]() { return {
+    next: async () => { throw primary }, return: async () => { throw cleanup },
+  } } }
+  await assert.rejects(observeVoiceInputFailure(frames, new Promise(() => {})).next(), error => {
+    assert.ok(error instanceof AggregateError)
+    assert.deepEqual(error.errors, [primary, cleanup])
+    return true
+  })
+})
+
+test('native event and public connection-state recovery work in either FFI event order', () => {
+  for (const reconnectedFirst of [false, true]) {
+    let native
+    class Room extends EventEmitter {
+      constructor() { super(); native = this; this.connectionState = ffi.ConnectionState.CONN_CONNECTED }
+    }
+    const injected = createHarnessVoiceEngine({ Room }, ffi)
+    const room = new injected.Room()
+    let ready = true, generations = 0
+    bindVoiceTransportEvents(room, () => { ready = false }, () => { if (!ready) generations++; ready = true })
+    // An authoritative reconnecting event may precede the enum update.
+    native.emit('reconnecting')
+    assert.equal(room.mediaConnected, false)
+    assert.equal(ready, false)
+    native.connectionState = ffi.ConnectionState.CONN_RECONNECTING
+    native.emit('connectionStateChanged', native.connectionState)
+    if (reconnectedFirst) native.emit('reconnected')
+    assert.equal(ready, false)
+    native.connectionState = ffi.ConnectionState.CONN_CONNECTED
+    native.emit('connectionStateChanged', native.connectionState)
+    assert.equal(ready, true)
+    if (!reconnectedFirst) native.emit('reconnected')
+    assert.equal(ready, true)
+    assert.equal(generations, 1)
+  }
 })

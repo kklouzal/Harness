@@ -164,6 +164,21 @@ SDK 0.6.1 selects the room's regional signaling URL from the server's join reply
 
 Current room membership and listening authorization are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and live-session authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
 
+Receive uses bounded, project-owned scheduling over the pinned SDK's public
+speaker taps. Each source has one pending read; idle speakers do not accumulate
+promise subscriptions for other speakers' frames. Native EOF retires reader
+admission separately from still-owned PCM, and a microphone replacement cannot
+join its fragments onto the previous source. A valid fragment can finish at
+source EOF. An authoritative mute can finish after the remaining normal silence
+interval and consumption of its queued frames; unmute cancels that completion.
+Ordinary network silence does not invent an end-of-utterance or synthetic PCM.
+
+Playback success waits for the owned native audio source's queue to drain after
+the player accepts its final frame. This establishes local playout settlement,
+not a receiver-audibility timestamp. Native reconnect/disconnect makes listening,
+capture and playback unavailable immediately; recovery requires the current
+room's actual connected state.
+
 Each voice binding has an optional **Only respond when agent name is spoken** checkbox. It is off by default. When enabled, speech is still transcribed for live context, but Harness starts an agent turn only when an allowed user's transcript contains the attached agent's configured name. Matching ignores case and requires the complete name at word boundaries: “Hey, Nova!” matches Nova, while “renovation” does not. The name can appear anywhere in the utterance and remains in the transcript. Harness uses the current agent name, so renaming the agent changes what activates it. Unmatched speech remains available in live context without creating a conversation turn or spoken response.
 
 ### Live voice context
