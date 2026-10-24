@@ -20,6 +20,8 @@ A speech provider can explicitly enable **Remove asterisks from speech text** wh
 This removes only ASCII asterisks from its outgoing speech request; other characters, native bracketed cues,
 and the stored message remain unchanged. See [speech settings](docs/media.md#speech).
 
+Background voice-follow roster polls wait outside Cloak's playback queue; membership changes stay ordered with playback. See [Channels](docs/channels.md#voice) for voice authorization and lifecycle behavior.
+
 ## Start with Docker Compose
 
 Use a Linux Docker host whose kernel permits the required Landlock confinement, Docker Compose, and a reachable compatible model endpoint. Run commands from the repository root. The example deliberately disables goal observation until its provider is configured; it does not change the Compose default.

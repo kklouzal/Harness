@@ -3885,6 +3885,7 @@ export function createVoiceRuntime(activeClient, {
   let scopes = []
   let scopeIndex = 0
   let presenceByScope = new Map()
+  const presenceRevisions = new Map()
   let signature = null
   let timer = null
   let workQueued = false
@@ -3982,9 +3983,7 @@ export function createVoiceRuntime(activeClient, {
     }
   }
 
-  const updateScopePresence = (scopeId) => {
-    const found = (targetsByScope.get(scopeId) ?? []).find((target) =>
-      voiceFollowTargetPresent(activeClient, target, userId)) ?? null
+  const updateScopePresence = (scopeId, found) => {
     presenceByScope.set(scopeId, found)
     if (suppressedTargetKey !== null) {
       const suppressed = targets.find((target) =>
@@ -3997,15 +3996,25 @@ export function createVoiceRuntime(activeClient, {
   const poll = async (isCurrent = () => true) => {
     if (!isCurrent()) return
     if (userId === null || scopes.length === 0) {
-      await reconcile(isCurrent)
+      await enqueue(() => reconcile(isCurrent))
       return
     }
     const scopeId = scopes[scopeIndex % scopes.length]
     scopeIndex = (scopeIndex + 1) % scopes.length
     await activeClient.refreshVoiceRoster(scopeId)
     if (!isCurrent()) return
-    updateScopePresence(scopeId)
-    await reconcile(isCurrent)
+    const found = (targetsByScope.get(scopeId) ?? []).find((target) =>
+      voiceFollowTargetPresent(activeClient, target, userId)) ?? null
+    const observedPresenceRevision = presenceRevisions.get(scopeId)
+    // Roster I/O must not hold playback behind the SDK's network/cursor queue.
+    // Only its current snapshot and membership changes share the media queue.
+    await enqueue(async () => {
+      if (!isCurrent()) return
+      // Live membership events can arrive while playback delays this apply.
+      if (observedPresenceRevision === presenceRevisions.get(scopeId))
+        updateScopePresence(scopeId, found)
+      await reconcile(isCurrent)
+    })
   }
 
   const queueWork = (operation) => {
@@ -4015,7 +4024,7 @@ export function createVoiceRuntime(activeClient, {
     const isCurrent = () => !stopped && connected
       && generation === transportGeneration
     queuedWork = Promise.resolve().then(() => isCurrent()
-      ? enqueue(() => operation(isCurrent)) : undefined)
+      ? operation(isCurrent) : undefined)
       .catch((reason) => { if (isCurrent()) onError(reason) })
       .finally(() => {
         workQueued = false
@@ -4034,7 +4043,7 @@ export function createVoiceRuntime(activeClient, {
     }
     return queueWork(poll)
   }
-  const queueReconcile = () => queueWork(reconcile)
+  const queueReconcile = () => queueWork((isCurrent) => enqueue(() => reconcile(isCurrent)))
 
   return {
     configure(command) {
@@ -4053,6 +4062,7 @@ export function createVoiceRuntime(activeClient, {
       ])
       if (signature === nextSignature) return false
       transportGeneration++
+      presenceRevisions.clear()
       const sameUser = normalizedUserId === nextNormalizedUserId
       const priorPresence = presenceByScope
       const priorSuppressedTargetKey = suppressedTargetKey
@@ -4112,6 +4122,7 @@ export function createVoiceRuntime(activeClient, {
         (target) => target.conversationId === participant.channelId)
       if (matching.length === 1) {
         const [target] = matching
+        presenceRevisions.set(target.scopeId, {})
         presenceByScope.set(target.scopeId, target)
         if (voiceFollowTargetKey(target) === suppressedTargetKey)
           suppressedTargetKey = null
@@ -4132,6 +4143,7 @@ export function createVoiceRuntime(activeClient, {
       // server-scoped roster refresh determine which presence actually changed.
       if (matching.length === 1) {
         const [target] = matching
+        presenceRevisions.set(target.scopeId, {})
         if (targetIsPresent(target)) presenceByScope.set(target.scopeId, null)
         if (voiceFollowTargetKey(target) === suppressedTargetKey)
           suppressedTargetKey = null
@@ -4150,8 +4162,9 @@ export function createVoiceRuntime(activeClient, {
     manualLeave() {
       const currentTarget = targetForConnection(activeClient.voiceConnection())
       const observedTarget = currentTarget ?? presentTarget()
-      suppressedTargetKey = observedTarget && targetIsPresent(observedTarget)
-        ? voiceFollowTargetKey(observedTarget) : null
+      // A pending roster refresh may not have established presence yet. A
+      // manual leave still overrides following back into the actual room.
+      suppressedTargetKey = observedTarget ? voiceFollowTargetKey(observedTarget) : null
       ownsSession = false
       sessionTarget = null
     },

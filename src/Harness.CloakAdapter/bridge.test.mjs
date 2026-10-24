@@ -1919,6 +1919,231 @@ test('voice follower stays inert before ready and resumes one poll after reconne
   runtime.stop()
 })
 
+test('a slow voice roster refresh does not hold queued playback or start parallel polls', async () => {
+  const clock = fakeTimers()
+  const queue = createBoundedSerialQueue(16)
+  let releaseRefresh
+  const refreshGate = new Promise((resolve) => { releaseRefresh = resolve })
+  let refreshes = 0
+  let played = false
+  const runtime = createVoiceRuntime({
+    voiceConnection: () => ({ serverId: 'server', channelId: 'voice' }),
+    voiceRoster: () => [{ userId: 'target-id' }],
+    refreshVoiceRoster: async () => { refreshes++; await refreshGate },
+  }, {
+    enqueue: (operation) => queue.run(operation),
+    onError: (reason) => { throw reason },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }] })
+  runtime.initialReady()
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(refreshes, 1)
+    runtime.pollNow()
+    runtime.pollNow()
+    const playback = queue.run(() => { played = true })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(played, true, 'playback must start before the roster request settles')
+    assert.equal(refreshes, 1)
+    releaseRefresh()
+    await playback
+    await runtime.settled()
+    assert.deepEqual(clock.active().map((timer) => timer.delay), [0])
+  } finally {
+    releaseRefresh()
+    runtime.stop()
+    await runtime.settled()
+    await queue.settled()
+  }
+})
+
+test('manual leave during the first roster refresh prevents immediate refollow', async () => {
+  const clock = fakeTimers()
+  const queue = createBoundedSerialQueue(16)
+  let connection = { serverId: 'server', channelId: 'voice' }
+  let releaseRefresh
+  const refreshGate = new Promise((resolve) => { releaseRefresh = resolve })
+  let joins = 0
+  const runtime = createVoiceRuntime({
+    voiceConnection: () => connection,
+    voiceRoster: () => [{ userId: 'target-id' }],
+    refreshVoiceRoster: async () => { await refreshGate },
+  }, {
+    enqueue: (operation) => queue.run(operation),
+    join: async () => { joins++ },
+    onError: (reason) => { throw reason },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }] })
+  runtime.initialReady()
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    let left = false
+    const manualLeave = queue.run(() => {
+      runtime.manualLeave()
+      connection = null
+      left = true
+    })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(left, true)
+    releaseRefresh()
+    await manualLeave
+    await runtime.settled()
+    assert.equal(joins, 0)
+    assert.equal(connection, null)
+  } finally {
+    releaseRefresh()
+    runtime.stop()
+    await runtime.settled()
+    await queue.settled()
+  }
+})
+
+test('queued roster application preserves a newer live voice leave', async () => {
+  const clock = fakeTimers()
+  const queue = createBoundedSerialQueue(16)
+  let releasePlayback
+  const playbackGate = new Promise((resolve) => { releasePlayback = resolve })
+  const playback = queue.run(() => playbackGate)
+  let roster = [{ userId: 'target-id' }]
+  let refreshes = 0
+  let joins = 0
+  const runtime = createVoiceRuntime({
+    voiceConnection: () => null,
+    voiceRoster: () => roster,
+    refreshVoiceRoster: async () => { refreshes++ },
+  }, {
+    enqueue: (operation) => queue.run(operation),
+    join: async () => { joins++ },
+    onError: (reason) => { throw reason },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }] })
+  runtime.initialReady()
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(refreshes, 1)
+    roster = []
+    assert.equal(runtime.voiceLeave({ userId: 'target-id', channelId: 'voice' }), true)
+    releasePlayback()
+    await playback
+    await runtime.settled()
+    assert.equal(joins, 0)
+  } finally {
+    releasePlayback()
+    runtime.stop()
+    await runtime.settled()
+    await queue.settled()
+  }
+})
+
+test('a live event in another scope preserves the current scoped roster result', async () => {
+  const clock = fakeTimers()
+  const queue = createBoundedSerialQueue(16)
+  const rosters = new Map([['voice-a', [{ userId: 'target-id' }]], ['voice-b', []]])
+  let connection = null
+  let releasePlayback
+  const playbackGate = new Promise((resolve) => { releasePlayback = resolve })
+  const joins = []
+  let leaves = 0
+  const runtime = createVoiceRuntime({
+    voiceConnection: () => connection,
+    voiceRoster: (channelId) => rosters.get(channelId) ?? [],
+    refreshVoiceRoster: async () => {},
+  }, {
+    enqueue: (operation) => queue.run(operation),
+    join: async (target) => {
+      joins.push(target)
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+    },
+    leave: async () => { leaves++; connection = null },
+    repair: async () => {},
+    onError: (reason) => { throw reason },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [
+      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] },
+      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+    ] })
+  runtime.initialReady()
+  try {
+    await runtime.settled()
+    await runtime.pollNow()
+    assert.equal(connection?.channelId, 'voice-a')
+    const playback = queue.run(() => playbackGate)
+    rosters.set('voice-a', [])
+    const poll = runtime.pollNow()
+    await new Promise((resolve) => setImmediate(resolve))
+    rosters.set('voice-b', [{ userId: 'target-id' }])
+    assert.equal(runtime.voiceJoin({ userId: 'target-id', channelId: 'voice-b' }), true)
+    releasePlayback()
+    await playback
+    await poll
+    assert.equal(leaves, 1)
+    assert.deepEqual(joins, [
+      { scopeId: 'server-a', conversationId: 'voice-a' },
+      { scopeId: 'server-b', conversationId: 'voice-b' },
+    ])
+    assert.equal(connection?.channelId, 'voice-b')
+  } finally {
+    releasePlayback()
+    runtime.stop()
+    await runtime.settled()
+    await queue.settled()
+  }
+})
+
+test('configuration replacement discards an in-flight roster result before membership changes', async () => {
+  const clock = fakeTimers()
+  const queue = createBoundedSerialQueue(16)
+  let connection = null
+  let releaseRefresh
+  const refreshGate = new Promise((resolve) => { releaseRefresh = resolve })
+  const refreshes = []
+  const joins = []
+  const runtime = createVoiceRuntime({
+    voiceConnection: () => connection,
+    voiceRoster: () => [{ userId: 'target-id' }],
+    refreshVoiceRoster: async (scopeId) => {
+      refreshes.push(scopeId)
+      if (scopeId === 'old-server') await refreshGate
+    },
+  }, {
+    enqueue: (operation) => queue.run(operation),
+    join: async (target) => {
+      joins.push(target)
+      connection = { serverId: target.scopeId, channelId: target.conversationId }
+    },
+    onError: (reason) => { throw reason },
+    setTimer: clock.setTimer, clearTimer: clock.clearTimer,
+  })
+  runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+    targets: [{ scopeId: 'old-server', conversationId: 'old-voice', allowedSpeakerIds: [] }] })
+  runtime.initialReady()
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
+      targets: [{ scopeId: 'new-server', conversationId: 'new-voice', allowedSpeakerIds: [] }] })
+    releaseRefresh()
+    await runtime.settled()
+    assert.deepEqual(joins, [])
+    clock.fire()
+    await runtime.settled()
+    assert.deepEqual(refreshes, ['old-server', 'new-server'])
+    assert.deepEqual(joins, [{ scopeId: 'new-server', conversationId: 'new-voice' }])
+  } finally {
+    releaseRefresh()
+    runtime.stop()
+    await runtime.settled()
+    await queue.settled()
+  }
+})
+
 test('voice configuration replacement reconciles a join completed by stale work', async () => {
   const clock = fakeTimers()
   let connection = null
