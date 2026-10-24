@@ -380,6 +380,137 @@ public sealed class RunWorkerWakeSignalTests
 
 public sealed partial class RunWorkerPostgreSqlTests
 {
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task TerminalAnswerCommitWakesVoiceWithDurableOutput(bool inline)
+    {
+        var fixture = await CreateFixture();
+        using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+        using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+        Exception? primary = null;
+        try
+        {
+            if (inline) await ConfigureCodexProvider(fixture);
+            var executor = new DelegateTurnExecutor(async (_, _, token) =>
+            {
+                Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, token));
+                return new HarnessTurnResult(inline ? "voice-thread" : null,
+                    inline ? "voice-turn" : null, "Durable voice answer", null, [],
+                    new HarnessTurnUsage(100, 3, null), HarnessFinishReason.Completed);
+            });
+            var claim = Assert.IsType<RunWorker.RunClaim>(await RunWorker.ClaimAsync(fixture.ConnectionString));
+            await ExecuteClaimedRunAsync(fixture.ConnectionString, null, Workspace(fixture), null, claim,
+                cancellationToken: deadline.Token, providerTurnExecutor: executor,
+                providerPromptMetrics: new RuntimeStatusPromptMetrics(),
+                runtimeSettingsAccessor: new StaticRuntimeSettingsAccessor(10),
+                providerCapabilities: inline
+                    ? ProviderCapabilities.NativeContinuation | ProviderCapabilities.InlineToolExecution
+                    : ProviderCapabilities.DeferredToolExecution,
+                voiceOutboxWakeSignal: voiceWake);
+            Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, deadline.Token));
+            // A fresh connection must already see both halves of the same commit.
+            var durable = await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId);
+            Assert.Equal("succeeded", durable.Status);
+            Assert.Contains("Durable voice answer", durable.Messages);
+            Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, deadline.Token));
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            try { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Terminal wake test and fixture cleanup failed.", primary, cleanup); }
+        }
+    }
+
+    [PostgreSqlTheory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task FailureAndStartupRecoveryWakeVoiceOnlyAfterTerminalCommit(bool recovery)
+    {
+        var fixture = await CreateFixture();
+        using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+        Exception? primary = null;
+        try
+        {
+            await RunWorker.ClaimAsync(fixture.ConnectionString);
+            if (recovery)
+                await RunWorker.FailInterruptedRunsAsync(fixture.ConnectionString, voiceOutboxWakeSignal: voiceWake);
+            else
+                await RunWorker.MarkFailedAsync(fixture.ConnectionString, fixture.RunId, "failed",
+                    voiceOutboxWakeSignal: voiceWake);
+            Assert.True(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+            Assert.Equal("failed", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+            Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            try { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Failure wake test and fixture cleanup failed.", primary, cleanup); }
+        }
+    }
+
+    [PostgreSqlFact]
+    public async Task RolledBackTerminalCommitDoesNotWakeVoice()
+    {
+        var fixture = await CreateFixture();
+        using var voiceWake = new ChannelVoiceOutboxWakeSignal();
+        var triggerName = $"voice_commit_{Guid.NewGuid():N}";
+        NpgsqlConnection? setup = null;
+        Exception? primary = null;
+        try
+        {
+            setup = new NpgsqlConnection(fixture.ConnectionString);
+            await setup.OpenAsync();
+            await RunWorker.ClaimAsync(fixture.ConnectionString);
+            await using (var install = new NpgsqlCommand($"""
+                CREATE FUNCTION pg_temp.{triggerName}() RETURNS trigger LANGUAGE plpgsql AS $$
+                BEGIN RAISE EXCEPTION 'injected terminal commit failure'; END $$;
+                CREATE CONSTRAINT TRIGGER {triggerName} AFTER UPDATE ON runs
+                DEFERRABLE INITIALLY DEFERRED FOR EACH ROW
+                WHEN (NEW.id = '{fixture.RunId:D}'::uuid AND NEW.status = 'failed')
+                EXECUTE FUNCTION pg_temp.{triggerName}();
+                """, setup))
+                await install.ExecuteNonQueryAsync();
+            var failure = await Assert.ThrowsAsync<PostgresException>(() => RunWorker.MarkFailedAsync(
+                fixture.ConnectionString, fixture.RunId, "failed", voiceOutboxWakeSignal: voiceWake));
+            Assert.Equal("injected terminal commit failure", failure.MessageText);
+            Assert.False(await voiceWake.WaitAsync(TimeSpan.Zero, CancellationToken.None));
+            Assert.Equal("running", (await ReadState(fixture.ConnectionString, fixture.RunId, fixture.ConversationId)).Status);
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            var failures = new List<Exception>();
+            try
+            {
+                if (setup?.State == System.Data.ConnectionState.Open)
+                {
+                    await using var remove = new NpgsqlCommand($"DROP TRIGGER IF EXISTS {triggerName} ON runs", setup);
+                    await remove.ExecuteNonQueryAsync();
+                }
+            }
+            catch (Exception failure) { failures.Add(failure); }
+            var setupRetired = setup is null;
+            if (setup is not null)
+            {
+                try { await setup.DisposeAsync(); setupRetired = true; }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            if (setupRetired)
+            {
+                try { await PostgresTestSupport.DeleteUsers(fixture.ConnectionString, fixture.UserId); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            if (failures.Count > 0)
+                throw new AggregateException("Terminal rollback test or fixture retirement failed; unretired connection rows remain held.",
+                    primary is null ? failures : [primary, .. failures]);
+        }
+    }
+
     [PostgreSqlFact]
     public async Task InitializationCreatesQueueClaimOrderIndex()
     {
@@ -6424,7 +6555,8 @@ public sealed partial class RunWorkerPostgreSqlTests
         TimeProvider? timeProvider = null,
         ConversationWakeStore? conversationWakeStore = null,
         AssistantAttachmentService? assistantAttachments = null,
-        ICloakToolService? cloakTools = null)
+        ICloakToolService? cloakTools = null,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
     {
         if (claim.ProviderType is ProviderTypes.LlamaCpp or ProviderTypes.Vllm)
             claim = claim with { ProviderConfigurationJson = ThinkingTestConfiguration.WithBooleanControl(claim.ProviderConfigurationJson) };
@@ -6466,7 +6598,8 @@ public sealed partial class RunWorkerPostgreSqlTests
             execRuntime, null, runtimeContextStatusService, providerRuntimeSystemMessage,
             cronJobStore, providerRegistry, cronJobWakeSignal, timeProvider,
             conversationWakeStore: conversationWakeStore,
-            assistantAttachments: assistantAttachments, cloakTools: cloakTools);
+            assistantAttachments: assistantAttachments, cloakTools: cloakTools,
+            voiceOutboxWakeSignal: voiceOutboxWakeSignal);
     }
 
     private sealed class RecordingExecRuntime(WorkspaceSettings workspaces) : IExecRuntime

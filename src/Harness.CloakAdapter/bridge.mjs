@@ -86,6 +86,7 @@ let inputStarted = false
 const sendQueue = createBoundedSerialQueue(64)
 const voiceQueue = createBoundedSerialQueue(16)
 const voiceStatusQueue = createBoundedSerialQueue(16)
+const playbackStatusQueue = createBoundedSerialQueue(16)
 let quiescing = null
 let shutdownTask = null
 let credentialToRedact = null
@@ -1624,6 +1625,9 @@ export function validateVoiceCommand(command) {
       || !['voice_status', 'voice_join', 'voice_leave', 'voice_play'].includes(command.type)) {
     throw new Error('Invalid Cloak voice command.')
   }
+  if (Object.hasOwn(command, 'refreshRoster')
+      && (command.type !== 'voice_status' || typeof command.refreshRoster !== 'boolean'))
+    throw new Error('Invalid Cloak voice roster refresh setting.')
   if (command.type === 'voice_join') {
     if (!validString(command.scopeId) || !validString(command.conversationId))
       throw new Error('Invalid Cloak voice target.')
@@ -1636,6 +1640,37 @@ export function validateVoiceCommand(command) {
     throw new Error('Unexpected Cloak voice target.')
   }
   return command
+}
+
+export async function prepareVoiceStatus(activeClient, command, mediaAttached, attachMedia) {
+  const current = activeClient.voiceConnection()
+  if (!current) return
+  if (!mediaAttached) await attachMedia(current)
+  // Playback needs current local readiness, not a network roster. Cold media
+  // recovery retains the existing attachment and fresh-roster path.
+  if (command.refreshRoster !== false || !mediaAttached)
+    await activeClient.refreshVoiceRoster(current.serverId)
+}
+
+export function enqueueVoiceStatus(command, hasMedia, handle,
+  statusQueue = voiceStatusQueue, mediaQueue = voiceQueue,
+  readinessQueue = playbackStatusQueue) {
+  const run = () => handle(command)
+  if (command.refreshRoster === false) {
+    if (!hasMedia()) return mediaQueue.run(run)
+    // Only local snapshots occupy this queue. If media disappeared, release
+    // the queue before waiting for serialized cold recovery elsewhere.
+    return readinessQueue.run(async () => {
+      if (!hasMedia()) return false
+      await run()
+      return true
+    }).then((handled) => handled ? undefined : mediaQueue.run(run))
+  }
+  // A queued readiness read can outlive the media it observed at admission.
+  // Recheck before dispatch so cold attachment remains a membership operation.
+  return hasMedia()
+    ? statusQueue.run(() => hasMedia() ? run() : mediaQueue.run(run))
+    : mediaQueue.run(run)
 }
 
 export function validateVoicePlaybackTarget(command, connection) {
@@ -4473,14 +4508,10 @@ async function handleVoice(command) {
       voiceRuntime?.manualJoin()
       await ensureVoiceSession(client, command)
     } else if (command.type === 'voice_status') {
-      const current = client.voiceConnection()
-      if (current) {
-        if (!voiceMedia) {
-          try { await attachVoiceMedia(current) }
-          catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
-        }
-        await client.refreshVoiceRoster(current.serverId)
-      }
+      await prepareVoiceStatus(client, command, voiceMedia !== null, async (current) => {
+        try { await attachVoiceMedia(current) }
+        catch (reason) { emit({ type: 'error', error: safeError(reason) }) }
+      })
     } else if (command.type === 'voice_leave') {
       voiceRuntime?.manualLeave()
       await leaveVoiceSession(client)
@@ -4551,7 +4582,7 @@ function quiesce() {
   if (quiescing) return quiescing
   const runtimes = [bindingRuntime, voiceRuntime, forumRuntime].filter(Boolean)
   for (const runtime of runtimes) runtime.stop()
-  for (const queue of [sendQueue, voiceQueue, voiceStatusQueue]) queue.close()
+  for (const queue of [sendQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
   const activeClient = client
   mediaCommandRuntime?.close()
   invalidateMediaCaptures('Cloak account is shutting down.')
@@ -4562,7 +4593,7 @@ function quiesce() {
     // keystore through completion; queued work is explicitly not dispatched.
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
-      sendQueue.settled(), voiceQueue.settled(), voiceStatusQueue.settled(),
+      sendQueue.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
       mediaCommandRuntime?.settled(),
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
@@ -5287,7 +5318,7 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       // the audio pump, so status remains inspectable during a long track. A
       // Media repair is serialized; read-only status stays bounded independently
       // so it remains inspectable while an admitted track is playing.
-      void (voiceMedia ? voiceStatusQueue : voiceQueue).run(() => handleVoice(value)).catch((reason) => emit({
+      void enqueueVoiceStatus(value, () => voiceMedia !== null, handleVoice).catch((reason) => emit({
         type: 'voice_result', operationId: safeCorrelationId(value?.operationId),
         succeeded: false, error: safeError(reason),
       }))

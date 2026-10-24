@@ -1763,6 +1763,10 @@ internal sealed class CloakBridgeProcess(
         CancellationToken cancellationToken) =>
         VoiceOperationAsync("voice_status", null, cancellationToken);
 
+    internal Task<ChannelVoiceSession> ReadPlaybackSessionAsync(
+        CancellationToken cancellationToken) =>
+        VoiceOperationAsync("voice_status", null, cancellationToken, refreshRoster: false);
+
     internal Task<ChannelVoiceSession> JoinVoiceAsync(
         ChannelVoiceTarget target,
         CancellationToken cancellationToken) =>
@@ -1783,7 +1787,8 @@ internal sealed class CloakBridgeProcess(
         string type,
         ChannelVoiceTarget? target,
         CancellationToken cancellationToken,
-        CloakSpoolOwnership.Lease? spool = null)
+        CloakSpoolOwnership.Lease? spool = null,
+        bool refreshRoster = true)
     {
         var audioPath = spool?.Path;
         var callerCancellation = cancellationToken;
@@ -1806,14 +1811,16 @@ internal sealed class CloakBridgeProcess(
                     throw new ChannelAuthenticationUnavailableException("The Cloak voice bridge is stopped or has too many unresolved operations.");
                 _pendingVoice.Add(operationId, completion);
             }
-            await WriteAsync(new
+            var command = new Dictionary<string, object?>
             {
-                type,
-                operationId,
-                scopeId = target?.ScopeId,
-                conversationId = target?.ConversationId,
-                audioPath
-            }, cancellationToken, beforeWrite: () =>
+                ["type"] = type,
+                ["operationId"] = operationId,
+                ["scopeId"] = target?.ScopeId,
+                ["conversationId"] = target?.ConversationId,
+                ["audioPath"] = audioPath
+            };
+            if (type == "voice_status") command["refreshRoster"] = refreshRoster;
+            await WriteAsync(command, cancellationToken, beforeWrite: () =>
             {
                 if (audioPath is not null) _pendingSpools.Add(operationId, [audioPath]);
                 dispatched = true;

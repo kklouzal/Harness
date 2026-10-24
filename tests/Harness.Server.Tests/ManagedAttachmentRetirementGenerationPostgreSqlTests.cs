@@ -138,7 +138,8 @@ public sealed class ManagedAttachmentRetirementGenerationPostgreSqlTests
     {
         internal ChannelInboundReceipt Receipt => receipt;
         internal ChannelInboxStore Store { get; } = new(new ConfigurationBuilder().AddInMemoryCollection(
-            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build(), new ChannelTransportWakeSignal());
+            new Dictionary<string, string?> { ["ConnectionStrings:Postgres"] = connectionString }).Build(),
+            new ChannelInboxWakeSignal(), new ChannelTransportWakeSignal());
 
         internal static async Task<Fixture> CreateAsync()
         {

@@ -22,6 +22,8 @@ and the stored message remain unchanged. See [speech settings](docs/media.md#spe
 
 Background voice-follow roster polls wait outside Cloak's playback queue; membership changes stay ordered with playback. See [Channels](docs/channels.md#voice) for voice authorization and lifecycle behavior.
 
+Ready voice replies use a local playback-readiness check and wake delivery after the reply commits. Independent inbox, text and voice wake signals prevent one worker from consuming another worker's notification; durable reconciliation and current-room checks remain in place.
+
 ## Start with Docker Compose
 
 Use a Linux Docker host whose kernel permits the required Landlock confinement, Docker Compose, and a reachable compatible model endpoint. Run commands from the repository root. The example deliberately disables goal observation until its provider is configured; it does not change the Compose default.

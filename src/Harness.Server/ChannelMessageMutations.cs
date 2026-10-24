@@ -9,7 +9,7 @@ internal sealed class ChannelMessageMutationService(
     RunCancellationCoordinator cancellationCoordinator,
     RunSteeringCoordinator steeringCoordinator,
     RunWorkerWakeSignal runWakeSignal,
-    ChannelTransportWakeSignal inboxWakeSignal,
+    ChannelInboxWakeSignal inboxWakeSignal,
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     ChannelAttachmentIngressService attachmentIngress,

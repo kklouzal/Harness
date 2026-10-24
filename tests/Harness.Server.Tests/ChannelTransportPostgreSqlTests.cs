@@ -11,6 +11,79 @@ namespace Harness.Server.Tests;
 public sealed partial class ChannelTransportPostgreSqlTests
 {
     [PostgreSqlFact]
+    public async Task InboxAndTextDeliveryWakesAreIndependentAndRepliesWakeBothQueues()
+    {
+        var connectionString = PostgreSqlFactAttribute.ConnectionString!;
+        var owner = await DatabaseInitializer.InitializeAsync(PostgresTestSupport.Configuration(
+            connectionString, $"channel-wakes-{Guid.NewGuid():N}", "Channel wakes"));
+        DatabaseApplicationFactory? factory = null;
+        HttpClient? client = null;
+        Exception? primary = null;
+        try
+        {
+            factory = new DatabaseApplicationFactory(connectionString, owner);
+            client = factory.CreateClient();
+            var conversation = await PostgresTestSupport.CreateConversation(client);
+            var accountId = Guid.NewGuid();
+            await InsertRoutingAsync(connectionString, owner.Id, accountId, Guid.NewGuid(),
+                conversation.AgentId, conversation.Id);
+            var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
+            var inboxWake = factory.Services.GetRequiredService<ChannelInboxWakeSignal>();
+            var outboxWake = factory.Services.GetRequiredService<ChannelTransportWakeSignal>();
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+            var waits = new List<Task>(3);
+            Exception? waitFailure = null;
+            try
+            {
+                // Park the other consumer first: a receive must wake the inbox,
+                // not whichever unrelated semaphore waiter arrived first.
+                var deliveryWait = outboxWake.WaitAsync(TimeSpan.FromHours(1), deadline.Token);
+                waits.Add(deliveryWait);
+                var inboxWait = inboxWake.WaitAsync(TimeSpan.FromHours(1), deadline.Token);
+                waits.Add(inboxWait);
+                var account = new ChannelAccountContext(accountId, owner.Id, CloakChannelAdapter.Type,
+                    JsonSerializer.SerializeToElement(new { }));
+                await inbox.ReceiveAsync(account, Envelope("wake-message", "allowed", "hello"), deadline.Token);
+                Assert.True(await inboxWait);
+                Assert.False(deliveryWait.IsCompleted);
+                var receipt = Require(await inbox.ClaimAsync(deadline.Token));
+                inboxWait = inboxWake.WaitAsync(TimeSpan.FromHours(1), deadline.Token);
+                waits.Add(inboxWait);
+                Assert.True(await inbox.FinishWithResponseAsync(receipt, "ignored", "test_reply", "reply", deadline.Token));
+                Assert.True(await inboxWait);
+                Assert.True(await deliveryWait);
+                Assert.Equal(1L, await ScalarAsync<long>(connectionString,
+                    "SELECT count(*) FROM channel_outbox WHERE source_event_id=@id AND content='reply'", receipt.Id));
+                Assert.False(await inboxWake.WaitAsync(TimeSpan.Zero, deadline.Token));
+                Assert.False(await outboxWake.WaitAsync(TimeSpan.Zero, deadline.Token));
+            }
+            catch (Exception failure) { waitFailure = failure; throw; }
+            finally { await OwnedTaskSettlement.CancelAndJoinAsync(deadline, waits, waitFailure); }
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            var failures = new List<Exception>();
+            try { client?.Dispose(); }
+            catch (Exception failure) { failures.Add(failure); }
+            var hostRetired = factory is null;
+            if (factory is not null)
+            {
+                try { await factory.DisposeAsync(); hostRetired = true; }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            if (hostRetired)
+            {
+                try { await PostgresTestSupport.DeleteUsers(connectionString, owner.Id); }
+                catch (Exception failure) { failures.Add(failure); }
+            }
+            if (failures.Count > 0)
+                throw new AggregateException("Channel wake test or fixture cleanup failed; unretired host rows remain held.",
+                    primary is null ? failures : [primary, .. failures]);
+        }
+    }
+
+    [PostgreSqlFact]
     public async Task SlowOutboxRouteDoesNotBlockOtherRoutesOrAllowSameRouteOvertaking()
     {
         var connectionString = PostgreSqlFactAttribute.ConnectionString!;
@@ -1047,7 +1120,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -1405,7 +1478,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -1625,7 +1698,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -1792,7 +1865,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
 
             var inbox = factory.Services.GetRequiredService<ChannelInboxStore>();
             var outbox = factory.Services.GetRequiredService<ChannelOutboxStore>();
-            var wake = factory.Services.GetRequiredService<ChannelTransportWakeSignal>();
+            var wake = factory.Services.GetRequiredService<ChannelInboxWakeSignal>();
             var worker = new ChannelInboxWorker(
                 inbox,
                 factory.Services.GetRequiredService<ChannelSubconversationRouter>(),
@@ -2005,7 +2078,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -2067,7 +2140,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -2166,7 +2239,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -2267,7 +2340,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
                 factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
                 factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
                 factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-                factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+                factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
                 factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
                 factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),
@@ -3428,7 +3501,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
         factory.Services.GetRequiredService<ConversationTurnAdmissionService>(),
         factory.Services.GetRequiredService<RunWorkerWakeSignal>(),
         factory.Services.GetRequiredService<AssistantDeltaBroadcaster>(),
-        factory.Services.GetRequiredService<ChannelTransportWakeSignal>(),
+        factory.Services.GetRequiredService<ChannelInboxWakeSignal>(),
         factory.Services.GetRequiredService<ChannelTypingWakeSignal>(),
         factory.Services.GetRequiredService<ChannelActivityWakeSignal>(),
         factory.Services.GetRequiredService<DatabaseInitializationReadiness>(),

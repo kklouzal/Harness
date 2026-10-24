@@ -243,6 +243,58 @@ public sealed partial class CloakBridgeLifecycleTests(CloakSupervisorFixture nat
         }
     }
 
+    [Fact]
+    public async Task PlaybackReadinessUsesSnapshotWireWhilePublicStatusRequestsFreshRoster()
+    {
+        var root = Directory.CreateTempSubdirectory("harness-cloak-playback-status-").FullName;
+        const string script = """
+            const readline = require('node:readline');
+            const fs = require('node:fs');
+            readline.createInterface({input:process.stdin}).on('line', line => {
+              const c = JSON.parse(line);
+              if (c.type === 'stop') process.exit(0);
+              if (c.type === 'voice_status') {
+                fs.appendFileSync('voice-status-requests.jsonl', JSON.stringify(c)+'\n');
+                process.stdout.write(JSON.stringify({type:'voice_result',operationId:c.operationId,
+                  succeeded:true,session:{status:'disconnected'}})+'\n');
+              }
+            });
+            """;
+        var bridge = StartFakeBridge(root, script, _ => Task.CompletedTask);
+        Exception? primary = null;
+        try
+        {
+            using var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            var snapshot = await bridge.ReadPlaybackSessionAsync(deadline.Token);
+            var fresh = await bridge.ReadVoiceSessionAsync(deadline.Token);
+            Assert.Equal("disconnected", snapshot.Status);
+            Assert.Equal("disconnected", fresh.Status);
+            var requests = await File.ReadAllLinesAsync(
+                Path.Combine(root, "voice-status-requests.jsonl"), deadline.Token);
+            Assert.Equal(2, requests.Length);
+            using var snapshotRequest = JsonDocument.Parse(requests[0]);
+            using var freshRequest = JsonDocument.Parse(requests[1]);
+            Assert.Equal(JsonValueKind.False,
+                snapshotRequest.RootElement.GetProperty("refreshRoster").ValueKind);
+            Assert.Equal(JsonValueKind.True,
+                freshRequest.RootElement.GetProperty("refreshRoster").ValueKind);
+            Assert.NotEqual(
+                snapshotRequest.RootElement.GetProperty("operationId").GetGuid(),
+                freshRequest.RootElement.GetProperty("operationId").GetGuid());
+        }
+        catch (Exception failure) { primary = failure; throw; }
+        finally
+        {
+            try
+            {
+                await bridge.DisposeAsync();
+                Directory.Delete(root, recursive: true);
+            }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Playback-status fixture and owned cleanup failed.", primary, cleanup); }
+        }
+    }
+
     private CloakBridgeProcess StartFakeBridge(string root, string script, Func<JsonElement, Task> onEvent)
     {
         var proof = new CloakSettlementFile(root);

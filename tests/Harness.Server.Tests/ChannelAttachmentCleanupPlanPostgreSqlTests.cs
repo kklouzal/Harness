@@ -185,7 +185,7 @@ public sealed class ChannelAttachmentCleanupPlanPostgreSqlTests
             var configuration = new ConfigurationBuilder().AddInMemoryCollection(new Dictionary<string, string?>
             { ["ConnectionStrings:Postgres"] = cs }).Build();
             var fixture = new Fixture(baseString, ownedSchema, connection,
-                new ChannelInboxStore(configuration, new ChannelTransportWakeSignal()), probeCases);
+                new ChannelInboxStore(configuration, new ChannelInboxWakeSignal(), new ChannelTransportWakeSignal()), probeCases);
             try
             {
                 await connection.OpenAsync(token);

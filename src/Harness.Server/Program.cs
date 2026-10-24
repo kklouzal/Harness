@@ -126,6 +126,8 @@ builder.Services.AddSingleton<CloakCredentialStore>();
 builder.Services.AddSingleton<ICloakBridgeLauncher, CloakBridgeLauncher>();
 builder.Services.AddSingleton<ChannelRuntimeWakeSignal>();
 builder.Services.AddSingleton<ChannelTransportWakeSignal>();
+builder.Services.AddSingleton<ChannelInboxWakeSignal>();
+builder.Services.AddSingleton<ChannelVoiceOutboxWakeSignal>();
 builder.Services.AddSingleton<ChannelTypingWakeSignal>();
 builder.Services.AddSingleton<ChannelActivityWakeSignal>();
 builder.Services.AddSingleton<ChannelTopologyWakeSignal>();

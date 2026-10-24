@@ -10,6 +10,7 @@ internal sealed class RunWorker(
     WorkspaceSettings workspaceSettings,
     AssistantDeltaBroadcaster deltaBroadcaster,
     RunWorkerWakeSignal wakeSignal,
+    ChannelVoiceOutboxWakeSignal voiceWakeSignal,
     CronJobWakeSignal cronJobWakeSignal,
     CronJobStore cronJobStore,
     IProviderRegistryReader providerRegistry,
@@ -59,7 +60,7 @@ internal sealed class RunWorker(
             await readiness.WaitAsync(stoppingToken);
             await execRuntime.CloseAllInteractiveSessionsAsync(stoppingToken);
             await FailInterruptedRunsAsync(
-                _connectionString, stoppingToken, deltaBroadcaster);
+                _connectionString, stoppingToken, deltaBroadcaster, voiceWakeSignal);
             if (subagents is not null) await subagents.RecoverAsync(stoppingToken);
             runtimeRecoveryReadiness.MarkRunsRecovered();
             await runtimeRecoveryReadiness.WaitAsync(stoppingToken);
@@ -165,7 +166,8 @@ internal sealed class RunWorker(
                     conversationWakeStore,
                     assistantAttachments,
                     goalLedgerObserver,
-                    contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools);
+                    contextStatusService, skills, skillActivity, subagents, webSearch, cloakTools,
+                    voiceOutboxWakeSignal: voiceWakeSignal);
                 deltaBroadcaster.NotifyDurableStateChanged(
                     claim.OwnerUserId, claim.ConversationId);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -174,7 +176,7 @@ internal sealed class RunWorker(
             {
                 await MarkFailedAsync(
                     _connectionString, claim.Id, FailureText(exception, providerDisplayName),
-                    stoppingToken, deltaBroadcaster);
+                    stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
                 await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
             }
@@ -189,7 +191,7 @@ internal sealed class RunWorker(
                 if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Run {RunId} failed", claim.Id);
                 await MarkFailedAsync(
                     _connectionString, claim.Id, FailureText(exception, providerDisplayName),
-                    stoppingToken, deltaBroadcaster);
+                    stoppingToken, deltaBroadcaster, voiceOutboxWakeSignal: voiceWakeSignal);
                 if (exception is not GoalLedgerUnavailableException)
                     await RefreshTerminalGoalLedgerAsync(_connectionString, goalLedgerObserver, claim, deltaBroadcaster, stoppingToken);
                 deltaBroadcaster.Complete(claim.OwnerUserId, claim.ConversationId, claim.Id);
@@ -256,7 +258,8 @@ internal sealed class RunWorker(
     internal static async Task FailInterruptedRunsAsync(
         string connectionString,
         CancellationToken cancellationToken = default,
-        AssistantDeltaBroadcaster? deltaBroadcaster = null)
+        AssistantDeltaBroadcaster? deltaBroadcaster = null,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
     {
         const string sql = """
             UPDATE tool_executions
@@ -343,6 +346,7 @@ internal sealed class RunWorker(
         }
         await transaction.CommitAsync(cancellationToken);
         // Failure, tool outcomes, continuation invalidation and recovery wake commit together.
+        voiceOutboxWakeSignal?.Signal();
         foreach (var (ownerUserId, conversationId) in changed)
             deltaBroadcaster?.NotifyDurableStateChanged(ownerUserId, conversationId);
     }
@@ -471,7 +475,8 @@ internal sealed class RunWorker(
         SkillProviderActivity? skillActivity = null,
         SubagentStore? subagents = null,
         WebSearchService? webSearch = null,
-        ICloakToolService? cloakTools = null)
+        ICloakToolService? cloakTools = null,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
     {
         var toolCatalog = new ConversationToolCatalog(claim.IsSubagent, cloakTools, claim.OwnerUserId, claim.ConversationId);
         await toolCatalog.RefreshAsync(cancellationToken);
@@ -613,7 +618,8 @@ internal sealed class RunWorker(
                 goalLedgerObserver,
                 ledgerRefresh,
                 contextTools,
-                conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog);
+                conversationCompactionMaintenance, skillStore, skillSession, skillActivity, subagents, webSearch, cloakTools, toolCatalog,
+                voiceOutboxWakeSignal);
             return;
         }
         if ((providerCapabilities & ProviderCapabilities.DeferredToolExecution) == 0)
@@ -949,7 +955,7 @@ internal sealed class RunWorker(
                 if (ledgerRefresh is not null) await ledgerRefresh.DisposeAsync();
                 await PersistSuccessAsync(
                     connectionString, claim, runSequence, turn.AssistantContent,
-                    null, cancellationToken);
+                    null, cancellationToken, voiceOutboxWakeSignal);
                 await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
                 return;
             }
@@ -1083,7 +1089,7 @@ internal sealed class RunWorker(
                         connectionString, claim, runSequence,
                         result.TerminalContent,
                         result.Question is null ? null : parsedCall.ExecutionId,
-                        cancellationToken);
+                        cancellationToken, voiceOutboxWakeSignal);
                     await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
                     return;
                 }
@@ -1218,7 +1224,8 @@ internal sealed class RunWorker(
         ContextToolSession contextTools,
         ConversationCompactionMaintenance? conversationCompactionMaintenance,
         SkillStore? skillStore, SkillContextSession? skillSession, SkillProviderActivity? skillActivity, SubagentStore? subagents, WebSearchService? webSearch,
-        ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog)
+        ICloakToolService? cloakTools, ConversationToolCatalog toolCatalog,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
     {
         Task PrepareReasoningAsync(List<HarnessMessage> input, CancellationToken token) => HarnessReasoningReplay.MaterializeAsync(
             input, context.ReplayPolicy, connectionString, claim.OwnerUserId, claim.ConversationId, context.ScopeId, token);
@@ -1951,7 +1958,7 @@ internal sealed class RunWorker(
                 pendingTerminalContent is null ? result.OrderedOutput : null,
                 continuationFingerprint, systemPrompt,
                 pendingQuestionExecutionId,
-                cancellationToken);
+                cancellationToken, voiceOutboxWakeSignal);
             await RefreshTerminalGoalLedgerAsync(connectionString, goalLedgerObserver, claim, deltaBroadcaster, cancellationToken);
             return;
         }
@@ -3600,7 +3607,8 @@ internal sealed class RunWorker(
         string? continuationFingerprint,
         string expectedSystemPrompt,
         Guid? pendingQuestionExecutionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
     {
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
@@ -3713,6 +3721,7 @@ internal sealed class RunWorker(
                 throw new InvalidOperationException("Provider run was no longer active while completing it.");
         }
         await transaction.CommitAsync(cancellationToken);
+        voiceOutboxWakeSignal?.Signal();
     }
 
     // A completed provider call supplies a cumulative boundary; intermediate inline
@@ -4233,7 +4242,8 @@ internal sealed class RunWorker(
         string error,
         CancellationToken cancellationToken = default,
         AssistantDeltaBroadcaster? deltaBroadcaster = null,
-        bool resumeAfterInterruption = false)
+        bool resumeAfterInterruption = false,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal = null)
     {
         const string sql = """
             UPDATE tool_executions
@@ -4310,6 +4320,7 @@ internal sealed class RunWorker(
         await transaction.CommitAsync(cancellationToken);
         // The invalidation is deliberately after CommitAsync: an SSE reload must never
         // observe an event before the terminal state represented by that event is visible.
+        voiceOutboxWakeSignal?.Signal();
         if (ownerUserId is Guid owner && conversationId is Guid conversation)
             deltaBroadcaster?.NotifyDurableStateChanged(owner, conversation);
     }
@@ -4328,7 +4339,8 @@ internal sealed class RunWorker(
                 "Server stopped while this run was executing.",
                 timeout.Token,
                 deltaBroadcaster,
-                resumeAfterInterruption: true);
+                resumeAfterInterruption: true,
+                voiceOutboxWakeSignal: voiceWakeSignal);
         }
         catch (Exception exception)
         {
@@ -5073,7 +5085,8 @@ internal sealed class RunWorker(
         int runSequence,
         string content,
         Guid? pendingQuestionExecutionId,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ChannelVoiceOutboxWakeSignal? voiceOutboxWakeSignal)
     {
         const string insertSql = """
             INSERT INTO messages (id, owner_user_id, conversation_id, run_id, run_sequence, role, content)
@@ -5132,6 +5145,7 @@ internal sealed class RunWorker(
         }
 
         await transaction.CommitAsync(cancellationToken);
+        voiceOutboxWakeSignal?.Signal();
     }
 
     private static async Task AttachPendingAssistantFilesAsync(

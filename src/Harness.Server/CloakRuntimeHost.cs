@@ -746,6 +746,16 @@ internal sealed class CloakRuntimeHost(
             : await process.ReadVoiceSessionAsync(cancellationToken);
     }
 
+    internal async Task<ChannelVoiceSession> ReadPlaybackSessionAsync(
+        Guid accountId,
+        CancellationToken cancellationToken)
+    {
+        var process = await ReadReadyProcessAsync(accountId, cancellationToken);
+        return process is null
+            ? new("disconnected")
+            : await process.ReadPlaybackSessionAsync(cancellationToken);
+    }
+
     internal async Task<ChannelVoiceSession> JoinVoiceAsync(
         Guid accountId,
         ChannelVoiceTarget target,

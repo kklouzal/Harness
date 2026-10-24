@@ -5,6 +5,8 @@ using NpgsqlTypes;
 
 internal sealed class ChannelTransportWakeSignal : CoalescingWakeSignal;
 
+internal sealed class ChannelInboxWakeSignal : CoalescingWakeSignal;
+
 internal sealed class ChannelTypingWakeSignal : CoalescingWakeSignal;
 
 internal sealed record ChannelInboundReceipt(
@@ -33,7 +35,8 @@ internal sealed record ChannelInboundReceipt(
 
 internal sealed class ChannelInboxStore(
     IConfiguration configuration,
-    ChannelTransportWakeSignal wakeSignal)
+    ChannelInboxWakeSignal wakeSignal,
+    ChannelTransportWakeSignal outboxWakeSignal)
 {
     private readonly string _connectionString = configuration.GetConnectionString("Postgres")
         ?? throw new InvalidOperationException(
@@ -243,6 +246,7 @@ internal sealed class ChannelInboxStore(
         command.Parameters.AddWithValue("content", content);
         var applied = await command.ExecuteScalarAsync(cancellationToken);
         if (applied is not null) wakeSignal.Signal();
+        if (applied is true) outboxWakeSignal.Signal();
         return applied is true;
     }
 
@@ -347,7 +351,7 @@ internal sealed class ChannelInboxWorker(
     ConversationTurnAdmissionService turnAdmission,
     RunWorkerWakeSignal runWakeSignal,
     AssistantDeltaBroadcaster broadcaster,
-    ChannelTransportWakeSignal wakeSignal,
+    ChannelInboxWakeSignal wakeSignal,
     ChannelTypingWakeSignal typingWakeSignal,
     ChannelActivityWakeSignal activityWakeSignal,
     DatabaseInitializationReadiness readiness,

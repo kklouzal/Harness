@@ -461,6 +461,7 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
 
 internal sealed class ChannelVoiceOutboxWorker(
     ChannelVoiceOutboxStore store,
+    ChannelVoiceOutboxWakeSignal wakeSignal,
     CloakRuntimeHost cloak,
     ProviderSpeechService speech,
     CloakAdapterSettings settings,
@@ -485,7 +486,7 @@ internal sealed class ChannelVoiceOutboxWorker(
                     item = await store.ClaimAsync(stoppingToken);
                     if (item is null)
                     {
-                        await Task.Delay(TimeSpan.FromSeconds(1), stoppingToken);
+                        await wakeSignal.WaitAsync(TimeSpan.FromSeconds(1), stoppingToken);
                         continue;
                     }
                     await DeliverAsync(item, stoppingToken);
@@ -544,7 +545,7 @@ internal sealed class ChannelVoiceOutboxWorker(
             try
             {
                 using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, spool.Token);
-                var session = await cloak.ReadVoiceSessionAsync(item.AccountId, lifetime.Token);
+                var session = await cloak.ReadPlaybackSessionAsync(item.AccountId, lifetime.Token);
                 if (session.Status != "connected" || !session.CanSpeak
                     || session.ScopeId != item.Target.ScopeId || session.ConversationId != item.Target.ConversationId)
                 {

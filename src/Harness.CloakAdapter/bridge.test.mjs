@@ -35,6 +35,7 @@ import {
   recoverQuestionCardWithCache,
   createBoundedSerialQueue,
   createOwnedFfmpegResource,
+  enqueueVoiceStatus,
   fetchActivityMessages,
   findForumPost,
   findThread,
@@ -60,6 +61,7 @@ import {
   MAX_AGGREGATE_PCM_BYTES,
   pcm16Wave,
   publishRuntimePresence,
+  prepareVoiceStatus,
   questionInteractionAllowed,
   questionSelectionContent,
   questionTextContent,
@@ -1822,6 +1824,199 @@ test('voice control validates exact targets and exposes no media credentials', (
       userId: `${String(index).padStart(5, '0')}${'"'.repeat(495)}`, ...flags,
     })),
   }), /voice roster exceeds the Harness output limit/)
+})
+
+test('voice status accepts only an explicit boolean roster policy', () => {
+  for (const refreshRoster of [false, true])
+    assert.equal(validateVoiceCommand({
+      type: 'voice_status', operationId: 'operation', refreshRoster,
+    }).refreshRoster, refreshRoster)
+  assert.equal(validateVoiceCommand({
+    type: 'voice_status', operationId: 'operation',
+  }).refreshRoster, undefined)
+  for (const refreshRoster of [null, 0, 1, 'false', {}, []])
+    assert.throws(() => validateVoiceCommand({
+      type: 'voice_status', operationId: 'operation', refreshRoster,
+    }), /roster refresh setting/)
+  assert.throws(() => validateVoiceCommand({
+    type: 'voice_leave', operationId: 'operation', refreshRoster: false,
+  }), /roster refresh setting/)
+})
+
+test('playback readiness status completes without waiting for roster I/O', async () => {
+  let releaseRoster
+  const rosterGate = new Promise((resolve) => { releaseRoster = resolve })
+  let refreshes = 0
+  let completed = false
+  let failure = null
+  const status = prepareVoiceStatus({
+    voiceConnection: () => ({ serverId: 'server', channelId: 'voice' }),
+    refreshVoiceRoster: async () => { refreshes++; await rosterGate },
+  }, { refreshRoster: false }, true, async () => assert.fail('healthy media must not reattach'))
+    .then(() => { completed = true }, (reason) => { failure = reason; completed = true })
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(completed, true)
+    assert.equal(failure, null)
+    assert.equal(refreshes, 0)
+  } finally {
+    releaseRoster()
+    await status
+  }
+})
+
+test('public voice status retains its fresh roster wait', async () => {
+  for (const command of [{}, { refreshRoster: true }]) {
+    let releaseRoster
+    const rosterGate = new Promise((resolve) => { releaseRoster = resolve })
+    let refreshedScope = null
+    let completed = false
+    const status = prepareVoiceStatus({
+      voiceConnection: () => ({ serverId: 'server', channelId: 'voice' }),
+      refreshVoiceRoster: async (scopeId) => { refreshedScope = scopeId; await rosterGate },
+    }, command, true, async () => assert.fail('healthy media must not reattach'))
+      .then(() => { completed = true })
+    try {
+      await new Promise((resolve) => setImmediate(resolve))
+      assert.equal(refreshedScope, 'server')
+      assert.equal(completed, false)
+      releaseRoster()
+      await status
+      assert.equal(completed, true)
+    } finally {
+      releaseRoster()
+      await status
+    }
+  }
+})
+
+test('playback status serializes missing-media recovery and still refreshes its roster', async () => {
+  const queue = createBoundedSerialQueue(16)
+  let releaseAttach
+  const attachGate = new Promise((resolve) => { releaseAttach = resolve })
+  const calls = []
+  const connection = { serverId: 'server', channelId: 'voice' }
+  const status = enqueueVoiceStatus({ refreshRoster: false }, () => false,
+    (command) => prepareVoiceStatus({
+      voiceConnection: () => connection,
+      refreshVoiceRoster: async (scopeId) => { calls.push(['roster', scopeId]) },
+    }, command, false, async (current) => {
+      assert.equal(current, connection)
+      calls.push(['attach'])
+      await attachGate
+    }), createBoundedSerialQueue(16), queue)
+  const playback = queue.run(() => { calls.push(['playback']) })
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [['attach']])
+    releaseAttach()
+    await status
+    await playback
+    assert.deepEqual(calls, [['attach'], ['roster', 'server'], ['playback']])
+  } finally {
+    releaseAttach()
+    await queue.settled()
+  }
+})
+
+test('queued playback status moves cold recovery onto the media queue after detach', async () => {
+  const statusQueue = createBoundedSerialQueue(16)
+  const mediaQueue = createBoundedSerialQueue(16)
+  const readinessQueue = createBoundedSerialQueue(16)
+  let releaseStatus
+  let releaseMedia
+  const statusGate = new Promise((resolve) => { releaseStatus = resolve })
+  const mediaGate = new Promise((resolve) => { releaseMedia = resolve })
+  const priorStatus = readinessQueue.run(() => statusGate)
+  const membership = mediaQueue.run(() => mediaGate)
+  let mediaAttached = true
+  const calls = []
+  const status = enqueueVoiceStatus({ refreshRoster: false }, () => mediaAttached,
+    (command) => prepareVoiceStatus({
+      voiceConnection: () => ({ serverId: 'server', channelId: 'voice' }),
+      refreshVoiceRoster: async () => { calls.push('roster') },
+    }, command, mediaAttached, async () => {
+      calls.push('attach')
+      mediaAttached = true
+    }), statusQueue, mediaQueue, readinessQueue)
+  try {
+    mediaAttached = false
+    releaseStatus()
+    await priorStatus
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.deepEqual(calls, [], 'cold recovery must wait for the media queue')
+    releaseMedia()
+    await membership
+    await status
+    assert.deepEqual(calls, ['attach', 'roster'])
+  } finally {
+    releaseStatus()
+    releaseMedia()
+    await statusQueue.settled()
+    await mediaQueue.settled()
+    await readinessQueue.settled()
+  }
+})
+
+test('private playback readiness does not wait behind a public roster request', async () => {
+  const statusQueue = createBoundedSerialQueue(16)
+  const mediaQueue = createBoundedSerialQueue(16)
+  const readinessQueue = createBoundedSerialQueue(16)
+  let releaseRoster
+  const rosterGate = new Promise((resolve) => { releaseRoster = resolve })
+  let refreshes = 0
+  let publicFinished = false
+  let privateFinished = false
+  const activeClient = {
+    voiceConnection: () => ({ serverId: 'server', channelId: 'voice' }),
+    refreshVoiceRoster: async () => { refreshes++; await rosterGate },
+  }
+  const handle = (command) => prepareVoiceStatus(activeClient, command, true,
+    async () => assert.fail('healthy status must not attach media'))
+  const publicStatus = enqueueVoiceStatus({ refreshRoster: true }, () => true,
+    handle, statusQueue, mediaQueue, readinessQueue).then(() => { publicFinished = true })
+  try {
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(refreshes, 1)
+    const privateStatus = enqueueVoiceStatus({ refreshRoster: false }, () => true,
+      handle, statusQueue, mediaQueue, readinessQueue).then(() => { privateFinished = true })
+    await new Promise((resolve) => setImmediate(resolve))
+    assert.equal(privateFinished, true, 'private readiness must finish before the public roster wait')
+    assert.equal(publicFinished, false)
+    assert.equal(refreshes, 1)
+    await privateStatus
+  } finally {
+    releaseRoster()
+    await publicStatus
+    await statusQueue.settled()
+    await mediaQueue.settled()
+    await readinessQueue.settled()
+  }
+})
+
+test('private playback readiness preserves errors and leaves later reads usable', async () => {
+  const statusQueue = createBoundedSerialQueue(16)
+  const mediaQueue = createBoundedSerialQueue(16)
+  const readinessQueue = createBoundedSerialQueue(16)
+  const primary = new Error('readiness failure')
+  let calls = 0
+  await assert.rejects(enqueueVoiceStatus({ refreshRoster: false }, () => true,
+    async () => { calls++; throw primary }, statusQueue, mediaQueue, readinessQueue),
+  (reason) => reason === primary)
+  await enqueueVoiceStatus({ refreshRoster: false }, () => true,
+    async () => { calls++ }, statusQueue, mediaQueue, readinessQueue)
+  assert.equal(calls, 2)
+  await readinessQueue.settled()
+  await statusQueue.settled()
+  await mediaQueue.settled()
+})
+
+test('disconnected playback status neither attaches media nor refreshes a roster', async () => {
+  await prepareVoiceStatus({
+    voiceConnection: () => null,
+    refreshVoiceRoster: async () => assert.fail('disconnected status must not refresh'),
+  }, { refreshRoster: false }, false,
+  async () => assert.fail('disconnected status must not attach'))
 })
 
 test('voice configuration carries one follow user and exact allowed speakers', () => {
