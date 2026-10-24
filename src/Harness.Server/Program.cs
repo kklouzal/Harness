@@ -139,6 +139,8 @@ builder.Services.AddSingleton<ChannelOutboxStore>();
 builder.Services.AddSingleton<ChannelTopologyStore>();
 builder.Services.AddSingleton<ChannelVoiceOutboxStore>();
 builder.Services.AddSingleton<ChannelVoiceIngressQueue>();
+builder.Services.AddSingleton<ChannelVoiceContextStore>();
+builder.Services.AddSingleton<ChannelVoiceContextAuthorization>();
 builder.Services.AddSingleton<ChannelCommandService>();
 builder.Services.AddSingleton<CloakRuntimeControl>();
 builder.Services.AddSingleton<CloakRuntimeHost>();

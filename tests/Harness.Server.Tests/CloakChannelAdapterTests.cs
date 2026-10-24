@@ -452,37 +452,36 @@ public sealed class CloakChannelAdapterTests
         var voice = JsonSerializer.SerializeToElement(
             CloakBridgeProcess.CreateVoiceConfigurationCommand(new(
                 "follow-user",
-                [new("server", "voice", ["speaker"])])));
+                [new("server", "voice")])));
         Assert.Equal("voice_configuration", voice.GetProperty("type").GetString());
-        Assert.Single(voice.GetProperty("targets").EnumerateArray());
+        Assert.True(voice.GetProperty("collectRoomContext").GetBoolean());
+        var target = Assert.Single(voice.GetProperty("targets").EnumerateArray());
+        Assert.Equal("server", target.GetProperty("scopeId").GetString());
+        Assert.Equal("voice", target.GetProperty("conversationId").GetString());
+        Assert.False(target.TryGetProperty("allowedSpeakerIds", out _));
         Assert.Throws<ChannelProtocolException>(() =>
             CloakBridgeProcess.CreateVoiceConfigurationCommand(new(
                 "follow-user",
                 Enumerable.Range(0, CloakBridgeConfigurationLimits.MaxTargets + 1)
                     .Select(index => new CloakVoiceTargetConfiguration(
-                        "server", $"voice-{index}", []))
+                        "server", $"voice-{index}"))
                     .ToArray())));
         Assert.Throws<ChannelProtocolException>(() =>
             CloakBridgeProcess.CreateVoiceConfigurationCommand(new(
-                "follow-user",
-                [new("server", "voice",
-                    Enumerable.Range(
-                            0, CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds + 1)
-                        .Select(index => $"speaker-{index}")
-                        .ToArray())])));
+                "follow-user", [], TargetsOverflowed: true)));
 
         Assert.Contains("forum monitoring",
             CloakRuntimeHost.ConfigurationOverflowWarning(
                 bindingTargets: true, forumTargets: true,
-                voiceTargets: false, voiceSpeakers: false));
+                voiceTargets: false));
         Assert.Contains("single-route disconnect recovery",
             CloakRuntimeHost.ConfigurationOverflowWarning(
                 bindingTargets: true, forumTargets: false,
-                voiceTargets: false, voiceSpeakers: false));
+                voiceTargets: false));
         Assert.Contains("voice configuration",
             CloakRuntimeHost.ConfigurationOverflowWarning(
                 bindingTargets: false, forumTargets: false,
-                voiceTargets: false, voiceSpeakers: true));
+                voiceTargets: true));
     }
 
     [Fact]

@@ -11,7 +11,10 @@ internal sealed record CloakVoiceUtterance(
     string? NativeUserDisplayName,
     string AudioPath,
     string MediaType,
-    DateTime? OccurredAt)
+    DateTime? OccurredAt,
+    Guid SessionId = default,
+    DateTime? StartedAt = null,
+    DateTime? EndedAt = null)
 {
     internal static CloakVoiceUtterance Parse(JsonElement value)
     {
@@ -53,17 +56,39 @@ internal sealed record CloakVoiceUtterance(
         if (!mediaType.StartsWith("audio/", StringComparison.OrdinalIgnoreCase))
             throw new ChannelProtocolException(
                 "Cloak returned a non-audio voice media type.");
+        Guid sessionId = default;
+        if (value.TryGetProperty("sessionId", out var sessionValue)
+            && (sessionValue.ValueKind != JsonValueKind.String || !Guid.TryParse(sessionValue.GetString(), out sessionId)
+                || sessionId == Guid.Empty))
+            throw new ChannelProtocolException("Cloak returned an invalid voice sessionId field.");
+        DateTime? ReadTime(string name)
+        {
+            if (!value.TryGetProperty(name, out var property)) return null;
+            if (property.ValueKind != JsonValueKind.String || !DateTime.TryParse(property.GetString(), null,
+                    System.Globalization.DateTimeStyles.RoundtripKind, out var parsed) || parsed.Kind == DateTimeKind.Unspecified)
+                throw new ChannelProtocolException($"Cloak returned an invalid voice {name} field.");
+            return parsed.ToUniversalTime();
+        }
+        var startedAt = ReadTime("startedAt");
+        var endedAt = ReadTime("endedAt");
+        if (startedAt.HasValue != endedAt.HasValue || startedAt > endedAt)
+            throw new ChannelProtocolException("Cloak returned invalid voice timing bounds.");
+        if (sessionId != Guid.Empty && (startedAt is null || endedAt != occurredAt
+                || !value.TryGetProperty("timingSource", out var timingSource)
+                || timingSource.ValueKind != JsonValueKind.String || timingSource.GetString() != "receiver"))
+            throw new ChannelProtocolException("Cloak returned invalid receiver voice timing metadata.");
         return new(Required(value, "eventKey"), Required(value, "messageId"),
             Required(value, "scopeId"), Required(value, "conversationId"),
             Required(value, "userId"), displayName,
-            Required(value, "audioPath", 4_096), mediaType, occurredAt);
+            Required(value, "audioPath", 4_096), mediaType, occurredAt, sessionId, startedAt, endedAt);
     }
 }
 
 internal sealed record ChannelVoiceIngressItem(
     ChannelAccountContext Account,
     CloakVoiceUtterance Utterance,
-    CloakSpoolOwnership.Lease Spool);
+    CloakSpoolOwnership.Lease Spool,
+    ChannelVoiceContextToken? Context = null);
 
 internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings, CloakSpoolOwnership spools)
 {
@@ -81,7 +106,8 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings, Cl
 
     internal bool TryEnqueue(
         ChannelAccountContext account,
-        CloakVoiceUtterance utterance)
+        CloakVoiceUtterance utterance,
+        ChannelVoiceContextToken? context = null)
     {
         // Reserve before the Node reader hands ownership to any queued consumer.
         CloakSpoolOwnership.Lease lease;
@@ -93,7 +119,7 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings, Cl
             spools.DeleteUnowned(account.Id, utterance.AudioPath, ".wav", "D");
             return false;
         }
-        return TryEnqueueOwned(new(account, utterance, lease));
+        return TryEnqueueOwned(new(account, utterance, lease, context));
     }
 
     internal bool TryEnqueueOwned(ChannelVoiceIngressItem item)
@@ -224,18 +250,15 @@ internal sealed class ChannelVoiceIngressQueue(CloakAdapterSettings settings, Cl
 }
 
 internal sealed class ChannelVoiceIngressWorker(
-    IConfiguration configuration,
     ChannelVoiceIngressQueue queue,
     ProviderSpeechService speech,
     CloakRuntimeHost cloak,
     ChannelInboxStore inbox,
+    ChannelVoiceContextStore contexts,
+    ChannelVoiceContextAuthorization authorization,
     DatabaseInitializationReadiness readiness,
     ILogger<ChannelVoiceIngressWorker> logger) : BackgroundService
 {
-    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
-        ?? throw new InvalidOperationException(
-            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
     {
         Exception? primary = null;
@@ -257,7 +280,7 @@ internal sealed class ChannelVoiceIngressWorker(
         }
     }
 
-    private Task ProcessAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken) =>
+    internal Task ProcessAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken) =>
         queue.ConsumeAsync(item, token => ProcessCoreAsync(item, token), cancellationToken);
 
     private async Task ProcessCoreAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken)
@@ -265,7 +288,9 @@ internal sealed class ChannelVoiceIngressWorker(
         try
         {
             var path = queue.ValidateOwnedPath(item.Account.Id, item.Utterance.AudioPath);
-            if (!await IsAuthorizedAsync(item, cancellationToken))
+            var target = new ChannelVoiceTarget(item.Utterance.ScopeId, item.Utterance.ConversationId);
+            if (item.Context is null || !contexts.IsSessionCurrent(item.Account, item.Context)
+                || !(await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, cancellationToken)).CanCollect)
             {
                 if (logger.IsEnabled(LogLevel.Information))
                     logger.LogInformation(
@@ -279,7 +304,13 @@ internal sealed class ChannelVoiceIngressWorker(
             var transcription = await speech.TranscribeAsync(item.Account.OwnerUserId,
                 new(audio, item.Utterance.MediaType, FileName: Path.GetFileName(path)),
                 cancellationToken);
-            await inbox.ReceiveAsync(item.Account, new(
+            // STT may finish after a move/reconnect or a binding/ACL change.
+            // Recheck channel authority, then commit only into the captured epoch.
+            var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, cancellationToken);
+            if (!authority.CanCollect || !contexts.IsSessionCurrent(item.Account, item.Context)) return;
+            contexts.Append(item.Account, item.Context, item.Utterance, transcription.Text);
+            if (authority.CanTrigger && contexts.IsSessionCurrent(item.Account, item.Context))
+                await inbox.ReceiveAsync(item.Account, new(
                 item.Utterance.EventKey, "message", "group",
                 new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
                 item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
@@ -302,37 +333,6 @@ internal sealed class ChannelVoiceIngressWorker(
         }
     }
 
-    private async Task<bool> IsAuthorizedAsync(
-        ChannelVoiceIngressItem item,
-        CancellationToken cancellationToken)
-    {
-        const string sql = """
-            SELECT 1
-            FROM channel_accounts a
-            INNER JOIN channel_bindings b
-              ON b.account_id=a.id AND b.owner_user_id=a.owner_user_id
-            INNER JOIN channel_allowed_users u
-              ON u.binding_id=b.id AND u.owner_user_id=b.owner_user_id
-            WHERE a.id=@account_id AND a.owner_user_id=@owner_user_id
-              AND a.enabled AND a.authentication_state IN ('not_required','authenticated')
-              AND b.enabled AND b.native_available AND b.channel_mode='voice'
-              AND b.conversation_kind='group' AND b.routing_mode='single'
-              AND b.native_scope_id=@scope_id
-              AND b.native_conversation_id=@conversation_id
-              AND b.native_thread_id IS NULL
-              AND u.native_user_id=@user_id AND u.enabled
-            LIMIT 1;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("account_id", item.Account.Id);
-        command.Parameters.AddWithValue("owner_user_id", item.Account.OwnerUserId);
-        command.Parameters.AddWithValue("scope_id", item.Utterance.ScopeId);
-        command.Parameters.AddWithValue("conversation_id", item.Utterance.ConversationId);
-        command.Parameters.AddWithValue("user_id", item.Utterance.NativeUserId);
-        return await command.ExecuteScalarAsync(cancellationToken) is not null;
-    }
 }
 
 internal sealed record ChannelVoiceOutboxItem(

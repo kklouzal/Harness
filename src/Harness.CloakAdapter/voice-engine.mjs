@@ -103,10 +103,16 @@ export function createHarnessVoiceEngine(rtc, ffi, { ownResource = () => {}, inp
 // its pinned source/controller seam rather than mutating vendor code. A frame
 // is one bounded native allocation before admission; queued/borrowed copies are
 // charged until the Harness consumer releases them or joined detach completes.
-export function createVoiceInputOwner(Source, budget, maximumReaders = 64) {
+export function createVoiceInputOwner(Source, budget, maximumReaders = 64, {
+  getEpoch = () => null,
+  getIdentity = () => null,
+  getSpeakerEpoch = () => null,
+  now = () => Math.trunc(performance.timeOrigin + performance.now()),
+} = {}) {
   if (typeof Source !== 'function' || typeof budget?.reserve !== 'function'
       || typeof budget?.release !== 'function' || !Number.isSafeInteger(maximumReaders)
-      || maximumReaders < 1 || maximumReaders > 64)
+      || maximumReaders < 1 || maximumReaders > 64
+      || [getEpoch, getIdentity, getSpeakerEpoch, now].some(value => typeof value !== 'function'))
     throw new Error('Unsupported Cloak bounded native-input contract.')
   const streams = new Set()
   const frames = new Map()
@@ -133,7 +139,11 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64) {
       if (options?.sampleRate !== 16_000 || options?.numChannels !== 1)
         throw new Error('Cloak bounded native input requires16kHz mono.')
       let source
-      try { source = new Source(track, { ...options, frameSizeMs: 20 }) }
+      let identity
+      try {
+        identity = getIdentity(track)
+        source = new Source(track, { ...options, frameSizeMs: 20 })
+      }
       catch (reason) { fail(reason); throw reason }
       let canceling = null, canceled = false, controllerClosed = false, cancellationFailure = null
       const owned = {
@@ -168,8 +178,13 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64) {
                     || frame.samplesPerChannel < 1 || frame.samplesPerChannel > 320
                     || frame.data.length !== frame.samplesPerChannel || frames.has(frame.data))
                   throw new Error('Cloak native input returned an invalid or oversized20ms frame; the whole receive stream failed.')
+                const receivedAt = now()
+                if (!Number.isSafeInteger(receivedAt) || !Number.isFinite(new Date(receivedAt).getTime()))
+                  throw new Error('Cloak native input receiver clock is invalid.')
+                const metadata = { bytes: frame.data.byteLength, epoch: getEpoch(), receivedAt,
+                  identity, speakerEpoch: getSpeakerEpoch(identity) }
                 budget.reserve(frame.data.byteLength)
-                frames.set(frame.data, frame.data.byteLength)
+                frames.set(frame.data, metadata)
                 controller.enqueue(frame)
               } catch (reason) {
                 controllerClosed = true
@@ -193,9 +208,14 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64) {
   }
   return {
     AudioStream, failure,
+    frameMetadata(data) {
+      const metadata = frames.get(data)
+      if (!metadata) throw new Error('Cloak voice frame has no native input reservation.')
+      return metadata
+    },
     releaseFrame(data) {
-      const bytes = frames.get(data)
-      if (bytes !== undefined) { frames.delete(data); budget.release(bytes) }
+      const metadata = frames.get(data)
+      if (metadata !== undefined) { frames.delete(data); budget.release(metadata.bytes) }
     },
     async cleanup() {
       closing = true
@@ -205,7 +225,7 @@ export function createVoiceInputOwner(Source, budget, maximumReaders = 64) {
     },
     releaseJoinedFrames() {
       if (streams.size !== 0) throw new Error('Cloak input cannot release frames before native-reader cleanup settles.')
-      for (const bytes of frames.values()) budget.release(bytes)
+      for (const metadata of frames.values()) budget.release(metadata.bytes)
       frames.clear()
     },
   }
@@ -266,7 +286,9 @@ export async function loadHarnessVoiceEngine(options = {}) {
     // FfiClient singleton as Room, never a separately initialized native engine.
     import(new URL('./audio_stream.cjs', rtcUrl).href),
   ])
-  const inputOwner = options.bufferBudget ? createVoiceInputOwner(sourceModule.AudioStreamSource, options.bufferBudget) : null
+  const inputOwner = options.bufferBudget ? createVoiceInputOwner(sourceModule.AudioStreamSource,
+    options.bufferBudget, 64, { getEpoch: options.inputEpoch,
+      getIdentity: options.inputIdentity, getSpeakerEpoch: options.inputSpeakerEpoch }) : null
   options.onInputOwner?.(inputOwner)
   return createHarnessVoiceEngine(rtc, ffi, { ...options, inputOwner })
 }

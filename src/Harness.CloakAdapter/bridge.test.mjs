@@ -2019,12 +2019,12 @@ test('disconnected playback status neither attaches media nor refreshes a roster
   async () => assert.fail('disconnected status must not attach'))
 })
 
-test('voice configuration carries one follow user and exact allowed speakers', () => {
+test('voice configuration carries one follow user and bounded exact room targets', () => {
   const command = {
     type: 'voice_configuration', followUserId: 'ABC-DEF',
     targets: [
-      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: ['speaker-a'] },
-      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+      { scopeId: 'server-a', conversationId: 'voice-a' },
+      { scopeId: 'server-b', conversationId: 'voice-b' },
     ],
   }
   assert.equal(validateVoiceConfigurationCommand(command), command)
@@ -2037,15 +2037,9 @@ test('voice configuration carries one follow user and exact allowed speakers', (
   assert.throws(() => validateVoiceConfigurationCommand({
     ...command, targets: [command.targets[0], command.targets[0]],
   }), /Duplicate/)
-  assert.throws(() => validateVoiceConfigurationCommand({
-    ...command,
-    targets: [{ ...command.targets[0], allowedSpeakerIds: ['speaker-a', 'speaker-a'] }],
-  }), /allowed voice speaker/)
   const boundedTargets = Array.from({ length: 100 }, (_, targetIndex) => ({
     scopeId: `server-${targetIndex}`,
     conversationId: `voice-${targetIndex}`,
-    allowedSpeakerIds: Array.from(
-      { length: 100 }, (_, speakerIndex) => `speaker-${speakerIndex}`),
   }))
   assert.equal(validateVoiceConfigurationCommand({
     type: 'voice_configuration', followUserId: null, targets: boundedTargets,
@@ -2054,17 +2048,8 @@ test('voice configuration carries one follow user and exact allowed speakers', (
     type: 'voice_configuration', followUserId: null,
     targets: [...boundedTargets, {
       scopeId: 'server-overflow', conversationId: 'voice-overflow',
-      allowedSpeakerIds: [],
     }],
   }), /voice configuration command/)
-  assert.throws(() => validateVoiceConfigurationCommand({
-    type: 'voice_configuration', followUserId: null,
-    targets: [{
-      scopeId: 'server', conversationId: 'voice',
-      allowedSpeakerIds: Array.from(
-        { length: 10_001 }, (_, index) => `speaker-${index}`),
-    }],
-  }), /speaker limit/)
 })
 
 test('voice follower stays inert before ready and resumes one poll after reconnect', async () => {
@@ -2090,7 +2075,7 @@ test('voice follower stays inert before ready and resumes one poll after reconne
   })
   runtime.configure({
     type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }],
+    targets: [{ scopeId: 'server', conversationId: 'voice' }],
   })
   assert.equal(runtime.voiceJoin({ userId: 'target-id', channelId: 'voice' }), false)
   await runtime.settled()
@@ -2131,7 +2116,7 @@ test('a slow voice roster refresh does not hold queued playback or start paralle
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
   })
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }] })
+    targets: [{ scopeId: 'server', conversationId: 'voice' }] })
   runtime.initialReady()
   try {
     await new Promise((resolve) => setImmediate(resolve))
@@ -2172,7 +2157,7 @@ test('manual leave during the first roster refresh prevents immediate refollow',
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
   })
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }] })
+    targets: [{ scopeId: 'server', conversationId: 'voice' }] })
   runtime.initialReady()
   try {
     await new Promise((resolve) => setImmediate(resolve))
@@ -2217,7 +2202,7 @@ test('queued roster application preserves a newer live voice leave', async () =>
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
   })
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [] }] })
+    targets: [{ scopeId: 'server', conversationId: 'voice' }] })
   runtime.initialReady()
   try {
     await new Promise((resolve) => setImmediate(resolve))
@@ -2262,8 +2247,8 @@ test('a live event in another scope preserves the current scoped roster result',
   })
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
     targets: [
-      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] },
-      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+      { scopeId: 'server-a', conversationId: 'voice-a' },
+      { scopeId: 'server-b', conversationId: 'voice-b' },
     ] })
   runtime.initialReady()
   try {
@@ -2318,12 +2303,12 @@ test('configuration replacement discards an in-flight roster result before membe
     setTimer: clock.setTimer, clearTimer: clock.clearTimer,
   })
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'old-server', conversationId: 'old-voice', allowedSpeakerIds: [] }] })
+    targets: [{ scopeId: 'old-server', conversationId: 'old-voice' }] })
   runtime.initialReady()
   try {
     await new Promise((resolve) => setImmediate(resolve))
     runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-      targets: [{ scopeId: 'new-server', conversationId: 'new-voice', allowedSpeakerIds: [] }] })
+      targets: [{ scopeId: 'new-server', conversationId: 'new-voice' }] })
     releaseRefresh()
     await runtime.settled()
     assert.deepEqual(joins, [])
@@ -2361,11 +2346,11 @@ test('voice configuration replacement reconciles a join completed by stale work'
     onError: (reason) => { throw reason },
   })
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server', conversationId: 'old', allowedSpeakerIds: [] }] })
+    targets: [{ scopeId: 'server', conversationId: 'old' }] })
   runtime.initialReady()
   await new Promise((resolve) => setImmediate(resolve))
   runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server', conversationId: 'new', allowedSpeakerIds: [] }] })
+    targets: [{ scopeId: 'server', conversationId: 'new' }] })
   releaseJoin()
   await runtime.settled()
   assert.equal(connection?.channelId, 'old')
@@ -2380,7 +2365,7 @@ test('voice configuration replacement reconciles a join completed by stale work'
 test('disabling or emptying voice follow cleans up an in-flight automatic join once', async () => {
   const disabledConfigurations = [
     { type: 'voice_configuration', followUserId: null,
-      targets: [{ scopeId: 'server', conversationId: 'old', allowedSpeakerIds: [] }] },
+      targets: [{ scopeId: 'server', conversationId: 'old' }] },
     { type: 'voice_configuration', followUserId: null, targets: [] },
   ]
   for (const disabled of disabledConfigurations) {
@@ -2404,7 +2389,7 @@ test('disabling or emptying voice follow cleans up an in-flight automatic join o
       onError: (reason) => { throw reason },
     })
     runtime.configure({ type: 'voice_configuration', followUserId: 'target-id',
-      targets: [{ scopeId: 'server', conversationId: 'old', allowedSpeakerIds: [] }] })
+      targets: [{ scopeId: 'server', conversationId: 'old' }] })
     runtime.initialReady()
     await new Promise((resolve) => setImmediate(resolve))
     runtime.configure(disabled)
@@ -2449,8 +2434,8 @@ test('voice follower joins and leaves only configured rooms occupied by its targ
   runtime.configure({
     type: 'voice_configuration', followUserId: 'TARGET-ID',
     targets: [
-      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: ['speaker-a'] },
-      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+      { scopeId: 'server-a', conversationId: 'voice-a' },
+      { scopeId: 'server-b', conversationId: 'voice-b' },
     ],
   })
   runtime.initialReady()
@@ -2466,9 +2451,9 @@ test('voice follower joins and leaves only configured rooms occupied by its targ
   runtime.configure({
     type: 'voice_configuration', followUserId: 'targetid',
     targets: [
-      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: ['speaker-a'] },
-      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
-      { scopeId: 'server-c', conversationId: 'voice-c', allowedSpeakerIds: [] },
+      { scopeId: 'server-a', conversationId: 'voice-a' },
+      { scopeId: 'server-b', conversationId: 'voice-b' },
+      { scopeId: 'server-c', conversationId: 'voice-c' },
     ],
   })
   await runtime.pollNow()
@@ -2488,7 +2473,7 @@ test('voice follower joins and leaves only configured rooms occupied by its targ
   assert.equal(runtime.voiceJoin({ userId: 'target-id', channelId: 'voice-a' }), true)
   await runtime.pollNow()
   assert.equal(connection?.channelId, 'voice-a')
-  assert.equal(runtime.speakerAllowed(connection, 'SPEAKER-A'), true)
+  assert.equal(runtime.speakerAllowed(connection, 'SPEAKER-A'), false)
   assert.equal(runtime.speakerAllowed(connection, 'speaker-b'), false)
 
   runtime.manualLeave()
@@ -2505,7 +2490,7 @@ test('voice follower joins and leaves only configured rooms occupied by its targ
   runtime.stop()
 })
 
-test('voice speaker policy remains fail-closed without a follow target', async () => {
+test('voice capture remains closed when room context collection is disabled', async () => {
   const activeClient = {
     voiceConnection: () => null,
     voiceRoster: () => [],
@@ -2521,22 +2506,21 @@ test('voice speaker policy remains fail-closed without a follow target', async (
     type: 'voice_configuration', followUserId: null,
     targets: [{
       scopeId: 'server', conversationId: 'voice',
-      allowedSpeakerIds: ['ABC-DEF'],
     }],
   })
-  assert.equal(runtime.speakerAllowed(target, 'abcdef'), true)
+  assert.equal(runtime.speakerAllowed(target, 'abcdef'), false)
   assert.equal(runtime.speakerAllowed(target, 'other'), false)
   runtime.configure({
     type: 'voice_configuration', followUserId: null,
     targets: [{
-      scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: [],
+      scopeId: 'server', conversationId: 'voice',
     }],
   })
   assert.equal(runtime.speakerAllowed(target, 'abcdef'), false)
   runtime.stop()
 })
 
-test('disabling voice follow leaves an automatically owned room but preserves speaker policy', async () => {
+test('disabling voice follow leaves an automatically owned room with capture closed', async () => {
   const rosters = new Map([['voice', [{ userId: 'target-id' }]]])
   let connection = null
   let leaves = 0
@@ -2556,7 +2540,7 @@ test('disabling voice follow leaves an automatically owned room but preserves sp
     clearTimer: () => {},
   })
   const target = {
-    scopeId: 'server', conversationId: 'voice', allowedSpeakerIds: ['speaker-id'],
+    scopeId: 'server', conversationId: 'voice',
   }
   runtime.configure({
     type: 'voice_configuration', followUserId: 'target-id', targets: [target],
@@ -2572,7 +2556,7 @@ test('disabling voice follow leaves an automatically owned room but preserves sp
   assert.equal(connection, null)
   assert.equal(leaves, 1)
   assert.equal(runtime.speakerAllowed({ serverId: 'server', channelId: 'voice' },
-    'speaker-id'), true)
+    'speaker-id'), false)
   runtime.stop()
 })
 
@@ -2602,7 +2586,7 @@ test('voice follower unwinds a join when the target leaves while it is in flight
   })
   runtime.configure({
     type: 'voice_configuration', followUserId: 'target-id',
-    targets: [{ scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] }],
+    targets: [{ scopeId: 'server-a', conversationId: 'voice-a' }],
   })
   runtime.initialReady()
   await runtime.pollNow()
@@ -2632,7 +2616,6 @@ test('voice follower bounds cross-server roster refreshes to one per second', as
     type: 'voice_configuration', followUserId: 'target-id',
     targets: Array.from({ length: 20 }, (_, index) => ({
       scopeId: `server-${index}`, conversationId: `voice-${index}`,
-      allowedSpeakerIds: [],
     })),
   })
   runtime.initialReady()
@@ -2665,8 +2648,8 @@ test('voice follower validates its current server first after reconnect', async 
   runtime.configure({
     type: 'voice_configuration', followUserId: 'target-id',
     targets: [
-      { scopeId: 'server-a', conversationId: 'voice-a', allowedSpeakerIds: [] },
-      { scopeId: 'server-b', conversationId: 'voice-b', allowedSpeakerIds: [] },
+      { scopeId: 'server-a', conversationId: 'voice-a' },
+      { scopeId: 'server-b', conversationId: 'voice-b' },
     ],
   })
   runtime.initialReady()
@@ -2708,8 +2691,8 @@ test('ambiguous cross-server voice events defer to scoped roster snapshots', asy
   runtime.configure({
     type: 'voice_configuration', followUserId: 'target-id',
     targets: [
-      { scopeId: 'server-a', conversationId: 'shared-channel', allowedSpeakerIds: [] },
-      { scopeId: 'server-b', conversationId: 'shared-channel', allowedSpeakerIds: [] },
+      { scopeId: 'server-a', conversationId: 'shared-channel' },
+      { scopeId: 'server-b', conversationId: 'shared-channel' },
     ],
   })
   runtime.initialReady()

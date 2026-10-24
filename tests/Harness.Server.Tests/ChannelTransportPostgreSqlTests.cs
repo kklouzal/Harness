@@ -3028,29 +3028,18 @@ public sealed partial class ChannelTransportPostgreSqlTests
                     UPDATE channel_bindings
                     SET routing_mode='single', channel_mode='voice'
                     WHERE id=@binding;
-                    INSERT INTO channel_allowed_users (
-                        id, owner_user_id, binding_id, native_user_id,
-                        display_name, enabled)
-                    SELECT gen_random_uuid(), @owner, @binding,
-                           'speaker-' || generate_series,
-                           'Overflow speaker', TRUE
-                    FROM generate_series(
-                        1, @speaker_limit);
                     """, connection);
-                command.Parameters.AddWithValue("owner", owner.Id);
                 command.Parameters.AddWithValue("account", accountId);
                 command.Parameters.AddWithValue("binding", bindingId);
-                command.Parameters.AddWithValue(
-                    "speaker_limit", CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds);
                 await command.ExecuteNonQueryAsync();
             }
 
             var voice = (await CloakRuntimeHost.ReadVoiceConfigurationsAsync(
                 connectionString, CancellationToken.None))[accountId];
             Assert.False(voice.TargetsOverflowed);
-            Assert.True(voice.SpeakersOverflowed);
-            Assert.Equal(CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds,
-                Assert.Single(voice.Targets).AllowedSpeakerIds.Count);
+            var target = Assert.Single(voice.Targets);
+            Assert.Equal("server", target.ScopeId);
+            Assert.Equal("channel", target.ConversationId);
         }
         finally
         {

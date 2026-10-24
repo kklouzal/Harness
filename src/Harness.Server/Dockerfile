@@ -10,6 +10,7 @@ RUN dotnet restore src/Harness.Server/Harness.Server.csproj
 COPY src/Harness.Server/ src/Harness.Server/
 COPY src/Harness.CloakAdapter/bridge.mjs src/Harness.CloakAdapter/bridge.mjs
 COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-engine.mjs
+COPY src/Harness.CloakAdapter/voice-context.mjs src/Harness.CloakAdapter/voice-context.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs src/Harness.CloakAdapter/media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
@@ -29,6 +30,7 @@ RUN npm ci --ignore-scripts \
     && rm -rf /var/lib/apt/lists/*
 COPY src/Harness.CloakAdapter/bridge.mjs ./bridge.mjs
 COPY src/Harness.CloakAdapter/voice-engine.mjs ./voice-engine.mjs
+COPY src/Harness.CloakAdapter/voice-context.mjs ./voice-context.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs ./media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
 

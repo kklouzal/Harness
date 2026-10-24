@@ -13,7 +13,7 @@ Harness owns authorization, agents, canonical conversations, turn admission and 
 | Allowed user | Exact native ID authorized on a binding; labels and display names do not authorize. |
 | Inbox/outbox | Durable normalized ingress and channel-originated delivery bookkeeping. |
 
-An enabled, authenticated account, exact enabled available binding, and allowed-user match are all necessary. Empty allowlists admit nobody. Provider/model/thinking selection belongs to the binding’s canonical conversation; channel metadata does not overwrite it. Rotating a conversation copies its latest selection while preserving the previous history.
+An enabled, authenticated account, exact enabled available binding, and allowed-user match are all necessary to start an agent turn. Empty allowlists admit no turns. Cloak voice channels separately retain recent speech from the current room's participants as live context, as described under [Voice](#voice). Provider/model/thinking selection belongs to the binding’s canonical conversation; channel metadata does not overwrite it. Rotating a conversation copies its latest selection while preserving the previous history.
 
 ## Plugin boundary
 
@@ -147,22 +147,77 @@ or re-view the file when the original media leaves context. A profile image URL 
 does not imply image inspection. Profile picture fetching and additional user
 actions are separate future capabilities.
 
-The channel's Allowed Users list still controls incoming messages and automatic
-speech ingress. Explicit user lookup and capture targets instead follow the
-bot's platform visibility in the bound channel. Account, binding, room, key or
+The channel's Allowed Users list controls incoming messages and whose speech
+may trigger an agent turn. Live voice context separately collects speech from
+the current room's participants while the bot can listen. Explicit user lookup
+and capture targets follow the bot's platform visibility in the bound channel.
+Account, binding, room, key or
 permission changes cancel active captures. Failed native cleanup retains file
 ownership and makes the account unavailable until physical bridge settlement;
 a timeout alone never authorizes deletion beneath a recorder.
 
-A voice-follow target can drive membership across enabled discovered voice bindings. Following a user into a room does **not** authorize that person’s audio as an allowed speaker. Background voice-follow roster polls run one at a time, with their network wait outside the playback queue. Applying the current roster and changing membership remain serialized with playback; newer membership events supersede a roster snapshot waiting in that queue. Manual joins/leaves and moderator removals override immediate refollow behavior until the documented lifecycle permits it again, including a manual leave before the first roster refresh completes. Reconnect uses fresh roster/credential state; old asynchronous results cannot preserve an obsolete room.
+A voice-follow target can drive membership across enabled discovered voice bindings. Following a user into a room does **not** authorize that person to trigger an agent turn. Background voice-follow roster polls run one at a time, with their network wait outside the playback queue. Applying the current roster and changing membership remain serialized with playback; newer membership events supersede a roster snapshot waiting in that queue. Manual joins/leaves and moderator removals override immediate refollow behavior until the documented lifecycle permits it again, including a manual leave before the first roster refresh completes. Reconnect uses fresh roster/credential state; old asynchronous results cannot preserve an obsolete room.
 
 The bridge attaches encrypted LiveKit media and reports publish/listen readiness only from actual supported attachment. It uses the required connection reporter and pinned guarded compatibility handling. Text and media operations have separate serialization so long playback does not block ordinary messaging. Room/key/scope changes stop active pumps before their ordered control actions. Short-lived media credentials never leave the bridge in logs/API output.
 
 SDK 0.6.1 selects the room's regional signaling URL from the server's join reply. Leave the LiveKit URL override empty for hosted Cloak; an explicit override takes precedence over that room selection. Harness validates the selected URL against the same secure-transport policy as configured URLs before media attachment. A joined channel is not proof of working audio: listen and speak readiness require successful media attachment.
 
-Allowed room-scope speaker frames are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and speaker authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
+Current room membership and listening authorization are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and live-session authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
 
-Each voice binding has an optional **Only respond when agent name is spoken** checkbox. It is off by default. When enabled, authorized speech is still transcribed, but Harness starts an agent turn only when the transcript contains the attached agent's configured name. Matching ignores case and requires the complete name at word boundaries: “Hey, Nova!” matches Nova, while “renovation” does not. The name can appear anywhere in the utterance and remains in the transcript. Harness uses the current agent name, so renaming the agent changes what activates it. Unmatched speech is ignored without creating a conversation turn or spoken response.
+Each voice binding has an optional **Only respond when agent name is spoken** checkbox. It is off by default. When enabled, speech is still transcribed for live context, but Harness starts an agent turn only when an allowed user's transcript contains the attached agent's configured name. Matching ignores case and requires the complete name at word boundaries: “Hey, Nova!” matches Nova, while “renovation” does not. The name can appear anywhere in the utterance and remains in the transcript. Harness uses the current agent name, so renaming the agent changes what activates it. Unmatched speech remains available in live context without creating a conversation turn or spoken response.
+
+### Live voice context
+
+While a Cloak account listens in an enabled bound voice room, Harness maintains
+an in-memory participant roster and recent speech transcripts for that exact
+owner, account, room and native session. Stable native user IDs identify speakers;
+display names are labels. Participant state includes current membership and
+retained departure information. Each transcript belongs to one speaker and also
+appears in the chronological channel history, so per-user history can be selected
+without duplicating transcript text.
+
+This foundation collects participant speech independently of the Allowed Users
+trigger list. It does not automatically add other participants' speech to an
+agent prompt or change which utterance triggers a reply. Context selection for
+responses remains a separate policy.
+
+`GET /api/channel-bindings/{bindingId}/voice/context` returns the owned binding's
+current snapshot as `{ context: ... }`, or `{ context: null }` when that room has
+no active context. The endpoint uses `Cache-Control: no-store`, requires
+an enabled, available Cloak voice binding and authenticated enabled account, and
+cannot expose a different room on the account. Context is ephemeral: room/session
+changes, loss of listening authority, account shutdown and server restart retire
+it. Late transcription results from a retired session cannot populate its
+replacement. This is recent speech context, not retained raw audio or a permanent
+channel recording.
+
+Recent transcripts default to 30 minutes of retention, and departed participants
+default to 10 minutes. Separate deployment settings control these windows and
+the bounded transcript/participant limits; see [configuration](configuration.md#live-voice-context).
+History exceeding its retention or capacity bounds expires oldest entries and
+reports removed-history counts in the snapshot. These are storage admission
+limits, not a supported-speaker or transcription-throughput guarantee.
+
+Snapshots contain `sessionId`, native `scopeId`/`conversationId`, `joinedAt`,
+`observedAt`, `participants`, chronological `transcripts`, `evictedTranscripts`, `rejectedTranscripts`
+and the configured retention windows. Each participant has its stable ID,
+optional display name, `connected`, first/last observation times, optional
+`leftAt`, current voice flags and its retained transcripts. Removing a departed
+participant also removes that participant's transcripts, even if the transcript
+retention window is longer.
+History expiration does not revoke already captured speech from an otherwise
+authorized user: it can still trigger the normal agent turn after transcription.
+Retiring the room session rejects its outstanding speech results.
+
+Transcript entries retain event/message identity, speaker identity, text,
+`startedAt`, `endedAt`, `transcribedAt`, a session-local sequence and
+`timingSource`. Timing is receiver-derived rather than a source-device clock;
+chronology sorts by the recorded start and uses the sequence to break equal-time
+ties. Transcription completion order does not determine conversation order.
+An individual transcript larger than the channel's entire text capacity is
+omitted from live history and counted in `rejectedTranscripts`; this does not
+prevent an otherwise authorized utterance from following the normal agent-turn
+admission path.
 
 One attached receive pipeline has a 64 MiB aggregate raw-buffer admission budget covering queued input frames, pre-roll/segmentation, simultaneous growth/copies and awaited WAV preparation, and at most 64 active native readers. Reader frames are requested as 20 ms, 16 kHz mono blocks and validated before queue admission. These candidate limits are not a supported-speaker floor, production-capacity measurement or bound on native C++ codec/network memory. Exhaustion fails the whole receive stream explicitly; accepted speakers are not evicted silently. Reservations remain held until the consumer settles; receive failure makes media unavailable, and detach joins reader/native cleanup before reuse. Failed native cleanup is not a successful detach or silent EOF and can require supervised bridge restart.
 

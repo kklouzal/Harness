@@ -31,6 +31,8 @@ internal static class ChannelManagementEndpoints
             StartFreshConversationAsync);
         endpoints.MapGet(
             "/api/channel-bindings/{bindingId:guid}/voice", ReadVoiceSessionAsync);
+        endpoints.MapGet(
+            "/api/channel-bindings/{bindingId:guid}/voice/context", ReadVoiceContextAsync);
         endpoints.MapPost(
             "/api/channel-bindings/{bindingId:guid}/voice/join", JoinVoiceSessionAsync);
         endpoints.MapPost(
@@ -1027,6 +1029,34 @@ internal static class ChannelManagementEndpoints
         CancellationToken cancellationToken) =>
         ControlVoiceSessionAsync(
             bindingId, "join", configuration, identity, adapters, cancellationToken);
+
+    private static async Task<IResult> ReadVoiceContextAsync(
+        Guid bindingId,
+        HttpContext httpContext,
+        IConfiguration configuration,
+        CurrentIdentity identity,
+        ChannelVoiceContextStore contexts,
+        CancellationToken cancellationToken)
+    {
+        PreventCaching(httpContext);
+        var binding = await ReadVoiceBindingAsync(
+            configuration, identity.User.Id, bindingId, cancellationToken);
+        if (binding is null) return Results.NotFound();
+        if (binding.ChannelMode != "voice")
+            return Invalid("This binding is not a voice channel.");
+        if (binding.Account.Type != CloakChannelAdapter.Type)
+            return Invalid("Live voice context is available only for Cloak bindings.");
+        if (!binding.BindingEnabled || !binding.AccountEnabled
+            || !binding.AuthenticationState.IsReady() || !binding.NativeAvailable)
+            return Conflict(
+                "Live voice context requires an enabled, available voice binding and an authenticated account.");
+
+        return Results.Ok(new
+        {
+            context = contexts.Read(binding.Account,
+                new(binding.ScopeId!, binding.ConversationId))
+        });
+    }
 
     private static Task<IResult> LeaveVoiceSessionAsync(
         Guid bindingId,

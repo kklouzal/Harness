@@ -292,6 +292,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
         internal HttpClient Client => _client
             ?? throw new InvalidOperationException("Voice name fixture client has not started.");
         internal TestChannelPlugin Plugin { get; }
+        internal IServiceProvider Services => _factory.Services;
         internal Guid AccountId { get; private set; }
         private Guid AgentId { get; set; }
 

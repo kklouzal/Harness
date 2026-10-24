@@ -1360,26 +1360,15 @@ internal sealed class CloakBridgeProcess(
             || configuration.Targets.Count > CloakBridgeConfigurationLimits.MaxTargets)
             throw new ChannelProtocolException(
                 "Cloak voice targets exceed the configuration limit.");
-        if (configuration.SpeakersOverflowed)
-            throw new ChannelProtocolException(
-                "Cloak allowed voice speakers exceed the configuration limit.");
-        long speakerCount = 0;
-        foreach (var target in configuration.Targets)
-        {
-            speakerCount += target.AllowedSpeakerIds.Count;
-            if (speakerCount > CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds)
-                throw new ChannelProtocolException(
-                    "Cloak allowed voice speakers exceed the configuration limit.");
-        }
         return new
         {
             type = "voice_configuration",
+            collectRoomContext = true,
             followUserId = configuration.FollowUserId,
             targets = configuration.Targets.Select(target => new
             {
                 scopeId = target.ScopeId,
-                conversationId = target.ConversationId,
-                allowedSpeakerIds = target.AllowedSpeakerIds
+                conversationId = target.ConversationId
             })
         };
     }
@@ -2293,7 +2282,15 @@ internal sealed class CloakBridgeProcess(
             return true;
         }
         if (!value.TryGetProperty("session", out var session)
-            || session.ValueKind != JsonValueKind.Object
+            || !TryReadVoiceSession(session, out var parsedSession)) return false;
+        result = new(true, parsedSession, null);
+        return true;
+    }
+
+    internal static bool TryReadVoiceSession(JsonElement session, out ChannelVoiceSession? result)
+    {
+        result = null;
+        if (session.ValueKind != JsonValueKind.Object
             || !session.TryGetProperty("status", out var statusValue)
             || statusValue.GetString() is not ("connected" or "disconnected"))
             return false;
@@ -2331,8 +2328,8 @@ internal sealed class CloakBridgeProcess(
                 participants.Add(parsedParticipant!);
             }
         }
-        result = new(true, new(status, scopeId, conversationId, joinedAt,
-            participants.AsReadOnly(), mediaReady, mediaState!, canListen, canSpeak), null);
+        result = new(status, scopeId, conversationId, joinedAt,
+            participants.AsReadOnly(), mediaReady, mediaState!, canListen, canSpeak);
         return true;
     }
 

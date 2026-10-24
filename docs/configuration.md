@@ -99,6 +99,31 @@ Compose pins `Codex:ExecutablePath`, `Codex:HomePath`, `CODEX_HOME`, and require
 
 `HARNESS_PORT` controls the external web port; it is not a server listener setting. Web Push requires all three VAPID values together. Kubernetes HTTPS keys in the table are not forwarded by the supplied Compose service. Add explicit deployment configuration rather than assuming a host environment override exists.
 
+## Live voice context
+
+Cloak voice context uses the following server deployment keys. Environment
+variables replace each `:` with `__`; the supplied Compose file does not forward
+arbitrary host variables. These settings apply to each active voice channel and
+are independent of the binding's Allowed Users and agent-name trigger options.
+
+| Key | Default | Accepted range | Meaning |
+| --- | --- | --- | --- |
+| `Channels:VoiceContext:TranscriptRetentionMinutes` | `30` | `1`–`1440` | Recent transcript retention window. |
+| `Channels:VoiceContext:DepartedParticipantRetentionMinutes` | `10` | `0`–`1440` | How long a departed participant remains in the live roster; zero removes it immediately. |
+| `Channels:VoiceContext:MaxTranscriptsPerChannel` | `2000` | `1`–`100000` | Maximum retained transcript entries in one channel. |
+| `Channels:VoiceContext:MaxTranscriptCharactersPerChannel` | `1000000` | `1`–`10000000` | Maximum retained transcript text, measured in UTF-16 characters. |
+| `Channels:VoiceContext:MaxRetainedParticipants` | `10000` | `1`–`10000` | Maximum retained current and departed participant entries in one channel. |
+
+The server validates these values when creating its context store. Participant
+expiration also removes that participant's transcripts. Retention and transcript
+capacity eviction remain visible in the context snapshot; exceeding participant
+capacity retires the affected context with an explicit failure. These limits bound
+retained application state; they do not promise a particular room size,
+transcription throughput or native media memory use. Context lasts only for the
+current listening session and is discarded when that session retires or the
+server restarts. See [live voice context](channels.md#live-voice-context) for the
+collection and response-authority contract.
+
 ## Logging
 
 The server and execution sidecar share [`appsettings.json`](../src/Harness.Server/appsettings.json): Harness categories log at `Information`, while ASP.NET Core request/endpoint/result logging is limited to `Warning`. Kubelet and Docker rotate container logs by size, so per-request entries for health, readiness and sidecar lifecycle probes would otherwise displace actual warnings within hours. Outbound provider `HttpClient` start/end/failure entries stay at `Information` because they are the only log trace of some transport outages; durable run, maintenance and index records remain the authoritative failure state. Raise a category temporarily with the standard override, for example `Logging__LogLevel__Microsoft.AspNetCore=Information`, rather than editing the image.

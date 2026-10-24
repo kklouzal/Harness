@@ -14,7 +14,6 @@ internal sealed record CloakForumTarget(string ScopeId, string ConversationId);
 internal static class CloakBridgeConfigurationLimits
 {
     internal const int MaxTargets = 100;
-    internal const int MaxVoiceSpeakerIds = 10_000;
 }
 
 internal sealed record CloakForumTargetSet(
@@ -23,14 +22,12 @@ internal sealed record CloakForumTargetSet(
 
 internal sealed record CloakVoiceTargetConfiguration(
     string ScopeId,
-    string ConversationId,
-    IReadOnlyList<string> AllowedSpeakerIds);
+    string ConversationId);
 
 internal sealed record CloakVoiceConfiguration(
     string? FollowUserId,
     IReadOnlyList<CloakVoiceTargetConfiguration> Targets,
-    bool TargetsOverflowed = false,
-    bool SpeakersOverflowed = false);
+    bool TargetsOverflowed = false);
 
 internal sealed record CloakBindingTarget(
     string? ScopeId,
@@ -484,6 +481,8 @@ internal sealed class CloakRuntimeHost(
     ChannelOutboxStore outbox,
     ChannelTopologyStore topology,
     ChannelVoiceIngressQueue voiceIngress,
+    ChannelVoiceContextStore voiceContexts,
+    ChannelVoiceContextAuthorization voiceContextAuthorization,
     CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport
@@ -592,6 +591,7 @@ internal sealed class CloakRuntimeHost(
     private async Task StopAccountCoreAsync(Guid accountId, CancellationToken cancellationToken)
     {
         settings.RequireManagedProcessLifetime();
+        voiceContexts.RemoveAccount(accountId);
         var failures = new List<Exception>();
         try { spools.CloseAccount(accountId); }
         catch (Exception exception) { failures.Add(exception); }
@@ -605,6 +605,7 @@ internal sealed class CloakRuntimeHost(
             {
                 running = found;
                 _running[accountId] = found with { Ready = false, Stopping = true };
+                voiceContexts.RemoveAccount(accountId);
             }
             _retries.Remove(accountId);
             _permissionWarnings.Remove(accountId);
@@ -874,7 +875,10 @@ internal sealed class CloakRuntimeHost(
                 {
                     processes = _running.Values.ToArray();
                     foreach (var running in processes)
+                    {
                         _running[running.AccountId] = running with { Ready = false, Stopping = true };
+                        voiceContexts.RemoveAccount(running.AccountId);
+                    }
                 }
                 finally { _gate.Release(); }
             }
@@ -953,6 +957,7 @@ internal sealed class CloakRuntimeHost(
                     || running.Process.HasExited)
                 {
                     _running[id] = running with { Ready = false, Stopping = true };
+                    voiceContexts.RemoveAccount(id);
                     _forumTargetKeys.Remove(id);
                     var exited = running.Process.HasExited
                                  && desired.TryGetValue(id, out account)
@@ -1029,10 +1034,10 @@ internal sealed class CloakRuntimeHost(
             var dispatchedForumTargets = forum.Overflowed
                 ? Array.Empty<CloakForumTarget>()
                 : targets;
-            var voiceOverflowed = voice.TargetsOverflowed || voice.SpeakersOverflowed;
-            var dispatchedVoice = voiceOverflowed
+            var dispatchedVoice = voice.TargetsOverflowed
                 ? new CloakVoiceConfiguration(null, [])
                 : voice;
+            voiceContexts.RetainTargets(running.AccountId, dispatchedVoice.Targets);
             var targetKeys = dispatchedForumTargets.Select(target =>
                     $"{target.ScopeId}\n{target.ConversationId}")
                 .ToHashSet(StringComparer.Ordinal);
@@ -1050,7 +1055,7 @@ internal sealed class CloakRuntimeHost(
                         running.AccountId,
                         ConfigurationOverflowWarning(
                             bindings.Overflowed, forum.Overflowed,
-                            voice.TargetsOverflowed, voice.SpeakersOverflowed));
+                            voice.TargetsOverflowed));
                     changed |= PruneVisibilityUnknownsLocked(
                         running.AccountId,
                         bindings.Overflowed
@@ -1197,7 +1202,7 @@ internal sealed class CloakRuntimeHost(
         finally { _gate.Release(); }
         if (!value.TryGetProperty("type", out var typeValue)) return;
         var eventType = typeValue.GetString();
-        if (eventType is "inbound" or "voice_utterance"
+        if (eventType is "inbound" or "voice_utterance" or "voice_context"
             && (_authenticationSuspensions.IsHeld(account.Id) || spools.IsAccountClosed(account.Id))) return;
         switch (eventType)
         {
@@ -1235,6 +1240,8 @@ internal sealed class CloakRuntimeHost(
                         out var voiceListen,
                         out var voiceSpeak))
                         throw new ChannelProtocolException("Cloak returned invalid permissions metadata.");
+                    if (!voiceListen || !viewText)
+                        voiceContexts.RemoveScope(account.Id, serverId!, revision);
                     var observedAt = ReadPermissionObservedAt(value);
                     if (observedAt is { } at)
                         await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(
@@ -1385,10 +1392,50 @@ internal sealed class CloakRuntimeHost(
                         account, CancellationToken.None);
                     break;
                 }
+            case "voice_context":
+                {
+                    if (!value.TryGetProperty("session", out var sessionValue)
+                        || !CloakBridgeProcess.TryReadVoiceSession(sessionValue, out var parsedSession))
+                        throw new ChannelProtocolException("Cloak returned invalid voice context session metadata.");
+                    var session = parsedSession!;
+                    session = ChannelVoiceContract.Validate(session);
+                    Guid? sessionId = null;
+                    if (!value.TryGetProperty("sessionId", out var idValue))
+                        throw new ChannelProtocolException("Cloak returned missing voice context session identity.");
+                    if (session.Status == "connected")
+                    {
+                        if (idValue.ValueKind != JsonValueKind.String || !Guid.TryParse(idValue.GetString(), out var parsedId)
+                            || parsedId == Guid.Empty)
+                            throw new ChannelProtocolException("Cloak returned invalid voice context session identity.");
+                        sessionId = parsedId;
+                    }
+                    else if (idValue.ValueKind != JsonValueKind.Null)
+                        throw new ChannelProtocolException("Cloak returned inconsistent disconnected voice context identity.");
+                    var allowed = session.Status == "connected" && session.CanListen && sessionId is not null
+                        && (await voiceContextAuthorization.ReadAsync(account, new(session.ScopeId!, session.ConversationId!),
+                            null, CancellationToken.None)).CanCollect;
+                    await _gate.WaitAsync();
+                    try
+                    {
+                        if (_running.TryGetValue(account.Id, out var running) && !running.Stopping && running.Revision == revision)
+                            voiceContexts.Observe(account, revision, allowed ? sessionId : null, session);
+                    }
+                    finally { _gate.Release(); }
+                    break;
+                }
             case "voice_utterance":
                 try
                 {
-                    if (!voiceIngress.TryEnqueue(account, CloakVoiceUtterance.Parse(value)))
+                    var utterance = CloakVoiceUtterance.Parse(value);
+                    voiceContexts.TryCapture(account, utterance, out var context);
+                    if (context is null)
+                    {
+                        // No active matching session owns this completed WAV.
+                        // Existing exact-path ownership rules guard its retirement.
+                        voiceIngress.DeleteIfOwned(account.Id, utterance.AudioPath);
+                        break;
+                    }
+                    if (!voiceIngress.TryEnqueue(account, utterance, context))
                     {
                         await ReportVoiceIngressAsync(account, succeeded: false);
                         if (logger.IsEnabled(LogLevel.Warning))
@@ -1521,6 +1568,7 @@ internal sealed class CloakRuntimeHost(
                         ? statusValue.GetString() : null;
                     if (status is "reconnecting" or "disconnected")
                     {
+                        voiceContexts.RemoveAccount(account.Id, revision);
                         var error = status == "disconnected"
                             ? ReadOptionalError(value)
                               ?? "Cloak transport disconnected unexpectedly."
@@ -1575,6 +1623,7 @@ internal sealed class CloakRuntimeHost(
                 }
             case "fatal":
                 {
+                    voiceContexts.RemoveAccount(account.Id, revision);
                     var error = ReadOptionalError(value) ?? "Cloak adapter failed.";
                     await _gate.WaitAsync();
                     try
@@ -1710,7 +1759,7 @@ internal sealed class CloakRuntimeHost(
                 WHERE type='cloak' AND enabled
                   AND authentication_state='authenticated'
             )
-            SELECT a.id, a.voice_follow_target_user_id, target.binding_id,
+            SELECT a.id, a.voice_follow_target_user_id,
                    target.native_scope_id, target.native_conversation_id
             FROM accounts a
             LEFT JOIN LATERAL (
@@ -1729,57 +1778,12 @@ internal sealed class CloakRuntimeHost(
             ) target ON TRUE
             ORDER BY a.id, target.native_scope_id,
                      target.native_conversation_id, target.binding_id;
-
-            WITH accounts AS (
-                SELECT id, owner_user_id
-                FROM channel_accounts
-                WHERE type='cloak' AND enabled
-                  AND authentication_state='authenticated'
-            )
-            SELECT a.id, speaker.binding_id, speaker.native_user_id
-            FROM accounts a
-            CROSS JOIN LATERAL (
-                SELECT target.binding_id, target.native_scope_id,
-                       target.native_conversation_id,
-                       user_entry.native_user_id, user_entry.id AS user_entry_id
-                FROM (
-                    SELECT binding.id AS binding_id, binding.owner_user_id,
-                           binding.native_scope_id, binding.native_conversation_id
-                    FROM channel_bindings binding
-                    WHERE binding.account_id=a.id
-                      AND binding.owner_user_id=a.owner_user_id
-                      AND binding.enabled AND binding.native_available
-                      AND binding.channel_mode='voice'
-                      AND binding.conversation_kind='group'
-                      AND binding.routing_mode='single'
-                      AND binding.native_scope_id IS NOT NULL
-                      AND binding.native_thread_id IS NULL
-                    LIMIT @target_limit
-                ) target
-                CROSS JOIN LATERAL (
-                    SELECT entry.native_user_id, entry.id
-                    FROM channel_allowed_users entry
-                    WHERE entry.binding_id=target.binding_id
-                      AND entry.owner_user_id=target.owner_user_id
-                      AND entry.enabled
-                    LIMIT @speaker_overflow_ordinal
-                ) user_entry
-                LIMIT @speaker_overflow_ordinal
-            ) speaker
-            ORDER BY a.id, speaker.native_scope_id,
-                     speaker.native_conversation_id, speaker.binding_id,
-                     speaker.native_user_id, speaker.user_entry_id;
             """;
         await using var connection = new NpgsqlConnection(connectionString);
         await connection.OpenAsync(cancellationToken);
         await using var command = new NpgsqlCommand(sql, connection);
         command.Parameters.AddWithValue(
             "target_overflow_ordinal", CloakBridgeConfigurationLimits.MaxTargets + 1);
-        command.Parameters.AddWithValue(
-            "target_limit", CloakBridgeConfigurationLimits.MaxTargets);
-        command.Parameters.AddWithValue(
-            "speaker_overflow_ordinal",
-            CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds + 1);
         await using var reader = await command.ExecuteReaderAsync(cancellationToken);
         var mutable = new Dictionary<Guid, MutableVoiceConfiguration>();
         while (await reader.ReadAsync(cancellationToken))
@@ -1796,37 +1800,13 @@ internal sealed class CloakRuntimeHost(
                 item.TargetsOverflowed = true;
                 continue;
             }
-            var target = new MutableVoiceTarget(
-                reader.GetGuid(2), reader.GetString(3), reader.GetString(4));
-            item.Targets.Add(target);
-            item.TargetsByBinding.Add(target.BindingId, target);
-        }
-        if (!await reader.NextResultAsync(cancellationToken))
-            throw new ChannelProtocolException(
-                "Cloak voice configuration query returned incomplete results.");
-        while (await reader.ReadAsync(cancellationToken))
-        {
-            var accountId = reader.GetGuid(0);
-            if (!mutable.TryGetValue(accountId, out var item)) continue;
-            if (item.SpeakerCount >= CloakBridgeConfigurationLimits.MaxVoiceSpeakerIds)
-            {
-                item.SpeakersOverflowed = true;
-                continue;
-            }
-            item.SpeakerCount++;
-            if (item.TargetsByBinding.TryGetValue(reader.GetGuid(1), out var target))
-                target.AllowedSpeakerIds.Add(reader.GetString(2));
+            item.Targets.Add(new(reader.GetString(2), reader.GetString(3)));
         }
         return mutable.ToDictionary(
             item => item.Key,
             item => new CloakVoiceConfiguration(
-                item.Value.FollowUserId,
-                item.Value.Targets.Select(target =>
-                    new CloakVoiceTargetConfiguration(
-                        target.ScopeId, target.ConversationId,
-                        target.AllowedSpeakerIds.AsReadOnly())).ToArray(),
-                item.Value.TargetsOverflowed,
-                item.Value.SpeakersOverflowed));
+                item.Value.FollowUserId, item.Value.Targets.AsReadOnly(),
+                item.Value.TargetsOverflowed));
     }
 
     internal static async Task<Dictionary<Guid, CloakBindingTargetSet>>
@@ -2153,8 +2133,7 @@ internal sealed class CloakRuntimeHost(
     internal static string? ConfigurationOverflowWarning(
         bool bindingTargets,
         bool forumTargets,
-        bool voiceTargets,
-        bool voiceSpeakers)
+        bool voiceTargets)
     {
         var paused = new List<string>(3);
         if (bindingTargets)
@@ -2162,7 +2141,7 @@ internal sealed class CloakRuntimeHost(
                 "binding visibility reconciliation and single-route disconnect recovery");
         if (forumTargets)
             paused.Add("forum monitoring");
-        if (voiceTargets || voiceSpeakers)
+        if (voiceTargets)
             paused.Add("voice configuration");
         return paused.Count == 0
             ? null
@@ -2325,22 +2304,8 @@ internal sealed class CloakRuntimeHost(
     private sealed class MutableVoiceConfiguration(string? followUserId)
     {
         internal string? FollowUserId { get; } = followUserId;
-        internal List<MutableVoiceTarget> Targets { get; } = [];
-        internal Dictionary<Guid, MutableVoiceTarget> TargetsByBinding { get; } = [];
-        internal int SpeakerCount { get; set; }
+        internal List<CloakVoiceTargetConfiguration> Targets { get; } = [];
         internal bool TargetsOverflowed { get; set; }
-        internal bool SpeakersOverflowed { get; set; }
-    }
-
-    private sealed class MutableVoiceTarget(
-        Guid bindingId,
-        string scopeId,
-        string conversationId)
-    {
-        internal Guid BindingId { get; } = bindingId;
-        internal string ScopeId { get; } = scopeId;
-        internal string ConversationId { get; } = conversationId;
-        internal List<string> AllowedSpeakerIds { get; } = [];
     }
 
     private sealed record RetryState(

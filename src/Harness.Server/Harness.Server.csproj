@@ -16,6 +16,10 @@
              Link="CloakAdapter/bridge.mjs"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/voice-context.mjs"
+             Link="CloakAdapter/voice-context.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../Harness.CloakAdapter/voice-engine.mjs"
              Link="CloakAdapter/voice-engine.mjs"
              CopyToOutputDirectory="PreserveNewest"
