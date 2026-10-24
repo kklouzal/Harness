@@ -34,7 +34,7 @@ spec:
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:8de42eca5622
+          image: harness-server:6ac5ece934a0
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -107,7 +107,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:8de42eca5622
+          image: harness-server:6ac5ece934a0
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
