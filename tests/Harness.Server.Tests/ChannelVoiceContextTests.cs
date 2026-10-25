@@ -23,7 +23,7 @@ public sealed class ChannelVoiceContextTests
     public void AllSpeakersShareOneChronologyAndPerUserProjections()
     {
         var clock = new ManualClock(Epoch.AddMinutes(1));
-        var store = new ChannelVoiceContextStore(Settings(), clock);
+        using var store = new ChannelVoiceContextStore(Settings(), clock);
         var account = Account();
         var session = Guid.NewGuid();
         store.Observe(account, 1, session, Session("alice", "bob"));
@@ -49,7 +49,7 @@ public sealed class ChannelVoiceContextTests
     public void DepartureRetentionRejoinAndExpiryUseControlledClock()
     {
         var clock = new ManualClock(Epoch.AddMinutes(1));
-        var store = new ChannelVoiceContextStore(Settings(("DepartedParticipantRetentionMinutes", "2")), clock);
+        using var store = new ChannelVoiceContextStore(Settings(("DepartedParticipantRetentionMinutes", "2")), clock);
         var account = Account();
         var session = Guid.NewGuid();
         store.Observe(account, 1, session, Session("alice", "bob"));
@@ -78,7 +78,7 @@ public sealed class ChannelVoiceContextTests
     public void TranscriptTtlAndZeroDepartureRetentionAreIndependent()
     {
         var clock = new ManualClock(Epoch.AddSeconds(30));
-        var store = new ChannelVoiceContextStore(Settings(("TranscriptRetentionMinutes", "1"),
+        using var store = new ChannelVoiceContextStore(Settings(("TranscriptRetentionMinutes", "1"),
             ("DepartedParticipantRetentionMinutes", "0")), clock);
         var account = Account();
         var session = Guid.NewGuid();
@@ -96,7 +96,7 @@ public sealed class ChannelVoiceContextTests
     [Fact]
     public void EpochRuntimeOwnerAndRoomChangesCannotAcceptStaleTranscriptions()
     {
-        var store = new ChannelVoiceContextStore(Settings(), new ManualClock(Epoch.AddMinutes(1)));
+        using var store = new ChannelVoiceContextStore(Settings(), new ManualClock(Epoch.AddMinutes(1)));
         var account = Account();
         var session = Guid.NewGuid();
         store.Observe(account, 1, session, Session("alice"));
@@ -124,7 +124,7 @@ public sealed class ChannelVoiceContextTests
     [Fact]
     public void CapacityEvictsOldestSpeechAndSnapshotsRemainIndependent()
     {
-        var store = new ChannelVoiceContextStore(Settings(("MaxTranscriptsPerChannel", "2"),
+        using var store = new ChannelVoiceContextStore(Settings(("MaxTranscriptsPerChannel", "2"),
             ("MaxTranscriptCharactersPerChannel", "6")), new ManualClock(Epoch.AddMinutes(1)));
         var account = Account();
         var session = Guid.NewGuid();
@@ -154,7 +154,7 @@ public sealed class ChannelVoiceContextTests
     [Fact]
     public void RemovalBindingRetirementAndListenLossClearOnlyTheirAccount()
     {
-        var store = new ChannelVoiceContextStore(Settings(), new ManualClock(Epoch));
+        using var store = new ChannelVoiceContextStore(Settings(), new ManualClock(Epoch));
         var one = Account();
         var two = Account();
         store.Observe(one, 1, Guid.NewGuid(), Session("alice"));
@@ -187,7 +187,7 @@ public sealed class ChannelVoiceContextTests
     [Fact]
     public void ParticipantExhaustionRetiresContextRatherThanSilentlyLosingSpeakers()
     {
-        var store = new ChannelVoiceContextStore(Settings(("MaxRetainedParticipants", "1")), new ManualClock(Epoch));
+        using var store = new ChannelVoiceContextStore(Settings(("MaxRetainedParticipants", "1")), new ManualClock(Epoch));
         var account = Account();
         Assert.Throws<ChannelProtocolException>(() => store.Observe(account, 1, Guid.NewGuid(), Session("alice", "bob")));
         Assert.Null(store.Read(account, Room));
@@ -196,7 +196,7 @@ public sealed class ChannelVoiceContextTests
     [Fact]
     public void ZeroDepartureRetentionAllowsParticipantReplacementAtCapacity()
     {
-        var store = new ChannelVoiceContextStore(Settings(("MaxRetainedParticipants", "1"),
+        using var store = new ChannelVoiceContextStore(Settings(("MaxRetainedParticipants", "1"),
             ("DepartedParticipantRetentionMinutes", "0")), new ManualClock(Epoch.AddMinutes(1)));
         var account = Account();
         var session = Guid.NewGuid();
@@ -220,7 +220,7 @@ public sealed class ChannelVoiceContextTests
     public void ExpiredParticipantRejoinCannotResurrectPriorCapture(int retentionMinutes)
     {
         var clock = new ManualClock(Epoch.AddMinutes(1));
-        var store = new ChannelVoiceContextStore(Settings(("DepartedParticipantRetentionMinutes",
+        using var store = new ChannelVoiceContextStore(Settings(("DepartedParticipantRetentionMinutes",
             retentionMinutes.ToString(System.Globalization.CultureInfo.InvariantCulture))), clock);
         var account = Account();
         var session = Guid.NewGuid();
@@ -242,6 +242,141 @@ public sealed class ChannelVoiceContextTests
         Assert.True(store.IsSessionCurrent(account, freshToken!));
         Assert.True(store.Append(account, freshToken!, fresh, "Current capture"));
         Assert.Equal("fresh", Assert.Single(store.Read(account, Room)!.Transcripts).EventKey);
+    }
+
+    [Fact]
+    public void OverlappingSpeechExpiresByEndTimeAtTheExactBoundary()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(40));
+        using var store = new ChannelVoiceContextStore(Settings(("TranscriptRetentionMinutes", "1")), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice"));
+        foreach (var (key, start, end) in new[] { ("middle", 10, 12), ("last", 20, 25), ("first", 0, 35) })
+        {
+            var utterance = Utterance(session, "alice", key) with
+            {
+                StartedAt = Epoch.AddSeconds(start),
+                EndedAt = Epoch.AddSeconds(end),
+                OccurredAt = Epoch.AddSeconds(end)
+            };
+            Assert.True(store.TryCapture(account, utterance, out var token));
+            Assert.True(store.Append(account, token!, utterance, key));
+        }
+        Assert.Equal(new[] { "first", "middle", "last" }, store.Read(account, Room)!.Transcripts.Select(t => t.EventKey));
+        clock.Advance(TimeSpan.FromSeconds(32) - TimeSpan.FromTicks(1));
+        Assert.Equal(3, store.Read(account, Room)!.Transcripts.Count);
+        clock.Advance(TimeSpan.FromTicks(1));
+        Assert.Equal(new[] { "first", "last" }, store.Read(account, Room)!.Transcripts.Select(t => t.EventKey));
+        clock.Advance(TimeSpan.FromSeconds(13));
+        Assert.Equal("first", Assert.Single(store.Read(account, Room)!.Transcripts).EventKey);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        var expired = store.Read(account, Room)!;
+        Assert.Empty(expired.Transcripts);
+        Assert.Equal(3, expired.EvictedTranscripts);
+    }
+
+    [Fact]
+    public void CapacityRemovesOneOldestPrefixAndKeepsTheRemainingExpiry()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(20));
+        using var store = new ChannelVoiceContextStore(Settings(("TranscriptRetentionMinutes", "1"),
+            ("MaxTranscriptCharactersPerChannel", "6")), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice"));
+        for (var i = 0; i < 6; i++)
+        {
+            var utterance = Utterance(session, "alice", "event" + i, i * 2);
+            Assert.True(store.TryCapture(account, utterance, out var token));
+            Assert.True(store.Append(account, token!, utterance, i == 5 ? "123456" : "x"));
+        }
+        var snapshot = store.Read(account, Room)!;
+        Assert.Equal("event5", Assert.Single(snapshot.Transcripts).EventKey);
+        Assert.Equal(5, snapshot.EvictedTranscripts);
+        clock.Advance(TimeSpan.FromSeconds(41)); // An evicted entry's expiry must not remove its successor.
+        Assert.Single(store.Read(account, Room)!.Transcripts);
+        clock.Advance(TimeSpan.FromSeconds(10));
+        Assert.Empty(store.Read(account, Room)!.Transcripts);
+        Assert.Equal(6, store.Read(account, Room)!.EvictedTranscripts);
+    }
+
+    [Fact]
+    public void DepartedSpeakersAreBulkRemovedWithoutReorderingSurvivingHistory()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(20));
+        using var store = new ChannelVoiceContextStore(Settings(("DepartedParticipantRetentionMinutes", "0"),
+            ("MaxTranscriptCharactersPerChannel", "10")), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice", "bob", "carol"));
+        var speakers = new[] { "alice", "bob", "carol" };
+        for (var i = 0; i < 6; i++)
+        {
+            var utterance = Utterance(session, speakers[i % 3], "event" + i, i);
+            Assert.True(store.TryCapture(account, utterance, out var token));
+            Assert.True(store.Append(account, token!, utterance, "x"));
+        }
+        store.Observe(account, 1, session, Session("bob"));
+        var survivor = Utterance(session, "bob", "later", 10);
+        Assert.True(store.TryCapture(account, survivor, out var captured));
+        Assert.True(store.Append(account, captured!, survivor, "1234567"));
+        var snapshot = store.Read(account, Room)!;
+        Assert.Equal(new[] { "event1", "event4", "later" }, snapshot.Transcripts.Select(t => t.EventKey));
+        Assert.Equal(4, snapshot.EvictedTranscripts);
+        Assert.Equal("bob", Assert.Single(snapshot.Participants).NativeUserId);
+    }
+
+    [Fact]
+    public void RejoinAndClockRollbackCannotPostponeAnotherTranscriptExpiry()
+    {
+        var clock = new ManualClock(Epoch.AddSeconds(20));
+        using var store = new ChannelVoiceContextStore(Settings(("TranscriptRetentionMinutes", "1"),
+            ("DepartedParticipantRetentionMinutes", "1")), clock);
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice"));
+        var later = Utterance(session, "alice", "later", 14);
+        Assert.True(store.TryCapture(account, later, out var laterToken));
+        Assert.True(store.Append(account, laterToken!, later, "Later"));
+        store.Observe(account, 1, session, Session());
+        clock.Advance(TimeSpan.FromSeconds(-10));
+        store.Observe(account, 1, session, Session("alice"));
+        var earlier = Utterance(session, "alice", "earlier", 1);
+        Assert.True(store.TryCapture(account, earlier, out var earlierToken));
+        Assert.True(store.Append(account, earlierToken!, earlier, "Earlier"));
+        clock.Advance(TimeSpan.FromSeconds(52));
+        Assert.Equal("later", Assert.Single(store.Read(account, Room)!.Transcripts).EventKey);
+        clock.Advance(TimeSpan.FromSeconds(13));
+        Assert.Empty(store.Read(account, Room)!.Transcripts);
+        Assert.True(Assert.Single(store.Read(account, Room)!.Participants).Connected);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public void RetentionArithmeticSupportsTheFullUtcDateRange(bool maximum)
+    {
+        var instant = DateTime.SpecifyKind(maximum ? DateTime.MaxValue : DateTime.MinValue, DateTimeKind.Utc);
+        using var store = new ChannelVoiceContextStore(Settings(("TranscriptRetentionMinutes", "1440"),
+            ("DepartedParticipantRetentionMinutes", "0")), new ManualClock(instant));
+        var account = Account();
+        var session = Guid.NewGuid();
+        store.Observe(account, 1, session, Session("alice") with { JoinedAt = instant });
+        var utterance = Utterance(session, "alice", "edge") with
+        {
+            StartedAt = instant,
+            EndedAt = instant,
+            OccurredAt = instant
+        };
+        Assert.True(store.TryCapture(account, utterance, out var token));
+        Assert.True(store.Append(account, token!, utterance, "Speech"));
+        Assert.Single(store.Read(account, Room)!.Transcripts);
+        store.Observe(account, 1, session, Session() with { JoinedAt = instant });
+        var departed = store.Read(account, Room)!;
+        Assert.Empty(departed.Participants);
+        Assert.Empty(departed.Transcripts);
+        Assert.Equal(1, departed.EvictedTranscripts);
     }
 
     private sealed class ManualClock(DateTime utc) : TimeProvider

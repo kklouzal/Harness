@@ -285,43 +285,62 @@ internal sealed class ChannelVoiceIngressWorker(
 
     private async Task ProcessCoreAsync(ChannelVoiceIngressItem item, CancellationToken cancellationToken)
     {
+        cancellationToken.ThrowIfCancellationRequested();
+        using var requestLifetime = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        var registration = item.Context is null ? null
+            : contexts.RegisterSessionCancellation(item.Account, item.Context, requestLifetime);
+        if (registration is null) return;
+        Exception? primary = null;
+        try { await ProcessRegisteredAsync(item, requestLifetime, registration, cancellationToken); }
+        catch (Exception exception) { primary = exception; throw; }
+        finally
+        {
+            try { await registration.DisposeAsync(); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Voice admission and owned session cancellation both failed.", primary, cleanup); }
+        }
+    }
+
+    private async Task ProcessRegisteredAsync(ChannelVoiceIngressItem item,
+        CancellationTokenSource requestLifetime, ChannelVoiceSessionRegistration registration,
+        CancellationToken cancellationToken)
+    {
+        var requestToken = requestLifetime.Token;
         try
         {
             var path = queue.ValidateOwnedPath(item.Account.Id, item.Utterance.AudioPath);
             var target = new ChannelVoiceTarget(item.Utterance.ScopeId, item.Utterance.ConversationId);
             if (item.Context is null || !contexts.IsSessionCurrent(item.Account, item.Context)
-                || !(await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, cancellationToken)).CanCollect)
+                || !(await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken)).CanCollect)
             {
                 if (logger.IsEnabled(LogLevel.Information))
-                    logger.LogInformation(
-                        "Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
+                    logger.LogInformation("Ignored unauthorized Cloak voice speaker {NativeUserId} for account {AccountId}",
                         item.Utterance.NativeUserId, item.Account.Id);
                 return;
             }
             await using var audio = new FileStream(path, FileMode.Open, FileAccess.Read,
-                FileShare.Read, 81_920,
-                FileOptions.Asynchronous | FileOptions.SequentialScan);
+                FileShare.Read, 81_920, FileOptions.Asynchronous | FileOptions.SequentialScan);
             var transcription = await speech.TranscribeAsync(item.Account.OwnerUserId,
-                new(audio, item.Utterance.MediaType, FileName: Path.GetFileName(path)),
-                cancellationToken);
-            // STT may finish after a move/reconnect or a binding/ACL change.
-            // Recheck channel authority, then commit only into the captured epoch.
-            var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, cancellationToken);
-            if (!authority.CanCollect || !contexts.IsSessionCurrent(item.Account, item.Context)) return;
+                new(audio, item.Utterance.MediaType, FileName: Path.GetFileName(path)), requestToken);
+            // Atomic acceptance detaches retirement cancellation before durable
+            // original-route input begins; accepted input survives a later move.
+            var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken);
+            if (!authority.CanCollect || !contexts.TryAcceptSession(item.Account, item.Context, registration)) return;
             contexts.Append(item.Account, item.Context, item.Utterance, transcription.Text);
-            if (authority.CanTrigger && contexts.IsSessionCurrent(item.Account, item.Context))
+            if (authority.CanTrigger)
                 await inbox.ReceiveAsync(item.Account, new(
-                item.Utterance.EventKey, "message", "group",
-                new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
-                item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
-                item.Utterance.NativeMessageId, null, transcription.Text,
-                item.Utterance.OccurredAt, "voice"), cancellationToken);
+                    item.Utterance.EventKey, "message", "group",
+                    new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
+                    item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
+                    item.Utterance.NativeMessageId, null, transcription.Text,
+                    item.Utterance.OccurredAt, "voice"), requestToken);
             await cloak.ReportVoiceIngressAsync(item.Account, succeeded: true);
         }
-        catch (OperationCanceledException) when (item.Spool.Token.IsCancellationRequested)
+        catch (OperationCanceledException) when (item.Spool.Token.IsCancellationRequested
+            || requestLifetime.IsCancellationRequested && !cancellationToken.IsCancellationRequested)
         {
-            // Account teardown, not global worker shutdown; cleanup below still
-            // joins the provider call/stream before retiring this exact lease.
+            // Expected account or unaccepted-session retirement. The provider
+            // and request callbacks still settle before the exact WAV retires.
         }
         catch (Exception exception) when (!cancellationToken.IsCancellationRequested)
         {
@@ -332,7 +351,6 @@ internal sealed class ChannelVoiceIngressWorker(
                 logger.LogWarning(exception, "Cloak voice utterance could not be admitted for account {AccountId}", item.Account.Id);
         }
     }
-
 }
 
 internal sealed record ChannelVoiceOutboxItem(
@@ -383,6 +401,8 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
         await command.ExecuteNonQueryAsync(cancellationToken);
     }
 
+    // A visible older queued head remains ordered even while an administrative
+    // delete locks it and may roll back. Independent account heads stay eligible.
     internal async Task<ChannelVoiceOutboxItem?> ClaimAsync(
         CancellationToken cancellationToken)
     {
@@ -411,6 +431,14 @@ internal sealed class ChannelVoiceOutboxStore(IConfiguration configuration)
                 INNER JOIN channel_bindings b
                   ON b.id=o.binding_id AND b.owner_user_id=o.owner_user_id
                 WHERE o.status='queued'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM channel_voice_outbox earlier
+                      WHERE earlier.account_id=o.account_id AND earlier.owner_user_id=o.owner_user_id
+                        AND earlier.status='queued'
+                        AND (earlier.created_at, earlier.source_run_id IS NOT NULL,
+                             COALESCE(earlier.source_run_id, '00000000-0000-0000-0000-000000000000'::uuid), earlier.id)
+                          < (o.created_at, o.source_run_id IS NOT NULL,
+                             COALESCE(o.source_run_id, '00000000-0000-0000-0000-000000000000'::uuid), o.id))
                 ORDER BY o.created_at, o.source_run_id NULLS FIRST, o.id
                 FOR UPDATE OF o SKIP LOCKED LIMIT 1
             )

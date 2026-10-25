@@ -42,9 +42,10 @@ public sealed class CloakManagedLifetimeTests(ITestOutputHelper output)
         var account = new ChannelAccountContext(Guid.NewGuid(), Guid.NewGuid(), "cloak", JsonSerializer.SerializeToElement(new { }));
         var wake = new ChannelRuntimeWakeSignal();
         await using var launcher = new CloakBridgeLauncher(settings, credentials, spools, NullLogger<CloakBridgeLauncher>.Instance);
+        using var contexts = new ChannelVoiceContextStore(configuration);
         using var host = new CloakRuntimeHost(configuration, settings, new DatabaseInitializationReadiness(), credentials,
-            launcher, null!, null!, null!, null!, queue, new ChannelVoiceContextStore(configuration),
-            new ChannelVoiceContextAuthorization(configuration), spools, wake, NullLogger<CloakRuntimeHost>.Instance);
+            launcher, null!, null!, null!, null!, queue, contexts,
+            spools, wake, NullLogger<CloakRuntimeHost>.Instance);
         using var services = new ServiceCollection().AddSingleton(host).BuildServiceProvider();
         var adapter = new CloakChannelAdapter(credentials, launcher, new CloakRuntimeControl(services, wake));
         try

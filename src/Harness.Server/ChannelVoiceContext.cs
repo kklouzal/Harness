@@ -1,5 +1,6 @@
 internal sealed record ChannelVoiceContextToken(
-    long RuntimeRevision, Guid SessionId, long Sequence, string NativeUserId, Guid ParticipantId);
+    long RuntimeRevision, Guid SessionId, long Sequence, string NativeUserId, Guid ParticipantId,
+    ChannelVoiceSessionLifetime Lifetime);
 
 internal sealed record ChannelVoiceTranscript(
     string EventKey, string NativeMessageId, string NativeUserId, string? NativeUserDisplayName,
@@ -20,17 +21,22 @@ internal sealed record ChannelVoiceContextSnapshot(
 
 // Live, process-local state. A native account owns at most one context; immutable
 // snapshots never expose mutable collections to API readers or STT consumers.
-internal sealed class ChannelVoiceContextStore
+internal sealed class ChannelVoiceContextStore : IDisposable
 {
     private readonly object _gate = new();
     private readonly Dictionary<Guid, Context> _accounts = [];
+    private bool _disposed;
     private readonly TimeProvider _clock;
     private readonly int _transcriptMinutes;
     private readonly int _departedMinutes;
+    private readonly long _transcriptTicks;
+    private readonly long _departedTicks;
     private readonly int _maxTranscripts;
     private readonly int _maxCharacters;
     private readonly int _maxParticipants;
     private const int MaxAccounts = 16; // Same bound as managed native accounts.
+    private static readonly IComparer<ChannelVoiceTranscript> TranscriptOrder =
+        Comparer<ChannelVoiceTranscript>.Create(Compare);
 
     public ChannelVoiceContextStore(IConfiguration configuration) : this(configuration, TimeProvider.System) { }
 
@@ -39,6 +45,8 @@ internal sealed class ChannelVoiceContextStore
         _clock = clock;
         _transcriptMinutes = Setting(configuration, "TranscriptRetentionMinutes", 30, 1, 1_440);
         _departedMinutes = Setting(configuration, "DepartedParticipantRetentionMinutes", 10, 0, 1_440);
+        _transcriptTicks = _transcriptMinutes * TimeSpan.TicksPerMinute;
+        _departedTicks = _departedMinutes * TimeSpan.TicksPerMinute;
         _maxTranscripts = Setting(configuration, "MaxTranscriptsPerChannel", 2_000, 1, 100_000);
         _maxCharacters = Setting(configuration, "MaxTranscriptCharactersPerChannel", 1_000_000, 1, 10_000_000);
         _maxParticipants = Setting(configuration, "MaxRetainedParticipants", 10_000, 1, ChannelVoiceContract.MaxParticipants);
@@ -55,50 +63,71 @@ internal sealed class ChannelVoiceContextStore
         return value;
     }
 
+    // The native boundary validates and owns this immutable session projection
+    // with ChannelVoiceContract before admission. Roster records are copied
+    // into our state below; no caller-owned participant list is consulted later.
     internal void Observe(ChannelAccountContext account, long revision, Guid? sessionId, ChannelVoiceSession session)
     {
-        session = ChannelVoiceContract.Validate(session);
-        lock (_gate)
+        Context? retired = null;
+        Context? rejected = null;
+        Exception? primary = null;
+        try
         {
-            if (_accounts.TryGetValue(account.Id, out var prior) && revision < prior.Revision) return;
-            if (session.Status != "connected" || !session.CanListen || sessionId is null || sessionId == Guid.Empty)
+            lock (_gate)
             {
-                _accounts.Remove(account.Id);
-                return;
+                ObjectDisposedException.ThrowIf(_disposed, this);
+                if (_accounts.TryGetValue(account.Id, out var prior) && revision < prior.Revision) return;
+                if (session.Status != "connected" || !session.CanListen || sessionId is null || sessionId == Guid.Empty)
+                {
+                    _accounts.Remove(account.Id, out retired);
+                    return;
+                }
+                var now = _clock.GetUtcNow().UtcDateTime;
+                var fresh = prior is null || prior.Account.OwnerUserId != account.OwnerUserId
+                    || prior.Revision != revision || prior.SessionId != sessionId
+                    || prior.Session.ScopeId != session.ScopeId || prior.Session.ConversationId != session.ConversationId;
+                var context = fresh ? new Context(account, revision, sessionId.Value, session, now) : prior!;
+                Prune(context, now);
+                var participants = session.Participants!;
+                var present = participants.Select(p => p.NativeUserId).ToHashSet(StringComparer.Ordinal);
+                // Prune has already removed expired departures. A zero window also
+                // retires newly absent users before they consume the new roster's capacity.
+                var retainedCount = present.Count;
+                if (_departedMinutes > 0)
+                    retainedCount += context.Participants.Keys.Count(id => !present.Contains(id));
+                if (retainedCount > _maxParticipants || fresh && !_accounts.ContainsKey(account.Id) && _accounts.Count >= MaxAccounts)
+                {
+                    _accounts.Remove(account.Id, out retired);
+                    if (fresh) rejected = context;
+                    throw new ChannelProtocolException("Voice live context participant/account capacity exceeded; context was retired.");
+                }
+                foreach (var participant in context.Participants.Values)
+                    if (!present.Contains(participant.State.NativeUserId) && participant.LeftAt is null)
+                    {
+                        participant.LeftAt = now;
+                        context.NextExpiryTicks = Math.Min(context.NextExpiryTicks, now.Ticks + _departedTicks);
+                    }
+                foreach (var participant in participants)
+                {
+                    if (!context.Participants.TryGetValue(participant.NativeUserId, out var state))
+                        context.Participants.Add(participant.NativeUserId, state = new(participant, now));
+                    state.State = participant;
+                    state.LastSeenAt = now;
+                    state.LeftAt = null;
+                }
+                context.Session = session;
+                context.ObservedAt = now;
+                Prune(context, now);
+                _accounts[account.Id] = context;
+                if (fresh) retired = prior;
             }
-            var now = _clock.GetUtcNow().UtcDateTime;
-            var fresh = prior is null || prior.Account.OwnerUserId != account.OwnerUserId
-                || prior.Revision != revision || prior.SessionId != sessionId
-                || prior.Session.ScopeId != session.ScopeId || prior.Session.ConversationId != session.ConversationId;
-            var context = fresh ? new Context(account, revision, sessionId.Value, session, now) : prior!;
-            Prune(context, now);
-            var participants = session.Participants!;
-            var present = participants.Select(p => p.NativeUserId).ToHashSet(StringComparer.Ordinal);
-            // Prune has already removed expired departures. A zero window also
-            // retires newly absent users before they consume the new roster's capacity.
-            var retainedCount = present.Count;
-            if (_departedMinutes > 0)
-                retainedCount += context.Participants.Keys.Count(id => !present.Contains(id));
-            if (retainedCount > _maxParticipants || fresh && !_accounts.ContainsKey(account.Id) && _accounts.Count >= MaxAccounts)
-            {
-                _accounts.Remove(account.Id);
-                throw new ChannelProtocolException("Voice live context participant/account capacity exceeded; context was retired.");
-            }
-            foreach (var participant in context.Participants.Values)
-                if (!present.Contains(participant.State.NativeUserId) && participant.LeftAt is null)
-                    participant.LeftAt = now;
-            foreach (var participant in participants)
-            {
-                if (!context.Participants.TryGetValue(participant.NativeUserId, out var state))
-                    context.Participants.Add(participant.NativeUserId, state = new(participant, now));
-                state.State = participant;
-                state.LastSeenAt = now;
-                state.LeftAt = null;
-            }
-            context.Session = session;
-            context.ObservedAt = now;
-            Prune(context, now);
-            _accounts[account.Id] = context;
+        }
+        catch (Exception exception) { primary = exception; throw; }
+        finally
+        {
+            try { RetireContexts(retired, rejected); }
+            catch (Exception cleanup) when (primary is not null)
+            { throw new AggregateException("Voice context update and session retirement both failed.", primary, cleanup); }
         }
     }
 
@@ -113,7 +142,7 @@ internal sealed class ChannelVoiceContextStore
             Prune(context, _clock.GetUtcNow().UtcDateTime);
             if (!context.Participants.TryGetValue(utterance.NativeUserId, out var participant)) return false;
             token = new(context.Revision, context.SessionId, checked(++context.Sequence),
-                utterance.NativeUserId, participant.Id);
+                utterance.NativeUserId, participant.Id, context.Lifetime);
             return true;
         }
     }
@@ -125,8 +154,38 @@ internal sealed class ChannelVoiceContextStore
         lock (_gate)
             return _accounts.TryGetValue(account.Id, out var context)
                 && context.Account.OwnerUserId == account.OwnerUserId
-                && context.Revision == token.RuntimeRevision && context.SessionId == token.SessionId;
+                && Matches(context, token);
     }
+
+    internal ChannelVoiceSessionRegistration? RegisterSessionCancellation(ChannelAccountContext account,
+        ChannelVoiceContextToken token, CancellationTokenSource request)
+    {
+        lock (_gate)
+            if (_accounts.TryGetValue(account.Id, out var context)
+                && context.Account.OwnerUserId == account.OwnerUserId && Matches(context, token))
+                return context.Lifetime.Register(request);
+        request.Cancel();
+        return null;
+    }
+
+    internal bool TryAcceptSession(ChannelAccountContext account, ChannelVoiceContextToken token,
+        ChannelVoiceSessionRegistration? registration)
+    {
+        lock (_gate)
+        {
+            if (registration is null || !_accounts.TryGetValue(account.Id, out var context)
+                || context.Account.OwnerUserId != account.OwnerUserId || !Matches(context, token)
+                || !registration.BelongsTo(context.Lifetime)) return false;
+            // This is the acceptance boundary for the original route. Future
+            // room changes cannot cancel its already accepted durable input.
+            registration.Accept();
+            return true;
+        }
+    }
+
+    private static bool Matches(Context context, ChannelVoiceContextToken token) =>
+        context.Revision == token.RuntimeRevision && context.SessionId == token.SessionId
+        && ReferenceEquals(context.Lifetime, token.Lifetime);
 
     // The ingress worker supplies immutable text already validated by
     // ProviderSpeechContract. This store owns retention and session admission.
@@ -136,7 +195,7 @@ internal sealed class ChannelVoiceContextStore
         lock (_gate)
         {
             if (!TryFind(account, utterance.ScopeId, utterance.ConversationId, out var context)
-                || context.Revision != token.RuntimeRevision || context.SessionId != token.SessionId) return false;
+                || !Matches(context, token)) return false;
             var now = _clock.GetUtcNow().UtcDateTime;
             Prune(context, now);
             if (utterance.NativeUserId != token.NativeUserId
@@ -150,17 +209,30 @@ internal sealed class ChannelVoiceContextStore
             }
             var end = utterance.EndedAt ?? utterance.OccurredAt ?? now;
             var start = utterance.StartedAt ?? end;
-            if (end <= now - TimeSpan.FromMinutes(_transcriptMinutes)) return false;
+            var expiryTicks = end.Ticks + _transcriptTicks;
+            if (expiryTicks <= now.Ticks) return false;
             participant.DisplayName = utterance.NativeUserDisplayName ?? participant.DisplayName;
-            context.Transcripts.Add(new(utterance.EventKey, utterance.NativeMessageId, utterance.NativeUserId,
-                utterance.NativeUserDisplayName, text, start, end, now, token.Sequence));
+            var transcript = new ChannelVoiceTranscript(utterance.EventKey, utterance.NativeMessageId, utterance.NativeUserId,
+                utterance.NativeUserDisplayName, text, start, end, now, token.Sequence);
+            var history = context.Transcripts;
+            // Most completions extend chronology. Late STT inserts into the
+            // same (start, captured sequence) order without sorting old entries.
+            if (history.Count == 0 || Compare(history[^1], transcript) <= 0)
+                history.Add(transcript);
+            else
+            {
+                var index = history.BinarySearch(transcript, TranscriptOrder);
+                history.Insert(index < 0 ? ~index : index, transcript);
+            }
             context.Events.Add(utterance.EventKey);
             context.Characters += text.Length;
+            context.NextExpiryTicks = Math.Min(context.NextExpiryTicks, expiryTicks);
             // Completion can arrive out of order. Retention evicts speech chronology,
             // never an arbitrary participant's history or the latest STT completion.
-            context.Transcripts.Sort(Compare);
-            while (context.Transcripts.Count > _maxTranscripts || context.Characters > _maxCharacters)
-                RemoveTranscript(context, 0);
+            var removeCount = 0;
+            while (history.Count - removeCount > _maxTranscripts || context.Characters > _maxCharacters)
+                ForgetTranscript(context, history[removeCount++]);
+            if (removeCount > 0) history.RemoveRange(0, removeCount);
             return true;
         }
     }
@@ -183,30 +255,68 @@ internal sealed class ChannelVoiceContextStore
 
     internal void RemoveAccount(Guid accountId, long? runtimeRevision = null)
     {
+        Context? retired = null;
         lock (_gate)
             if (_accounts.TryGetValue(accountId, out var context)
                 && (runtimeRevision is null || context.Revision == runtimeRevision))
-                _accounts.Remove(accountId);
+                _accounts.Remove(accountId, out retired);
+        retired?.Lifetime.Retire();
     }
 
     internal void RemoveScope(Guid accountId, string scopeId, long? runtimeRevision = null)
     {
+        Context? retired = null;
         lock (_gate)
             if (_accounts.TryGetValue(accountId, out var context) && context.Session.ScopeId == scopeId
                 && (runtimeRevision is null || context.Revision == runtimeRevision))
-                _accounts.Remove(accountId);
+                _accounts.Remove(accountId, out retired);
+        retired?.Lifetime.Retire();
     }
 
     internal void RetainTargets(Guid accountId, IReadOnlyList<CloakVoiceTargetConfiguration> targets)
     {
+        Context? retired = null;
         lock (_gate)
         {
             if (!_accounts.TryGetValue(accountId, out var context)) return;
             if (!targets.Any(t => t.ScopeId == context.Session.ScopeId && t.ConversationId == context.Session.ConversationId))
-                _accounts.Remove(accountId);
+                _accounts.Remove(accountId, out retired);
             else
                 Prune(context, _clock.GetUtcNow().UtcDateTime);
         }
+        retired?.Lifetime.Retire();
+    }
+
+    public void Dispose()
+    {
+        Context[] retired;
+        lock (_gate)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            retired = _accounts.Values.ToArray();
+            _accounts.Clear();
+        }
+        var failures = new List<Exception>();
+        foreach (var context in retired)
+            try { context.Lifetime.Retire(); }
+            catch (Exception exception) { failures.Add(exception); }
+        if (failures.Count > 0) throw new AggregateException("Voice session cancellation failed during context disposal.", failures);
+    }
+
+    private static void RetireContexts(Context? first, Context? second)
+    {
+        Exception? firstFailure = null;
+        try { first?.Lifetime.Retire(); }
+        catch (Exception exception) { firstFailure = exception; }
+        try { if (!ReferenceEquals(first, second)) second?.Lifetime.Retire(); }
+        catch (Exception exception)
+        {
+            if (firstFailure is not null)
+                throw new AggregateException("Both voice context lifetimes failed to retire.", firstFailure, exception);
+            throw;
+        }
+        if (firstFailure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(firstFailure).Throw();
     }
 
     private bool TryFind(ChannelAccountContext account, string scopeId, string channelId, out Context context)
@@ -219,12 +329,41 @@ internal sealed class ChannelVoiceContextStore
 
     private void Prune(Context context, DateTime now)
     {
-        foreach (var id in context.Participants.Where(p => p.Value.LeftAt is { } left
-                     && now - left >= TimeSpan.FromMinutes(_departedMinutes)).Select(p => p.Key).ToArray())
-            context.Participants.Remove(id);
-        for (var i = context.Transcripts.Count - 1; i >= 0; i--)
-            if (context.Transcripts[i].EndedAt <= now - TimeSpan.FromMinutes(_transcriptMinutes)
-                || !context.Participants.ContainsKey(context.Transcripts[i].NativeUserId)) RemoveTranscript(context, i);
+        var nowTicks = now.Ticks;
+        if (nowTicks < context.NextExpiryTicks) return;
+        var nextExpiryTicks = long.MaxValue;
+        List<string>? expiredParticipants = null;
+        foreach (var (id, participant) in context.Participants)
+        {
+            if (participant.LeftAt is not { } left) continue;
+            var expiryTicks = left.Ticks + _departedTicks;
+            if (expiryTicks <= nowTicks)
+                (expiredParticipants ??= []).Add(id);
+            else
+                nextExpiryTicks = Math.Min(nextExpiryTicks, expiryTicks);
+        }
+        if (expiredParticipants is not null)
+            foreach (var id in expiredParticipants) context.Participants.Remove(id);
+
+        // Start order does not imply end order for overlapping speech. Inspect
+        // all entries only when an expiry is due, and compact survivors once.
+        var history = context.Transcripts;
+        var kept = 0;
+        for (var i = 0; i < history.Count; i++)
+        {
+            var transcript = history[i];
+            var expiryTicks = transcript.EndedAt.Ticks + _transcriptTicks;
+            if (expiryTicks <= nowTicks || !context.Participants.ContainsKey(transcript.NativeUserId))
+                ForgetTranscript(context, transcript);
+            else
+            {
+                if (kept != i) history[kept] = transcript;
+                kept++;
+                nextExpiryTicks = Math.Min(nextExpiryTicks, expiryTicks);
+            }
+        }
+        if (kept < history.Count) history.RemoveRange(kept, history.Count - kept);
+        context.NextExpiryTicks = nextExpiryTicks;
     }
 
     private static int Compare(ChannelVoiceTranscript a, ChannelVoiceTranscript b)
@@ -233,12 +372,10 @@ internal sealed class ChannelVoiceContextStore
         return order == 0 ? a.Sequence.CompareTo(b.Sequence) : order;
     }
 
-    private static void RemoveTranscript(Context context, int index)
+    private static void ForgetTranscript(Context context, ChannelVoiceTranscript transcript)
     {
-        var transcript = context.Transcripts[index];
         context.Characters -= transcript.Text.Length;
         context.Events.Remove(transcript.EventKey);
-        context.Transcripts.RemoveAt(index);
         context.Evicted++;
     }
 
@@ -254,6 +391,7 @@ internal sealed class ChannelVoiceContextStore
 
     private sealed class Context(ChannelAccountContext account, long revision, Guid sessionId, ChannelVoiceSession session, DateTime now)
     {
+        internal readonly ChannelVoiceSessionLifetime Lifetime = new();
         internal readonly ChannelAccountContext Account = account;
         internal readonly long Revision = revision;
         internal readonly Guid SessionId = sessionId;
@@ -266,5 +404,10 @@ internal sealed class ChannelVoiceContextStore
         internal long Evicted;
         internal long Rejected;
         internal int Characters;
+        // A conservative lower bound for every retained departure/transcript
+        // expiry. Rejoin/capacity removal may leave it early; a due prune makes
+        // it exact again. DateTime ticks plus at most one day fit in Int64 even
+        // beyond DateTime.MaxValue, so all valid clock/timestamp dates are safe.
+        internal long NextExpiryTicks = long.MaxValue;
     }
 }

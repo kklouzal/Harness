@@ -240,7 +240,7 @@ Server voice ingress admits32 pending utterances. Shutdown drains and removes on
 
 Before synthesis, voice delivery reads the attached session's local playback readiness without waiting for a roster network request or a user-facing fresh-status request. Public voice-status reads still refresh the roster. Missing media retains its serialized attachment and fresh-roster recovery path, and playback rechecks its exact source room immediately before sending audio. Committed terminal replies wake the voice worker through its own coalescing signal; inbox and text delivery also have separate wake signals. Notifications are advisory: durable projection, FIFO claims and timed reconciliation remain authoritative after restart, missed notifications or work committed elsewhere. Final-response and complete-WAV validation, spoken content and synthesis chunking are unchanged.
 
-Server WAV/transcription, synthesized audio and native playback share one exact-path ownership registry. Its64 active or cleanup-held file admissions cover32 queued WAVs, one active transcription, one active synthesis and up to30 unresolved native handoffs; a larger native backlog rejects new server admission rather than evicting accepted work. This is a declared admission limit, not a whole-process memory guarantee. Synthesis reserves against current native readiness before session probing or file creation; queue handoff preserves the existing lease. Orphan inspection is serialized with registration, examines at most1024 entries and skips retained files. Caller cancellation does not retire native playback ownership: its matching receipt or physically joined process must end consumption before unlink.
+Server WAV/transcription, synthesized audio and native playback share one exact-path ownership registry. Its64 active or cleanup-held file admissions are shared by queued WAVs, active transcription/publication stages, synthesis and unresolved native handoffs; a larger backlog rejects new server admission rather than evicting accepted work. This is a declared admission limit, not a whole-process memory guarantee. Synthesis reserves against current native readiness before session probing or file creation; queue handoff preserves the existing lease. Orphan inspection is serialized with registration, examines at most1024 entries and skips retained files. Caller cancellation does not retire native playback ownership: its matching receipt or physically joined process must end consumption before unlink.
 
 A completed native WAV rejected by normal queue/global capacity is unlinked only if no consumer already owns that exact path, then reported as rejected with a current-generation account warning; it does not interrupt an unrelated text receipt. Failed unlink instead closes admission and starts owned native shutdown; unconfirmed settlement remains held. Up to16 admitted native accounts can each retain one failed rejected-WAV cleanup target separately from the64 server consumer slots; a retained target is reserved before unlink, never replaced by a later path. Duplicate/malformed frames do not authorize deletion of another live consumer's file. Before account-state cleanup/reopening, joined owners retry retained targets and inspect GUID-named directory faults as failures, never silently skip them or recursively delete them.
 
@@ -249,6 +249,29 @@ Authentication/clear/delete closes server file admission before cancelling queue
 At runtime startup, native observation clocks are seeded once from the exact account's retained availability/permission/child fact timestamps after the prior owner joined. Millisecond wire quantization plus a strict successor outranks retained microsecond timestamps and prior event bursts across restart; it does not reset, clamp or replace durable authority. Signed year0001–9999 timestamps remain valid; an exhausted last millisecond fails explicitly before new observations rather than emitting year10000.
 
 Voice responses use the explicit TTS provider and a separate playback ledger/private ephemeral spool. Speech is limited to 4,000 UTF-16 characters with a truncation notice; the full answer remains canonical. After synthesis, the bridge verifies the exact target room again. Interrupted/rejected playback can be partially spoken and is not replayed automatically. Barge-in and audio-energy-based task cancellation are not implemented policies.
+
+### Voice processing authority and cleanup
+
+Retiring a room cancels unaccepted local STT work. File ownership remains held
+until the provider, stream and cancellation callbacks actually settle;
+cancellation does not claim to stop a remote provider's GPU work. Atomic
+original-route acceptance detaches room-retirement cancellation before durable
+inbox publication. Accepted input for room A can therefore finish durably after
+a move without adding its transcript to replacement room B.
+
+Roster metadata follows the current SDK room and the runtime's eligible target
+catalog, refreshed at the existing nominal two-second/change-wake control
+points. This is not a hard freshness deadline during database stalls. Known
+native permission loss retires context immediately and remains denied until
+renewed authority. Actual speech processing, turn admission, context HTTP reads
+and media tools retain their current database authorization checks; metadata
+updates do not authorize any of those actions.
+
+An unchanged successful STT does not write a redundant runtime-warning update.
+A failed warning-clear persistence attempt keeps the warning pending so later
+success can retry it. Existing serial ingress/delivery and durable reconciliation
+policies remain in place. Experiments that did not establish a complete latency
+improvement are retained in the review bundle rather than enabled by default.
 
 ## Known upstream limits
 

@@ -482,7 +482,6 @@ internal sealed class CloakRuntimeHost(
     ChannelTopologyStore topology,
     ChannelVoiceIngressQueue voiceIngress,
     ChannelVoiceContextStore voiceContexts,
-    ChannelVoiceContextAuthorization voiceContextAuthorization,
     CloakSpoolOwnership spools,
     ChannelRuntimeWakeSignal wakeSignal,
     ILogger<CloakRuntimeHost> logger) : BackgroundService, IChannelRuntimeTransport, ICloakMediaTransport
@@ -495,6 +494,7 @@ internal sealed class CloakRuntimeHost(
     private readonly SemaphoreSlim _lifecycleGate = new(1, 1);
     private readonly CloakAuthenticationSuspensions _authenticationSuspensions = new();
     private readonly Dictionary<Guid, RunningAccount> _running = [];
+    private readonly Dictionary<Guid, VoiceMetadataCatalog> _voiceMetadata = [];
     private readonly Dictionary<Guid, RetryState> _retries = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _permissionWarnings = [];
     private readonly Dictionary<Guid, Dictionary<string, string>> _forumWarnings = [];
@@ -520,10 +520,27 @@ internal sealed class CloakRuntimeHost(
         {
             if (!_running.TryGetValue(account.Id, out var current) || current.Stopping
                 || !ReferenceEquals(current.Context, account)) return;
-            if (succeeded) _voiceIngressWarnings.Remove(account.Id);
-            else _voiceIngressWarnings[account.Id] =
-                "A Cloak voice utterance could not complete transcription or admission reporting; inspect its receipt/transcript before retrying. It will not be replayed automatically.";
-            await WriteRuntimeWarningAsync(_connectionString, account, RuntimeWarningLocked(account.Id), CancellationToken.None);
+            if (succeeded)
+            {
+                if (!_voiceIngressWarnings.Remove(account.Id, out var warning)) return;
+                try
+                {
+                    await WriteRuntimeWarningAsync(_connectionString, account, RuntimeWarningLocked(account.Id), CancellationToken.None);
+                }
+                catch
+                {
+                    // Keep this transition pending if storage failed. The next
+                    // successful utterance must retry clearing the durable warning.
+                    _voiceIngressWarnings[account.Id] = warning;
+                    throw;
+                }
+            }
+            else
+            {
+                _voiceIngressWarnings[account.Id] =
+                    "A Cloak voice utterance could not complete transcription or admission reporting; inspect its receipt/transcript before retrying. It will not be replayed automatically.";
+                await WriteRuntimeWarningAsync(_connectionString, account, RuntimeWarningLocked(account.Id), CancellationToken.None);
+            }
         }
         finally { _gate.Release(); }
     }
@@ -601,6 +618,7 @@ internal sealed class CloakRuntimeHost(
         await _gate.WaitAsync(cancellationToken);
         try
         {
+            _voiceMetadata.Remove(accountId);
             if (_running.TryGetValue(accountId, out var found))
             {
                 running = found;
@@ -877,6 +895,7 @@ internal sealed class CloakRuntimeHost(
                     foreach (var running in processes)
                     {
                         _running[running.AccountId] = running with { Ready = false, Stopping = true };
+                        _voiceMetadata.Remove(running.AccountId);
                         voiceContexts.RemoveAccount(running.AccountId);
                     }
                 }
@@ -957,6 +976,7 @@ internal sealed class CloakRuntimeHost(
                     || running.Process.HasExited)
                 {
                     _running[id] = running with { Ready = false, Stopping = true };
+                    _voiceMetadata.Remove(id);
                     voiceContexts.RemoveAccount(id);
                     _forumTargetKeys.Remove(id);
                     var exited = running.Process.HasExited
@@ -1015,7 +1035,8 @@ internal sealed class CloakRuntimeHost(
                 }
             }
             finally { _gate.Release(); }
-            await StartAccountAsync(account, cancellationToken);
+            await StartAccountAsync(account, voiceConfigurations.GetValueOrDefault(account.Context.Id)
+                ?? new(null, []), cancellationToken);
         }
 
         RunningAccount[] runningAccounts;
@@ -1037,7 +1058,6 @@ internal sealed class CloakRuntimeHost(
             var dispatchedVoice = voice.TargetsOverflowed
                 ? new CloakVoiceConfiguration(null, [])
                 : voice;
-            voiceContexts.RetainTargets(running.AccountId, dispatchedVoice.Targets);
             var targetKeys = dispatchedForumTargets.Select(target =>
                     $"{target.ScopeId}\n{target.ConversationId}")
                 .ToHashSet(StringComparer.Ordinal);
@@ -1048,6 +1068,7 @@ internal sealed class CloakRuntimeHost(
                 if (_running.TryGetValue(running.AccountId, out var current)
                     && ReferenceEquals(current.Process, running.Process))
                 {
+                    InstallVoiceMetadataLocked(current.Context, current.Revision, dispatchedVoice);
                     _forumTargetKeys[running.AccountId] = targetKeys;
                     var changed = PruneForumWarningsLocked(
                         running.AccountId, targetKeys);
@@ -1083,6 +1104,7 @@ internal sealed class CloakRuntimeHost(
 
     private async Task StartAccountAsync(
         CloakRuntimeAccount account,
+        CloakVoiceConfiguration voice,
         CancellationToken cancellationToken)
     {
         await _gate.WaitAsync(cancellationToken);
@@ -1114,6 +1136,9 @@ internal sealed class CloakRuntimeHost(
             var nativeObservedAtFloor = await ChannelNativeAvailability.ReadObservedAtFloorAsync(
                 _connectionString, account.Context.OwnerUserId, account.Context.Id, cancellationToken);
             var readyObserved = 0;
+            await _gate.WaitAsync(cancellationToken);
+            try { InstallVoiceMetadataLocked(account.Context, account.Revision, voice); }
+            finally { _gate.Release(); }
             var process = await bridge.StartAsync(
                 account.Context, account.Configuration, token,
                 credentials.PrepareKeystorePath(account.Context), verification: false,
@@ -1186,6 +1211,17 @@ internal sealed class CloakRuntimeHost(
             try { ScheduleRetryLocked(account.Context.Id, account.Revision); }
             finally { _gate.Release(); }
         }
+        finally
+        {
+            await _gate.WaitAsync();
+            try
+            {
+                if (!_running.TryGetValue(account.Context.Id, out var current) || current.Stopping
+                    || current.Revision != account.Revision || !ReferenceEquals(current.Context, account.Context))
+                    RemoveVoiceMetadataLocked(account.Context, account.Revision);
+            }
+            finally { _gate.Release(); }
+        }
     }
 
     private async Task HandleEventAsync(
@@ -1197,7 +1233,7 @@ internal sealed class CloakRuntimeHost(
         try
         {
             if (_running.TryGetValue(account.Id, out var observed)
-                && (observed.Stopping || observed.Revision != revision)) return;
+                && (observed.Stopping || observed.Revision != revision || !ReferenceEquals(observed.Context, account))) return;
         }
         finally { _gate.Release(); }
         if (!value.TryGetProperty("type", out var typeValue)) return;
@@ -1240,9 +1276,10 @@ internal sealed class CloakRuntimeHost(
                         out var voiceListen,
                         out var voiceSpeak))
                         throw new ChannelProtocolException("Cloak returned invalid permissions metadata.");
-                    if (!voiceListen || !viewText)
-                        voiceContexts.RemoveScope(account.Id, serverId!, revision);
                     var observedAt = ReadPermissionObservedAt(value);
+                    await _gate.WaitAsync();
+                    try { ObserveVoiceScopeAuthorityLocked(account, revision, serverId!, viewText && voiceListen, observedAt); }
+                    finally { _gate.Release(); }
                     if (observedAt is { } at)
                         await ChannelNativeAvailability.ApplyScopePermissionObservationAsync(
                             _connectionString, account.OwnerUserId, account.Id, serverId!, viewText, at, CancellationToken.None);
@@ -1411,14 +1448,18 @@ internal sealed class CloakRuntimeHost(
                     }
                     else if (idValue.ValueKind != JsonValueKind.Null)
                         throw new ChannelProtocolException("Cloak returned inconsistent disconnected voice context identity.");
-                    var allowed = session.Status == "connected" && session.CanListen && sessionId is not null
-                        && (await voiceContextAuthorization.ReadAsync(account, new(session.ScopeId!, session.ConversationId!),
-                            null, CancellationToken.None)).CanCollect;
                     await _gate.WaitAsync();
                     try
                     {
-                        if (_running.TryGetValue(account.Id, out var running) && !running.Stopping && running.Revision == revision)
+                        if (_running.TryGetValue(account.Id, out var running) && !running.Stopping
+                            && running.Revision == revision && ReferenceEquals(running.Context, account))
+                        {
+                            var allowed = session.Status == "connected" && session.CanListen && sessionId is not null
+                                && _voiceMetadata.TryGetValue(account.Id, out var catalog) && catalog.Matches(account, revision)
+                                && catalog.Targets.Contains((session.ScopeId!, session.ConversationId!))
+                                && (!catalog.Authority.TryGetValue(session.ScopeId!, out var authority) || authority.Allowed);
                             voiceContexts.Observe(account, revision, allowed ? sessionId : null, session);
+                        }
                     }
                     finally { _gate.Release(); }
                     break;
@@ -1628,6 +1669,7 @@ internal sealed class CloakRuntimeHost(
                     await _gate.WaitAsync();
                     try
                     {
+                        RemoveVoiceMetadataLocked(account, revision);
                         if (_running.TryGetValue(account.Id, out var running))
                             _running[account.Id] = running with { Ready = false };
                         _durableErrors[account.Id] = error;
@@ -2300,6 +2342,67 @@ internal sealed class CloakRuntimeHost(
         ChannelAccountContext Context,
         bool Ready,
         bool Stopping = false);
+
+    // SDK-owned roster metadata uses the same bounded targets dispatched to
+    // this exact runtime. Speech, turn admission, tools and context reads retain
+    // their independent current database authorization checks.
+    private void InstallVoiceMetadataLocked(ChannelAccountContext account, long revision, CloakVoiceConfiguration voice)
+    {
+        if (voice.TargetsOverflowed || voice.Targets.Count > CloakBridgeConfigurationLimits.MaxTargets
+            || voice.Targets.Count == 0)
+        {
+            _voiceMetadata.Remove(account.Id);
+            voiceContexts.RetainTargets(account.Id, []);
+            return;
+        }
+        if (!_voiceMetadata.TryGetValue(account.Id, out var catalog) || !catalog.Matches(account, revision))
+        {
+            if (!_voiceMetadata.ContainsKey(account.Id) && _voiceMetadata.Count >= 16)
+                throw new ChannelProtocolException("Cloak voice metadata account capacity exceeded.");
+            voiceContexts.RemoveAccount(account.Id);
+            _voiceMetadata[account.Id] = catalog = new(account, revision);
+        }
+        catalog.Targets = voice.Targets.Select(t => (t.ScopeId, t.ConversationId)).ToHashSet();
+        var scopes = voice.Targets.Select(t => t.ScopeId).ToHashSet(StringComparer.Ordinal);
+        foreach (var scope in catalog.Authority.Keys.Where(scope => !scopes.Contains(scope)).ToArray())
+            catalog.Authority.Remove(scope);
+        voiceContexts.RetainTargets(account.Id, voice.Targets);
+    }
+
+    private void RemoveVoiceMetadataLocked(ChannelAccountContext account, long revision)
+    {
+        if (_voiceMetadata.TryGetValue(account.Id, out var catalog) && catalog.Matches(account, revision))
+        {
+            _voiceMetadata.Remove(account.Id);
+            voiceContexts.RemoveAccount(account.Id, revision);
+        }
+    }
+
+    private void ObserveVoiceScopeAuthorityLocked(ChannelAccountContext account, long revision, string scope,
+        bool allowed, DateTime? observedAt)
+    {
+        if (!_voiceMetadata.TryGetValue(account.Id, out var catalog) || !catalog.Matches(account, revision)
+            || !catalog.Targets.Any(target => target.ScopeId == scope)) return;
+        catalog.Authority.TryGetValue(scope, out var prior);
+        if (prior?.ObservedAt is { } previous)
+        {
+            if (observedAt is { } incoming && incoming < previous) return;
+            if (allowed && (observedAt is null || observedAt == previous && !prior.Allowed)) return;
+            observedAt ??= previous;
+        }
+        catalog.Authority[scope] = new(allowed, observedAt);
+        if (!allowed) voiceContexts.RemoveScope(account.Id, scope, revision);
+    }
+
+    private sealed class VoiceMetadataCatalog(ChannelAccountContext account, long revision)
+    {
+        internal HashSet<(string ScopeId, string ConversationId)> Targets = [];
+        internal readonly Dictionary<string, VoiceScopeAuthority> Authority = new(StringComparer.Ordinal);
+        internal bool Matches(ChannelAccountContext candidate, long candidateRevision) =>
+            revision == candidateRevision && ReferenceEquals(account, candidate);
+    }
+
+    private sealed record VoiceScopeAuthority(bool Allowed, DateTime? ObservedAt);
 
     private sealed class MutableVoiceConfiguration(string? followUserId)
     {

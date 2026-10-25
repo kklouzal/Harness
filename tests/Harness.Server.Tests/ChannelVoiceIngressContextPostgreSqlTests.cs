@@ -43,7 +43,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var settings = new CloakAdapterSettings(configuration);
             var spools = new CloakSpoolOwnership(settings);
             var queue = new ChannelVoiceIngressQueue(settings, spools);
-            var contexts = new ChannelVoiceContextStore(configuration);
+            using var contexts = new ChannelVoiceContextStore(configuration);
             var speaker = scenario == "context_only" ? "context-only-speaker" : "allowed-speaker";
             var now = DateTime.UtcNow;
             var sessionId = Guid.NewGuid();
