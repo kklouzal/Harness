@@ -524,19 +524,13 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         cancellationToken = linked.Token;
         var key = new SessionKey(agentId, conversationId, arguments.Session ?? "");
         SessionEntry? entry;
-        var ephemeralClose = false;
         lock (_sync)
         {
             if (!_sessions.TryGetValue(key, out entry))
             {
-                if (arguments.Action == "close")
-                {
-                    entry = new SessionEntry(_timeProvider.GetUtcNow());
-                    ephemeralClose = true;
-                }
-                else if (arguments.Action == "status")
+                if (arguments.Action == "status")
                     return ClosedStatusResult(arguments);
-                else if (!StartsSession(arguments.Action))
+                else if (arguments.Action != "close" && !StartsSession(arguments.Action))
                     return ResourceResult(arguments, "failed", MissingSessionError(arguments));
                 else if (_sessions.Count >= MaximumSessions)
                     return ResourceResult(arguments, "resource_limit", $"The execution runtime already has {MaximumSessions} native browser sessions open. Close an idle session before retrying.");
@@ -547,6 +541,10 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
                     return ResourceResult(arguments, "resource_limit", $"This conversation already has {MaximumSessionsPerConversation} native browser sessions open. Close one before retrying.");
                 else
                 {
+                    // Closing a previously untracked daemon owns the same key as
+                    // opening it. Keep unconfirmed cleanup in normal bounded
+                    // accounting; a separate temporary gate could close a newer
+                    // open and then lose the failed cleanup's ownership.
                     entry = new SessionEntry(_timeProvider.GetUtcNow());
                     _sessions.Add(key, entry);
                 }
@@ -645,11 +643,11 @@ internal sealed class PlaywrightSessionManager : IAsyncDisposable
         }
         finally
         {
-            var dispose = ephemeralClose;
+            var dispose = false;
             lock (_sync)
             {
                 entry.Users--;
-                if (!ephemeralClose && !entry.Open && entry.Users == 0
+                if (!entry.Open && entry.Users == 0
                     && _sessions.TryGetValue(key, out var current)
                     && ReferenceEquals(current, entry))
                 {

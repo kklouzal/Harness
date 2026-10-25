@@ -60,6 +60,43 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
     }
 
     [Fact]
+    public async Task InteractiveStartUsesTheCurrentRecoveredRuntimeFence()
+    {
+        using var fixture = new RuntimeFixture(request => JsonResponse(request.Path switch
+        {
+            "/v1/file-executions/state" => State(),
+            "/v1/file-executions/reset" => Proof(Fence with { Generation = 8 }),
+            "/health/live" => "{}",
+            "/v1/interactive" => "{}",
+            _ => throw new Xunit.Sdk.XunitException("Unexpected interactive route")
+        }));
+        await fixture.Client.RecoverFileExecutionsAsync(default);
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        await fixture.Client.ExecuteInteractiveAsync(agent, run,
+            new ExecInteractiveTool.Arguments("start", "fixture", null, null, null, false, 0, null, null),
+            1, default);
+        var request = Assert.Single(fixture.Handler.Requests, request => request.Path == "/v1/interactive");
+        using var body = JsonDocument.Parse(request.Body!);
+        Assert.Equal(agent, body.RootElement.GetProperty("agentId").GetGuid());
+        Assert.Equal(run, body.RootElement.GetProperty("runId").GetGuid());
+        Assert.Equal(Instance, body.RootElement.GetProperty("fileFence").GetProperty("runtimeInstanceId").GetGuid());
+        Assert.Equal(8, body.RootElement.GetProperty("fileFence").GetProperty("generation").GetInt64());
+    }
+
+    [Fact]
+    public async Task InteractiveStartBeforeRecoverySendsNoRequest()
+    {
+        using var fixture = new RuntimeFixture(_ => throw new Xunit.Sdk.XunitException("No request was authorized."));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => fixture.Client.ExecuteInteractiveAsync(
+            Guid.NewGuid(), Guid.NewGuid(),
+            new ExecInteractiveTool.Arguments("start", "must not run", null, null, null, false, 0, null, null),
+            1, default));
+        Assert.Contains("no command was sent", failure.Message, StringComparison.Ordinal);
+        Assert.Empty(fixture.Handler.Requests);
+    }
+
+    [Fact]
     public async Task ForegroundUsesRunScopeAndCurrentFenceAndRequiresProtectedReceipt()
     {
         var scope = Guid.NewGuid();

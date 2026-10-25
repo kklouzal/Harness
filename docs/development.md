@@ -155,6 +155,8 @@ npm --prefix web run test:skills
 npm --prefix web run test:wiki-search
 npm --prefix web run test:provider-telemetry
 npm --prefix web run test:live-snapshots
+npm --prefix web run test:agent-editor
+npm --prefix web run test:editor-writes
 ```
 
 These use the project’s UI smoke harnesses; they do not install browsers automatically or certify a real model’s visual understanding. The native `src/Harness.BrowserRuntime` npm dependencies must also be installed from its own lockfile (`npm --prefix src/Harness.BrowserRuntime ci`); `web` dependency installation alone does not populate that directory. Set `HARNESS_TEST_CHROMIUM_EXECUTABLE` only to an installed compatible executable when needed. Test the relevant live provider’s schema/tokenization/tool/media boundary separately without unbounded exploratory calls or production mutations.
@@ -206,7 +208,7 @@ Before publishing documentation changes, verify relative file/heading links, mat
 
 ## Memory Wiki enhancement checks
 
-The server adds pinned `Markdig` 1.1.3 for CommonMark AST inspection; restore dependencies before building.
+The server uses the `Markdig` version pinned in `src/Harness.Server/Harness.Server.csproj` for CommonMark AST inspection; restore dependencies before building.
 Run `MemoryWikiEditorialTests`, `MemoryWikiEnhancementPostgreSqlTests`, existing curation/consolidation and
 source-correction tests, plus `wikiNavigation.test.ts` and `memoryWikiRequests.test.ts`. Database cases must
 use the isolated test target. Check the actual rendered topic tree, internal/backlinks and queue panel as

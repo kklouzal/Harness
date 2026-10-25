@@ -215,7 +215,9 @@ internal static class ProviderSpeechContract
 
     internal static ProviderSpeechToTextResult Validate(ProviderSpeechToTextResult? result)
     {
-        if (result is null || string.IsNullOrWhiteSpace(result.Text)
+        // A valid recognizer result can contain no speech. Preserve canonical
+        // empty text while keeping malformed/null and non-normalized results invalid.
+        if (result is null || result.Text is null
             || !TextBounds.IsPersistable(result.Text)
             || result.Text.Length > 20_000
             || result.Text != result.Text.Trim()

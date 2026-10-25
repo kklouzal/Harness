@@ -13,6 +13,7 @@ COPY src/Harness.CloakAdapter/voice-engine.mjs src/Harness.CloakAdapter/voice-en
 COPY src/Harness.CloakAdapter/voice-context.mjs src/Harness.CloakAdapter/voice-context.mjs
 COPY src/Harness.CloakAdapter/voice-receiver.mjs src/Harness.CloakAdapter/voice-receiver.mjs
 COPY src/Harness.CloakAdapter/directory-discovery.mjs src/Harness.CloakAdapter/directory-discovery.mjs
+COPY src/Harness.CloakAdapter/thread-recovery.mjs src/Harness.CloakAdapter/thread-recovery.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs src/Harness.CloakAdapter/media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs src/Harness.CloakAdapter/keystore.mjs
 RUN dotnet publish src/Harness.Server/Harness.Server.csproj -c Release -o /app --no-restore
@@ -35,6 +36,7 @@ COPY src/Harness.CloakAdapter/voice-engine.mjs ./voice-engine.mjs
 COPY src/Harness.CloakAdapter/voice-context.mjs ./voice-context.mjs
 COPY src/Harness.CloakAdapter/voice-receiver.mjs ./voice-receiver.mjs
 COPY src/Harness.CloakAdapter/directory-discovery.mjs ./directory-discovery.mjs
+COPY src/Harness.CloakAdapter/thread-recovery.mjs ./thread-recovery.mjs
 COPY src/Harness.CloakAdapter/media-capture.mjs ./media-capture.mjs
 COPY src/Harness.CloakAdapter/keystore.mjs ./keystore.mjs
 

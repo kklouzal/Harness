@@ -1,4 +1,4 @@
-import { FormEvent, ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { FormEvent, ReactNode, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, type SetStateAction } from 'react'
 import { createRequestId, jsonRequest } from './appApi.ts'
 import {
   accountAuthenticationReady,
@@ -267,8 +267,13 @@ export function ChannelSettings({
   }, [showBindingForm, editingBindingId, pendingNewBinding])
   const bindingReturnFocusRef = useRef<HTMLElement | null>(null)
   const bindingEditorGenerationRef = useRef(0)
-  const [bindingDraft, setBindingDraft] = useState<BindingDraft>(() =>
+  const bindingDraftGenerationRef = useRef(0)
+  const [bindingDraft, setBindingDraftState] = useState<BindingDraft>(() =>
     emptyBinding(agents, providers, providerPlugins))
+  function setBindingDraft(value: SetStateAction<BindingDraft>) {
+    bindingDraftGenerationRef.current += 1
+    setBindingDraftState(value)
+  }
   const [providerCatalog, setProviderCatalog] = useState<ProviderModelCatalog | null>(null)
   const [providerCatalogLoading, setProviderCatalogLoading] = useState(false)
   const [providerCatalogError, setProviderCatalogError] = useState<string | null>(null)
@@ -745,6 +750,7 @@ export function ChannelSettings({
     if (!selectedAccount) return
     const editing = bindingEditRevision
     const editorGeneration = bindingEditorGenerationRef.current
+    const draftGeneration = bindingDraftGenerationRef.current
     let allowedUsers
     try {
       const enabledUsers = parseAllowedUsers(bindingDraft.allowedUsers)
@@ -785,21 +791,27 @@ export function ChannelSettings({
       const saved = await request<unknown>(editing
         ? `/api/channel-bindings/${encodeURIComponent(editing.id)}`
         : '/api/channel-bindings', jsonRequest(body, editing ? 'PUT' : 'POST'))
+      const savedBinding = decodeChannelBindings([saved])[0]
+      if (!savedBinding || savedBinding.accountId !== selectedAccount.id || editing && savedBinding.id !== editing.id)
+        throw new Error('The binding was saved, but its returned identity could not be confirmed. Refresh before making another change.')
+      // Publish accepted resource state even when the editor has moved on.
+      setBindings((current) => {
+        const existing = current.find((binding) => binding.id === savedBinding.id)
+        if (existing && existing.revision > savedBinding.revision) return current
+        return existing ? current.map((binding) => binding.id === savedBinding.id ? savedBinding : binding) : [...current, savedBinding]
+      })
       if (editorGeneration === bindingEditorGenerationRef.current) {
-        const savedBinding = decodeChannelBindings([saved])[0]
-        if (!savedBinding || savedBinding.accountId !== selectedAccount.id || editing && savedBinding.id !== editing.id)
-          throw new Error('The binding was saved, but its returned identity could not be confirmed. Refresh before making another change.')
-        // The acknowledged DTO is authoritative. Publish it with editor close,
-        // so a completed save never reveals the previous cached configuration.
-        setBindings((current) => {
-          const existing = current.find((binding) => binding.id === savedBinding.id)
-          if (existing && existing.revision > savedBinding.revision) return current
-          return existing ? current.map((binding) => binding.id === savedBinding.id ? savedBinding : binding) : [...current, savedBinding]
-        })
         setSelectedBindingId(savedBinding.id)
-        closeBindingForm()
+        if (draftGeneration === bindingDraftGenerationRef.current) closeBindingForm()
+        // A creation with a newer draft becomes an edit of the accepted ID.
+        // Keep that revision so the next explicit save cannot create a duplicate.
+        else setBindingEditRevision(captureEditRevision(savedBinding))
       }
-    }, editing ? 'Channel binding updated.' : 'Channel binding created.')
+    }, editing ? 'Channel binding updated.' : 'Channel binding created.').then((saved) => {
+      if (saved && editorGeneration === bindingEditorGenerationRef.current
+          && draftGeneration !== bindingDraftGenerationRef.current)
+        setNotice('Submitted binding settings saved. Newer edits remain unsaved.')
+    })
   }
 
   function deleteBinding(binding: ChannelBinding) {
@@ -1004,9 +1016,7 @@ export function ChannelSettings({
               ? <p className="muted">Authenticate and enable this account before adding routing.</p>
               : eligibleProviders.length === 0
                 ? <p className="muted">Configure and enable a chat-capable provider before adding routing.</p>
-                : !selectedAccount.enabled || !accountAuthenticationReady(selectedAccount)
-                  ? <p className="muted">Enable and authenticate this account in Settings → Channels before creating bindings.</p>
-                  : !canBind && <p className="muted">This adapter cannot accept inbound conversation bindings.</p>}
+                : !canBind && <p className="muted">This adapter cannot accept inbound conversation bindings.</p>}
             <div hidden={!showBindingForm} id="channel-binding-panel">
             {bindingPresentation && activeBindingKind && <form className={`${workspaceClasses.form} channel-binding-form`} onSubmit={saveBinding}>
               <label><span>Channel account</span><select aria-label="Channel account" disabled={mutation || editingBindingId !== null} value={selectedAccountId ?? ''} onChange={(event) => {

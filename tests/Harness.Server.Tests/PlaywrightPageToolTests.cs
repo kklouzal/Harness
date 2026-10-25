@@ -747,6 +747,96 @@ public sealed class PlaywrightPageToolTests : IDisposable
     }
 
     [Fact]
+    public async Task ClosingAnUntrackedSessionSerializesWithItsQueuedOpen()
+    {
+        var closeStarted = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var releaseClose = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var opened = false;
+        var openCalls = 0;
+        async Task<PlaywrightPageResult> Run(
+            string _, Guid __, PlaywrightPageTool.Arguments arguments, CancellationToken token)
+        {
+            if (arguments.Action == "close" && !closeStarted.Task.IsCompleted)
+            {
+                closeStarted.TrySetResult();
+                await releaseClose.Task.WaitAsync(token);
+                opened = false;
+            }
+            else if (arguments.Action == "open")
+            {
+                openCalls++;
+                opened = true;
+            }
+            return new("succeeded", arguments.Action, PlaywrightPageTool.SessionLabel(arguments), null, null);
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run);
+        var agent = Guid.NewGuid();
+        var conversation = Guid.NewGuid();
+        var closing = manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"close\"}"), default);
+        await closeStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        var opening = manager.ExecuteAsync(agent, conversation, Parse("{\"action\":\"open\"}"), default);
+        try
+        {
+            Assert.Equal(0, openCalls);
+            Assert.False(opening.IsCompleted);
+        }
+        finally
+        {
+            releaseClose.TrySetResult();
+        }
+        Assert.Equal("succeeded", (await closing).Status);
+        Assert.Equal("succeeded", (await opening).Status);
+        Assert.Equal(1, openCalls);
+        Assert.True(opened);
+    }
+
+    [Fact]
+    public async Task FailedUntrackedCloseRetainsCapacityUntilCleanupIsConfirmed()
+    {
+        var untrackedConversation = Guid.NewGuid();
+        var allowCleanup = false;
+        Task<PlaywrightPageResult> Run(
+            string _, Guid conversation, PlaywrightPageTool.Arguments arguments, CancellationToken __)
+        {
+            var failed = conversation == untrackedConversation && arguments.Action == "close" && !allowCleanup;
+            return Task.FromResult(new PlaywrightPageResult(
+                failed ? "failed" : "succeeded", arguments.Action,
+                PlaywrightPageTool.SessionLabel(arguments), null, failed ? "cleanup unavailable" : null));
+        }
+
+        await using var manager = new PlaywrightSessionManager(
+            new WorkspaceSettings(_workspaceRoot), startSweeper: false, runner: Run,
+            terminateSession: (_, _) => Task.FromResult(false));
+        var agent = Guid.NewGuid();
+        try
+        {
+            Assert.Equal("failed", (await manager.ExecuteAsync(agent, untrackedConversation,
+                Parse("{\"action\":\"close\"}"), default)).Status);
+            for (var index = 1; index < PlaywrightSessionManager.MaximumSessions; index++)
+                Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, Guid.NewGuid(),
+                    Parse("{\"action\":\"open\"}"), default)).Status);
+
+            Assert.Equal("resource_limit", (await manager.ExecuteAsync(agent, Guid.NewGuid(),
+                Parse("{\"action\":\"open\"}"), default)).Status);
+            // Unknown close operations also reserve bounded ownership before native I/O.
+            Assert.Equal("resource_limit", (await manager.ExecuteAsync(agent, Guid.NewGuid(),
+                Parse("{\"action\":\"close\"}"), default)).Status);
+
+            allowCleanup = true;
+            Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, untrackedConversation,
+                Parse("{\"action\":\"close\"}"), default)).Status);
+            Assert.Equal("succeeded", (await manager.ExecuteAsync(agent, Guid.NewGuid(),
+                Parse("{\"action\":\"open\"}"), default)).Status);
+        }
+        finally
+        {
+            allowCleanup = true;
+        }
+    }
+
+    [Fact]
     public async Task SessionManagerSerializesOperationsAndClosesIdleSessions()
     {
         var workspaces = new WorkspaceSettings(_workspaceRoot);

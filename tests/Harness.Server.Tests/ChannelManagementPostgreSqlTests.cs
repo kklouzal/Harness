@@ -167,26 +167,37 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.StartsWith("Guild / support / triage · ",
                 await ConversationTitle(connectionString, owner.Id, firstConversation));
 
-            var resolver = factory.Services.GetRequiredService<ChannelIngressRouteResolver>();
-            var allowed = await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", "thread-4"), "user-7",
-                CancellationToken.None);
-            Assert.NotNull(allowed);
-            Assert.Equal(owner.Id, allowed.OwnerUserId);
+            var router = factory.Services.GetRequiredService<ChannelSubconversationRouter>();
+            Task<ChannelRoutePreparation> PrepareRouteAsync(
+                ChannelNativeAddress address, string nativeUserId,
+                Guid? ownerId = null, Guid? routeAccountId = null) =>
+                router.EnsureAsync(new ChannelInboundReceipt(
+                    Guid.NewGuid(), ownerId ?? owner.Id, routeAccountId ?? accountId,
+                    "message:route-fixture", "message", "group",
+                    ChannelManagementValidation.ValidateNativeAddress(address),
+                    ChannelManagementValidation.ValidateNativeIdentifier(nativeUserId, "Native user ID"),
+                    null, "route-fixture", null, "Routing fixture", DateTime.UtcNow,
+                    "text", null, [], [], 1, 0), CancellationToken.None);
+
+            var allowed = await PrepareRouteAsync(
+                new("guild-1", "channel-9", "thread-4"), "user-7");
+            Assert.Equal(ChannelRoutePreparationStatus.Ready, allowed.Status);
             Assert.Equal(firstAgent, allowed.AgentId);
             Assert.Equal(firstConversation, allowed.ConversationId);
-            Assert.Equal(allowed, await resolver.ResolveAsync(
-                accountId, new(" guild-1 ", " channel-9 ", " thread-4 "), " user-7 ",
-                CancellationToken.None));
-            Assert.Null(await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", "thread-4"), "stranger",
-                CancellationToken.None));
-            Assert.Null(await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", "thread-4"), "user-disabled",
-                CancellationToken.None));
-            Assert.Null(await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", null), "user-7",
-                CancellationToken.None));
+            Assert.Equal(allowed, await PrepareRouteAsync(
+                new(" guild-1 ", " channel-9 ", " thread-4 "), " user-7 "));
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"),
+                    "user-7", ownerId: other.Id)).Status);
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"),
+                    "user-7", routeAccountId: Guid.NewGuid())).Status);
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "stranger")).Status);
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "user-disabled")).Status);
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "channel-9", null), "user-7")).Status);
 
             var conversationControl = factory.Services
                 .GetRequiredService<IChannelConversationControl>();
@@ -209,9 +220,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             Assert.Equal(firstConversation,
                 channelRotation.Rotation.PreviousConversationId);
             Assert.NotEqual(firstConversation, channelConversation);
-            Assert.Equal(channelConversation, (await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", "thread-4"), "user-7",
-                CancellationToken.None))!.ConversationId);
+            Assert.Equal(channelConversation, (await PrepareRouteAsync(
+                new("guild-1", "channel-9", "thread-4"), "user-7")).ConversationId);
             Assert.Equal(channelConversation,
                 concurrentReplay.Rotation!.ConversationId);
             await AssertConversationSelection(
@@ -425,9 +435,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             await AssertConversationSelection(
                 connectionString, owner.Id, secondConversation,
                 provider.Id, "alternate-model", null);
-            Assert.Equal(secondAgent, (await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", "thread-4"), "user-7",
-                CancellationToken.None))!.AgentId);
+            Assert.Equal(secondAgent, (await PrepareRouteAsync(
+                new("guild-1", "channel-9", "thread-4"), "user-7")).AgentId);
             await AssertConversationExists(
                 connectionString, owner.Id, managedConversation, firstAgent);
 
@@ -458,9 +467,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             using var deleteBinding = await client.DeleteAsync(
                 $"/api/channel-bindings/{bindingId}");
             Assert.Equal(HttpStatusCode.NoContent, deleteBinding.StatusCode);
-            Assert.Null(await resolver.ResolveAsync(
-                accountId, new("guild-1", "channel-9", "thread-4"), "user-7",
-                CancellationToken.None));
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "channel-9", "thread-4"), "user-7")).Status);
             await AssertConversationExists(
                 connectionString, owner.Id, secondConversation, secondAgent);
 
@@ -523,9 +531,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var voiceBinding = await Json(createVoiceBinding);
             var voiceBindingId = voiceBinding.GetProperty("id").GetGuid();
             Assert.Equal("voice", voiceBinding.GetProperty("channelMode").GetString());
-            Assert.Null(await resolver.ResolveAsync(
-                accountId, new("guild-1", "voice-1", null), "voice-user",
-                CancellationToken.None));
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new("guild-1", "voice-1", null), "voice-user")).Status);
             var disconnectedVoice = await client.GetFromJsonAsync<JsonElement>(
                 $"/api/channel-bindings/{voiceBindingId}/voice");
             Assert.Equal("disconnected",
@@ -628,9 +635,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var unscopedBinding = await Json(createUnscopedBinding);
             var unscopedConversation = unscopedBinding
                 .GetProperty("conversationId").GetGuid();
-            Assert.NotNull(await resolver.ResolveAsync(
-                accountId, new(null, "room-without-scope", null), "unscoped-user",
-                CancellationToken.None));
+            Assert.Equal(ChannelRoutePreparationStatus.Ready,
+                (await PrepareRouteAsync(new(null, "room-without-scope", null), "unscoped-user")).Status);
 
             plugin.FailClear = true;
             using var failedClear = await client.DeleteAsync(
@@ -647,9 +653,8 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 $"/api/channel-accounts/{accountId}");
             Assert.Equal(HttpStatusCode.NoContent, deleteAccount.StatusCode);
             Assert.True(plugin.WasCleared(accountId));
-            Assert.Null(await resolver.ResolveAsync(
-                accountId, new(null, "room-without-scope", null), "unscoped-user",
-                CancellationToken.None));
+            Assert.Equal(ChannelRoutePreparationStatus.DeniedOrNotFound,
+                (await PrepareRouteAsync(new(null, "room-without-scope", null), "unscoped-user")).Status);
             await AssertConversationExists(
                 connectionString, owner.Id, firstConversation, firstAgent);
             await AssertConversationExists(

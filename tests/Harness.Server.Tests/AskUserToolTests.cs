@@ -183,8 +183,8 @@ public sealed class AskUserToolTests
                 new("a", "Alpha"), new("b", "Beta")
             ])));
 
-        Assert.Equal("Context: 1,000 / 8,000 tokens (12.5%)",
-            ChannelPresentationContract.MetricText(presentation.Metrics![0]));
+        Assert.Equal(new ChannelPresentationMetric("Context", 1_000, 8_000, "tokens"),
+            Assert.Single(presentation.Metrics!));
         Assert.Throws<ChannelProtocolException>(() =>
             ChannelPresentationContract.Validate(presentation with
             {

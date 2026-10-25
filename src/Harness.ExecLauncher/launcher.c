@@ -374,16 +374,31 @@ static int signal_matching_processes(
         if (errno != 0 || end == entry->d_name || *end != '\0' || value <= 0)
             continue;
         pid_t pid = (pid_t)value;
+        // Hold process identity before inspecting the numeric PID. A process
+        // may exit/recycle between that inspection and delivery; signaling the
+        // pinned handle then reports ESRCH instead of targeting its replacement.
+        // pidfds predate this target's required openat2 kernel contract.
+        int process = (int)syscall(SYS_pidfd_open, pid, 0);
+        if (process < 0) {
+            if (errno != ESRCH)
+                inspection_failed = 1;
+            continue;
+        }
         int matched = matches(pid, expected);
         if (matched < 0)
             inspection_failed = 1;
-        if (matched <= 0)
-            continue;
-        live++;
-        if (signal_number != 0 && kill(pid, signal_number) != 0 && errno != ESRCH)
-            fprintf(stderr,
-                "Harness execution cleanup could not signal %sprocess %ld.\n",
-                description, value);
+        if (matched > 0) {
+            if (syscall(SYS_pidfd_send_signal, process, signal_number, NULL, 0) == 0)
+                live++;
+            else if (errno != ESRCH) {
+                inspection_failed = 1;
+                fprintf(stderr,
+                    "Harness execution cleanup could not signal %sprocess %ld.\n",
+                    description, value);
+            }
+        }
+        if (close(process) != 0)
+            inspection_failed = 1;
     }
     closedir(directory);
     if (inspection_failed)

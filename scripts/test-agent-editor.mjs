@@ -1,0 +1,286 @@
+// Actual AgentsWorkspace in Chromium with held HTTP receipts. Uses only owned
+// loopback fixtures; never calls production, providers or a database.
+import assert from 'node:assert/strict'
+import fs from 'node:fs/promises'
+import { randomUUID } from 'node:crypto'
+import { createRequire } from 'node:module'
+import { fileURLToPath } from 'node:url'
+
+const root = fileURLToPath(new URL('../', import.meta.url)).replace(/\/$/, '')
+const require = createRequire(root + '/web/package.json')
+const { createServer } = await import(require.resolve('vite'))
+const { chromium } = await import(root + '/src/Harness.BrowserRuntime/node_modules/playwright/index.mjs')
+const htmlName = `.agent-editor-check-${randomUUID()}.html`
+const htmlPath = root + '/web/' + htmlName
+const agentA = '11111111-1111-4111-8111-111111111111'
+const agentB = '22222222-2222-4222-8222-222222222222'
+const initialAgents = [
+  { id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: 'Original alpha instructions.' },
+  { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: 'Original beta instructions.' },
+]
+const html = `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/src/styles.css"></head><body>
+<div id="root"></div><script type="module">
+import { createElement as h, StrictMode, useMemo, useRef, useState } from 'react'
+import { createRoot } from 'react-dom/client'
+import { AgentsWorkspace } from '/src/AgentsWorkspace.tsx'
+function Fixture() {
+  const [agents, setAgents] = useState(window.initialAgents)
+  const [agentMutations, setAgentMutations] = useState(new Set())
+  const agentMutationsRef = useRef(new Set())
+  const [active, setActive] = useState(true)
+  const [acknowledgements, setAcknowledgements] = useState(0)
+  const controls = useMemo(() => ({
+    selectedAgentIdRef: { current: window.initialAgents[0].id },
+    conversationsRef: { current: [] }, composerSessionRef: { current: { drafts: {}, queues: {}, conversations: {} } },
+    agentMutationsRef, setAgents,
+    setConversations() {}, setSelectedConversationId() {}, setComposerDrafts() {}, setQueuedTurnsByConversation() {},
+    setComposerConversations() {}, resetConversationState() {},
+    acknowledgeContextControlChange() { setAcknowledgements(value => value + 1) },
+    tryAcquireAgentMutation(id) {
+      if (agentMutationsRef.current.has(id)) return false
+      agentMutationsRef.current = new Set([...agentMutationsRef.current, id])
+      setAgentMutations(agentMutationsRef.current)
+      return true
+    },
+    releaseAgentMutation(id) {
+      agentMutationsRef.current = new Set([...agentMutationsRef.current].filter(value => value !== id))
+      setAgentMutations(agentMutationsRef.current)
+    },
+  }), [])
+  return h('div', { className: 'app-shell' },
+    h('button', { type: 'button', onClick: () => setActive(value => !value) }, 'Toggle Agents visibility'),
+    h('pre', { id: 'fixture-agents', hidden: true }, JSON.stringify(agents)),
+    h('output', { id: 'fixture-acknowledgements', hidden: true }, acknowledgements),
+    h('main', { id: 'workspace' }, h(AgentsWorkspace, { active, controls, agents, loadingAgents: false, agentMutations,
+      conversations: [], composerSession: { drafts: {}, queues: {}, conversations: {} } })))
+}
+createRoot(document.getElementById('root')).render(h(StrictMode, null, h(Fixture)))
+</script></body></html>`
+
+let server, browser, ownsHtml = false
+const results = []
+const gates = new Set()
+function gate() {
+  let release
+  const promise = new Promise(resolve => { release = resolve })
+  const entry = { promise, release: () => { gates.delete(entry); release() } }
+  gates.add(entry)
+  return entry
+}
+
+async function scenario(name, body) {
+  const page = await browser.newPage({ viewport: { width: 1400, height: 1000 } })
+  page.setDefaultTimeout(10_000)
+  const errors = [], writes = []
+  let agents = structuredClone(initialAgents), held = null, invalid = false, failed = false, createdCount = 0
+  const origin = `http://127.0.0.1:${server.httpServer.address().port}`
+  page.on('pageerror', error => errors.push(error.message))
+  page.on('console', message => {
+    if (message.type() === 'error' && !/Failed to load resource/.test(message.text())) errors.push(message.text())
+  })
+  await page.addInitScript(value => { window.initialAgents = value }, initialAgents)
+  await page.route('**/*', async route => {
+    const request = route.request(), url = new URL(request.url())
+    if (url.origin !== origin) { errors.push(`External request: ${url.origin}`); return route.abort() }
+    if (!url.pathname.startsWith('/api/')) return route.continue()
+    const write = { path: url.pathname, method: request.method(), body: request.postDataJSON() }
+    writes.push(write)
+    const pending = held
+    if (pending) { held = null; await pending.promise }
+    if (failed) { failed = false; return route.fulfill({ status: 503, json: { error: 'Controlled agent save failure.' } }) }
+    if (invalid) { invalid = false; return route.fulfill({ status: 200, contentType: 'application/json', body: '{' }) }
+    if (write.path === '/api/agents' && write.method === 'POST') {
+      const created = { id: `30000000-0000-4000-8000-${String(++createdCount).padStart(12, '0')}`, ownerUserId: 'fixture-user', ...write.body }
+      agents.push(created)
+      return route.fulfill({ status: 201, json: created })
+    }
+    const match = /^\/api\/agents\/([^/]+)$/.exec(write.path)
+    if (match && write.method === 'PUT') {
+      agents = agents.map(agent => agent.id === match[1] ? { ...agent, ...write.body } : agent)
+      return route.fulfill({ json: agents.find(agent => agent.id === match[1]) })
+    }
+    errors.push(`Unexpected API: ${write.method} ${write.path}`)
+    return route.fulfill({ status: 404, json: { error: 'Unexpected fixture route' } })
+  })
+  const select = name => page.getByRole('complementary', { name: 'Agent directory' }).getByRole('button').filter({ hasText: name }).click()
+  const holdNext = () => { held = gate(); return held }
+  const waitForWrite = count => page.waitForFunction(() => document.querySelector('button[type="submit"]') !== null)
+    .then(async () => {
+      // A routed request is the admission barrier; no wall-clock delay is used.
+      if (writes.length < count) await page.waitForRequest(request => new URL(request.url()).pathname.startsWith('/api/agents'))
+      assert.equal(writes.length, count)
+    })
+  const releaseAndSettle = async pending => {
+    const response = page.waitForResponse(value => new URL(value.url()).pathname.startsWith('/api/agents'))
+    pending.release()
+    await response
+    await page.waitForFunction(() => !document.body.textContent.includes('Saving…') && !document.body.textContent.includes('Creating…'))
+  }
+  const cache = () => page.locator('#fixture-agents').textContent().then(JSON.parse)
+  try {
+    await page.goto(`${origin}/${htmlName}`)
+    await page.locator('#edit-agent-name').waitFor()
+    await body({ page, writes, select, holdNext, waitForWrite, releaseAndSettle, cache,
+      invalidateNext: () => { invalid = true }, failNext: () => { failed = true } })
+    assert.deepEqual(errors, [])
+    results.push({ check: name, passed: true })
+  } catch (error) {
+    results.push({ check: name, passed: false, error: error.stack })
+  } finally {
+    for (const pending of [...gates]) pending.release()
+    await page.close()
+  }
+}
+
+try {
+  await fs.writeFile(htmlPath, html, { flag: 'wx' }); ownsHtml = true
+  server = await createServer({ root: root + '/web', server: { host: '127.0.0.1', port: 0 }, logLevel: 'error' })
+  await server.listen()
+  browser = await chromium.launch({ headless: true, executablePath: process.env.HARNESS_TEST_CHROMIUM_EXECUTABLE || undefined })
+
+  await scenario('saving an agent preserves newer name and prompt edits while publishing the accepted cache', async ({ page, writes, holdNext, waitForWrite, releaseAndSettle, cache }) => {
+    await page.locator('#edit-agent-name').fill('Submitted alpha')
+    await page.locator('#edit-agent-prompt').fill('Submitted instructions.')
+    const pending = holdNext()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await waitForWrite(1)
+    await page.locator('#edit-agent-name').fill('Next alpha draft')
+    await page.locator('#edit-agent-prompt').fill('Next instructions draft.')
+    await releaseAndSettle(pending)
+    assert.deepEqual(writes[0].body, { name: 'Submitted alpha', systemPrompt: 'Submitted instructions.' })
+    assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Submitted alpha')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Next alpha draft')
+    assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Next instructions draft.')
+    assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
+    assert.equal(await page.locator('#fixture-acknowledgements').textContent(), '1')
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await page.getByText('Saved.', { exact: true }).waitFor()
+    assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Next alpha draft')
+    assert.equal(writes.length, 2)
+  })
+
+  await scenario('leaving A for B and returning to A fences the original editor completion', async ({ page, select, holdNext, waitForWrite, releaseAndSettle, cache }) => {
+    await page.locator('#edit-agent-name').fill('Submitted alpha')
+    const pending = holdNext()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await waitForWrite(1)
+    await select('Beta agent')
+    await page.locator('#edit-agent-name').filter({ visible: true }).waitFor()
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Beta agent')
+    await select('Alpha agent')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    await releaseAndSettle(pending)
+    assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Submitted alpha')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    assert.equal(await page.getByText('Saved.', { exact: true }).count(), 0)
+    assert.equal(await page.getByText('Unsaved changes', { exact: true }).count(), 1)
+  })
+
+  await scenario('creating an agent preserves the next create draft and submits it only on another explicit save', async ({ page, writes, holdNext, waitForWrite, releaseAndSettle, cache }) => {
+    await page.locator('#agent-create-toggle').click()
+    await page.locator('#new-agent-name').fill('Submitted new agent')
+    await page.locator('#new-agent-prompt').fill('Submitted creation instructions.')
+    const pending = holdNext()
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await waitForWrite(1)
+    await page.locator('#new-agent-name').fill('Next new agent')
+    await page.locator('#new-agent-prompt').fill('Next creation instructions.')
+    await releaseAndSettle(pending)
+    assert.equal((await cache()).length, 3)
+    assert.equal(await page.locator('#new-agent-name').inputValue(), 'Next new agent')
+    assert.equal(await page.locator('#new-agent-prompt').inputValue(), 'Next creation instructions.')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    assert.equal(await page.locator('#agent-create-panel').isVisible(), true)
+    assert.equal(writes.length, 1)
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await page.waitForFunction(() => document.querySelector('#agent-create-panel').hidden)
+    assert.equal((await cache()).length, 4)
+    assert.equal(writes[1].body.name, 'Next new agent')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Next new agent')
+  })
+
+  await scenario('a rejected save stays visible in its editor without replacing newer typing', async ({ page, failNext, holdNext, waitForWrite, releaseAndSettle, cache }) => {
+    await page.locator('#edit-agent-name').fill('Submitted alpha')
+    const pending = holdNext(); failNext()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await waitForWrite(1)
+    await page.locator('#edit-agent-name').fill('Newer alpha draft')
+    await releaseAndSettle(pending)
+    await page.getByRole('alert').filter({ hasText: 'Controlled agent save failure.' }).waitFor()
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Newer alpha draft')
+    assert.equal((await cache()).find(agent => agent.id === agentA).name, 'Alpha agent')
+  })
+
+  await scenario('an old failed save cannot publish an error into a reopened same-ID editor', async ({ page, select, failNext, holdNext, waitForWrite, releaseAndSettle }) => {
+    await page.locator('#edit-agent-name').fill('Submitted alpha')
+    const pending = holdNext(); failNext()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await waitForWrite(1)
+    await select('Beta agent'); await select('Alpha agent')
+    await releaseAndSettle(pending)
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+    assert.equal(await page.getByRole('alert').count(), 0)
+  })
+
+  await scenario('accepted creation cannot select over another agent editor', async ({ page, select, holdNext, waitForWrite, releaseAndSettle }) => {
+    await page.locator('#agent-create-toggle').click()
+    await page.locator('#new-agent-name').fill('Submitted new agent')
+    const pending = holdNext()
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await waitForWrite(1)
+    await select('Beta agent')
+    await releaseAndSettle(pending)
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Beta agent')
+  })
+
+  await scenario('reopening the create form survives an earlier receipt while consumed submitted text is cleared', async ({ page, holdNext, waitForWrite, releaseAndSettle }) => {
+    await page.locator('#agent-create-toggle').click()
+    await page.locator('#new-agent-name').fill('Submitted new agent')
+    const pending = holdNext()
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await waitForWrite(1)
+    await page.getByRole('button', { name: 'Close new agent form' }).click()
+    await page.locator('#agent-create-toggle').click()
+    await releaseAndSettle(pending)
+    assert.equal(await page.locator('#agent-create-panel').isVisible(), true)
+    assert.equal(await page.locator('#new-agent-name').inputValue(), '')
+    assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+  })
+
+  await scenario('malformed JSON after a creation acknowledgement is reported as created and consumes its submitted draft', async ({ page, writes, invalidateNext }) => {
+    await page.locator('#agent-create-toggle').click()
+    await page.locator('#new-agent-name').fill('Acknowledged agent')
+    invalidateNext()
+    await page.getByRole('button', { name: 'Create agent', exact: true }).click()
+    await page.getByRole('alert').filter({ hasText: 'The agent was created, but its response could not be read.' }).waitFor()
+    assert.equal(await page.locator('#new-agent-name').inputValue(), '')
+    assert.equal(writes.length, 1)
+  })
+
+  await scenario('malformed JSON after an update acknowledgement invalidates context and reports saved', async ({ page, invalidateNext }) => {
+    await page.locator('#edit-agent-name').fill('Acknowledged update')
+    invalidateNext()
+    await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+    await page.getByRole('alert').filter({ hasText: 'The agent was saved, but its response could not be read.' }).waitFor()
+    assert.equal(await page.locator('#fixture-acknowledgements').textContent(), '1')
+  })
+
+  await scenario('displayed prompt limits agree with the actual48KiB UTF8 admission boundary', async ({ page }) => {
+    await page.locator('#edit-agent-prompt').fill('é'.repeat(24 * 1024))
+    assert.equal(await page.locator('#edit-agent-prompt').getAttribute('aria-invalid'), 'false')
+    assert.match(await page.locator('.agent-prompt-surface').textContent(), /49,152 \/ 49,152 UTF-8 bytes \(48 KiB\)/)
+    await page.locator('#edit-agent-prompt').fill('é'.repeat(24 * 1024) + 'a')
+    assert.equal(await page.locator('#edit-agent-prompt-error').textContent(), 'System prompt exceeds 48 KiB of UTF-8 text; shorten it to save.')
+    assert.equal(await page.getByRole('button', { name: 'Save changes', exact: true }).isDisabled(), true)
+    await page.locator('#agent-create-toggle').click()
+    assert.match(await page.locator('#new-agent-prompt-size').textContent(), /49,152 UTF-8 bytes \(48 KiB\)/)
+  })
+} finally {
+  for (const pending of [...gates]) pending.release()
+  await browser?.close()
+  await server?.close()
+  if (ownsHtml) await fs.unlink(htmlPath)
+}
+console.log(JSON.stringify({ chromium: browser?.version(), results, passed: results.filter(result => result.passed).length,
+  failed: results.filter(result => !result.passed).length }, null, 2))
+if (results.some(result => !result.passed)) process.exitCode = 1

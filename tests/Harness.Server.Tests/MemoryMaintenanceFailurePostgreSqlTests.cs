@@ -95,7 +95,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
 
             var (_, providerCalls, attempts, lastError) = await DreamRunStateAsync(
                 connectionString, owner.Id, conversation.Id);
-            Assert.Equal(1, providerCalls);
+            Assert.Equal(2, providerCalls);
             Assert.Equal(1, attempts);
             Assert.Equal("provider_protocol", lastError);
             var warning = Assert.Single(logger.Entries, entry => entry.Level == LogLevel.Warning);

@@ -68,6 +68,34 @@ public sealed class OpenAiSpeechProviderAdapterTests
         Assert.True(audio.CanRead);
     }
 
+    [Theory]
+    [InlineData("")]
+    [InlineData(" \r\n\t ")]
+    public async Task TranscriptionKeepsAValidNoSpeechResponseAsCanonicalEmptyText(string text)
+    {
+        var response = JsonSerializer.Serialize(new { text, language = " en ", words = Array.Empty<object>(), segments = Array.Empty<object>() });
+        var adapter = SpeechToText(new StubHandler(_ => Task.FromResult(Json(HttpStatusCode.OK, response))));
+        await using var audio = new MemoryStream(WaveAudioValidationTests.Wave());
+        var result = await adapter.TranscribeAsync(SpeechProvider(ProviderTypes.OpenAiSpeechToText),
+            new(audio, "audio/wav"), CancellationToken.None);
+        Assert.Equal(string.Empty, result.Text);
+        Assert.Equal("en", result.Language);
+        Assert.Same(result, ProviderSpeechContract.Validate(result));
+        Assert.True(audio.CanRead);
+    }
+
+    [Fact]
+    public void NoSpeechAcceptanceRetainsTranscriptionMetadataBoundsAndNonemptySpeechInput()
+    {
+        Assert.Throws<ProviderProtocolException>(() => ProviderSpeechContract.Validate((ProviderSpeechToTextResult?)null));
+        foreach (var invalid in new[] { null, " ", "\r\n", new string('x', 20_001), "a\0b", "a\uD800b", "a\uDC00b" })
+            Assert.Throws<ProviderProtocolException>(() => ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(invalid!)));
+        foreach (var language in new[] { "", " ", new string('x', ProviderSpeechContract.MaxLanguageLength + 1), "a\0b", "a\uD800b" })
+            Assert.Throws<ProviderProtocolException>(() => ProviderSpeechContract.Validate(new ProviderSpeechToTextResult("", language)));
+        Assert.Equal(20_000, ProviderSpeechContract.Validate(new ProviderSpeechToTextResult(new string('x', 20_000))).Text.Length);
+        Assert.Throws<ArgumentException>(() => ProviderSpeechContract.Validate(new ProviderTextToSpeechRequest("")));
+    }
+
     [Fact]
     public async Task SynthesisUsesConfiguredVoiceAndStreamsWaveAudio()
     {
@@ -330,6 +358,13 @@ public sealed class OpenAiSpeechProviderAdapterTests
     [InlineData("{\"text\":\"valid\",\"language\":123}")]
     [InlineData("{\"text\":\"valid\",\"language\":false}")]
     [InlineData("{\"text\":\"valid\",\"language\":{}}")]
+    [InlineData("{\"text\":null}")]
+    [InlineData("{\"text\":false}")]
+    [InlineData("{\"text\":123}")]
+    [InlineData("{\"text\":\"\",\"text\":\"\"}")]
+    [InlineData("{\"text\":\"\",\"language\":false}")]
+    [InlineData("{\"text\":\"\",\"language\":\"en\",\"language\":null}")]
+    [InlineData("{\"text\":\"\",\"language\":\"\\uD800\"}")]
     public void TranscriptionRejectsAmbiguousOrInvalidRecognizedFields(string json)
     {
         using var document = JsonDocument.Parse(json);

@@ -84,6 +84,16 @@ Per-address inbox order is FIFO even when the head waits for an active conversat
 
 Text bindings use `single` or `subconversation` routing. A discovered thread/forum child maps to its own canonical conversation; parent bindings supply defaults and policy without merging separate child transcripts. Native scope/channel/thread IDs remain opaque. A display label or a child ID passed in the wrong route slot is not interchangeable with the actual parent/child address.
 
+Thread activity metadata can recover a missing or reordered message for a current
+fixed-thread or sub-conversation text binding. Recovery keeps distinct activity
+timestamps, coalesces repeated notifications, and admits one history read at a
+time with at most100 retained activity requests per account, including the active
+read. Starter recovery waits250ms; activity must remain within60seconds, and only
+messages within2seconds of that activity timestamp are eligible. Saturation or
+expiry logs that messages may have been missed. Binding changes, disconnect and
+shutdown retire pending recovery and fence late results; ordinary message delivery
+and Core's authorization/deduplication checks remain authoritative.
+
 `/new` rotates the exact authorized route’s conversation atomically, with duplicate-request handling and active-work checks. A child route is rotated in that native child so the target is unambiguous. Other commands use the installed command table and shared Core turn/state paths; registering a command must not also admit its message as ordinary text. No history import or remote administrative privilege is implied.
 
 `/model` lists models using the conversation's current selection; `/model exact-model-id`
@@ -200,6 +210,8 @@ The bridge attaches encrypted LiveKit media and reports publish/listen readiness
 SDK 0.6.1 selects the room's regional signaling URL from the server's join reply. Leave the LiveKit URL override empty for hosted Cloak; an explicit override takes precedence over that room selection. Harness validates the selected URL against the same secure-transport policy as configured URLs before media attachment. A joined channel is not proof of working audio: listen and speak readiness require successful media attachment.
 
 Current room membership and listening authorization are checked **before** pre-roll/VAD buffering or spool writes. Core independently rechecks account, binding and live-session authorization before STT. The bounded segmenter uses 16 kHz mono PCM, 250 ms pre-roll, 200 ms minimum speech, 750 ms trailing silence and a 60-second maximum. Participant-scoped media can remain publish-only; it must not claim listening support.
+
+A successful transcription can be empty when no speech is recognized. Voice ingress then retires its WAV without adding a transcript or triggering a turn; missing or malformed transcription fields remain failures.
 
 Receive uses bounded, project-owned scheduling over the pinned SDK's public
 speaker taps. Each source has one pending read; idle speakers do not accumulate

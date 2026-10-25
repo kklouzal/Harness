@@ -434,13 +434,6 @@ internal sealed partial class MemoryMaintenanceStore
         return new(await ProjectDreamAttachmentsAsync(connection, messages, cancellationToken), hasMore);
     }
 
-    internal async Task<IReadOnlyList<DreamMessage>> LoadDreamMessagesAsync(
-        MaintenanceRun run,
-        int limit,
-        CancellationToken cancellationToken = default) =>
-        (await LoadDreamMessageBatchAsync(
-            run, limit, cancellationToken: cancellationToken)).Messages;
-
     internal async Task<DreamPage?> LoadDueDreamPageAsync(
         MaintenanceRun run,
         CancellationToken cancellationToken = default)
@@ -808,22 +801,6 @@ internal sealed partial class MemoryMaintenanceStore
         }
         await transaction.CommitAsync(cancellationToken);
         return true;
-    }
-
-    // Retained for focused store callers while the page-aware coordinator uses
-    // the explicit create/progress operations above.
-    internal async Task<bool> RecordDreamChunkAsync(
-        MaintenanceRun run,
-        IReadOnlyList<DreamMessage> messages,
-        IReadOnlyList<DreamEdit> edits,
-        CancellationToken cancellationToken = default)
-    {
-        if (!await CreateDreamPageAsync(
-                run, messages, 1, null, cancellationToken)) return false;
-        var page = await LoadDueDreamPageAsync(run, cancellationToken);
-        return page is not null && await RecordDreamProgressAsync(
-            run, page, messages, edits, page.Messages.Count, 0,
-            stageComplete: true, cancellationToken);
     }
 
     internal async Task<int> RefreshConsolidationIndexAsync(

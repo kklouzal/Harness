@@ -4,11 +4,13 @@ using System.Diagnostics;
 using System.Text;
 
 internal sealed class InteractiveSessionManager(
+    TrackedFileExecutionRegistry executionScopes,
     Func<string, string, int, int, ProcessStartInfo>? startInfoFactory = null) : IAsyncDisposable
 {
     private readonly object _gate = new();
     private readonly Dictionary<Guid, InteractiveSession> _sessions = [];
     private readonly Dictionary<(Guid AgentId, Guid RunId), PendingStart> _startingRuns = [];
+    private bool _stopping;
 
     internal async Task<InteractiveResult> ExecuteAsync(
         Guid agentId,
@@ -16,7 +18,8 @@ internal sealed class InteractiveSessionManager(
         string workspace,
         ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ExecFileFence? fence = null)
     {
         if (arguments.Action == "start")
         {
@@ -24,7 +27,7 @@ internal sealed class InteractiveSessionManager(
                 || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
                 return Error(null, "Interactive session limit is unavailable.");
             return await StartAsync(
-                agentId, runId, workspace, arguments, limit, cancellationToken);
+                agentId, runId, workspace, arguments, limit, cancellationToken, fence);
         }
 
         InteractiveSession? session;
@@ -78,39 +81,84 @@ internal sealed class InteractiveSessionManager(
     {
         InteractiveSession[] sessions;
         Task startCompletion;
+        Exception? fenceFailure;
         lock (_gate)
         {
+            fenceFailure = FenceRunsLocked([(agentId, runId)]);
             startCompletion = _startingRuns.TryGetValue((agentId, runId), out var start)
                 ? start.Close() : Task.CompletedTask;
             sessions = _sessions.Values
                 .Where(session => session.AgentId == agentId && session.RunId == runId)
                 .ToArray();
         }
-        await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask())
-            .Append(startCompletion));
-        lock (_gate)
-            foreach (var session in sessions)
-                _sessions.Remove(session.SessionId);
-        return sessions.Length;
+        return await CloseOwnedAsync(sessions, [startCompletion], fenceFailure);
     }
 
     internal async Task<int> CloseAllAsync()
     {
         InteractiveSession[] sessions;
         Task[] starts;
+        Exception? fenceFailure;
         lock (_gate)
         {
+            fenceFailure = FenceRunsLocked(_startingRuns.Keys.Concat(
+                _sessions.Values.Select(session => (session.AgentId, session.RunId))).Distinct());
             starts = _startingRuns.Values.Select(start => start.Close()).ToArray();
             sessions = _sessions.Values.ToArray();
         }
-        await Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask()).Concat(starts));
+        return await CloseOwnedAsync(sessions, starts, fenceFailure);
+    }
+
+    private Exception? FenceRunsLocked(IEnumerable<(Guid AgentId, Guid RunId)> runs)
+    {
+        try
+        {
+            foreach (var run in runs)
+                executionScopes.FenceForegroundScope(run.AgentId, run.RunId);
+            return null;
+        }
+        catch (InvalidOperationException failure)
+        {
+            // Exhaustion must not prevent owned process cleanup. Close all PTY
+            // admission before joining; do not manufacture an acknowledged
+            // per-run fence or reopen this manager after shared state resets.
+            _stopping = true;
+            return new InvalidOperationException(
+                "Interactive scope fencing failed; interactive start admission is closed. " +
+                "Owned cleanup is still attempted. Controlled execution-runtime replacement is required; no command was replayed.",
+                failure);
+        }
+    }
+
+    private async Task<int> CloseOwnedAsync(InteractiveSession[] sessions, Task[] starts, Exception? fenceFailure)
+    {
+        var joined = Task.WhenAll(sessions.Select(session => session.DisposeAsync().AsTask()).Concat(starts));
+        try
+        {
+            await joined;
+        }
+        catch (Exception cleanupFailure)
+        {
+            var failures = joined.Exception?.InnerExceptions.ToList() ?? [cleanupFailure];
+            if (fenceFailure is not null) failures.Insert(0, fenceFailure);
+            if (failures.Count == 1) throw;
+            throw new AggregateException(
+                "Interactive closure failed; every admitted cleanup was joined and ownership remains retained.",
+                failures);
+        }
         lock (_gate)
             foreach (var session in sessions)
                 _sessions.Remove(session.SessionId);
+        if (fenceFailure is not null)
+            System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(fenceFailure).Throw();
         return sessions.Length;
     }
 
-    public async ValueTask DisposeAsync() => await CloseAllAsync();
+    public async ValueTask DisposeAsync()
+    {
+        lock (_gate) _stopping = true;
+        await CloseAllAsync();
+    }
 
     private async Task<InteractiveResult> StartAsync(
         Guid agentId,
@@ -118,7 +166,8 @@ internal sealed class InteractiveSessionManager(
         string workspace,
         ExecInteractiveTool.Arguments arguments,
         int activeSessionLimit,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        ExecFileFence? fence)
     {
         InteractiveSession[] retired;
         string? admissionError = null;
@@ -127,6 +176,11 @@ internal sealed class InteractiveSessionManager(
         Exception? startFailure = null;
         lock (_gate)
         {
+            if (_stopping)
+                return Error(null, "The interactive runtime is closing; no command was dispatched.");
+            if (fence is null)
+                return Error(null, "Interactive execution requires a current runtime/generation fence; no command was dispatched.");
+            executionScopes.ValidateForegroundScope(fence, agentId, runId);
             retired = _sessions.Values.Where(session =>
                     session.AgentId == agentId && session.RunId == runId && session.IsTerminal)
                 .ToArray();
@@ -1164,7 +1218,8 @@ internal sealed record InteractiveRuntimeRequest(
     int? WaitSeconds,
     int? Rows,
     int? Columns,
-    int? ActiveSessionLimit);
+    int? ActiveSessionLimit,
+    ExecFileFence? FileFence = null);
 
 internal sealed record InteractiveCloseResponse(
     [property: System.Text.Json.Serialization.JsonRequired] int Closed,

@@ -115,7 +115,6 @@ builder.Services.AddSingleton<ProviderImageGenerationService>();
 builder.Services.AddSingleton<AssistantAttachmentService>();
 builder.Services.AddSingleton(sp => new ChannelAdapterCatalog(sp.GetServices<IChannelPlugin>()));
 builder.Services.AddSingleton<ChannelPluginDescriptorCatalog>();
-builder.Services.AddSingleton<ChannelIngressRouteResolver>();
 builder.Services.AddSingleton<ChannelConversationControl>();
 builder.Services.AddSingleton<ChannelSubconversationRouter>();
 builder.Services.AddSingleton<IChannelConversationControl>(sp =>

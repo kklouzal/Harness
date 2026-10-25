@@ -15,7 +15,7 @@ const names = [
   'agent', 'saving', 'formMode', 'editRevision', 'formError', 'selection', 'promptError',
   'cadenceError', 'maximumDurationError', 'selectionErrorTarget', 'prompt', 'cadence',
   'maximumDuration', 'isolated', 'oneShot', 'mutatingJobId', 'request',
-  'currentAgentIdRef', 'currentAgentGenerationRef', 'editorGenerationRef',
+  'currentAgentIdRef', 'currentAgentGenerationRef', 'editorGenerationRef', 'draftGenerationRef',
   'loadGenerationRef', 'selectedJobIdRef', 'defaultSelectionOnCatalog',
   'durationSeconds', 'durationParts', 'cronAgentRequestIsCurrent', 'jsonRequest',
   'captureEditRevision', 'latestRequestGuard', 'window', 'document',
@@ -47,7 +47,7 @@ function fixture(mode: 'create' | 'edit' = 'create', selected = 'job-a') {
   const events: string[] = []
   const refs = {
     currentAgentIdRef: { current: 'agent-a' as string | null }, currentAgentGenerationRef: { current: 1 },
-    editorGenerationRef: { current: 1 }, loadGenerationRef: { current: 0 },
+    editorGenerationRef: { current: 1 }, draftGenerationRef: { current: 0 }, loadGenerationRef: { current: 0 },
     selectedJobIdRef: { current: mode === 'edit' ? selected : null }, defaultSelectionOnCatalog: { current: false },
   }
   const state: Record<string, any> = {

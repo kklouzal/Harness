@@ -471,6 +471,8 @@ export type RuntimeSettingsEnvironment = Pick<SettingsDom, 'window' | 'document'
   settingsRequestGenerationRef: Ref<number>
   /** Held for the whole write; reads started meanwhile are skipped. */
   settingsWritePendingRef: Ref<boolean>
+  /** User edits advance independently from HTTP read/write generations. */
+  settingsDraftGenerationRef: Ref<number>
   setRuntimeSettings: Setter<RuntimeSettings | null>
   setGoalLedgerDeployment: Setter<GoalLedgerDeploymentStatus | null>
   /** Why the effective goal-ledger status is unknown (shown with the form). */
@@ -506,7 +508,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens,
     settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
     settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
-    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, setRuntimeSettings,
+    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef, setRuntimeSettings,
     setGoalLedgerDeployment, setGoalLedgerDeploymentError, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
@@ -568,6 +570,7 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       return
     }
     settingsWritePendingRef.current = true
+    const draftGeneration = settingsDraftGenerationRef.current
     settingsRequestGenerationRef.current += 1
     setSettingsLoading(false)
     setSettingsSaving(true)
@@ -594,21 +597,25 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       }, 'PUT'), () => { acknowledged = true }))
       acknowledgeContextControlChange()
       setRuntimeSettings(saved)
-      setSettingsTokens(String(saved.reservedCompletionTokens))
-      setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
-      setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))
-      setSettingsInteractiveSessionLimit(String(saved.interactiveSessionLimit))
-      setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
-      setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
-      setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
-      setSettingsGoalLedgerMode(saved.goalLedgerMode)
-      setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
-      setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
-      setSettingsGoalLedgerPromptCaching(saved.goalLedgerPromptCaching)
-      setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
-      setSettingsMemoryPromptCaching(saved.memoryPromptCaching)
-      setSettingsSkillLearningPromptCaching(saved.skillLearningPromptCaching)
-      setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
+      if (settingsDraftGenerationRef.current === draftGeneration) {
+        setSettingsTokens(String(saved.reservedCompletionTokens))
+        setSettingsForegroundExecSeconds(String(saved.foregroundExecTimeoutSeconds))
+        setSettingsBackgroundExecSeconds(String(saved.backgroundExecTimeoutSeconds))
+        setSettingsInteractiveSessionLimit(String(saved.interactiveSessionLimit))
+        setSettingsArchiveSummaryCharacters(String(saved.archiveSummaryTargetCharacters))
+        setSettingsRecentSummaryCharacters(String(saved.recentSummaryTargetCharacters))
+        setSettingsGoalLedgerMaxTokens(String(saved.goalLedgerMaxTokens))
+        setSettingsGoalLedgerMode(saved.goalLedgerMode)
+        setSettingsGoalLedgerEnableThinking(saved.goalLedgerEnableThinking)
+        setSettingsCompactionEnableThinking(saved.compactionEnableThinking)
+        setSettingsGoalLedgerPromptCaching(saved.goalLedgerPromptCaching)
+        setSettingsCompactionPromptCaching(saved.compactionPromptCaching)
+        setSettingsMemoryPromptCaching(saved.memoryPromptCaching)
+        setSettingsSkillLearningPromptCaching(saved.skillLearningPromptCaching)
+        setSettingsStatus('Saved. New provider calls, context summaries, exec commands, and interactive terminal starts will use these runtime settings.')
+      } else {
+        setSettingsStatus('Submitted runtime settings saved. Newer edits remain unsaved.')
+      }
       // The saved override may be null (deployment fallback). Only the status
       // endpoint resolves the effective mode, canary policy and provider state.
       setGoalLedgerDeployment(null)
@@ -621,7 +628,9 @@ export function createRuntimeSettingsActions(environment: RuntimeSettingsEnviron
       setGoalLedgerDeploymentError(refreshed[1].status === 'fulfilled' ? null : refreshed[1].reason instanceof Error
         ? refreshed[1].reason.message : 'Goal-ledger status is unavailable.')
       if (refreshed.some((result) => result.status === 'rejected'))
-        setSettingsStatus('Settings saved. Live provider or goal-ledger status could not be refreshed; reopen Settings to retry.')
+        setSettingsStatus(settingsDraftGenerationRef.current === draftGeneration
+          ? 'Settings saved. Live provider or goal-ledger status could not be refreshed; reopen Settings to retry.'
+          : 'Submitted runtime settings saved. Newer edits remain unsaved. Live provider or goal-ledger status could not be refreshed.')
     } catch (error) {
       // A 2xx whose body is invalid was still saved: never report it as unsaved.
       if (acknowledged) acknowledgeContextControlChange()

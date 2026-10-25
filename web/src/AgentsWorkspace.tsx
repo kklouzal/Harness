@@ -51,12 +51,31 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   // Editor selection stays local: changing it must not navigate the chat owner.
   const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
   const editingAgentIdRef = useRef(editingAgentId)
+  const editorGenerationRef = useRef(0)
+  const editDraftGenerationRef = useRef(0)
+  const createDraftGenerationRef = useRef(0)
+  const createFormGenerationRef = useRef(0)
+  const activeRef = useRef(active)
   const editingAgent = agents.find((agent) => agent.id === editingAgentId) ?? null
   const [agentError, setAgentError] = useState<string | null>(null)
-  useLayoutEffect(() => { editingAgentIdRef.current = editingAgentId }, [editingAgentId])
+  useLayoutEffect(() => { activeRef.current = active }, [active])
+  function selectEditingAgent(agent: Agent | null) {
+    const agentId = agent?.id ?? null
+    if (editingAgentIdRef.current === agentId) return
+    // Identity alone cannot distinguish leaving an editor and returning to it.
+    // Advance before React commits so an earlier completion loses ownership at once.
+    editDraftGenerationRef.current += 1
+    editorGenerationRef.current += 1
+    editingAgentIdRef.current = agentId
+    setEditingAgentId(agentId)
+    setEditAgentName(agent?.name ?? '')
+    setEditSystemPrompt(agent?.systemPrompt ?? '')
+    setAgentEditStatus(null)
+    setAgentError(null)
+  }
   useEffect(() => {
     if (!agents.some((agent) => agent.id === editingAgentId))
-      setEditingAgentId(agents[0]?.id ?? null)
+      selectEditingAgent(agents[0] ?? null)
   }, [agents, editingAgentId])
 
   const [agentName, setAgentName] = useState('')
@@ -75,17 +94,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const editSystemPromptBytes = useMemo(() => agentSystemPromptBytes(editSystemPrompt), [editSystemPrompt])
   const systemPromptTooLarge = systemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
   const editSystemPromptTooLarge = editSystemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
+  const systemPromptLimitKiB = AGENT_SYSTEM_PROMPT_MAX_BYTES / 1024
   const editingAgentDirty = editingAgent
     ? agentDraftIsDirty(editingAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
     : false
-
-  useEffect(() => {
-    const agent = agents.find((item) => item.id === editingAgentId)
-    setEditAgentName(agent?.name ?? '')
-    setEditSystemPrompt(agent?.systemPrompt ?? '')
-    setAgentEditStatus(null)
-    setAgentError(null)
-  }, [editingAgentId])
 
   useEffect(() => {
     if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
@@ -95,27 +107,52 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     event.preventDefault()
     if (creatingAgentRef.current || systemPromptTooLarge) return
     creatingAgentRef.current = true
+    const draftGeneration = createDraftGenerationRef.current
+    const formGeneration = createFormGenerationRef.current
+    const editorGeneration = editDraftGenerationRef.current
+    const submittedName = agentName
+    let acknowledged = false
+    const clearSubmittedDraft = () => {
+      if (createDraftGenerationRef.current !== draftGeneration) return false
+      createDraftGenerationRef.current += 1
+      setAgentName('')
+      setSystemPrompt('')
+      return true
+    }
     setCreatingAgent(true)
     setAgentError(null)
     try {
-      const response = await api<unknown>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
+      const response = await api<unknown>('/api/agents', jsonRequest({ name: agentName, systemPrompt }), () => { acknowledged = true })
       let created: Agent
       try { created = decodeAgent(response) } catch {
         // The 2xx means the agent exists; clearing the form prevents a duplicate.
-        setAgentName('')
-        setSystemPrompt('')
+        clearSubmittedDraft()
         setAgentError('The agent was created, but the server returned invalid agent data. Reload Harness to see it; do not create it again.')
         return
       }
       setAgents((current) => [...current, created]
         .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)))
-      setAgentName('')
-      setSystemPrompt('')
-      setCreateAgentOpen(false)
-      setEditingAgentId(created.id)
-      window.requestAnimationFrame(() => document.getElementById('edit-agent-name')?.focus())
+      if (clearSubmittedDraft()) {
+        if (createFormGenerationRef.current === formGeneration) setCreateAgentOpen(false)
+        if (createFormGenerationRef.current === formGeneration
+            && editDraftGenerationRef.current === editorGeneration) {
+          selectEditingAgent(created)
+          const focusGeneration = editDraftGenerationRef.current
+          window.requestAnimationFrame(() => {
+            if (activeRef.current && editDraftGenerationRef.current === focusGeneration)
+              document.getElementById('edit-agent-name')?.focus()
+          })
+        }
+      }
     } catch (reason) {
-      setAgentError(reason instanceof Error ? reason.message : 'Could not create agent.')
+      if (acknowledged) {
+        clearSubmittedDraft()
+        setAgentError('The agent was created, but its response could not be read. Reload Harness to see it; do not create it again.')
+      } else {
+        const detail = reason instanceof Error ? reason.message : 'Could not create agent.'
+        setAgentError(createDraftGenerationRef.current === draftGeneration
+          ? detail : `Earlier creation for “${submittedName}” failed: ${detail}`)
+      }
     } finally {
       creatingAgentRef.current = false
       setCreatingAgent(false)
@@ -126,6 +163,12 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     event.preventDefault()
     if (!editingAgentId || editSystemPromptTooLarge || !tryAcquireAgentMutation(editingAgentId)) return
     const agentId = editingAgentId
+    const editorGeneration = editorGenerationRef.current
+    const draftGeneration = editDraftGenerationRef.current
+    const ownsEditor = () => editingAgentIdRef.current === agentId
+      && editorGenerationRef.current === editorGeneration
+    const ownsDraft = () => ownsEditor() && editDraftGenerationRef.current === draftGeneration
+    let acknowledged = false
     setSavingAgentId(agentId)
     setAgentEditStatus(null)
     setAgentError(null)
@@ -133,14 +176,17 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
         jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
+        () => {
+          acknowledged = true
+          if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
+        },
       )
-      if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
       let updated: Agent
       try {
         updated = decodeAgent(response)
         if (updated.id !== agentId) throw new Error('Agent update returned another agent.')
       } catch {
-        if (editingAgentIdRef.current === agentId)
+        if (ownsEditor())
           setAgentError('The agent was saved, but the server returned invalid agent data. Reload Harness to verify it.')
         return
       }
@@ -148,14 +194,16 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         current.map((agent) => agent.id === updated.id ? updated : agent)
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
       )
-      if (editingAgentIdRef.current === agentId) {
+      if (ownsDraft()) {
         setEditAgentName(updated.name)
         setEditSystemPrompt(updated.systemPrompt)
         setAgentEditStatus('Saved.')
       }
     } catch (reason) {
-      if (editingAgentIdRef.current === agentId) {
-        setAgentError(reason instanceof Error ? reason.message : 'Could not update agent.')
+      if (ownsEditor()) {
+        setAgentError(acknowledged
+          ? 'The agent was saved, but its response could not be read. Reload Harness to verify it.'
+          : reason instanceof Error ? reason.message : 'Could not update agent.')
       }
     } finally {
       releaseAgentMutation(agentId)
@@ -230,6 +278,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           className="rail-action"
           id="agent-create-toggle"
           onClick={() => {
+            createFormGenerationRef.current += 1
             const opening = !createAgentOpen
             setCreateAgentOpen(opening)
             window.requestAnimationFrame(() => document.getElementById(opening ? 'new-agent-name' : 'agent-create-toggle')?.focus())
@@ -243,6 +292,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         <div className="rail-form" hidden={!createAgentOpen} id="agent-create-panel">
           <WorkspaceSurfaceHeader
             actions={<button className="icon-button" aria-label="Close new agent form" onClick={() => {
+              createFormGenerationRef.current += 1
               setCreateAgentOpen(false)
               window.requestAnimationFrame(() => document.getElementById('agent-create-toggle')?.focus())
             }} type="button">×</button>}
@@ -251,11 +301,11 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           />
           <form aria-label="Create agent" className={workspaceClasses.form} onSubmit={createAgent}>
             <label htmlFor="new-agent-name">Name <span className="agent-required">required</span></label>
-            <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => setAgentName(e.target.value)} />
+            <input autoComplete="off" id="new-agent-name" maxLength={100} required value={agentName} onChange={(e) => { createDraftGenerationRef.current += 1; setAgentName(e.target.value) }} />
             <label htmlFor="new-agent-prompt">System prompt <span className="agent-field-hint">optional</span></label>
-            <textarea id="new-agent-prompt" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => setSystemPrompt(e.target.value)} />
+            <textarea id="new-agent-prompt" aria-invalid={systemPromptTooLarge} aria-describedby="new-agent-prompt-size" rows={4} value={systemPrompt} onChange={(e) => { createDraftGenerationRef.current += 1; setSystemPrompt(e.target.value) }} />
             <div className={workspaceClasses.toolbar}>
-              <small id="new-agent-prompt-size">{systemPromptBytes.toLocaleString()} / {AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB){systemPromptTooLarge ? ' — shorten the prompt to save.' : ''}</small>
+              <small id="new-agent-prompt-size">{systemPromptBytes.toLocaleString()} / {AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes ({systemPromptLimitKiB} KiB){systemPromptTooLarge ? ' — shorten the prompt to save.' : ''}</small>
               <button disabled={creatingAgent || deletingAgentId !== null || systemPromptTooLarge} type="submit">
                 {creatingAgent ? 'Creating…' : 'Create agent'}
               </button>
@@ -270,7 +320,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               aria-current={agent.id === editingAgentId ? 'true' : undefined}
               className={workspaceClasses.row}
               key={agent.id}
-              onClick={() => setEditingAgentId(agent.id)}
+              onClick={() => selectEditingAgent(agent)}
               type="button"
             >
               <span className="agent-avatar" aria-hidden="true">{agent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
@@ -304,13 +354,13 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
                 <section className={`${workspaceClasses.surface} agent-identity-surface`} aria-labelledby="agent-identity-title">
                   <WorkspaceSurfaceHeader description="The display name used throughout Harness." title="Identity" titleId="agent-identity-title" />
                   <label htmlFor="edit-agent-name">Agent name <span className="agent-required">required</span></label>
-                  <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
+                  <input autoComplete="off" id="edit-agent-name" maxLength={100} required value={editAgentName} onChange={(e) => { editDraftGenerationRef.current += 1; setEditAgentName(e.target.value); setAgentEditStatus(null) }} />
                 </section>
                 <section className={`${workspaceClasses.surface} agent-prompt-surface`} aria-labelledby="agent-prompt-title">
-                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (32 KiB)`} title="System prompt" titleId="agent-prompt-title" />
+                  <WorkspaceSurfaceHeader description="Core instructions applied to every conversation with this agent." meta={`${editSystemPromptBytes.toLocaleString()} / ${AGENT_SYSTEM_PROMPT_MAX_BYTES.toLocaleString()} UTF-8 bytes (${systemPromptLimitKiB} KiB)`} title="System prompt" titleId="agent-prompt-title" />
                   <label className="visually-hidden" htmlFor="edit-agent-prompt">System prompt instructions</label>
-                  <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
-                  {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds 32 KiB of UTF-8 text; shorten it to save.</small>}
+                  <textarea id="edit-agent-prompt" aria-invalid={editSystemPromptTooLarge} aria-describedby={editSystemPromptTooLarge ? 'edit-agent-prompt-error' : undefined} placeholder="Describe the agent’s role, priorities, tone, and boundaries…" value={editSystemPrompt} onChange={(e) => { editDraftGenerationRef.current += 1; setEditSystemPrompt(e.target.value); setAgentEditStatus(null) }} />
+                  {editSystemPromptTooLarge && <small id="edit-agent-prompt-error" role="alert">System prompt exceeds {systemPromptLimitKiB} KiB of UTF-8 text; shorten it to save.</small>}
                 </section>
               </WorkspaceBody>
             </form>

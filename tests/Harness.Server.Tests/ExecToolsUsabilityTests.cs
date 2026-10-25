@@ -88,7 +88,8 @@ public sealed class ExecToolsUsabilityTests : IDisposable
     [Fact]
     public async Task UnknownInteractiveSessionNamesTheRunScopeAndTheAvailableSessions()
     {
-        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
         {
             var info = new ProcessStartInfo("python3")
             {
@@ -114,7 +115,7 @@ public sealed class ExecToolsUsabilityTests : IDisposable
 
         var started = await manager.ExecuteAsync(agent, run, _workspace,
             new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
-            1, TestContext.Current.CancellationToken);
+            1, TestContext.Current.CancellationToken, scopes.State().Fence);
         Assert.Equal("running", started.Status);
         var wrong = await manager.ExecuteAsync(agent, run, _workspace, unknown, null,
             TestContext.Current.CancellationToken);

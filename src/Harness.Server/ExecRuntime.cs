@@ -365,8 +365,13 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
         Guid runId,
         ExecInteractiveTool.Arguments arguments,
         int? activeSessionLimit,
-        CancellationToken cancellationToken) =>
-        PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
+        CancellationToken cancellationToken)
+    {
+        var fence = arguments.Action == "start"
+            ? FileExecutionFence ?? throw new InvalidOperationException(
+                "Interactive execution is unavailable until fenced runtime recovery completes; no command was sent.")
+            : null;
+        return PostWithinDeadlineAsync<InteractiveResult>("v1/interactive", new InteractiveRuntimeRequest(
             arguments.Action,
             agentId,
             runId,
@@ -379,7 +384,8 @@ internal sealed class ExecRuntimeClient : IExecRuntime, IDisposable
             arguments.Action == "close" ? null : arguments.WaitSeconds,
             arguments.Rows,
             arguments.Columns,
-            activeSessionLimit), TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
+            activeSessionLimit, fence), TimeSpan.FromSeconds(arguments.WaitSeconds) + RuntimeResponseGrace, cancellationToken);
+    }
 
     public Task<PlaywrightPageResult> ExecutePlaywrightAsync(
         Guid agentId,
@@ -591,7 +597,7 @@ internal static class ExecRuntimeHost
         FileProcessOwner.InitializeProofRoot();
         await using var fileExecutions = new TrackedFileExecutionRegistry(RuntimeIdentity.Current.InstanceId);
         var lifecycle = new RuntimeLifecycleJournal();
-        await using var interactiveSessions = new InteractiveSessionManager();
+        await using var interactiveSessions = new InteractiveSessionManager(fileExecutions);
         await using var playwrightSessions = new PlaywrightSessionManager(
             workspaces, logger: app.Logger, sessionClosed: lifecycle.Add);
         app.Use(async (context, next) =>
@@ -671,7 +677,19 @@ internal static class ExecRuntimeHost
         app.MapGet("/v1/file-executions/state", () => Results.Ok(fileExecutions.State()));
         app.MapPost("/v1/file-executions/reset", async (ExecFileControlRequest request, HttpContext context) =>
         {
-            try { return Results.Ok(await fileExecutions.ResetAsync(request.Fence, context.RequestAborted)); }
+            try
+            {
+                var recovery = await fileExecutions.ResetAsync(request.Fence, context.RequestAborted);
+                if (recovery.SettlementConfirmed)
+                {
+                    // Advance the generation before the final PTY snapshot, and
+                    // join starts admitted before that cutover before publishing
+                    // its proof. Independent startup workers must not leave a
+                    // PTY admitted between their first close-all and this reset.
+                    await interactiveSessions.CloseAllAsync();
+                }
+                return Results.Ok(recovery);
+            }
             catch (InvalidOperationException exception) { return Results.Conflict(new { error = exception.Message }); }
         });
         app.MapPost("/v1/file-executions/cancel", async (ExecFileControlRequest request, HttpContext context) =>
@@ -727,11 +745,15 @@ internal static class ExecRuntimeHost
                     workspace,
                     arguments!,
                     request.ActiveSessionLimit,
-                    context.RequestAborted));
+                    context.RequestAborted, request.FileFence));
             }
             catch (ArgumentException exception)
             {
                 return Results.BadRequest(new { error = exception.Message });
+            }
+            catch (InvalidOperationException exception)
+            {
+                return Results.Conflict(new { error = exception.Message });
             }
         });
         app.MapPost("/v1/playwright", async (
@@ -828,6 +850,9 @@ internal static class ExecRuntimeHost
             if (request.ActiveSessionLimit is not int limit
                 || !RuntimeSettingsDefaults.IsValidInteractiveSessionLimit(limit))
                 throw new ArgumentException("Interactive session limit is invalid.");
+            if (request.FileFence is not { RuntimeInstanceId: var instance, Generation: >= 0 }
+                || instance == Guid.Empty)
+                throw new ArgumentException("Interactive start requires a current runtime/generation fence.");
         }
         else if (request.ActiveSessionLimit is not null)
         {

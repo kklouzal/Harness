@@ -155,13 +155,20 @@ export const SettingsWorkspace = memo(function SettingsWorkspace(props: Settings
   const settings = useSettingsController(props)
   const visible = props.active || props.channelBindingsActive
   const [visited, setVisited] = useState(visible)
+  const initialized = useRef(false)
   useEffect(() => { if (visible) setVisited(true) }, [visible])
   const open = useStableCallback(() => {
+    initialized.current = true
     void settings.loadRuntimeSettings()
     void settings.loadHttpsAutomation()
     void settings.loadStorageStatus()
   })
   useImperativeHandle(props.ref, () => ({ open }), [open])
+  useEffect(() => {
+    // A direct/restored Settings route has no navigation click to call open().
+    // Normal navigation already initializes synchronously through that handle.
+    if (props.active && !initialized.current) open()
+  }, [props.active, open])
   if (!visited && !visible) return null
   // Keep the shared channel owner mounted across both configuration surfaces.
   // The wrapper also hides a retained lazy-load failure outside these pages.
@@ -203,6 +210,7 @@ function useSettingsController({
   const [settingsSaving, setSettingsSaving] = useState(false)
   const settingsRequestGenerationRef = useRef(0)
   const settingsWritePendingRef = useRef(false)
+  const settingsDraftGenerationRef = useRef(0)
   const [settingsError, setSettingsError] = useState<string | null>(null)
   const [settingsStatus, setSettingsStatus] = useState<string | null>(null)
   const [httpsAutomation, setHttpsAutomation] = useState<HttpsAutomationStatus | null>(null)
@@ -958,7 +966,7 @@ function useSettingsController({
     settingsArchiveSummaryCharacters, settingsRecentSummaryCharacters, settingsGoalLedgerMaxTokens,
     settingsGoalLedgerMode, settingsGoalLedgerEnableThinking, settingsCompactionEnableThinking,
     settingsGoalLedgerPromptCaching, settingsCompactionPromptCaching, settingsMemoryPromptCaching,
-    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, setRuntimeSettings,
+    settingsSkillLearningPromptCaching, settingsRequestGenerationRef, settingsWritePendingRef, settingsDraftGenerationRef, setRuntimeSettings,
     setGoalLedgerDeployment, setProviderStatus, setSettingsLoading, setSettingsSaving, setSettingsError,
     setSettingsStatus, setSettingsPercentage, setSettingsTokens, setSettingsForegroundExecSeconds,
     setSettingsBackgroundExecSeconds, setSettingsInteractiveSessionLimit, setSettingsArchiveSummaryCharacters,
@@ -1152,6 +1160,7 @@ function useSettingsController({
     settingsStatus,
     settingsTokenError,
     settingsTokens,
+    markRuntimeSettingsDraftChanged: () => { settingsDraftGenerationRef.current += 1 },
     startProviderLogin,
     storageError,
     storageLoading,

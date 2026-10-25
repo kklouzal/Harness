@@ -42,7 +42,7 @@ public sealed partial class ExecRuntimeClientFileExecutionTests
             await Task.Delay(Timeout.InfiniteTimeSpan, token);
             throw new Xunit.Sdk.XunitException("Cancelled header wait continued.");
         }, clock);
-        if (operation == "foreground") await fixture.Client.RecoverFileExecutionsAsync(default);
+        if (operation is "foreground" or "interactive") await fixture.Client.RecoverFileExecutionsAsync(default);
         fixture.Handler.Requests.Clear();
         armed = true;
         var call = InvokeDeadlineOperation(fixture.Client, operation, default);

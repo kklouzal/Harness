@@ -43,6 +43,39 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
             throw new InvalidOperationException("Background execution runtime/generation fence is stale; no dispatch or cleanup was performed.");
     }
 
+    // Interactive starts share the foreground run/generation authority. Their
+    // manager holds its admission lock across this check and start registration;
+    // close takes that lock after fencing, then joins every registered start.
+    internal void ValidateForegroundScope(ExecFileFence fence, Guid agentId, Guid runId)
+    {
+        lock (_gate)
+        {
+            Validate(fence);
+            if (_resetting)
+                throw new InvalidOperationException("Execution recovery is in progress; interactive dispatch is closed.");
+            var scope = new ForegroundExecutionScope(agentId, runId);
+            if (agentId == Guid.Empty || runId == Guid.Empty)
+                throw new ArgumentException("Foreground execution requires an agent/run scope.");
+            if (_closedForegroundScopes.Contains(scope))
+                throw new InvalidOperationException("Foreground execution scope is closed; no interactive command was dispatched.");
+        }
+    }
+
+    internal void FenceForegroundScope(Guid agentId, Guid runId)
+    {
+        lock (_gate) FenceForegroundScopeLocked(new(agentId, runId));
+    }
+
+    private void FenceForegroundScopeLocked(ForegroundExecutionScope scope)
+    {
+        ObjectDisposedException.ThrowIf(_disposed, this);
+        if (scope.AgentId == Guid.Empty || scope.RunId == Guid.Empty)
+            throw new ArgumentException("Foreground cleanup requires an agent/run scope.");
+        if (!_closedForegroundScopes.Contains(scope) && _closedForegroundScopes.Count >= _capacity)
+            throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
+        _closedForegroundScopes.Add(scope);
+    }
+
     internal Task<ExecFileResult> DispatchAsync(
         ExecFileFence fence, Guid executionId,
         Func<FileProcessOwner, CancellationToken, Task<ExecFileResult>> execute,
@@ -191,13 +224,9 @@ internal sealed class TrackedFileExecutionRegistry(Guid instanceId, int capacity
         (Guid Id, ExecFileFence Fence)[] targets;
         lock (_gate)
         {
-            ObjectDisposedException.ThrowIf(_disposed, this);
-            if (agentId == Guid.Empty || runId == Guid.Empty) throw new ArgumentException("Foreground cleanup requires an agent/run scope.");
-            if (!_closedForegroundScopes.Contains(scope) && _closedForegroundScopes.Count >= _capacity)
-                throw new InvalidOperationException("Foreground close fences are exhausted; controlled runtime recovery is required.");
             // Fence late RPC arrival BEFORE joining existing commands. The same
             // lock orders registration and this irreversible run closure.
-            _closedForegroundScopes.Add(scope);
+            FenceForegroundScopeLocked(scope);
             targets = _entries.Values.Where(entry => entry.Scope == scope)
                 .Select(entry => (entry.Id, new ExecFileFence(instanceId, entry.Generation))).ToArray();
         }

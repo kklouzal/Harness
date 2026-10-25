@@ -42,7 +42,7 @@ function fixture(editing: string | null = idA) {
     // original implementation's failures without changing original source.
     providerMutationPendingRef: writeRef, providerDeletionPendingRef: writeRef,
     providerLoadGenerationRef: { current: 0 }, providerEditorGenerationRef: { current: 1 },
-    settingsRequestGenerationRef: { current: 0 }, settingsWritePendingRef: { current: false },
+    settingsRequestGenerationRef: { current: 0 }, settingsWritePendingRef: { current: false }, settingsDraftGenerationRef: { current: 0 },
     selectedSettingsProviderIdRef: { current: editing }, selectedAgentIdRef: { current: null },
     providerFormReturnFocusRef: { current: null },
   }
@@ -273,6 +273,37 @@ const savedRuntime = (mode: string | null) => ({ revision: 2, reservedCompletion
   goalLedgerMode: wireMode(mode), goalLedgerEnableThinking: false, compactionEnableThinking: false,
   goalLedgerPromptCaching: false, compactionPromptCaching: false,
   memoryPromptCaching: false, skillLearningPromptCaching: false })
+
+test('accepted runtime revisions advance without replacing edits made while the write was pending', async () => {
+  const f = fixture()
+  const work = f.render().saveRuntimeSettings(event)
+  f.refs.settingsDraftGenerationRef.current += 1
+  f.state.settingsTokens = '7000'
+  f.state.settingsForegroundExecSeconds = '250'
+  f.pending[0].resolve(savedRuntime('shadow'))
+  await flush()
+  assert.equal(f.state.runtimeSettings.revision, 2)
+  assert.equal(f.state.settingsTokens, '7000')
+  assert.equal(f.state.settingsForegroundExecSeconds, '250')
+  assert.match(f.state.settingsStatus, /Newer edits remain unsaved/)
+  f.pending[1].reject(new Error('Provider status unavailable'))
+  f.pending[2].resolve(deployment())
+  await work
+  assert.match(f.state.settingsStatus, /Newer edits remain unsaved/)
+  assert.match(f.state.settingsStatus, /status could not be refreshed/)
+
+  const next = f.render().saveRuntimeSettings(event)
+  const body = JSON.parse(f.pending[3].init!.body as string)
+  assert.equal(body.expectedRevision, 2)
+  assert.equal(body.reservedCompletionTokens, 7000)
+  assert.equal(body.foregroundExecTimeoutSeconds, 250)
+  f.pending[3].resolve({ ...savedRuntime('shadow'), revision: 3, reservedCompletionTokens: 7000, foregroundExecTimeoutSeconds: 250 })
+  await flush()
+  f.pending[4].reject(new Error('Provider status unavailable'))
+  f.pending[5].resolve(deployment())
+  await next
+  assert.equal(f.state.runtimeSettings.revision, 3)
+})
 for (const mode of [null, 'disabled', 'shadow', 'active-canary', 'active']) {
   test(`saved goal override ${String(mode)} does not fabricate effective deployment status on read failure`, async () => {
     const f = fixture()

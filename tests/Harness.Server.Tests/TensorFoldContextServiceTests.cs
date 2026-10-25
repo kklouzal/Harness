@@ -155,6 +155,42 @@ public sealed class TensorFoldContextServiceTests
     }
 
     [Theory]
+    [InlineData("{}")]
+    [InlineData("{\"prompt\":null}")]
+    [InlineData("{\"prompt\":42}")]
+    [InlineData("{\"prompt\":{}}")]
+    public async Task RuntimeSystemRoleProbeRejectsMalformedSuccessMetadata(string response)
+    {
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(response)));
+
+        await Assert.ThrowsAsync<ProviderContextDiagnosticException>(() =>
+            CreateService(factory).ProbeRuntimeSystemMessageAsync(
+                Provider(), TestContext.Current.CancellationToken));
+        Assert.Single(factory.Requests);
+    }
+
+    [Fact]
+    public async Task MalformedRuntimeSystemRoleMetadataIsRetriedAndRecoveredSupportIsCached()
+    {
+        var requests = 0;
+        var factory = new TensorFoldTestHttpClientFactory((_, _) => Task.FromResult(
+            TensorFoldTestHttpClientFactory.Json(++requests == 1 ? "{}" : JsonSerializer.Serialize(new
+            {
+                prompt = "HARNESS_TENSORFOLD_SYSTEM_BEGIN then HARNESS_TENSORFOLD_SYSTEM_LATE then HARNESS_TENSORFOLD_SYSTEM_AFTER_TOOLS"
+            }))));
+        var capability = new ProbeCapability(CreateService(factory));
+        var cache = new RuntimeContextStatusService();
+        var provider = Provider();
+
+        Assert.False(await cache.IsSupportedAsync(provider, capability, TestContext.Current.CancellationToken));
+        Assert.True(await cache.IsSupportedAsync(provider, capability, TestContext.Current.CancellationToken));
+        Assert.True(await cache.IsSupportedAsync(provider, capability, TestContext.Current.CancellationToken));
+        Assert.Equal(2, capability.CallCount);
+        Assert.Equal(2, factory.Requests.Count);
+    }
+
+    [Theory]
     [InlineData(HttpStatusCode.BadRequest, true)]
     [InlineData(HttpStatusCode.UnprocessableEntity, true)]
     [InlineData(HttpStatusCode.ServiceUnavailable, false)]

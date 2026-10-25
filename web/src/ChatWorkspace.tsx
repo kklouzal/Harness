@@ -293,6 +293,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   const [creatingConversation, setCreatingConversation] = useState(false)
   const creatingConversationRef = useRef(false)
   const [editConversationTitle, setEditConversationTitle] = useState('')
+  const conversationTitleDraftGenerationRef = useRef(0)
   const [conversationMutations, setConversationMutations] = useState<RequestGuard>(() => new Set())
   const conversationMutationsRef = useRef<RequestGuard>(new Set())
   const [savingConversationId, setSavingConversationId] = useState<string | null>(null)
@@ -1346,6 +1347,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         !tryAcquireConversationMutation(selectedConversationId)) return
     const agentId = selectedAgentId
     const conversationId = selectedConversationId
+    const titleDraftGeneration = conversationTitleDraftGenerationRef.current
     const requestSelection = {
       agentId,
       conversationId,
@@ -1370,8 +1372,10 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         version: conversationSelectionVersionRef.current,
       }
       if (conversationSelectionMatches(requestSelection, currentSelection)) {
-        setEditConversationTitle(updated.title)
-        setConversationEditStatus('Saved.')
+        if (titleDraftGeneration === conversationTitleDraftGenerationRef.current) {
+          setEditConversationTitle(updated.title)
+          setConversationEditStatus('Saved.')
+        } else setConversationEditStatus('Earlier title saved; newer edits remain unsaved.')
       }
     } catch (reason) {
       const currentSelection = {
@@ -2059,6 +2063,11 @@ export const ChatWorkspace = memo(function ChatWorkspace({
   // Identity-stable handlers keep the memoized rail, transcript, composer and
   // inspector from re-rendering when only unrelated chat state changes.
   const stableUpdateConversation = useStableCallback(updateConversation)
+  const stableEditConversationTitle = useStableCallback((title: string) => {
+    conversationTitleDraftGenerationRef.current += 1
+    setEditConversationTitle(title)
+    setConversationEditStatus(null)
+  })
   const stableCreateConversation = useStableCallback(createConversation)
   const stableConfirmConversationDeletion = useStableCallback(confirmConversationDeletion)
   const stableAnswerQuestion = useStableCallback(answerQuestion)
@@ -2150,7 +2159,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         newConversationAgentId={newConversationAgentId}
         creatingConversation={creatingConversation}
         newConversationAgentMutating={newConversationAgentMutating}
-        setEditConversationTitle={setEditConversationTitle}
+        setEditConversationTitle={stableEditConversationTitle}
         setConversationTitle={setConversationTitle}
         setNewConversationAgentId={setNewConversationAgentId}
         updateConversation={stableUpdateConversation}

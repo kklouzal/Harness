@@ -130,6 +130,7 @@ export function CronJobsView({
   const currentAgentIdRef = useRef<string | null>(agent?.id ?? null)
   const currentAgentGenerationRef = useRef(0)
   const editorGenerationRef = useRef(0)
+  const draftGenerationRef = useRef(0)
   const loadGenerationRef = useRef(0)
   const selectedJob = jobs.find((job) => job.id === selectedJobId) ?? null
   const eligibleProviders = useMemo(() => providers.filter((provider) => {
@@ -404,6 +405,7 @@ export function CronJobsView({
     const agentId = agent.id
     const agentGeneration = currentAgentGenerationRef.current
     const editorGeneration = editorGenerationRef.current
+    const draftGeneration = draftGenerationRef.current
     const intervalSeconds = durationSeconds(cadence)!
     const maxRunDurationSeconds = durationSeconds(maximumDuration)!
     const body = {
@@ -432,8 +434,15 @@ export function CronJobsView({
         : [...current, saved])
       const success = formMode === 'edit' ? 'Scheduled job updated.' : 'Scheduled job created.'
       if (editorGeneration === editorGenerationRef.current) {
-        openEdit(saved)
-        setNotice(success)
+        if (draftGeneration === draftGenerationRef.current) {
+          openEdit(saved)
+          setNotice(success)
+        } else {
+          setEditRevision(captureEditRevision(saved))
+          setSelectedJobId(saved.id)
+          setFormMode('edit')
+          setNotice(`${success} Newer edits remain unsaved.`)
+        }
       }
       await refreshAfterMutation(agentId, agentGeneration, success)
     } catch (reason) {
@@ -536,7 +545,7 @@ export function CronJobsView({
         </button>
         {agent && eligibleProviders.length === 0 && <p className="muted" id="cron-provider-required">Enable a chat-capable provider in Settings before scheduling jobs.</p>}
         <div className={workspaceClasses.list} aria-busy={loading}>
-          {!agent && <WorkspaceEmptyState description="Select an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>}
+          {!agent && <WorkspaceEmptyState description="Create an agent to manage its cron jobs." headingLevel="h3" title="No agent selected"><button onClick={onOpenAgents} type="button">Go to Agents</button></WorkspaceEmptyState>}
           {agent && loading && jobs.length === 0 && <p className="muted" role="status">Loading cron jobs…</p>}
           {agent && !loading && !loadError && jobs.length === 0 && <p className="muted">No cron jobs yet.</p>}
           {jobs.map((job) => (
@@ -556,11 +565,11 @@ export function CronJobsView({
           <WorkspaceEmptyState description="Fetching this agent’s durable schedules." title="Loading cron jobs…" />
         ) : formMode === 'closed' ? (
           <WorkspaceEmptyState
-            description={agent ? 'Choose a job or add one from the list.' : 'Select an agent in the Agents tab first.'}
+            description={agent ? 'Choose a job or add one from the list.' : 'Create an agent in the Agents tab first; choose an existing agent from Chat.'}
             title={agent ? 'No cron job selected' : 'No agent selected'}
           />
         ) : (
-          <form className="cron-editor" noValidate onSubmit={save}>
+          <form className="cron-editor" noValidate onChangeCapture={() => { draftGenerationRef.current += 1; setNotice(null) }} onSubmit={save}>
             <WorkspaceHeader
               actions={<>
                 {selectedJob && cronJobIsActive(selectedJob) && <button disabled={mutatingJobId !== null || Boolean(selectedJob.lastRun?.cancellationRequestedAt)} onClick={() => void cancel(selectedJob)} type="button">{mutatingJobId === selectedJob.id || selectedJob.lastRun?.cancellationRequestedAt ? 'Cancelling…' : 'Cancel run'}</button>}

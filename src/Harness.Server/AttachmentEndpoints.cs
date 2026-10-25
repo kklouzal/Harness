@@ -464,35 +464,3 @@ internal static class AttachmentEndpoints
         new { error = "Each file must be no larger than 25 MiB." },
         statusCode: StatusCodes.Status413PayloadTooLarge);
 }
-
-internal static class AttachmentWorkspace
-{
-    internal static bool TryDeleteManagedCopy(
-        WorkspaceSettings workspaces,
-        Guid attachmentId,
-        Guid agentId,
-        string relativePath)
-    {
-        try
-        {
-            var workspace = Path.GetFullPath(Path.Combine(
-                workspaces.RootPath, agentId.ToString("D")));
-            var destination = Path.GetFullPath(Path.Combine(workspace, relativePath));
-            var directory = Path.GetDirectoryName(destination);
-            var managedRoot = directory is null ? null : Path.GetDirectoryName(directory);
-            if (directory is null
-                || managedRoot is null
-                || !destination.StartsWith(
-                    workspace + Path.DirectorySeparatorChar, StringComparison.Ordinal)
-                || !string.Equals(Path.GetFileName(directory), attachmentId.ToString("D"),
-                    StringComparison.Ordinal)
-                || Path.GetFileName(managedRoot) is not ("inbox" or "outbox"))
-                return false;
-            return WorkspaceFileSystem.TryDeleteFileAndEmptyParent(relativePath, workspace);
-        }
-        catch (IOException) { return false; }
-        catch (UnauthorizedAccessException) { return false; }
-        catch (ArgumentException) { return false; }
-        catch (NotSupportedException) { return false; }
-    }
-}

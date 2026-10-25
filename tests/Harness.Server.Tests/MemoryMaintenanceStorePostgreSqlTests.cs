@@ -209,7 +209,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             Assert.False(result.GeneratedCandidates);
             Assert.Equal(1, completionCalls); // a benign race yields, not an internal drain
             Assert.True((await coordinator.ProcessOneAsync()).Claimed);
-            Assert.Equal(2, completionCalls);
+            Assert.Equal(3, completionCalls);
             await using var verify = new NpgsqlConnection(connectionString);
             await verify.OpenAsync();
             await using var command = new NpgsqlCommand("""
@@ -223,7 +223,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             Assert.Equal("pending", reader.GetString(0));
-            Assert.Equal(2, reader.GetInt32(1));
+            Assert.Equal(3, reader.GetInt32(1));
             Assert.Equal(1, reader.GetInt32(2));
             Assert.Equal("provider_protocol", reader.GetString(3));
         }
@@ -282,7 +282,7 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             await using var reader = await command.ExecuteReaderAsync();
             Assert.True(await reader.ReadAsync());
             Assert.Equal("pending", reader.GetString(0));
-            Assert.Equal(1, reader.GetInt32(1));
+            Assert.Equal(2, reader.GetInt32(1));
             Assert.Equal(1, reader.GetInt32(2));
             Assert.Equal("provider_protocol", reader.GetString(3));
             Assert.Equal(0, reader.GetInt32(4));
@@ -1480,18 +1480,21 @@ public sealed partial class MemoryMaintenanceStorePostgreSqlTests
             run = await store.RegisterProviderCallAsync(run);
             Assert.NotNull(run);
             Assert.Equal(1, run.ProviderCalls);
-            var messages = await store.LoadDreamMessagesAsync(run, 10);
+            var messages = (await store.LoadDreamMessageBatchAsync(run, 10)).Messages;
             Assert.Contains(messages, item => item.Id == sourceMessage.Id);
             var admitted = messages.Where(item => item.Id == sourceMessage.Id).ToArray();
             Assert.Contains("birthday is February 8th", Assert.Single(admitted).Content,
                 StringComparison.OrdinalIgnoreCase);
-            Assert.True(await store.RecordDreamChunkAsync(run, admitted,
+            Assert.True(await store.CreateDreamPageAsync(run, admitted, 1, null));
+            var page = await store.LoadDueDreamPageAsync(run);
+            Assert.NotNull(page);
+            Assert.True(await store.RecordDreamProgressAsync(run, page, admitted,
             [
                 new MemoryMaintenanceStore.DreamEdit(
                     MemoryEditAction.Remember,
                     "The user prefers Vim as their editor.",
                     [sourceMessage.Id])
-            ]));
+            ], page.Messages.Count, 0, stageComplete: true));
 
             var queue = new MemoryEditQueue(connectionString);
             Assert.Empty(await queue.SearchAsync(

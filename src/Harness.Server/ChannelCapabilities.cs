@@ -928,27 +928,3 @@ internal sealed class ChannelPluginDescriptorCatalog
                 $"Channel plugin '{descriptor.Type}' requires {requiredDescription} when {capability} is advertised.");
     }
 }
-
-internal static class ChannelCapabilityContract
-{
-    internal static ChannelCapabilities ValidateEffective(
-        ChannelPluginDescriptor installed,
-        ChannelCapabilities effective)
-    {
-        ArgumentNullException.ThrowIfNull(installed);
-        ChannelPluginDescriptorCatalog.ValidateDescriptor(installed);
-        if ((effective & ~ChannelPluginDescriptor.KnownCapabilities) != 0)
-            throw new InvalidOperationException(
-                $"Channel plugin '{installed.Type}' returned unknown effective capability flags.");
-        if ((effective & ~installed.Capabilities) != 0)
-            throw new InvalidOperationException(
-                $"Channel plugin '{installed.Type}' returned effective capabilities it did not advertise.");
-
-        ChannelPluginDescriptorCatalog.ValidateDescriptor(installed with
-        {
-            Capabilities = effective,
-            ConfigurationFields = []
-        });
-        return effective;
-    }
-}

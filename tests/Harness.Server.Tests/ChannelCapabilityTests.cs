@@ -215,40 +215,6 @@ public sealed class ChannelCapabilityTests
     }
 
     [Fact]
-    public void EffectiveCapabilitiesMayOnlyRemoveCoherentInstalledBehavior()
-    {
-        var installed = new ChannelPluginDescriptor(
-            "effective", "Effective",
-            ChannelCapabilities.InboundText |
-            ChannelCapabilities.OutboundText |
-            ChannelCapabilities.InboundDirectMessages |
-            ChannelCapabilities.OutboundDirectMessages |
-            ChannelCapabilities.InboundGroupMessages |
-            ChannelCapabilities.OutboundGroupMessages,
-            [], ChannelBindingPresentationDescriptor.Generic);
-
-        var directOnly = ChannelCapabilities.InboundText |
-                         ChannelCapabilities.OutboundText |
-                         ChannelCapabilities.InboundDirectMessages |
-                         ChannelCapabilities.OutboundDirectMessages;
-        Assert.Equal(directOnly,
-            ChannelCapabilityContract.ValidateEffective(installed, directOnly));
-
-        var added = Assert.Throws<InvalidOperationException>(() =>
-            ChannelCapabilityContract.ValidateEffective(
-                installed, directOnly | ChannelCapabilities.OutboundReplies));
-        Assert.Contains("did not advertise", added.Message, StringComparison.Ordinal);
-
-        var incoherent = Assert.Throws<InvalidOperationException>(() =>
-            ChannelCapabilityContract.ValidateEffective(
-                installed,
-                ChannelCapabilities.InboundText |
-                ChannelCapabilities.OutboundDirectMessages));
-        Assert.Contains("inbound direct or group messages", incoherent.Message,
-            StringComparison.Ordinal);
-    }
-
-    [Fact]
     public void ConfigurationSchemaValidationIncludesCredentialSafeSecretFields()
     {
         var valid = new ChannelPluginDescriptor(

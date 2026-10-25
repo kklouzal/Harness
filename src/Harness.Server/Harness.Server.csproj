@@ -20,6 +20,10 @@
              Link="CloakAdapter/directory-discovery.mjs"
              CopyToOutputDirectory="PreserveNewest"
              CopyToPublishDirectory="PreserveNewest" />
+    <Content Include="../Harness.CloakAdapter/thread-recovery.mjs"
+             Link="CloakAdapter/thread-recovery.mjs"
+             CopyToOutputDirectory="PreserveNewest"
+             CopyToPublishDirectory="PreserveNewest" />
     <Content Include="../Harness.CloakAdapter/voice-receiver.mjs"
              Link="CloakAdapter/voice-receiver.mjs"
              CopyToOutputDirectory="PreserveNewest"

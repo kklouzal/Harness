@@ -4,6 +4,7 @@ import { spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { Writable } from 'node:stream'
 import { ChannelType, CloakActionError, CloakSendTimeoutError, Op } from '@cloak-software/bot-sdk'
+import { selectThreadRecoveryMessages } from './thread-recovery.mjs'
 import {
   classifySendError,
   executeSend,
@@ -83,7 +84,6 @@ import {
   sameActivityMessageIdentity,
   selectActivityHistoryMessage,
   selectDisconnectRecoveryMessages,
-  selectThreadRecoveryMessages,
   serializeOutboundLine,
   splitForSend,
   shouldStopAfterStartupFailure,
@@ -684,6 +684,29 @@ test('pre-ready binding configuration stays inert and initial ready reconciles m
   assert.equal(fetches, 1)
   assert.equal(historyReads, 0)
   assert.equal(events.some((event) => event.type === 'disconnect_recovery'), false)
+})
+
+test('thread recovery requires a current exact text-thread or sub-conversation target', async () => {
+  const target = (conversationId, threadId, routingMode = 'single', channelMode = 'text') =>
+    ({ scopeId: 'server', conversationId, threadId, conversationKind: 'group', routingMode, channelMode })
+  const runtime = createBindingRuntime({ fetchChannels: async () => [] }, { emitEvent: () => {} })
+  runtime.configure({ type: 'binding_targets', targets: [target('fixed', 'thread-one'),
+    target('parent', null, 'subconversation'), target('root', null), target('voice', null, 'single', 'voice')] })
+  const thread = (parentChannelId, threadId = 'thread-one', serverId = 'server') => ({ serverId, parentChannelId, threadId })
+  assert.equal(runtime.threadRecoveryAllowed(thread('fixed')), false)
+  runtime.initialReady()
+  await runtime.settled()
+  assert.equal(runtime.threadRecoveryAllowed(thread('fixed')), true)
+  assert.equal(runtime.threadRecoveryAllowed(thread('fixed', 'THREADONE', 'SERVER')), true)
+  assert.equal(runtime.threadRecoveryAllowed(thread('fixed', 'other')), false)
+  assert.equal(runtime.threadRecoveryAllowed(thread('parent', 'any-child')), true)
+  assert.equal(runtime.threadRecoveryAllowed(thread('root')), false)
+  assert.equal(runtime.threadRecoveryAllowed(thread('voice')), false)
+  assert.equal(runtime.threadRecoveryAllowed(thread('fixed', 'thread-one', 'other-server')), false)
+  runtime.disconnected()
+  assert.equal(runtime.threadRecoveryAllowed(thread('fixed')), false)
+  runtime.stop()
+  await runtime.settled()
 })
 
 test('binding permission changes during a probe coalesce one fresh snapshot', async () => {

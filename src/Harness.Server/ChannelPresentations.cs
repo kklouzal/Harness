@@ -1,5 +1,3 @@
-using System.Globalization;
-
 internal enum ChannelPresentationKind
 {
     TurnUpdate,
@@ -167,16 +165,6 @@ internal static class ChannelPresentationContract
         if (question.AllowCustomResponse)
             lines.Add("You may instead reply with a custom response.");
         return string.Join('\n', lines);
-    }
-
-    internal static string MetricText(ChannelPresentationMetric metric)
-    {
-        var current = metric.Current.ToString("N0", CultureInfo.InvariantCulture);
-        if (metric.Maximum is not long maximum)
-            return $"{metric.Label}: {current} {metric.Unit}";
-        var percentage = maximum == 0 ? 0 : 100d * metric.Current / maximum;
-        return $"{metric.Label}: {current} / {maximum.ToString("N0", CultureInfo.InvariantCulture)} " +
-               $"{metric.Unit} ({percentage.ToString("0.#", CultureInfo.InvariantCulture)}%)";
     }
 
     private static bool Valid(string? value, int maximum) =>

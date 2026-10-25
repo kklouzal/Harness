@@ -1,6 +1,4 @@
 using System.Text.Json;
-using Npgsql;
-using NpgsqlTypes;
 
 internal enum ChannelAuthenticationState
 {
@@ -74,78 +72,6 @@ internal sealed record ChannelNativeAddress(
     string? ScopeId,
     string ConversationId,
     string? ThreadId);
-
-internal sealed record ChannelIngressRoute(
-    Guid OwnerUserId,
-    Guid AccountId,
-    Guid BindingId,
-    Guid AgentId,
-    Guid ConversationId,
-    string ChannelType,
-    string ConversationKind);
-
-internal sealed class ChannelIngressRouteResolver(IConfiguration configuration)
-{
-    private readonly string _connectionString = configuration.GetConnectionString("Postgres")
-        ?? throw new InvalidOperationException(
-            "Required configuration 'ConnectionStrings:Postgres' is missing or empty.");
-
-    internal async Task<ChannelIngressRoute?> ResolveAsync(
-        Guid accountId,
-        ChannelNativeAddress address,
-        string nativeUserId,
-        CancellationToken cancellationToken)
-    {
-        address = ChannelManagementValidation.ValidateNativeAddress(address);
-        nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
-            nativeUserId, "Native user ID");
-
-        const string sql = """
-            SELECT a.owner_user_id, a.id, b.id, b.agent_id,
-                   COALESCE(sc.conversation_id,b.conversation_id),
-                   a.type, b.conversation_kind
-            FROM channel_accounts a
-            INNER JOIN channel_bindings b
-                ON b.account_id = a.id AND b.owner_user_id = a.owner_user_id
-            INNER JOIN channel_allowed_users u
-                ON u.binding_id = b.id AND u.owner_user_id = b.owner_user_id
-            LEFT JOIN channel_binding_subconversations sc
-              ON sc.binding_id=b.id AND sc.owner_user_id=b.owner_user_id
-             AND sc.native_subconversation_id=@native_thread_id
-             AND b.routing_mode='subconversation'
-            WHERE a.id = @account_id
-              AND a.enabled
-              AND a.authentication_state IN ('not_required', 'authenticated')
-              AND b.enabled
-              AND b.channel_mode='text'
-              AND b.native_scope_id IS NOT DISTINCT FROM @native_scope_id
-              AND b.native_conversation_id = @native_conversation_id
-              AND ((b.routing_mode='single'
-                    AND b.native_thread_id IS NOT DISTINCT FROM @native_thread_id)
-                   OR (b.routing_mode='subconversation'
-                       AND b.native_thread_id IS NULL
-                       AND @native_thread_id IS NOT NULL AND sc.id IS NOT NULL))
-              AND u.native_user_id = @native_user_id
-              AND u.enabled;
-            """;
-        await using var connection = new NpgsqlConnection(_connectionString);
-        await connection.OpenAsync(cancellationToken);
-        await using var command = new NpgsqlCommand(sql, connection);
-        command.Parameters.AddWithValue("account_id", accountId);
-        command.Parameters.Add("native_scope_id", NpgsqlDbType.Text).Value =
-            (object?)address.ScopeId ?? DBNull.Value;
-        command.Parameters.AddWithValue("native_conversation_id", address.ConversationId);
-        command.Parameters.Add("native_thread_id", NpgsqlDbType.Text).Value =
-            (object?)address.ThreadId ?? DBNull.Value;
-        command.Parameters.AddWithValue("native_user_id", nativeUserId);
-        await using var reader = await command.ExecuteReaderAsync(cancellationToken);
-        if (!await reader.ReadAsync(cancellationToken)) return null;
-        return new(
-            reader.GetGuid(0), reader.GetGuid(1), reader.GetGuid(2),
-            reader.GetGuid(3), reader.GetGuid(4), reader.GetString(5),
-            reader.GetString(6));
-    }
-}
 
 internal static class ChannelManagementValidation
 {

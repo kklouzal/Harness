@@ -457,7 +457,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     settingsInteractiveError, settingsInteractiveSessionLimit, settingsLoading, settingsMemoryPromptCaching,
     settingsPercentage, settingsRecentError, settingsRecentSummaryCharacters, settingsSaving,
     settingsSkillLearningPromptCaching, settingsStatus, settingsTokenError, settingsTokens,
-    updateSettingsPercentage } = settings
+    updateSettingsPercentage, markRuntimeSettingsDraftChanged } = settings
   return (
     <form aria-labelledby="completion-headroom-title" className={`${workspaceClasses.surface} ${workspaceClasses.form} settings-form`} noValidate onSubmit={saveRuntimeSettings}>
       <WorkspaceSurfaceHeader description="Reserved in the context window for each new assistant response." meta="Generation capacity" title="Context headroom" titleId="completion-headroom-title" />
@@ -481,6 +481,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
     {settingsLoading && <p className="muted" role="status">Loading settings…</p>}
     {settingsError && <p className="error" role="alert">{settingsError}</p>}
     {!settingsLoading && runtimeSettings && <>
+      <div onChangeCapture={markRuntimeSettingsDraftChanged} style={{ display: 'contents' }}>
       <label htmlFor="settings-reserve-percentage">Headroom percentage</label>
       <div className="settings-input-suffix"><input disabled={!providerStatus?.contextMaximum} id="settings-reserve-percentage" min="0.01" max="99.99" step="0.01" type="number" value={settingsPercentage} onChange={(event) => updateSettingsPercentage(event.target.value)} /><span>%</span></div>
       {!providerStatus?.contextMaximum && <small>Percentage editing requires a live context maximum. Exact tokens remain editable.</small>}
@@ -545,6 +546,7 @@ function RuntimeSettingsForm({ settings }: { settings: SettingsController }) {
         <label><input checked={settingsSkillLearningPromptCaching} disabled={settingsSaving} onChange={(event) => { setSettingsSkillLearningPromptCaching(event.target.checked); setSettingsError(null); setSettingsStatus(null) }} type="checkbox" /> Reuse skill-learning prefixes</label>
         <small>Enabled by default for repeated skill-learning work.</small>
       </fieldset>
+      </div>
       <SkillModeSettings onContextChange={acknowledgeContextControlChange} />
       {settingsStatus && <p className="workspace-success" role="status">{settingsStatus}</p>}
       <button disabled={settingsSaving} type="submit">{settingsSaving ? 'Saving…' : 'Save runtime settings'}</button>

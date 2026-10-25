@@ -113,13 +113,235 @@ public sealed class ExecInteractiveToolTests
     [Theory]
     [InlineData(false)]
     [InlineData(true)]
+    public async Task ClosedRunRejectsDelayedInteractiveStartWithoutLaunchingAProcess(bool closeThroughForeground)
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var starts = 0;
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
+        {
+            starts++;
+            throw new InvalidOperationException("Process factory must not be reached.");
+        });
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var fence = scopes.State().Fence;
+        if (closeThroughForeground)
+            Assert.Equal(0, await scopes.CloseForegroundScopeAsync(agent, run, default));
+        else
+            Assert.Equal(0, await manager.CloseRunAsync(agent, run));
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ExecuteAsync(
+            agent, run, Path.GetTempPath(),
+            new ExecInteractiveTool.Arguments("start", "must not run", null, null, null, false, 0, null, null),
+            1, TestContext.Current.CancellationToken, fence));
+        Assert.Contains("scope is closed", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(0, starts);
+        Assert.Empty(manager.List(agent, run));
+    }
+
+    [Fact]
+    public async Task RuntimeRecoveryRejectsDelayedInteractiveStartsFromThePreviousGeneration()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var starts = 0;
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
+        {
+            starts++;
+            throw new InvalidOperationException("current-generation fixture admission");
+        });
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var oldFence = scopes.State().Fence;
+        var recovered = await scopes.ResetAsync(oldFence, TestContext.Current.CancellationToken);
+        Assert.True(recovered.SettlementConfirmed);
+        var arguments = new ExecInteractiveTool.Arguments(
+            "start", "fixture", null, null, null, false, 0, null, null);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.ExecuteAsync(
+            agent, run, Path.GetTempPath(), arguments, 1,
+            TestContext.Current.CancellationToken, oldFence));
+        Assert.Contains("fence is stale", failure.Message, StringComparison.Ordinal);
+        Assert.Equal(0, starts);
+        var current = await manager.ExecuteAsync(agent, run, Path.GetTempPath(), arguments, 1,
+            TestContext.Current.CancellationToken, recovered.Fence);
+        Assert.Equal("execution_failed", current.Status);
+        Assert.Equal("current-generation fixture admission", current.Error);
+        Assert.Equal(1, starts);
+    }
+
+    [Fact]
+    public async Task InteractiveClosureUsesTheSharedBoundedScopeFenceAndRemainsIdempotent()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid(), capacity: 1, activeCapacity: 1);
+        await using var manager = new InteractiveSessionManager(scopes);
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        Assert.Equal(0, await manager.CloseRunAsync(agent, run));
+        Assert.Equal(0, await manager.CloseRunAsync(agent, run));
+        Assert.Equal(0, await scopes.CloseForegroundScopeAsync(agent, run, default));
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.CloseRunAsync(agent, Guid.NewGuid()));
+        Assert.Contains("replacement is required", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("fences are exhausted", failure.InnerException!.Message, StringComparison.Ordinal);
+    }
+
+    [Fact]
+    public async Task ExhaustedScopeFencingStillJoinsOwnedPtyAndPermanentlyClosesAdmission()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid(), capacity: 1, activeCapacity: 1);
+        var starts = 0;
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
+        {
+            starts++;
+            var info = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            info.ArgumentList.Add("-u");
+            info.ArgumentList.Add("-c");
+            info.ArgumentList.Add("import sys; sys.stdin.buffer.read(5); print(\"Harness interactive cleanup confirmed all owned descendants stopped.\", file=sys.stderr)");
+            return info;
+        });
+        var agent = Guid.NewGuid();
+        var run = Guid.NewGuid();
+        var arguments = new ExecInteractiveTool.Arguments(
+            "start", "helper", null, null, null, false, 0, null, null);
+        Assert.Equal("running", (await manager.ExecuteAsync(agent, run, Path.GetTempPath(), arguments,
+            1, TestContext.Current.CancellationToken, scopes.State().Fence)).Status);
+        await scopes.CloseForegroundScopeAsync(agent, Guid.NewGuid(), TestContext.Current.CancellationToken);
+
+        var failure = await Assert.ThrowsAsync<InvalidOperationException>(() => manager.CloseRunAsync(agent, run));
+        Assert.Contains("replacement is required", failure.Message, StringComparison.Ordinal);
+        Assert.Contains("fences are exhausted", failure.InnerException!.Message, StringComparison.Ordinal);
+        Assert.Empty(manager.List(agent, run));
+        var recovered = await scopes.ResetAsync(scopes.State().Fence, TestContext.Current.CancellationToken);
+        Assert.True(recovered.SettlementConfirmed);
+        var rejected = await manager.ExecuteAsync(agent, Guid.NewGuid(), Path.GetTempPath(), arguments,
+            1, TestContext.Current.CancellationToken, recovered.Fence);
+        Assert.Equal("execution_failed", rejected.Status);
+        Assert.Contains("runtime is closing", rejected.Error, StringComparison.Ordinal);
+        Assert.Equal(1, starts);
+    }
+
+    [Fact]
+    public async Task InteractiveClosurePreservesEveryCleanupFailureAndItsPrimaryFenceFailure()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid(), capacity: 1, activeCapacity: 1);
+        var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
+        {
+            var info = new ProcessStartInfo("python3")
+            {
+                RedirectStandardInput = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                UseShellExecute = false
+            };
+            info.ArgumentList.Add("-u");
+            info.ArgumentList.Add("-c");
+            // This helper owns no descendants; omitting the trusted marker
+            // deliberately leaves Harness cleanup unconfirmed, even after exit.
+            info.ArgumentList.Add("import sys; sys.stdin.buffer.read(5)");
+            return info;
+        });
+        var agent = Guid.NewGuid();
+        var runs = new[] { Guid.NewGuid(), Guid.NewGuid() };
+        Exception? primaryFailure = null;
+        try
+        {
+            foreach (var run in runs)
+            {
+                var started = await manager.ExecuteAsync(agent, run, Path.GetTempPath(),
+                    new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
+                    1, TestContext.Current.CancellationToken, scopes.State().Fence);
+                Assert.Equal("running", started.Status);
+            }
+            await scopes.CloseForegroundScopeAsync(agent, Guid.NewGuid(), TestContext.Current.CancellationToken);
+            var failure = await Assert.ThrowsAsync<AggregateException>(() => manager.CloseAllAsync());
+            Assert.Equal(3, failure.InnerExceptions.Count);
+            Assert.Contains("replacement is required", failure.InnerExceptions[0].Message, StringComparison.Ordinal);
+            Assert.All(failure.InnerExceptions.Skip(1), cleanup =>
+                Assert.Contains("descendants stopped", cleanup.Message, StringComparison.Ordinal));
+            foreach (var run in runs) Assert.Single(manager.List(agent, run));
+            // A disposal retry retains both independently failed cleanup receipts.
+            var retried = await Assert.ThrowsAsync<AggregateException>(() => manager.DisposeAsync().AsTask());
+            Assert.Equal(3, retried.InnerExceptions.Count);
+        }
+        catch (Exception failure)
+        {
+            primaryFailure = failure;
+            throw;
+        }
+        finally
+        {
+            // The public contract deliberately retains these failed wrappers
+            // until runtime replacement. End only this fixture's exact owners
+            // after their real processes and monitor/expiry tasks have settled;
+            // do not weaken quarantine or add a shipping bypass for a test.
+            const System.Reflection.BindingFlags fields =
+                System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+            var sessions = (Dictionary<Guid, InteractiveSession>)typeof(InteractiveSessionManager)
+                .GetField("_sessions", fields)!.GetValue(manager)!;
+            var cleanupFailures = new List<Exception>();
+            using var cleanupDeadline = new CancellationTokenSource(TimeSpan.FromSeconds(15));
+            foreach (var session in sessions.Values)
+            {
+                try
+                {
+                    var helper = (Process)typeof(InteractiveSession).GetField("_process", fields)!.GetValue(session)!;
+                    if (!helper.HasExited) helper.Kill(entireProcessTree: true);
+                    await helper.WaitForExitAsync(cleanupDeadline.Token);
+                    await ((Task)typeof(InteractiveSession).GetField("_monitor", fields)!.GetValue(session)!)
+                        .WaitAsync(cleanupDeadline.Token);
+                    await ((Task)typeof(InteractiveSession).GetField("_expiry", fields)!.GetValue(session)!)
+                        .WaitAsync(cleanupDeadline.Token);
+                    if (typeof(InteractiveSession).GetField("_terminationFallback", fields)!.GetValue(session) is Task termination)
+                        await termination.WaitAsync(cleanupDeadline.Token);
+                    helper.Dispose();
+                    ((CancellationTokenSource)typeof(InteractiveSession).GetField("_lifetimeCancellation", fields)!
+                        .GetValue(session)!).Dispose();
+                }
+                catch (Exception cleanupFailure) { cleanupFailures.Add(cleanupFailure); }
+            }
+            if (cleanupFailures.Count > 0)
+            {
+                if (primaryFailure is not null) cleanupFailures.Insert(0, primaryFailure);
+                throw new AggregateException("Quarantined interactive fixture retirement failed.", cleanupFailures);
+            }
+        }
+    }
+
+    [Fact]
+    public async Task DisposedInteractiveManagerRejectsNewStartsWithoutLaunchingAProcess()
+    {
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        var starts = 0;
+        var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
+        {
+            starts++;
+            throw new InvalidOperationException("Process factory must not be reached.");
+        });
+        await manager.DisposeAsync();
+        var result = await manager.ExecuteAsync(Guid.NewGuid(), Guid.NewGuid(), Path.GetTempPath(),
+            new ExecInteractiveTool.Arguments("start", "must not run", null, null, null, false, 0, null, null),
+            1, TestContext.Current.CancellationToken, scopes.State().Fence);
+        Assert.Equal("execution_failed", result.Status);
+        Assert.Contains("runtime is closing", result.Error, StringComparison.Ordinal);
+        Assert.Equal(0, starts);
+    }
+
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
     public async Task ClosingManagerJoinsAndRetiresAnInFlightSessionStart(bool closeAll)
     {
         var entered = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var release = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
         var agentId = Guid.NewGuid();
         var runId = Guid.NewGuid();
-        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
         {
             entered.TrySetResult();
             release.Task.WaitAsync(TestContext.Current.CancellationToken).GetAwaiter().GetResult();
@@ -138,7 +360,7 @@ public sealed class ExecInteractiveToolTests
         var start = Task.Run(() => manager.ExecuteAsync(
             agentId, runId, Path.GetTempPath(),
             new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
-            1, TestContext.Current.CancellationToken));
+            1, TestContext.Current.CancellationToken, scopes.State().Fence));
         await entered.Task.WaitAsync(TestContext.Current.CancellationToken);
         var close = closeAll ? manager.CloseAllAsync() : manager.CloseRunAsync(agentId, runId);
         try
@@ -291,7 +513,8 @@ public sealed class ExecInteractiveToolTests
         var releasePath = Path.Combine(directory.FullName, "release");
         var agent = Guid.NewGuid();
         var run = Guid.NewGuid();
-        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
         {
             var info = new ProcessStartInfo("python3")
             {
@@ -312,7 +535,7 @@ public sealed class ExecInteractiveToolTests
         {
             var started = await manager.ExecuteAsync(agent, run, directory.FullName,
                 new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
-                1, TestContext.Current.CancellationToken);
+                1, TestContext.Current.CancellationToken, scopes.State().Fence);
             Assert.Equal("running", started.Status);
             var originalClose = manager.CloseRunAsync(agent, run);
             var recoveryClose = manager.CloseAllAsync();
@@ -343,7 +566,8 @@ public sealed class ExecInteractiveToolTests
     [Fact]
     public async Task RepeatedCallsKeepSessionAliveButAnotherRunCannotAdoptIt()
     {
-        await using var manager = new InteractiveSessionManager((_, _, _, _) =>
+        await using var scopes = new TrackedFileExecutionRegistry(Guid.NewGuid());
+        await using var manager = new InteractiveSessionManager(scopes, (_, _, _, _) =>
         {
             var info = new ProcessStartInfo("python3")
             {
@@ -361,7 +585,7 @@ public sealed class ExecInteractiveToolTests
         var run = Guid.NewGuid();
         var started = await manager.ExecuteAsync(agent, run, Path.GetTempPath(),
             new ExecInteractiveTool.Arguments("start", "helper", null, null, null, false, 0, null, null),
-            1, TestContext.Current.CancellationToken);
+            1, TestContext.Current.CancellationToken, scopes.State().Fence);
         Assert.Equal("running", started.Status);
         Assert.NotNull(started.SessionId);
         var poll = new ExecInteractiveTool.Arguments("interact", null, started.SessionId,
@@ -909,6 +1133,21 @@ public sealed class ExecInteractiveToolTests
         Assert.Equal("terminated", chunks[^1].Status);
         Assert.Equal("terminated", closed.Status);
         Assert.Equal(9, offset);
+    }
+
+    [Fact]
+    public void RuntimeValidationRequiresAnInteractiveStartFence()
+    {
+        var request = new InteractiveRuntimeRequest(
+            "start", Guid.NewGuid(), Guid.NewGuid(), "fixture", null, null, null, null,
+            null, 0, null, null, 1);
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(request));
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(
+            request with { FileFence = new(Guid.Empty, 0) }));
+        Assert.Throws<ArgumentException>(() => ExecRuntimeHost.ValidateInteractive(
+            request with { FileFence = new(Guid.NewGuid(), -1) }));
+        Assert.Equal("start", ExecRuntimeHost.ValidateInteractive(
+            request with { FileFence = new(Guid.NewGuid(), 1) })!.Action);
     }
 
     [Fact]

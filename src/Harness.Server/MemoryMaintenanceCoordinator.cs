@@ -219,7 +219,37 @@ internal sealed class MemoryMaintenanceCoordinator(
         var completion = await CompleteVerifiedAsync(
             run, provider, systemPrompt, source, MaxDreamCompletionTokens,
             MemoryCompletionSchemas.Dream, cancellationToken);
-        var edits = ParseDreamDecision(completion.Content, admitted);
+        IReadOnlyList<MemoryMaintenanceStore.DreamEdit> edits;
+        try
+        {
+            edits = ParseDreamDecision(completion.Content, admitted);
+        }
+        catch (ProviderProtocolException exception)
+        {
+            // A model-authored JSON/identity mistake is correctable against the
+            // same immutable admitted chunk. No part of the rejected decision
+            // reached the store. One continuation is bounded independently of
+            // the existing failed-chunk budget; both calls are registered.
+            if (!await store.IsDreamPageCurrentAsync(completion.Run, page, cancellationToken))
+                throw new DreamProjectionChangedException();
+            if (logger.IsEnabled(LogLevel.Information))
+                logger.LogInformation(
+                    "Dream review for run {RunId} rejected a decision and requested its one correction: {FailureDiagnostic}",
+                    run.Id, MaintenanceFailureDiagnostics.Describe(exception));
+            completion = await CompleteVerifiedAsync(
+                completion.Run, provider, systemPrompt, source, MaxDreamCompletionTokens,
+                MemoryCompletionSchemas.Dream, cancellationToken,
+                [HarnessMessage.Assistant(completion.Content), HarnessMessage.User(JsonSerializer.Serialize(new
+                {
+                    origin = "harness_dream_validation",
+                    applied = false,
+                    error = TextBounds.BoundDiagnostic(exception.Message, 1500),
+                    instruction = "No edits were applied. Return the complete corrected intended decision against the same supplied messages, retaining every still-supported edit. Copy evidenceMessageIds only from messages[].id, never ids mentioned inside content. Do not guess or silently replace facts to pass validation. Return edits:[] only when the supplied evidence supports no durable candidate."
+                }))]);
+            // A second invalid decision follows the existing finite retry policy;
+            // never recursively repair, weaken validation or publish a valid subset.
+            edits = ParseDreamDecision(completion.Content, admitted);
+        }
         try
         {
             await RequireTransitionAsync(

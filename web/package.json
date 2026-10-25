@@ -18,6 +18,8 @@
     "test:styles": "node ../scripts/test-styles.mjs",
     "test:views": "node ../scripts/test-views.mjs",
     "test:shell": "node ../scripts/test-app-shell.mjs",
+    "test:agent-editor": "node ../scripts/test-agent-editor.mjs",
+    "test:editor-writes": "node ../scripts/test-editor-writes.mjs",
     "test:live-snapshots": "node ../scripts/test-live-snapshots.mjs"
   },
   "dependencies": {

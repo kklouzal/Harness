@@ -132,7 +132,7 @@ public sealed class AttachmentMediaTests
     [Theory]
     [InlineData("inbox")]
     [InlineData("outbox")]
-    public void ManagedCopyDeletionAcceptsConfiguredRootSymlink(string managedDirectory)
+    public void WorkspaceDeletionAcceptsConfiguredRootSymlink(string managedDirectory)
     {
         var testRoot = Path.Combine(Path.GetTempPath(), "harness-attachment-links", Guid.NewGuid().ToString("N"));
         var realRoot = Path.Combine(testRoot, "real-root");
@@ -148,8 +148,8 @@ public sealed class AttachmentMediaTests
 
         try
         {
-            Assert.True(AttachmentWorkspace.TryDeleteManagedCopy(
-                new WorkspaceSettings(linkedRoot), attachmentId, agentId, relativePath));
+            Assert.True(WorkspaceFileSystem.TryDeleteFileAndEmptyParent(
+                relativePath, Path.Combine(linkedRoot, agentId.ToString("D"))));
             Assert.False(File.Exists(destination));
         }
         finally
@@ -170,7 +170,7 @@ public sealed class AttachmentMediaTests
     }
 
     [Fact]
-    public void ManagedCopyDeletionRejectsSymlinkedAgentDirectory()
+    public void WorkspaceDeletionRejectsSymlinkedAgentDirectory()
     {
         var testRoot = Path.Combine(Path.GetTempPath(), "harness-attachment-agent-links", Guid.NewGuid().ToString("N"));
         var agentTarget = Path.Combine(testRoot, "agent-target");
@@ -186,8 +186,8 @@ public sealed class AttachmentMediaTests
 
         try
         {
-            Assert.False(AttachmentWorkspace.TryDeleteManagedCopy(
-                new WorkspaceSettings(workspaceRoot), attachmentId, agentId, relativePath));
+            Assert.False(WorkspaceFileSystem.TryDeleteFileAndEmptyParent(
+                relativePath, Path.Combine(workspaceRoot, agentId.ToString("D"))));
             Assert.True(File.Exists(destination));
         }
         finally

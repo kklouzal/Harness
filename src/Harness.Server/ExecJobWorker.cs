@@ -331,7 +331,7 @@ internal sealed class ExecJobWorker(
         catch (Exception exception)
         {
             if (logger.IsEnabled(LogLevel.Warning))
-                if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
+                logger.LogWarning(exception, "Background exec job {JobId} failed", claim.Id);
             status = "execution_failed"; error = Bound(exception.Message, 1000);
         }
 
@@ -409,7 +409,7 @@ internal sealed class ExecJobWorker(
         catch (Exception exception)
         {
             if (logger.IsEnabled(LogLevel.Error))
-                if (logger.IsEnabled(LogLevel.Error)) logger.LogError(exception, "Background exec worker task for job {JobId} failed unexpectedly", claim.Id);
+                logger.LogError(exception, "Background exec worker task for job {JobId} failed unexpectedly", claim.Id);
             throw;
         }
     }
@@ -472,7 +472,7 @@ internal sealed class ExecJobWorker(
                 exception is NpgsqlException or TimeoutException or OperationCanceledException or IOException or UnauthorizedAccessException)
             {
                 if (logger.IsEnabled(LogLevel.Warning))
-                    if (logger.IsEnabled(LogLevel.Warning)) logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
+                    logger.LogWarning("Background job {JobId} completed; its evidence snapshot remains pending.", claim.Id);
             }
         }
         deltaBroadcaster.NotifyDurableStateChanged(claim.OwnerId, claim.ConversationId);

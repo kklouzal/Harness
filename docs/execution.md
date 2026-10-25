@@ -67,6 +67,13 @@ fences until confirmed generation recovery. Background and foreground recovery
 must both finish before workers dispatch new work. Physical confirmation does not
 prove task success or make repeating external effects safe.
 
+Interactive PTY starts carry the same runtime identity/generation fence and consult
+the shared closed-run authority. A delayed start after run closure or generation
+recovery is rejected before a process starts; closing the manager stops new admission.
+Generation recovery joins previously admitted PTYs before publishing its new fence.
+If closed-run fence capacity is exhausted, PTY admission closes and captured cleanup
+is still attempted; the failed outcome requires controlled runtime replacement.
+
 Private runtime replies have operation-specific deadlines covering headers and
 body reads. Foreground and finite background commands allow their rounded-up
 native timeout plus 20 seconds; explicitly unlimited background services remain

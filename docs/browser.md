@@ -12,6 +12,7 @@ When the named session is not open (never opened, closed, idle-expired or lost t
 
 - `goto` and `tab_new` open it at their URL under the normal session limits, because that page is exactly what they ask for. The result keeps the requested action and adds a `note` that earlier cookies, storage and tabs were not restored. A failed navigation is cleaned up like a failed `open`.
 - `status` succeeds with `{"open":false}` and a note; it is a query, not a failed action.
+- `close` attempts exact-session cleanup under the normal bounded session admission and the same gate as `open`. Unconfirmed cleanup retains that owner and capacity until a later confirmed close.
 - Every other action fails without starting a browser, naming the session and the exact `open` call (plus `state_load` if state was saved) to make before retrying. Opening a blank page for a click or script would not reproduce the page it expected.
 
 The direct `playwright-cli` command remains available through exec for diagnostics. Use an explicit `-s=<name>` rather than controlling the same managed session through competing paths. Direct sessions are best-effort: a reconciler enforces a 24-hour hard lifetime and prunes oldest unmanaged daemons under aggregate pressure without pressure-pruning managed native sessions. Close diagnostic sessions explicitly.

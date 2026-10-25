@@ -1811,8 +1811,7 @@ public sealed partial class ChannelTransportPostgreSqlTests
             Assert.Equal("Provider context (last report)", metric.Label);
             Assert.Equal(140000, metric.Current);
             Assert.Equal(131072, metric.Maximum);
-            Assert.Equal("Provider context (last report): 140,000 / 131,072 tokens (106.8%)",
-                ChannelPresentationContract.MetricText(metric));
+            Assert.Equal("tokens", metric.Unit);
             Assert.Null(firstDelivery.Delivery.Presentation.Footer);
             await outbox.CompleteAsync(firstDelivery,
                 new(ChannelSendOutcome.Indeterminate), CancellationToken.None);

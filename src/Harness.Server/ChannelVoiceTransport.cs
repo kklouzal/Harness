@@ -326,14 +326,19 @@ internal sealed class ChannelVoiceIngressWorker(
             // original-route input begins; accepted input survives a later move.
             var authority = await authorization.ReadAsync(item.Account, target, item.Utterance.NativeUserId, requestToken);
             if (!authority.CanCollect || !contexts.TryAcceptSession(item.Account, item.Context, registration)) return;
-            contexts.Append(item.Account, item.Context, item.Utterance, transcription.Text);
-            if (authority.CanTrigger)
-                await inbox.ReceiveAsync(item.Account, new(
-                    item.Utterance.EventKey, "message", "group",
-                    new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
-                    item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
-                    item.Utterance.NativeMessageId, null, transcription.Text,
-                    item.Utterance.OccurredAt, "voice"), requestToken);
+            // No-speech is a successful provider result, with no transcript or
+            // agent input to retain. Authority/session checks still precede it.
+            if (transcription.Text.Length > 0)
+            {
+                contexts.Append(item.Account, item.Context, item.Utterance, transcription.Text);
+                if (authority.CanTrigger)
+                    await inbox.ReceiveAsync(item.Account, new(
+                        item.Utterance.EventKey, "message", "group",
+                        new(item.Utterance.ScopeId, item.Utterance.ConversationId, null),
+                        item.Utterance.NativeUserId, item.Utterance.NativeUserDisplayName,
+                        item.Utterance.NativeMessageId, null, transcription.Text,
+                        item.Utterance.OccurredAt, "voice"), requestToken);
+            }
             await cloak.ReportVoiceIngressAsync(item.Account, succeeded: true);
         }
         catch (OperationCanceledException) when (item.Spool.Token.IsCancellationRequested

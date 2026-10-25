@@ -9,6 +9,7 @@ import { bindVoiceTransportEvents, createVoiceResourceOwner, loadHarnessVoiceEng
 import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-capture.mjs'
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
 import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
+import { createThreadRecoveryRuntime } from './thread-recovery.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
@@ -38,8 +39,6 @@ const VOICE_MIN_SPEECH_MS = 200
 const VOICE_TRAILING_SILENCE_MS = 750
 const VOICE_MAX_UTTERANCE_MS = 60_000
 const MAX_RECENT_MESSAGES = 1_000
-const THREAD_RECOVERY_MAX_AGE_MS = 60_000
-const THREAD_RECOVERY_CLOCK_SKEW_MS = 2_000
 const FORUM_POLL_INTERVAL_MS = 2_000
 const FORUM_POLL_OVERLAP_MS = 60_000
 const MAX_FORUM_TARGETS = 100
@@ -113,6 +112,7 @@ let mediaCommandRuntime = null
 let mediaCaptureLoading = null
 let configureForumTargets = null
 let bindingRuntime = null
+let threadRecoveryRuntime = null
 let voiceRuntime = null
 let directoryRuntime = null
 let directoryEpoch = { ready: false }
@@ -1372,6 +1372,14 @@ export function createBindingRuntime(activeClient, {
       // Media requests identify the parent channel, not a thread. A voice
       // target is always unthreaded; every thread target is text by validation.
       return (matching.find(target => target.threadId === null) ?? matching[0])?.channelMode ?? null
+    },
+    threadRecoveryAllowed(thread) {
+      if (stopped || !connected) return false
+      return targets.some(target => target.conversationKind === 'group' && target.channelMode === 'text'
+        && normalizedCloakId(target.scopeId) === normalizedCloakId(thread.serverId)
+        && normalizedCloakId(target.conversationId) === normalizedCloakId(thread.parentChannelId)
+        && (target.routingMode === 'subconversation'
+          || target.threadId !== null && normalizedCloakId(target.threadId) === normalizedCloakId(thread.threadId)))
     },
     refreshScope(scopeId, conversationId = null, threadId = null) {
       if (!validString(scopeId)
@@ -2874,23 +2882,6 @@ export function resolveThreadParent(msg, activeClient) {
       || validString(msg.threadParentId)) return msg
   const parentId = activeClient.threadParent(msg.threadId)
   return validString(parentId) ? { ...msg, threadParentId: parentId } : msg
-}
-
-// Thread messages arrive on messageCreate, but the independent thread metadata
-// firehose is also an authoritative activity signal. Recover the message at
-// that activity timestamp so a missing/reordered messageCreate cannot make a
-// child turn disappear. The freshness and timestamp bounds keep
-// lifecycle-only updates from replaying an old thread history into Harness.
-export function selectThreadRecoveryMessages(messages, thread, now = Date.now()) {
-  if (!Array.isArray(messages) || !(thread?.lastActiveAt instanceof Date)) return []
-  const activeAt = thread.lastActiveAt.getTime()
-  if (!Number.isFinite(activeAt) || !Number.isFinite(now)
-      || Math.abs(now - activeAt) > THREAD_RECOVERY_MAX_AGE_MS) return []
-  return messages.filter((message) => {
-    const createdAt = message?.createdAt instanceof Date ? message.createdAt.getTime() : NaN
-    return Number.isFinite(createdAt)
-      && Math.abs(createdAt - activeAt) <= THREAD_RECOVERY_CLOCK_SKEW_MS
-  })
 }
 
 export function forumRecoveryBatch(messages, previous) {
@@ -4851,7 +4842,7 @@ function quiesce() {
   if (quiescing) return quiescing
   directoryEpoch = { ready: false }
   directoryRuntime?.close()
-  const runtimes = [bindingRuntime, voiceRuntime, forumRuntime].filter(Boolean)
+  const runtimes = [bindingRuntime, threadRecoveryRuntime, voiceRuntime, forumRuntime].filter(Boolean)
   for (const runtime of runtimes) runtime.stop()
   for (const queue of [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
   const activeClient = client
@@ -4878,6 +4869,7 @@ function quiesce() {
     try { checkedKeystore?.assertHealthy() } catch (reason) { failures.push(reason) }
     if (failures.length) throw new AggregateError(failures, 'Cloak shutdown did not complete cleanly.')
     bindingRuntime = null
+    threadRecoveryRuntime = null
     voiceRuntime = null
     directoryRuntime = null
     voiceContext = null
@@ -5013,6 +5005,7 @@ async function start(raw) {
     invalidateVoiceContext()
     invalidateMediaCaptures('Cloak connection is reconnecting.')
     bindingRuntime?.disconnected()
+    threadRecoveryRuntime?.disconnected()
     voiceRuntime?.disconnected()
     forumRuntime?.disconnected()
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs })
@@ -5033,6 +5026,7 @@ async function start(raw) {
     voiceRuntime?.reconnected()
     forumRuntime?.reconnected()
     if (!stopping) resumeBindingAfterReconnect(bindingRuntime, emit, activeClient.resumedLastLogin === true)
+    if (!stopping) threadRecoveryRuntime?.reconnected()
   })
   activeClient.on('disconnect', (reason) => {
     directoryEpoch = { ready: false }
@@ -5046,6 +5040,7 @@ async function start(raw) {
       void quiesce().catch(reason => emit({ type: 'error', error: safeError(reason) }))
     } else {
       bindingRuntime?.disconnected()
+      threadRecoveryRuntime?.disconnected()
       voiceRuntime?.disconnected()
       forumRuntime?.disconnected()
       emit({ type: 'lifecycle', status: 'disconnected', error: safeError(reason) })
@@ -5367,20 +5362,16 @@ async function start(raw) {
       return false
     }
   }
-  const recoverThreadActivity = async (thread) => {
-    if (!validString(thread?.serverId) || !validString(thread?.parentChannelId)
-        || !validString(thread?.threadId) || !(thread.lastActiveAt instanceof Date)) return
-    const messages = await activeClient.fetchMessages(
-      thread.serverId, thread.parentChannelId,
-      { around: thread.lastActiveAt, limit: 10, threadId: thread.threadId })
-    if (!Array.isArray(messages) || messages.length > 10)
-      throw new Error('Cloak returned invalid thread recovery history.')
-    for (const message of selectThreadRecoveryMessages(messages, thread)) {
-      if (recentMessages.has(message.messageId)) continue
-      ingestMessage({ ...message, threadId: thread.threadId,
-        threadParentId: thread.parentChannelId }, true)
-    }
-  }
+  threadRecoveryRuntime = createThreadRecoveryRuntime({
+    maximumPending: MAX_BINDING_TARGETS,
+    fetchMessages: (...args) => activeClient.fetchMessages(...args),
+    allowed: thread => client === activeClient && !stopping && !terminalFailure
+      && bindingRuntime?.threadRecoveryAllowed(thread) === true,
+    ingest: (message, recovered) => {
+      if (!recentMessages.has(message.messageId)) ingestMessage(message, recovered)
+    },
+    emitError: reason => emit({ type: 'error', error: safeError(reason) }),
+  })
   activeClient.on('messageCreate', ingestMessage)
   activeClient.on('messageUpdate', (event) => {
     try {
@@ -5410,7 +5401,7 @@ async function start(raw) {
         eventKey: validString(event?.messageId) ? `message_delete:${event.messageId}` : null })
     }
   })
-  activeClient.on('threadUpdate', recoverThreadActivity)
+  activeClient.on('threadUpdate', thread => threadRecoveryRuntime?.observe(thread))
   activeClient.on('threadUpdate', (event) =>
     emitTopology('subconversation_changed', event, true))
   activeClient.on('systemMessage', (event) => {
@@ -5418,19 +5409,8 @@ async function start(raw) {
     // The starter row can land immediately after the system row. Give that
     // transaction a brief moment; the normal threadUpdate path remains the
     // retry when the post is created in multiple frames.
-    const timer = setTimeout(() => {
-      if (stopping || terminalFailure) return
-      void recoverThreadActivity({
-        serverId: event.serverId,
-        parentChannelId: event.channelId,
-        threadId: event.threadId,
-        lastActiveAt: new Date(),
-      }).catch((reason) => {
-        if (!stopping && !terminalFailure)
-          emit({ type: 'error', error: safeError(reason) })
-      })
-    }, 250)
-    timer.unref?.()
+    threadRecoveryRuntime?.observe({ serverId: event.serverId, parentChannelId: event.channelId,
+      threadId: event.threadId, lastActiveAt: new Date(Date.now() + 250) }, 250)
   })
   const forumTargets = new Map()
   let forumSignature = null
@@ -5546,6 +5526,7 @@ async function start(raw) {
   await publishRuntimePresence(activeClient, config.mode)
   activityReactionIds = resolveActivityReactionIds(await activeClient.fetchEmojis())
   bindingRuntime?.initialReady()
+  threadRecoveryRuntime?.initialReady()
   directoryEpoch = { ready: true }
   voiceRuntime?.initialReady()
   forumRuntime?.initialReady()
@@ -5622,7 +5603,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
       try {
         if (handleBindingTargetsCommand(value, bindingRuntime, mediaCommandRuntime, (reason) => {
           emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1)
-        })) voiceRuntime?.refreshContextRoster()
+        })) {
+          threadRecoveryRuntime?.configurationChanged()
+          voiceRuntime?.refreshContextRoster()
+        }
       }
       catch (reason) { emit({ type: 'fatal', error: safeError(reason) }); void shutdown(1) }
     } else if (value?.type === 'voice_configuration') {

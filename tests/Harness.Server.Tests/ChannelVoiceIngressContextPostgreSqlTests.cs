@@ -19,6 +19,10 @@ public sealed partial class ChannelManagementPostgreSqlTests
     [InlineData("history_rejected")]
     [InlineData("departed_expired")]
     [InlineData("departed_rejoined")]
+    [InlineData("empty")]
+    [InlineData("empty_context_only")]
+    [InlineData("empty_epoch_changed")]
+    [InlineData("empty_binding_disabled")]
     public async Task VoiceIngressCollectsContextAndRechecksTurnAuthorityAfterTranscription(string scenario)
     {
         await WithVoiceNameFixtureAsync(async fixture =>
@@ -44,7 +48,7 @@ public sealed partial class ChannelManagementPostgreSqlTests
             var spools = new CloakSpoolOwnership(settings);
             var queue = new ChannelVoiceIngressQueue(settings, spools);
             using var contexts = new ChannelVoiceContextStore(configuration);
-            var speaker = scenario == "context_only" ? "context-only-speaker" : "allowed-speaker";
+            var speaker = scenario is "context_only" or "empty_context_only" ? "context-only-speaker" : "allowed-speaker";
             var now = DateTime.UtcNow;
             var sessionId = Guid.NewGuid();
             var session = new ChannelVoiceSession("connected", "voice-name-scope", "voice-ingress-context", now,
@@ -52,13 +56,22 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 MediaReady: true, MediaState: "duplexReady", CanListen: true, CanSpeak: true);
             contexts.Observe(account, 1, sessionId, session);
             var target = new ChannelVoiceTarget("voice-name-scope", "voice-ingress-context");
-            var adapter = new HeldVoiceContextSpeechAdapter("Nova, this came from the recorded speaker.");
+            var noSpeech = scenario.StartsWith("empty", StringComparison.Ordinal);
+            var adapter = new HeldVoiceContextSpeechAdapter(noSpeech ? "" : "Nova, this came from the recorded speaker.");
             var provider = new ProviderConfig(Guid.NewGuid(), account.OwnerUserId, "Voice context test STT",
                 adapter.Descriptor.Type, null, "fixture", TimeSpan.FromSeconds(20), true, 0);
             var speech = new ProviderSpeechService(new VoiceContextSpeechRegistry(provider),
                 new ProviderAdapterCatalog([adapter]));
+            var host = fixture.Services.GetRequiredService<CloakRuntimeHost>();
+            using var observation = noSpeech ? new VoiceIngressObservationRegistration(host, account) : null;
+            if (noSpeech)
+            {
+                await CloakRuntimeHost.WriteStatusAsync(connectionString, account, "ready", "test-bot", "Test Bot", null, default);
+                await host.ReportVoiceIngressAsync(account, succeeded: false);
+                Assert.Contains("could not complete transcription", (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning);
+            }
             using var worker = new ChannelVoiceIngressWorker(queue, speech,
-                fixture.Services.GetRequiredService<CloakRuntimeHost>(),
+                host,
                 fixture.Services.GetRequiredService<ChannelInboxStore>(), contexts,
                 new ChannelVoiceContextAuthorization(configuration), new DatabaseInitializationReadiness(),
                 NullLogger<ChannelVoiceIngressWorker>.Instance);
@@ -83,9 +96,9 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.True(File.Exists(path));
                 Assert.Equal(1, spools.OwnerCount);
 
-                if (scenario == "epoch_changed")
+                if (scenario is "epoch_changed" or "empty_epoch_changed")
                     contexts.Observe(account, 1, Guid.NewGuid(), session);
-                else if (scenario == "binding_disabled")
+                else if (scenario is "binding_disabled" or "empty_binding_disabled")
                 {
                     await using var disable = new NpgsqlCommand(
                         "UPDATE channel_bindings SET enabled=FALSE WHERE id=@id", connection);
@@ -112,6 +125,12 @@ public sealed partial class ChannelManagementPostgreSqlTests
                 Assert.Equal(1, adapter.CallCount);
                 Assert.False(File.Exists(path));
                 Assert.Equal(0, spools.OwnerCount);
+                if (noSpeech)
+                {
+                    var warning = (await ReadVoiceRuntimeObservationAsync(connection, account.Id)).Warning;
+                    if (scenario is "empty" or "empty_context_only") Assert.Null(warning);
+                    else Assert.Contains("could not complete transcription", warning);
+                }
                 var snapshot = Assert.IsType<ChannelVoiceContextSnapshot>(contexts.Read(account, target));
                 var retainsHistory = scenario is "context_only" or "allowed" or "allowlist_revoked";
                 if (retainsHistory)

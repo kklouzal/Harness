@@ -142,7 +142,8 @@ internal sealed class TensorFoldContextService(
         }
         using var owned = document;
         if (!document.RootElement.TryGetProperty("prompt", out var value) || value.ValueKind != JsonValueKind.String)
-            return false;
+            throw new ProviderContextDiagnosticException(
+                "TensorFold returned invalid runtime-system-message capability data.");
         var prompt = ReadText(value);
         var firstIndex = prompt.IndexOf(first, StringComparison.Ordinal);
         var lateIndex = prompt.IndexOf(late, StringComparison.Ordinal);

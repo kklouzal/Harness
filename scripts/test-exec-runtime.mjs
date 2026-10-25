@@ -153,6 +153,74 @@ try {
   settled(await request('/v1/execute', command(agent, randomUUID(), 'exit 7')), 'failed');
   settled(await request('/v1/execute', command(agent, randomUUID(), 'sleep 120', 1)), 'timed_out');
 
+  stage = 'interactive lifecycle and closed-scope admission';
+  const interactiveRun = randomUUID();
+  const interactiveStart = {
+    action: 'start', agentId: agent, runId: interactiveRun,
+    command: 'touch pty-started; read -r value; printf "pty:%s\\n" "$value"; sleep 120',
+    waitSeconds: 0, activeSessionLimit: 1, fileFence: fence
+  };
+  assert.equal((await request('/v1/interactive', { ...interactiveStart, fileFence: null })).status, 400,
+    'Interactive start without runtime authority was admitted');
+  const terminal = await request('/v1/interactive', interactiveStart);
+  assert.equal(terminal.status, 200);
+  assert.equal(terminal.value.status, 'running');
+  assert.match(terminal.value.sessionId, /^[0-9a-f-]{36}$/);
+  await marker(agent, 'pty-started');
+  const interacted = await request('/v1/interactive', {
+    action: 'interact', agentId: agent, runId: interactiveRun,
+    sessionId: terminal.value.sessionId, input: 'hello', waitSeconds: 1
+  });
+  assert.equal(interacted.status, 200);
+  let interactiveOutput = interacted.value.output;
+  let interactiveOffset = interacted.value.nextOffset;
+  for (let attempt = 0; attempt < 5 && !/pty:hello/.test(interactiveOutput); attempt++) {
+    const output = await request('/v1/interactive', {
+      action: 'read', agentId: agent, runId: interactiveRun,
+      sessionId: terminal.value.sessionId, offset: interactiveOffset, waitSeconds: 1
+    });
+    assert.equal(output.status, 200);
+    interactiveOutput += output.value.output;
+    interactiveOffset = output.value.nextOffset;
+  }
+  assert.match(interactiveOutput, /pty:hello/);
+  assert.equal((await close(agent, interactiveRun)).closed, 1);
+  assert.deepEqual((await request('/v1/interactive', {
+    action: 'list', agentId: agent, runId: interactiveRun
+  })).value, []);
+  assert.equal((await request('/v1/interactive', interactiveStart)).status, 409,
+    'Closed run admitted a delayed interactive start');
+
+  stage = 'interactive startup recovery cutover';
+  // Reproduce independent worker ordering: the first close-all sees no PTY;
+  // an old request then starts before file recovery advances its generation.
+  assert.equal((await request('/v1/interactive', {
+    action: 'close_all', agentId: agent, runId: randomUUID()
+  })).status, 200);
+  const cutoverRun = randomUUID();
+  const oldInteractiveStart = { ...interactiveStart, runId: cutoverRun,
+    command: 'touch cutover-started; sleep 120' };
+  const cutoverTerminal = await request('/v1/interactive', oldInteractiveStart);
+  assert.equal(cutoverTerminal.status, 200);
+  assert.equal(cutoverTerminal.value.status, 'running');
+  await marker(agent, 'cutover-started');
+  const cutover = await request('/v1/file-executions/reset', { fence });
+  assert.equal(cutover.status, 200);
+  assert.equal(cutover.value.settlementConfirmed, true);
+  fence = cutover.value.fence;
+  assert.deepEqual((await request('/v1/interactive', {
+    action: 'list', agentId: agent, runId: cutoverRun
+  })).value, [], 'Recovered generation was published while an old PTY remained owned');
+  assert.equal((await request('/v1/interactive', oldInteractiveStart)).status, 409,
+    'Old-generation interactive start was accepted after recovery');
+  const currentRun = randomUUID();
+  const currentTerminal = await request('/v1/interactive', {
+    ...oldInteractiveStart, runId: currentRun, command: 'sleep 120', fileFence: fence
+  });
+  assert.equal(currentTerminal.status, 200);
+  assert.equal(currentTerminal.value.status, 'running');
+  assert.equal((await close(agent, currentRun)).closed, 1);
+
   const run = randomUUID();
   stage = 'scope isolation/background';
   const otherRun = randomUUID();
@@ -242,6 +310,8 @@ try {
     { fileFence: closedState.fence }))).status, 409);
   console.log(JSON.stringify({ image, imageId: await docker(['image', 'inspect', image, '--format', '{{.Id}}']),
     passed: ['prior-proof-cache-only-reclamation', 'pid1-owner-descriptor-protection', 'workspace-child-dumpability', 'normal', 'exit-failure', 'timeout', 'scoped-close', 'unrelated-foreground', 'detached-background',
+      'interactive-start-authority', 'interactive-pty-lifecycle', 'interactive-closed-scope-late-arrival',
+      'interactive-startup-recovery-cutover', 'interactive-generation-fence',
       'duplicate-no-replay', 'closed-scope-late-arrival', 'disconnect-join', 'forced-supervisor-death-quarantine',
       'background-forced-supervisor-death-quarantine', 'failed-recovery-remains-closed'] }));
 } catch (error) {
