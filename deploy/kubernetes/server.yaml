@@ -7,10 +7,10 @@ metadata:
     app.kubernetes.io/name: harness
     app.kubernetes.io/component: server
     app.kubernetes.io/part-of: harness
-    app.kubernetes.io/version: "1742ab1b6b8c"
+    app.kubernetes.io/version: "02d823edd72a"
   annotations:
-    harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
-    harness.openclaw.dev/rebuilt-at: "2026-10-22T03:55:55.936009+00:00"
+    harness.openclaw.dev/source-commit: 02d823edd72aa94cdf904073f79277ccf1832d18
+    harness.openclaw.dev/rebuilt-at: "2026-10-25T02:24:52.452722+00:00"
 spec:
   replicas: 1
   strategy:
@@ -25,16 +25,16 @@ spec:
         app.kubernetes.io/name: harness
         app.kubernetes.io/component: server
         app.kubernetes.io/part-of: harness
-        app.kubernetes.io/version: "1742ab1b6b8c"
+        app.kubernetes.io/version: "02d823edd72a"
       annotations:
-        harness.openclaw.dev/source-commit: 1742ab1b6b8c6933f3d688db917d2f38888ef489
+        harness.openclaw.dev/source-commit: 02d823edd72aa94cdf904073f79277ccf1832d18
     spec:
       automountServiceAccountToken: false
       enableServiceLinks: false
       serviceAccountName: harness-server
       initContainers:
         - name: initialize-workspace-permissions
-          image: harness-server:6ac5ece934a0
+          image: harness-server:02d823edd72a
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
@@ -107,7 +107,7 @@ spec:
               mountPath: /dev/shm
       containers:
         - name: server
-          image: harness-server:6ac5ece934a0
+          image: harness-server:02d823edd72a
           imagePullPolicy: IfNotPresent
           env:
             - name: ASPNETCORE_URLS
@@ -307,7 +307,7 @@ spec:
               mountPath: /var/run/harness-ca
               readOnly: true
         - name: exec-runtime
-          image: harness-exec-runtime:1742ab1b6b8c
+          image: harness-exec-runtime:02d823edd72a
           imagePullPolicy: IfNotPresent
           env:
             - name: GoalLedger__Mode
