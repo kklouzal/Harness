@@ -40,6 +40,15 @@ docker compose logs --tail=100 server exec-runtime
 
 Liveness identifies the responding runtime. Readiness checks database availability. Runtime status exposes execution-side availability and lifecycle data. Provider status/capabilities diagnose model reachability and supported primitives; none of these is a substitute for a bounded real tool turn or the test suite. Keep diagnostics scoped and do not paste credential-bearing logs into public issues.
 
+## Choose an agent in Chat
+
+On **Chat**, use the **Agent** dropdown directly below **Conversations** to
+switch agents and see their conversations. The **Agents** page manages agent
+creation, editing and deletion; choosing an agent there does not change Chat or
+discard its draft. Chat keeps its selection across view changes and same-tab
+reloads. If its selected agent is deleted, Chat selects a remaining agent, or
+shows the empty state when none remain.
+
 ## Persistent state and backup
 
 | Compose volume | Contents and handling |

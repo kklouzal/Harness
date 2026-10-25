@@ -22,7 +22,7 @@ const checks = [], failures = []
 let browser, server
 
 const uuid = (n) => `10000000-0000-4000-8000-${String(n).padStart(12, '0')}`
-const agentA = uuid(1), agentB = uuid(2)
+const agentA = uuid(1), agentB = uuid(2), agentC = uuid(3)
 const alpha = uuid(11), empty = uuid(12), beta = uuid(13)
 const stamp = (s) => new Date(Date.UTC(2026, 9, 1, 0, 0, s)).toISOString()
 const conversation = (id, agentId, title) => ({ id, ownerUserId: 'fixture-user', agentId, title,
@@ -296,9 +296,26 @@ try {
         if (tail === 'context-reset') return json({ status: 'reset' })
         return json({ error: 'Unexpected conversation route ' + tail }, 404)
       }
-      if (p === '/api/agents') return json(agents)
+      if (p === '/api/agents' && request.method() === 'GET') return json(agents)
+      if (p === '/api/agents' && request.method() === 'POST') {
+        const created = { id: agentC, ownerUserId: 'fixture-user', ...request.postDataJSON() }
+        agents = [...agents, created]
+        return json(created, 201)
+      }
+      const agentMatch = /^\/api\/agents\/([^/]+)$/.exec(p)
+      if (agentMatch && request.method() === 'PUT') {
+        if (state.agentWriteFails) return json({ error: 'Controlled agent save failure' }, 503)
+        agents = agents.map((agent) => agent.id === agentMatch[1] ? { ...agent, ...request.postDataJSON() } : agent)
+        return json(agents.find((agent) => agent.id === agentMatch[1]))
+      }
+      if (agentMatch && request.method() === 'DELETE') {
+        if (state.agentWriteFails) return json({ error: 'Controlled agent delete failure' }, 503)
+        agents = agents.filter((agent) => agent.id !== agentMatch[1])
+        return route.fulfill({ status: 204 })
+      }
       if (p === `/api/agents/${agentA}/conversations`) return json([conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
       if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
+      if (p === `/api/agents/${agentC}/conversations`) return json([])
       if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
       if (/\/memory-wiki\/directory$/.test(p)) return json({ pages: [], hasMore: false, nextCursor: null })
       if (/\/memory-wiki\/curation\/retry$/.test(p)) { state.requeued++; state.maintenanceFails = true; return json({ requeued: 2, remainingFailed: 0 }) }
@@ -308,7 +325,6 @@ try {
         conversationCount: 2, defaultRoles: [], activeWork: false, replacementProviderId: 'provider-b',
         replacementProviderName: 'Replacement provider', replacementModel: 'replacement-model', blocker: null })
       if (p === '/api/providers/provider-a' && request.method() === 'DELETE') return route.fulfill({ status: 204 })
-      if (p === `/api/agents/${agentA}` && request.method() === 'DELETE') return route.fulfill({ status: 204 })
       if (p === '/api/provider-plugins') return json(plugins ?? [{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
         supportedPurposes: ['chat'], configurationFields: [] }])
       if (p === '/api/providers/provider-a/models') return json({ providerId: 'provider-a', providerType: 'codex', availability: 'available',
@@ -657,18 +673,36 @@ try {
       assert.equal(estimates() - before, 0)
     })
 
-    await check('selecting an agent outside Chat loads no conversation until Chat is shown', async () => {
+    await check('Chat dropdown switches agents while independent editor browsing preserves Chat and drafts', async () => {
+      const alphaReads = requested(new RegExp(`/api/conversations/${alpha}/messages`)).length
+      const betaLists = requested(new RegExp(`/api/agents/${agentB}/conversations`)).length
       await page.getByRole('button', { name: 'Agents', exact: true }).click()
       await page.getByRole('button', { name: /^Beta agent/ }).click()
-      await page.locator('#edit-agent-name').waitFor()
       await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Beta agent')
-      await page.waitForTimeout(500)
-      assert.ok(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length >= 1)
-      assert.equal(requested(new RegExp(`/api/conversations/${beta}/`)).length, 0)
-      assert.equal(await page.evaluate((beta) => window.__sources.some((source) => source.url.includes(beta)), beta), false)
+      await page.locator('#edit-agent-prompt').fill('Unsent editor draft')
       await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentA)
+      assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, betaLists)
+      assert.equal(requested(new RegExp(`/api/conversations/${alpha}/messages`)).length, alphaReads)
+      const selector = page.locator('.chat-agent-selector')
+      assert.equal(await selector.evaluate((element) => element.previousElementSibling?.querySelector('h2')?.textContent), 'Conversations')
+      await page.getByRole('combobox', { name: 'Agent', exact: true }).selectOption(agentB)
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
       await page.locator('[data-transcript-key]').first().waitFor()
       assert.ok(requested(new RegExp(`/api/conversations/${beta}/messages`)).length >= 1)
+      const betaReads = requested(new RegExp(`/api/conversations/${beta}/messages`)).length
+      await page.locator('#message').fill('Beta Chat draft')
+      await page.locator('#chat-agent').selectOption(agentB)
+      assert.equal(await page.getByRole('heading', { name: 'Beta conversation' }).count(), 1)
+      assert.equal(await page.locator('#message').inputValue(), 'Beta Chat draft')
+      assert.equal(requested(new RegExp(`/api/conversations/${beta}/messages`)).length, betaReads)
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Unsent editor draft')
+      await page.getByRole('button', { name: /^Alpha agent/ }).click()
+      await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Alpha agent')
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await page.getByRole('combobox', { name: 'Agent', exact: true }).inputValue(), agentB)
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
     })
 
     await check('browser history moves between views and a reload reopens the routed view', async () => {
@@ -1778,8 +1812,195 @@ try {
   }
 
   {
+    const { context, page, state, gate, requested } = await open()
+    const releaseAgents = gate(/^\/api\/agents$/)
+    await page.goto(origin)
+    await check('Chat selector distinguishes loading from an available agent', async () => {
+      const selector = page.getByRole('combobox', { name: 'Agent', exact: true })
+      assert.equal(await selector.isDisabled(), true)
+      assert.equal(await selector.inputValue(), '')
+      assert.equal(await selector.innerText(), 'Loading agents…')
+      releaseAgents()
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
+      assert.equal(await selector.isEnabled(), true)
+    })
+    releaseAgents()
+    await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+    await check('rapid Chat agent switches reject a delayed prior directory and clear the old composer immediately', async () => {
+      await page.locator('#message').fill('Keep Alpha draft')
+      const releaseBeta = gate(new RegExp(`/api/agents/${agentB}/conversations$`))
+      try {
+        const betaRequested = page.waitForRequest((request) => new URL(request.url()).pathname === `/api/agents/${agentB}/conversations`)
+        await page.locator('#chat-agent').selectOption(agentB)
+        await betaRequested
+        assert.equal(await page.locator('#message').count(), 0)
+        assert.equal(await page.getByRole('heading', { name: 'Alpha conversation' }).count(), 0)
+        await page.locator('#chat-agent').selectOption(agentA)
+        await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+        assert.equal(await page.locator('#message').inputValue(), 'Keep Alpha draft')
+        releaseBeta()
+        await page.waitForTimeout(100)
+        assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+        assert.equal(await page.getByRole('heading', { name: 'Beta conversation' }).count(), 0)
+        assert.equal(requested(new RegExp(`/api/conversations/${beta}/messages`)).length, 0)
+        assert.deepEqual(state.errors, [])
+      } finally { releaseBeta() }
+    })
+    await context.close()
+  }
+
+  {
+    const { context, page, state, gate, requested } = await open()
+    await page.goto(origin)
+    await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+    await page.locator('#message').fill('Preserve Chat Alpha')
+    await check('agent save failures belong to the independent editor and delayed saves cannot replace another editor draft', async () => {
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.getByRole('button', { name: /^Beta agent/ }).click()
+      await page.locator('#edit-agent-name').fill('Beta renamed')
+      state.agentWriteFails = true
+      await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+      await page.getByRole('alert').filter({ hasText: 'Controlled agent save failure' }).waitFor()
+      state.agentWriteFails = false
+      const release = gate(new RegExp(`/api/agents/${agentB}$`))
+      try {
+        const saveRequested = page.waitForRequest((request) => request.method() === 'PUT' && new URL(request.url()).pathname === `/api/agents/${agentB}`)
+        await page.getByRole('button', { name: 'Save changes', exact: true }).click()
+        await saveRequested
+        await page.getByRole('button', { name: /^Alpha agent/ }).click()
+        await page.locator('#edit-agent-prompt').fill('Alpha editor draft')
+        await page.getByRole('button', { name: 'Chat', exact: true }).click()
+        const creation = page.locator('details.conversation-controls').filter({ hasText: 'New conversation' })
+        await creation.locator('summary').click()
+        const creationAgent = creation.getByRole('combobox', { name: 'Agent', exact: true })
+        await creationAgent.selectOption(agentB)
+        const saved = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/agents/${agentB}`)
+        release()
+        await (await saved).finished()
+        await page.locator('#chat-agent option').filter({ hasText: 'Beta renamed' }).waitFor({ state: 'attached' })
+        assert.equal(await creationAgent.inputValue(), agentB)
+        await creation.locator('summary').click()
+        await page.getByRole('button', { name: 'Agents', exact: true }).click()
+        await page.getByRole('button', { name: /^Beta renamed/ }).waitFor()
+        assert.equal(await page.locator('#edit-agent-name').inputValue(), 'Alpha agent')
+        assert.equal(await page.locator('#edit-agent-prompt').inputValue(), 'Alpha editor draft')
+        await page.getByRole('button', { name: 'Chat', exact: true }).click()
+        assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+        assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
+        assert.equal(requested(new RegExp(`/api/agents/${agentB}/conversations`)).length, 0)
+      } finally { release() }
+    })
+    await check('creating and deleting an unselected agent changes the editor and dropdown without navigating Chat', async () => {
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.getByRole('button', { name: /Create agent.*Define a new assistant/ }).click()
+      await page.locator('#new-agent-name').fill('Gamma agent')
+      await page.getByRole('form', { name: 'Create agent' }).getByRole('button', { name: 'Create agent', exact: true }).click()
+      await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'Gamma agent')
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+      assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
+      assert.equal(await page.locator('#chat-agent option').filter({ hasText: 'Gamma agent' }).count(), 1)
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.locator('.agent-danger-zone > summary').click()
+      await page.getByRole('button', { name: 'Delete Gamma agent', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      await page.getByRole('button', { name: /^Gamma agent/ }).waitFor({ state: 'detached' })
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await page.locator('#chat-agent').inputValue(), agentA)
+      assert.equal(await page.locator('#message').inputValue(), 'Preserve Chat Alpha')
+      assert.equal(requested(new RegExp(`/api/agents/${agentC}/conversations`)).length, 0)
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
+    const { context, page, state, gate, requested } = await open()
+    await page.goto(origin)
+    await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+    await check('delete confirmation resets with the editor target and a delayed delete preserves newly selected Chat', async () => {
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.locator('.agent-danger-zone > summary').click()
+      await page.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
+      await page.getByRole('button', { name: /^Beta agent/ }).click()
+      assert.equal(await page.getByRole('button', { name: 'Confirm delete', exact: true }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Delete Beta agent', exact: true }).count(), 1)
+      await page.getByRole('button', { name: /^Alpha agent/ }).click()
+      await page.getByRole('button', { name: 'Delete Alpha agent', exact: true }).click()
+      const release = gate(new RegExp(`/api/agents/${agentA}$`))
+      try {
+        const deleting = page.waitForRequest((request) => request.method() === 'DELETE' && new URL(request.url()).pathname === `/api/agents/${agentA}`)
+        await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+        await deleting
+        await page.getByRole('button', { name: 'Chat', exact: true }).click()
+        await page.locator('#chat-agent').selectOption(agentB)
+        await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+        await page.locator('#message').fill('Keep Beta draft')
+        const betaReads = requested(new RegExp(`/api/conversations/${beta}/messages`)).length
+        const deleted = page.waitForResponse((response) => response.request().method() === 'DELETE' && new URL(response.url()).pathname === `/api/agents/${agentA}`)
+        release()
+        await (await deleted).finished()
+        await page.locator('#chat-agent option').filter({ hasText: 'Alpha agent' }).waitFor({ state: 'detached' })
+        assert.equal(await page.locator('#chat-agent').inputValue(), agentB)
+        assert.equal(await page.locator('#message').inputValue(), 'Keep Beta draft')
+        assert.equal(requested(new RegExp(`/api/conversations/${beta}/messages`)).length, betaReads)
+        assert.deepEqual(state.errors, [])
+      } finally { release() }
+    })
+    await context.close()
+  }
+
+  {
+    const { context, page, state } = await open({ agents: [] })
+    await page.goto(origin)
+    await check('empty Chat shows an explicit disabled selector and the first created agent becomes available', async () => {
+      const selector = page.getByRole('combobox', { name: 'Agent', exact: true })
+      await page.waitForFunction(() => document.querySelector('#chat-agent')?.textContent.includes('No agents available'))
+      assert.equal(await selector.isDisabled(), true)
+      assert.equal(await selector.inputValue(), '')
+      await page.getByRole('button', { name: 'Go to Agents', exact: true }).click()
+      await page.locator('#new-agent-name').fill('First agent')
+      await page.getByRole('form', { name: 'Create agent' }).getByRole('button', { name: 'Create agent', exact: true }).click()
+      await page.waitForFunction(() => document.querySelector('#edit-agent-name')?.value === 'First agent')
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await selector.isEnabled(), true)
+      assert.equal(await selector.inputValue(), agentC)
+      await page.getByText('No conversations yet.', { exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Agents', exact: true }).click()
+      await page.locator('.agent-danger-zone > summary').click()
+      await page.getByRole('button', { name: 'Delete First agent', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm delete', exact: true }).click()
+      await page.getByRole('heading', { name: 'No agent selected' }).waitFor()
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await selector.isDisabled(), true)
+      assert.equal(await selector.inputValue(), '')
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  {
     const { context, page, state } = await open({ viewport: { width: 360, height: 800 } })
     await page.goto(origin)
+    await check('phone Chat agent selector fits the rail and switches conversations', async () => {
+      await page.waitForFunction((id) => document.querySelector('#chat-agent')?.value === id, agentA)
+      const bounds = await page.locator('.chat-agent-selector').evaluate((element) => {
+        const rail = element.parentElement.getBoundingClientRect(), field = element.getBoundingClientRect()
+        return { railLeft: rail.left, railRight: rail.right, left: field.left, right: field.right, columns: getComputedStyle(element).gridColumn }
+      })
+      assert.equal(bounds.columns, '1 / -1')
+      assert.ok(bounds.left >= bounds.railLeft && bounds.right <= bounds.railRight)
+      await page.locator('#chat-agent').selectOption(agentB)
+      await page.getByRole('heading', { name: 'Beta conversation' }).waitFor()
+      assert.equal(await page.locator('#chat-agent').inputValue(), agentB)
+      if (process.env.HARNESS_TEST_SCREENSHOT_DIR) {
+        await fs.mkdir(process.env.HARNESS_TEST_SCREENSHOT_DIR, { recursive: true })
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'chat-phone.png'), fullPage: true })
+        await page.setViewportSize({ width: 1400, height: 1000 })
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'chat-desktop.png'), fullPage: true })
+        await page.setViewportSize({ width: 360, height: 800 })
+      }
+    })
     await check('the status summary keeps an accessible name at narrow widths', async () => {
       const name = await page.locator('.system-status > summary').evaluate((summary) => [...summary.children]
         .filter((child) => getComputedStyle(child).display !== 'none').map((child) => child.textContent.trim()).filter(Boolean).join(' '))
@@ -1850,7 +2071,7 @@ try {
     fs.rm(output, { recursive: true, force: true })])
   for (const result of cleanup) if (result.status === 'rejected') failures.push({ name: 'cleanup', error: String(result.reason) })
 }
-const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/ChatWorkspace.tsx', 'web/vite.config.ts',
+const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/ChatWorkspace.tsx', 'web/src/ConversationRail.tsx', 'web/src/AgentsWorkspace.tsx', 'web/src/styles.css', 'web/vite.config.ts',
   'web/src/AppPrimitives.tsx', 'web/src/ToolCallDetails.tsx', 'web/src/toolCallDetails.ts',
   'web/src/SettingsPanel.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/providerAuth.ts', 'web/src/appApi.ts',
   'web/src/settingsActions.ts',

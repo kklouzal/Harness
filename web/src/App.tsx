@@ -469,6 +469,13 @@ export function App() {
     return () => navigator.serviceWorker?.removeEventListener('message', receive)
   }, [])
 
+  // Directory changes can remove the current Chat agent or add the first one.
+  // Browsing the independent Agents editor never changes this selection.
+  useEffect(() => {
+    if (loadingAgents || agents.some((agent) => agent.id === selectedAgentId)) return
+    setSelectedAgentId(agents[0]?.id ?? null)
+  }, [agents, loadingAgents, selectedAgentId])
+
   useEffect(() => {
     const loadGeneration = ++conversationListGenerationRef.current
     const pending = pendingUnsentNavigationRef.current
@@ -477,7 +484,10 @@ export function App() {
     setConversations([])
     setSelectedConversationId(null)
     chatRef.current?.resetConversationState()
-    if (!selectedAgentId) return
+    if (!selectedAgentId) {
+      setLoadingConversations(false)
+      return
+    }
 
     const controller = new AbortController()
     setLoadingConversations(true)
@@ -536,8 +546,12 @@ export function App() {
   }, [selectedAgentId, conversationListRevision])
 
   function selectAgent(agentId: string) {
+    if (agentId === selectedAgentId) return
     explicitNavigationGenerationRef.current += 1
     pendingUnsentNavigationRef.current = null
+    setConversations([])
+    setSelectedConversationId(null)
+    chatRef.current?.resetConversationState()
     setSelectedAgentId(agentId)
   }
 
@@ -716,6 +730,7 @@ export function App() {
         controls={controls}
         conversations={conversations}
         initialQueues={composerRecovery.session.queues}
+        loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
         pendingQuestions={pendingQuestions}
         providerPlugins={providerPlugins}
@@ -735,8 +750,6 @@ export function App() {
         controls={controls}
         conversations={conversations}
         loadingAgents={loadingAgents}
-        selectedAgent={selectedAgent}
-        selectedAgentId={selectedAgentId}
       />
       <MemoryWikiWorkspace
         active={activeView === 'memory-wiki'}

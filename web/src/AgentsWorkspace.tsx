@@ -1,4 +1,4 @@
-import { memo, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import { AGENT_SYSTEM_PROMPT_MAX_BYTES, agentDraftIsDirty, agentPromptPreview, agentSystemPromptBytes } from './agentView.ts'
 import { api, jsonRequest } from './appApi.ts'
 import type { RequestGuard } from './appState.ts'
@@ -31,8 +31,6 @@ type AgentsWorkspaceProps = {
   active: boolean
   controls: WorkspaceControls
   agents: Agent[]
-  selectedAgent: Agent | null
-  selectedAgentId: string | null
   loadingAgents: boolean
   agentMutations: RequestGuard
   /** Read for the deletion warning only while the view is shown. */
@@ -42,14 +40,25 @@ type AgentsWorkspaceProps = {
 
 /** Agent directory, creation and editing. Drafts survive switching views. */
 export const AgentsWorkspace = memo(function AgentsWorkspace({
-  active, controls, agents, selectedAgent, selectedAgentId, loadingAgents, agentMutations, conversations, composerSession,
+  active, controls, agents, loadingAgents, agentMutations, conversations, composerSession,
 }: AgentsWorkspaceProps) {
   const {
-    selectedAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents, setSelectedAgentId,
+    selectedAgentIdRef: chatAgentIdRef, conversationsRef, composerSessionRef, agentMutationsRef, setAgents,
     setConversations, setSelectedConversationId, setComposerDrafts, setQueuedTurnsByConversation,
-    setComposerConversations, setChannelError, acknowledgeContextControlChange, tryAcquireAgentMutation,
-    releaseAgentMutation, selectAgent, resetConversationState,
+    setComposerConversations, acknowledgeContextControlChange, tryAcquireAgentMutation,
+    releaseAgentMutation, resetConversationState,
   } = controls
+  // Editor selection stays local: changing it must not navigate the chat owner.
+  const [editingAgentId, setEditingAgentId] = useState<string | null>(null)
+  const editingAgentIdRef = useRef(editingAgentId)
+  const editingAgent = agents.find((agent) => agent.id === editingAgentId) ?? null
+  const [agentError, setAgentError] = useState<string | null>(null)
+  useLayoutEffect(() => { editingAgentIdRef.current = editingAgentId }, [editingAgentId])
+  useEffect(() => {
+    if (!agents.some((agent) => agent.id === editingAgentId))
+      setEditingAgentId(agents[0]?.id ?? null)
+  }, [agents, editingAgentId])
+
   const [agentName, setAgentName] = useState('')
   const [systemPrompt, setSystemPrompt] = useState('')
   const [createAgentOpen, setCreateAgentOpen] = useState(false)
@@ -61,21 +70,22 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   const [deletingAgentId, setDeletingAgentId] = useState<string | null>(null)
   const [agentEditStatus, setAgentEditStatus] = useState<string | null>(null)
 
-  const selectedAgentMutating = selectedAgent ? agentMutations.has(selectedAgent.id) : false
+  const editingAgentMutating = editingAgent ? agentMutations.has(editingAgent.id) : false
   const systemPromptBytes = useMemo(() => agentSystemPromptBytes(systemPrompt), [systemPrompt])
   const editSystemPromptBytes = useMemo(() => agentSystemPromptBytes(editSystemPrompt), [editSystemPrompt])
   const systemPromptTooLarge = systemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
   const editSystemPromptTooLarge = editSystemPromptBytes > AGENT_SYSTEM_PROMPT_MAX_BYTES
-  const selectedAgentDirty = selectedAgent
-    ? agentDraftIsDirty(selectedAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
+  const editingAgentDirty = editingAgent
+    ? agentDraftIsDirty(editingAgent, { name: editAgentName, systemPrompt: editSystemPrompt })
     : false
 
   useEffect(() => {
-    const agent = agents.find((item) => item.id === selectedAgentId)
+    const agent = agents.find((item) => item.id === editingAgentId)
     setEditAgentName(agent?.name ?? '')
     setEditSystemPrompt(agent?.systemPrompt ?? '')
     setAgentEditStatus(null)
-  }, [selectedAgentId])
+    setAgentError(null)
+  }, [editingAgentId])
 
   useEffect(() => {
     if (!loadingAgents && agents.length === 0) setCreateAgentOpen(true)
@@ -86,7 +96,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
     if (creatingAgentRef.current || systemPromptTooLarge) return
     creatingAgentRef.current = true
     setCreatingAgent(true)
-    setChannelError('mutation', null)
+    setAgentError(null)
     try {
       const response = await api<unknown>('/api/agents', jsonRequest({ name: agentName, systemPrompt }))
       let created: Agent
@@ -94,7 +104,7 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
         // The 2xx means the agent exists; clearing the form prevents a duplicate.
         setAgentName('')
         setSystemPrompt('')
-        setChannelError('mutation', 'The agent was created, but the server returned invalid agent data. Reload Harness to see it; do not create it again.')
+        setAgentError('The agent was created, but the server returned invalid agent data. Reload Harness to see it; do not create it again.')
         return
       }
       setAgents((current) => [...current, created]
@@ -102,13 +112,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       setAgentName('')
       setSystemPrompt('')
       setCreateAgentOpen(false)
-      setSelectedAgentId(created.id)
+      setEditingAgentId(created.id)
       window.requestAnimationFrame(() => document.getElementById('edit-agent-name')?.focus())
     } catch (reason) {
-      setChannelError(
-        'mutation',
-        reason instanceof Error ? reason.message : 'Could not create agent.',
-      )
+      setAgentError(reason instanceof Error ? reason.message : 'Could not create agent.')
     } finally {
       creatingAgentRef.current = false
       setCreatingAgent(false)
@@ -117,42 +124,38 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   async function updateAgent(event: FormEvent) {
     event.preventDefault()
-    if (!selectedAgentId || editSystemPromptTooLarge || !tryAcquireAgentMutation(selectedAgentId)) return
-    const agentId = selectedAgentId
+    if (!editingAgentId || editSystemPromptTooLarge || !tryAcquireAgentMutation(editingAgentId)) return
+    const agentId = editingAgentId
     setSavingAgentId(agentId)
     setAgentEditStatus(null)
-    setChannelError('mutation', null)
+    setAgentError(null)
     try {
       const response = await api<unknown>(
         `/api/agents/${encodeURIComponent(agentId)}`,
         jsonRequest({ name: editAgentName, systemPrompt: editSystemPrompt }, 'PUT'),
       )
-      acknowledgeContextControlChange()
+      if (chatAgentIdRef.current === agentId) acknowledgeContextControlChange()
       let updated: Agent
       try {
         updated = decodeAgent(response)
         if (updated.id !== agentId) throw new Error('Agent update returned another agent.')
       } catch {
-        if (selectedAgentIdRef.current === agentId)
-          setChannelError('mutation', 'The agent was saved, but the server returned invalid agent data. Reload Harness to verify it.', { agentId })
+        if (editingAgentIdRef.current === agentId)
+          setAgentError('The agent was saved, but the server returned invalid agent data. Reload Harness to verify it.')
         return
       }
       setAgents((current) =>
         current.map((agent) => agent.id === updated.id ? updated : agent)
           .sort((a, b) => a.name.localeCompare(b.name) || a.id.localeCompare(b.id)),
       )
-      if (selectedAgentIdRef.current === agentId) {
+      if (editingAgentIdRef.current === agentId) {
         setEditAgentName(updated.name)
         setEditSystemPrompt(updated.systemPrompt)
         setAgentEditStatus('Saved.')
       }
     } catch (reason) {
-      if (selectedAgentIdRef.current === agentId) {
-        setChannelError(
-          'mutation',
-          reason instanceof Error ? reason.message : 'Could not update agent.',
-          { agentId },
-        )
+      if (editingAgentIdRef.current === agentId) {
+        setAgentError(reason instanceof Error ? reason.message : 'Could not update agent.')
       }
     } finally {
       releaseAgentMutation(agentId)
@@ -161,13 +164,13 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
   }
 
   async function deleteAgent() {
-    if (!selectedAgent) return
-    const agentId = selectedAgent.id
+    if (!editingAgent) return
+    const agentId = editingAgent.id
     if (agentMutationsRef.current.has(agentId)) return
     const knownAgentConversations = conversationsRef.current.filter((conversation) => conversation.agentId === agentId)
     if (!tryAcquireAgentMutation(agentId)) return
     setDeletingAgentId(agentId)
-    setChannelError('mutation', null)
+    setAgentError(null)
     try {
       await api<void>(`/api/agents/${encodeURIComponent(agentId)}`, { method: 'DELETE' })
       const conversationIds = knownConversationIdsForAgent(
@@ -184,21 +187,13 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       setComposerConversations((current) => removeConversationsFromComposerSession(
         { ...composerSessionRef.current, conversations: current }, conversationIds,
       ).conversations)
-      setAgents((current) => {
-        const remaining = current.filter((agent) => agent.id !== agentId)
-        if (selectedAgentIdRef.current === agentId) setSelectedAgentId(remaining[0]?.id ?? null)
-        return remaining
-      })
-      if (selectedAgentIdRef.current === agentId) {
+      setAgents((current) => current.filter((agent) => agent.id !== agentId))
+      if (chatAgentIdRef.current === agentId) {
         setConversations([]); setSelectedConversationId(null); resetConversationState()
       }
     } catch (reason) {
-      if (selectedAgentIdRef.current === agentId)
-        setChannelError(
-          'mutation',
-          reason instanceof Error ? reason.message : 'Could not delete agent.',
-          { agentId },
-        )
+      if (editingAgentIdRef.current === agentId)
+        setAgentError(reason instanceof Error ? reason.message : 'Could not delete agent.')
     } finally {
       releaseAgentMutation(agentId)
       setDeletingAgentId((current) => current === agentId ? null : current)
@@ -207,14 +202,14 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
 
   // The inline confirmation names the local unsent work this tab will lose.
   const agentDeletionWarning = useMemo(() => {
-    if (!active || !selectedAgent) return ''
-    const localSummary = summarizeAgentUnsentWork(composerSession, selectedAgent.id,
-      conversations.filter((conversation) => conversation.agentId === selectedAgent.id))
+    if (!active || !editingAgent) return ''
+    const localSummary = summarizeAgentUnsentWork(composerSession, editingAgent.id,
+      conversations.filter((conversation) => conversation.agentId === editingAgent.id))
     const localDescription = localSummary.conversationCount === 0
       ? 'No local drafts or queued turns are known for this agent.'
       : `${localSummary.conversationCount} ${localSummary.conversationCount === 1 ? 'conversation has' : 'conversations have'} local unsent work: ${describeLocalUnsentWork(localSummary)} That local unsent work will also be permanently deleted from this tab.`
-    return `Permanently delete agent “${selectedAgent.name}” and all of its conversations and history? ${localDescription} This cannot be undone.`
-  }, [active, composerSession, conversations, selectedAgent])
+    return `Permanently delete agent “${editingAgent.name}” and all of its conversations and history? ${localDescription} This cannot be undone.`
+  }, [active, composerSession, conversations, editingAgent])
 
   if (!active) return null
   return (
@@ -272,10 +267,10 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
           {!loadingAgents && agents.length === 0 && <p className="agent-list-empty">No agents yet. Use the create form above to add your first.</p>}
           {agents.map((agent) => (
             <button
-              aria-current={agent.id === selectedAgentId ? 'true' : undefined}
+              aria-current={agent.id === editingAgentId ? 'true' : undefined}
               className={workspaceClasses.row}
               key={agent.id}
-              onClick={() => selectAgent(agent.id)}
+              onClick={() => setEditingAgentId(agent.id)}
               type="button"
             >
               <span className="agent-avatar" aria-hidden="true">{agent.name.trim().charAt(0).toUpperCase() || 'A'}</span>
@@ -288,19 +283,20 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
       )}
     >
       <WorkspaceContent label="Agent editor">
-        {selectedAgent ? (
+        {agentError && <p className="error workspace-feedback" role="alert">{agentError}</p>}
+        {editingAgent ? (
           <>
             <form aria-labelledby="agent-editor-title" className="content-form" onSubmit={updateAgent}>
               <WorkspaceHeader
                 titleId="agent-editor-title"
-                title={selectedAgent.name}
+                title={editingAgent.name}
                 eyebrow="Agent configuration"
                 actions={<>
-                  <span className={selectedAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
-                    {savingAgentId === selectedAgent.id ? 'Saving…' : agentEditStatus ?? (selectedAgentDirty ? 'Unsaved changes' : 'Up to date')}
+                  <span className={editingAgentDirty ? 'agent-dirty' : 'agent-saved'} aria-live="polite">
+                    {savingAgentId === editingAgent.id ? 'Saving…' : agentEditStatus ?? (editingAgentDirty ? 'Unsaved changes' : 'Up to date')}
                   </span>
-                  <button disabled={selectedAgentMutating || !selectedAgentDirty || editSystemPromptTooLarge} type="submit">
-                    {savingAgentId === selectedAgent.id ? 'Saving…' : 'Save changes'}
+                  <button disabled={editingAgentMutating || !editingAgentDirty || editSystemPromptTooLarge} type="submit">
+                    {savingAgentId === editingAgent.id ? 'Saving…' : 'Save changes'}
                   </button>
                 </>}
               />
@@ -322,9 +318,9 @@ export const AgentsWorkspace = memo(function AgentsWorkspace({
               <summary><span><strong>Danger zone</strong><small>Permanent agent removal</small></span><span aria-hidden="true">›</span></summary>
               <div>
                 <div><strong>Delete this agent</strong><p>Deletes this agent and its conversations and history. Shared skills remain in the Skill Library; delete a skill there to withdraw it from every agent. You will be asked to confirm before anything is removed.</p></div>
-                <ConfirmButton className="danger-button" confirmLabel="Confirm delete" disabled={selectedAgentMutating}
+                <ConfirmButton key={editingAgent.id} className="danger-button" confirmLabel="Confirm delete" disabled={editingAgentMutating}
                   message={agentDeletionWarning} onConfirm={() => void deleteAgent()}>
-                  {deletingAgentId === selectedAgent.id ? 'Deleting…' : `Delete ${selectedAgent.name}`}
+                  {deletingAgentId === editingAgent.id ? 'Deleting…' : `Delete ${editingAgent.name}`}
                 </ConfirmButton>
               </div>
             </details>

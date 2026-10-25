@@ -11,6 +11,7 @@ type ConversationRailProps = {
   selectedAgent: Agent | null
   selectedConversation: Conversation | null
   selectedConversationId: string | null
+  loadingAgents: boolean
   loadingConversations: boolean
   editConversationTitle: string
   conversationEditStatus: string | null
@@ -32,6 +33,7 @@ type ConversationRailProps = {
   createConversation: (event: FormEvent) => void
   confirmConversationDeletion: () => void
   selectConversation: (conversationId: string) => void
+  selectAgent: (agentId: string) => void
   selectView: (view: WorkspaceViewId) => void
   openChannelConversation: (agentId: string, conversationId: string) => void
 }
@@ -40,12 +42,12 @@ type ConversationRailProps = {
  * streaming and composer typing in the chat owner do not re-render the rail. */
 export const ConversationRail = memo(function ConversationRail({
   agents, conversations, pendingQuestions, selectedAgent, selectedConversation, selectedConversationId,
-  loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
+  loadingAgents, loadingConversations, editConversationTitle, conversationEditStatus, savingConversationId,
   deletingConversationId, selectedConversationMutating, selectedAgentMutating, conversationDeletionAllowed,
   conversationDeletionArmed, conversationDeletionAriaLabel, conversationTitle, newConversationAgentId,
   creatingConversation, newConversationAgentMutating, setEditConversationTitle, setConversationTitle,
   setNewConversationAgentId, updateConversation, createConversation, confirmConversationDeletion,
-  selectConversation, selectView, openChannelConversation,
+  selectConversation, selectAgent, selectView, openChannelConversation,
 }: ConversationRailProps) {
   return (
     <WorkspaceRail labelledBy="conversations-title">
@@ -54,6 +56,20 @@ export const ConversationRail = memo(function ConversationRail({
         title="Conversations"
         titleId="conversations-title"
       />
+      <div className="chat-agent-selector">
+        <label htmlFor="chat-agent">Agent</label>
+        <select
+          disabled={loadingAgents || agents.length === 0}
+          id="chat-agent"
+          onChange={(event) => selectAgent(event.target.value)}
+          value={selectedAgent?.id ?? ''}
+        >
+          {!selectedAgent && <option disabled value="">
+            {loadingAgents ? 'Loading agents…' : agents.length === 0 ? 'No agents available' : 'Select an agent'}
+          </option>}
+          {agents.map((agent) => <option key={agent.id} value={agent.id}>{agent.name}</option>)}
+        </select>
+      </div>
       {pendingQuestions.length > 0 && <>
         <p className="context-label">Needs input</p>
         <div aria-label="Conversations needing input" className={workspaceClasses.list}>
@@ -83,7 +99,6 @@ export const ConversationRail = memo(function ConversationRail({
       )}
       {selectedAgent && (
         <>
-          <p className="context-label">For {selectedAgent.name}</p>
           <div className={workspaceClasses.list}>
             {loadingConversations && <p className="muted" role="status">Loading conversations…</p>}
             {!loadingConversations && conversations.length === 0 && <p className="muted">No conversations yet.</p>}

@@ -661,6 +661,9 @@ div.provider-wide-field small { color: var(--color-muted); font-size: 0.7rem; li
 .provider-auth-login-flow ol { display: grid; gap: 0.3rem; margin: 0; padding-left: 1.3rem; color: var(--color-text-soft); font-size: 0.75rem; line-height: 1.4; }
 
 /* Chat-only transcript, run, queue, and composer behavior. */
+.chat-agent-selector { display: grid; gap: var(--space-2); padding: var(--space-3) var(--space-4); border-bottom: 1px solid var(--color-border); }
+.chat-agent-selector label { margin: 0; }
+.chat-agent-selector select { width: 100%; min-width: 0; margin: 0; text-overflow: ellipsis; }
 .conversation-selection-field { display: grid; align-items: center; grid-template-columns: auto minmax(6rem, 10rem); gap: 0.35rem; margin: 0; color: var(--color-muted); font-size: 0.65rem; }
 .conversation-selection-field select { min-height: 2.15rem; margin: 0; padding-block: 0.25rem; font-size: 0.72rem; }
 .provider-switch-error, .provider-switch-note { margin: 0; padding: 0.35rem var(--space-4); border-bottom: 1px solid var(--color-border); font-size: 0.7rem; }
@@ -899,7 +902,7 @@ div.provider-wide-field small { color: var(--color-muted); font-size: 0.7rem; li
   .workspace-header { min-height: 3rem; padding: 0.5rem var(--space-3); }
   .workspace-heading-copy h2 { white-space: normal; overflow-wrap: anywhere; }
   [data-view="chat"] .workspace-rail { display: grid; max-height: min(12rem, 30dvh); overflow-y: auto; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); }
-  [data-view="chat"] .workspace-rail > .workspace-header, [data-view="chat"] .context-label, [data-view="chat"] .workspace-list, [data-view="chat"] .workspace-empty { grid-column: 1 / -1; }
+  [data-view="chat"] .workspace-rail > .workspace-header, [data-view="chat"] .chat-agent-selector, [data-view="chat"] .context-label, [data-view="chat"] .workspace-list, [data-view="chat"] .workspace-empty { grid-column: 1 / -1; }
   [data-view="chat"] .workspace-list { min-height: 2.75rem; max-height: 6rem; }
   [data-view="chat"] .workspace-row { min-height: 2.75rem; }
   /* Chat content fills the frame once the conversation rail is scrolled away; the transcript takes the rest. */

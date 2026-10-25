@@ -173,6 +173,7 @@ type ChatWorkspaceProps = {
   selectedAgentId: string | null
   conversations: Conversation[]
   selectedConversationId: string | null
+  loadingAgents: boolean
   loadingConversations: boolean
   providers: ProviderRecord[]
   providerPlugins: ProviderPluginDescriptor[]
@@ -195,7 +196,7 @@ type ChatWorkspaceProps = {
  */
 export const ChatWorkspace = memo(function ChatWorkspace({
   active, controls, agents, selectedAgent, selectedAgentId, conversations, selectedConversationId,
-  loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
+  loadingAgents, loadingConversations, providers, providerPlugins, runtimeSettings, contextControlRevision, composerDrafts,
   queuedTurnsByConversation, composerSession, initialQueues, pendingQuestions, agentMutations, ref,
 }: ChatWorkspaceProps) {
   const {
@@ -203,7 +204,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     pendingUnsentNavigationRef, unsentNavigationGenerationRef, setConversations, setSelectedConversationId,
     setConversationListRevision, setSelectedAgentId, setComposerDrafts, setQueuedTurnsByConversation,
     setComposerConversations, setPendingQuestions, setChannelError, tryAcquireAgentMutation,
-    releaseAgentMutation, agentMutationsRef, selectView, selectConversation, openChannelConversation,
+    releaseAgentMutation, agentMutationsRef, selectView, selectAgent, selectConversation, openChannelConversation,
   } = controls
   const [switchingProvider, setSwitchingProvider] = useState(false)
   const [conversationProviderError, setConversationProviderError] = useState<string | null>(null)
@@ -577,10 +578,16 @@ export const ChatWorkspace = memo(function ChatWorkspace({
     setConversationMutations(next)
   }
 
+  // Chat navigation sets the initial creation target; directory metadata updates
+  // must preserve a different agent explicitly chosen in the creation form.
+  useEffect(() => {
+    setNewConversationAgentId(selectedAgentId ?? '')
+  }, [selectedAgentId])
+
   useEffect(() => {
     setNewConversationAgentId((current) => {
-      if (selectedAgentId && agents.some((agent) => agent.id === selectedAgentId)) return selectedAgentId
       if (current && agents.some((agent) => agent.id === current)) return current
+      if (selectedAgentId && agents.some((agent) => agent.id === selectedAgentId)) return selectedAgentId
       return agents[0]?.id ?? ''
     })
   }, [agents, selectedAgentId])
@@ -2128,6 +2135,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         selectedAgent={selectedAgent}
         selectedConversation={selectedConversation}
         selectedConversationId={selectedConversationId}
+        loadingAgents={loadingAgents}
         loadingConversations={loadingConversations}
         editConversationTitle={editConversationTitle}
         conversationEditStatus={conversationEditStatus}
@@ -2149,6 +2157,7 @@ export const ChatWorkspace = memo(function ChatWorkspace({
         createConversation={stableCreateConversation}
         confirmConversationDeletion={stableConfirmConversationDeletion}
         selectConversation={selectConversation}
+        selectAgent={selectAgent}
         selectView={selectView}
         openChannelConversation={openChannelConversation}
       />}
