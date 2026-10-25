@@ -42,3 +42,13 @@ test('normalizes empty persisted identifiers to no selection', () => {
   const storage = storageWith(JSON.stringify({ ...navigation, agentId: '', conversationId: 42, wikiPageId: null }))
   assert.deepEqual(readWorkspaceNavigation(storage), { ...navigation, agentId: null, conversationId: null, wikiPageId: null })
 })
+
+
+test('Channel Bindings restores independently of the Settings registry', () => {
+  for (const registry of ['providers', 'channels'] as const) {
+    const value: WorkspaceNavigation = { ...navigation, view: 'channel-bindings', settingsRegistry: registry }
+    const storage = storageWith(null)
+    writeWorkspaceNavigation(storage, value)
+    assert.deepEqual(readWorkspaceNavigation(storage), value)
+  }
+})

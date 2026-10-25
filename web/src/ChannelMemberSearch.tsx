@@ -1,0 +1,125 @@
+import { useId, useLayoutEffect, useRef, useState } from 'react'
+import { WorkspaceSurfaceHeader } from './AppPrimitives.tsx'
+import { workspaceClasses } from './viewArchitecture.ts'
+import { channelMembersPath, decodeChannelMembers, validChannelMemberQuery, channelMemberLabel, type ChannelDirectoryUser,
+  type ChannelDiscoveryRequest, type ChannelMemberDirectory } from './channelDiscovery.ts'
+
+export type ChannelMemberSearchProps = {
+  accountId: string
+  accountRevision: number
+  scopeId: string
+  channelId?: string
+  disabled: boolean
+  request: ChannelDiscoveryRequest
+  onSelect: (user: ChannelDirectoryUser) => Promise<void> | void
+  active?: boolean
+}
+
+/** Search actual profile names; identifiers remain the authority for selection. */
+export function ChannelMemberSearch({ accountId, accountRevision, scopeId, channelId, disabled, request, onSelect,
+  active = true }: ChannelMemberSearchProps) {
+  const id = useId()
+  // Busy/disabled is admission state, not a new search owner. Parent writes
+  // toggle it while onSelect is pending; keep that operation's real receipt.
+  const identity = JSON.stringify([accountId, accountRevision, scopeId, channelId ?? null, active])
+  const current = useRef(identity)
+  const mounted = useRef(true)
+  const generation = useRef(0)
+  const pending = useRef<AbortController | null>(null)
+  const selection = useRef<object | null>(null)
+  const [query, setQuery] = useState('')
+  const [directory, setDirectory] = useState<{ identity: string; value: ChannelMemberDirectory } | null>(null)
+  const [loading, setLoading] = useState(false)
+  const [adding, setAdding] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const [notice, setNotice] = useState<string | null>(null)
+  useLayoutEffect(() => {
+    mounted.current = true
+    current.current = identity
+    generation.current++
+    pending.current?.abort()
+    pending.current = null
+    setDirectory(null); setError(null); setNotice(null); setLoading(false); setQuery('')
+    // An asynchronous selection belongs to its caller until actual settlement.
+    // Hiding/changing the search never makes that already-started write retryable.
+    return () => { mounted.current = false; generation.current++; pending.current?.abort(); pending.current = null }
+  }, [identity, request])
+
+  function changeQuery(value: string) {
+    generation.current++
+    pending.current?.abort()
+    pending.current = null
+    setQuery(value); setDirectory(null); setError(null); setNotice(null); setLoading(false)
+  }
+
+  async function search() {
+    if (!active || disabled || pending.current) return
+    const prefix = query.trim()
+    let path: string
+    try { path = channelMembersPath(accountId, scopeId, prefix, channelId) }
+    catch (reason) { setError(reason instanceof Error ? reason.message : 'Enter a server ID and a name prefix before searching.'); return }
+    const controller = new AbortController()
+    pending.current = controller
+    const started = ++generation.current
+    setLoading(true); setError(null); setNotice(null); setDirectory(null)
+    const isCurrent = () => !controller.signal.aborted && started === generation.current && current.current === identity
+    try {
+      const response = await request<unknown>(path, { signal: controller.signal })
+      if (isCurrent()) setDirectory({ identity, value: decodeChannelMembers(response, scopeId.trim(), prefix) })
+    } catch (reason) {
+      if (isCurrent()) setError(reason instanceof Error ? reason.message : 'Members could not be searched.')
+    } finally {
+      if (pending.current === controller) pending.current = null
+      if (isCurrent()) setLoading(false)
+    }
+  }
+
+  async function add(user: ChannelDirectoryUser) {
+    if (!active || disabled || selection.current || current.current !== identity) return
+    const operation = {}
+    selection.current = operation
+    const started = generation.current
+    setAdding(true); setError(null); setNotice(null)
+    try {
+      await onSelect(user)
+      if (current.current === identity && started === generation.current)
+        setNotice(`Selected member ${user.nativeUserId}.`)
+    } catch (reason) {
+      if (current.current === identity && started === generation.current)
+        setError(reason instanceof Error ? reason.message : 'The member could not be added.')
+    } finally {
+      if (selection.current === operation) { selection.current = null; if (mounted.current) setAdding(false) }
+    }
+  }
+
+  const visible = directory?.identity === identity ? directory.value : null
+  if (!active) return null
+  return <section aria-labelledby={`${id}-title`} className={`${workspaceClasses.surface} channel-member-search`}>
+    <WorkspaceSurfaceHeader title="Find server members" titleId={`${id}-title`} headingLevel="h4"
+      description="Search a real username, display name, or nickname prefix. Choose the stable user ID to add; profile pictures are not loaded." />
+    <div className={workspaceClasses.toolbar}>
+      <label htmlFor={`${id}-query`}>Member name prefix</label>
+      <input id={`${id}-query`} value={query} maxLength={256} disabled={disabled}
+        aria-describedby={`${id}-help`} onChange={event => changeQuery(event.target.value)}
+        onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); void search() } }} />
+      <button type="button" disabled={disabled || loading || !accountId || !scopeId.trim() || !validChannelMemberQuery(query)}
+        onClick={() => { void search() }}>Search members</button>
+    </div>
+    <small id={`${id}-help`}>Enter a name prefix of 1–256 characters. Results are limited to 25 visible matching profiles.</small>
+    {loading && <p role="status">Searching members…</p>}
+    {error && <p className="error" role="alert">{error}</p>}
+    {notice && <p role="status">{notice}</p>}
+    {visible && <>
+      <p className="muted">Observed <time dateTime={visible.observedAt}>{new Date(visible.observedAt).toLocaleString()}</time></p>
+      {visible.users.length === 0 && <p role="status">No members matched this name prefix.</p>}
+      <ul className={workspaceClasses.list}>{visible.users.map(user => <li className={workspaceClasses.row} key={user.nativeUserId}>
+        <div><strong>{channelMemberLabel(user) || 'Profile name unavailable'}</strong> <code>{user.nativeUserId}</code>
+          {user.username && <small>Username: {user.username}</small>}
+          {user.nickname && <small>Nickname: {user.nickname}</small>}
+          {user.isBot && <small>Bot account</small>}</div>
+        <button type="button" aria-label={`Add member ${user.nativeUserId}`} disabled={disabled || adding || loading}
+          onClick={() => { void add(user) }}>Add</button>
+      </li>)}</ul>
+    </>}
+  </section>
+}

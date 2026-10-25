@@ -8,6 +8,7 @@ import { TextDecoder } from 'node:util'
 import { bindVoiceTransportEvents, createVoiceResourceOwner, loadHarnessVoiceEngine, observeVoiceInputFailure, playAndDrainVoiceResource } from './voice-engine.mjs'
 import { createMediaCaptureRuntime, loadNativeMediaReaders } from './media-capture.mjs'
 import { createVoiceContextPublisher, voiceTrackIdentity } from './voice-context.mjs'
+import { createDirectoryCommandRuntime } from './directory-discovery.mjs'
 import { createVoiceFrameReceiver } from './voice-receiver.mjs'
 import { createCheckedKeystore, createDurableFileKeystore, loginWithCanonicalKeystore } from './keystore.mjs'
 import {
@@ -86,6 +87,7 @@ let stopping = false
 let terminalFailure = false
 let inputStarted = false
 const sendQueue = createBoundedSerialQueue(64)
+const directoryQueue = createBoundedSerialQueue(4)
 const voiceQueue = createBoundedSerialQueue(16)
 const voiceStatusQueue = createBoundedSerialQueue(16)
 const playbackStatusQueue = createBoundedSerialQueue(16)
@@ -112,6 +114,8 @@ let mediaCaptureLoading = null
 let configureForumTargets = null
 let bindingRuntime = null
 let voiceRuntime = null
+let directoryRuntime = null
+let directoryEpoch = { ready: false }
 let voiceContext = null
 let voiceContextReceiving = false
 let voiceContextEpoch = {}
@@ -4845,9 +4849,11 @@ function shutdown(exitCode = 0) {
 
 function quiesce() {
   if (quiescing) return quiescing
+  directoryEpoch = { ready: false }
+  directoryRuntime?.close()
   const runtimes = [bindingRuntime, voiceRuntime, forumRuntime].filter(Boolean)
   for (const runtime of runtimes) runtime.stop()
-  for (const queue of [sendQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
+  for (const queue of [sendQueue, directoryQueue, voiceQueue, voiceStatusQueue, playbackStatusQueue]) queue.close()
   const activeClient = client
   mediaCommandRuntime?.close()
   invalidateMediaCaptures('Cloak account is shutting down.')
@@ -4858,7 +4864,7 @@ function quiesce() {
     // keystore through completion; queued work is explicitly not dispatched.
     const joined = await Promise.allSettled([
       ...runtimes.map(runtime => runtime.settled()),
-      sendQueue.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
+      sendQueue.settled(), directoryQueue.settled(), directoryRuntime?.settled(), voiceQueue.settled(), voiceStatusQueue.settled(), playbackStatusQueue.settled(),
       mediaCommandRuntime?.settled(),
     ])
     for (const result of joined) if (result.status === 'rejected') failures.push(result.reason)
@@ -4873,6 +4879,7 @@ function quiesce() {
     if (failures.length) throw new AggregateError(failures, 'Cloak shutdown did not complete cleanly.')
     bindingRuntime = null
     voiceRuntime = null
+    directoryRuntime = null
     voiceContext = null
     forumRuntime = null
     configureForumTargets = null
@@ -4929,6 +4936,11 @@ async function start(raw) {
     requiredPermissions: REQUIRED_PERMISSIONS,
   })
   client = activeClient
+  directoryRuntime = createDirectoryCommandRuntime(activeClient, {
+    enqueue: operation => directoryQueue.run(operation), getEpoch: () => directoryEpoch,
+    isCurrent: () => client === activeClient && !stopping && !terminalFailure,
+    emitResult: emit, serialize: serializeOutboundLine, errorText: safeError,
+  })
   bindingRuntime = createBindingRuntime(activeClient, {
     ingest: (message, recovered) => {
       if (recentMessages.has(message?.messageId)) return false
@@ -4997,6 +5009,7 @@ async function start(raw) {
   })
   activeClient.on('error', (reason) => emit({ type: 'error', error: safeError(reason) }))
   activeClient.on('reconnecting', ({ attempt, delayMs }) => {
+    directoryEpoch = { ready: false }
     invalidateVoiceContext()
     invalidateMediaCaptures('Cloak connection is reconnecting.')
     bindingRuntime?.disconnected()
@@ -5005,6 +5018,7 @@ async function start(raw) {
     emit({ type: 'lifecycle', status: 'reconnecting', attempt, delayMs })
   })
   activeClient.on('reconnected', () => {
+    directoryEpoch = { ready: !stopping && !terminalFailure }
     const hadMediaSession = voiceMedia !== null
     invalidateMediaCaptures('Cloak connection was replaced.')
     interruptVoicePlayback()
@@ -5021,6 +5035,7 @@ async function start(raw) {
     if (!stopping) resumeBindingAfterReconnect(bindingRuntime, emit, activeClient.resumedLastLogin === true)
   })
   activeClient.on('disconnect', (reason) => {
+    directoryEpoch = { ready: false }
     if (stopping || terminalFailure) return
     invalidateVoiceContext()
     invalidateMediaCaptures('Cloak connection disconnected.')
@@ -5531,6 +5546,7 @@ async function start(raw) {
   await publishRuntimePresence(activeClient, config.mode)
   activityReactionIds = resolveActivityReactionIds(await activeClient.fetchEmojis())
   bindingRuntime?.initialReady()
+  directoryEpoch = { ready: true }
   voiceRuntime?.initialReady()
   forumRuntime?.initialReady()
   emit(readyEnvelope(activeClient.user))
@@ -5585,6 +5601,10 @@ if (process.argv[1] && fileURLToPath(import.meta.url) === resolve(process.argv[1
         type: 'typing_result', indicatorId: safeCorrelationId(value?.indicatorId),
         succeeded: false, error: safeError(reason),
       }))
+    } else if (value?.type === 'directory_channels' || value?.type === 'directory_users') {
+      if (directoryRuntime) void directoryRuntime.handle(value)
+      else emit({ type: 'directory_result', operationId: safeCorrelationId(value?.operationId), succeeded: false,
+        retryable: true, error: 'Cloak directory discovery is unavailable until the account is ready.' })
     } else if (value?.type === 'channel_resolve') {
       void sendQueue.run(() => handleChannelResolve(value)).catch((reason) => emit({
         type: 'channel_result', operationId: safeCorrelationId(value?.operationId),

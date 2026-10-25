@@ -177,10 +177,11 @@ try {
   const origin = 'http://127.0.0.1:' + server.httpServer.address().port
   const lazyChunk = /\/assets\/(xterm|SettingsPanel|CronJobsView|HelpView|SkillLibraryView|MemoryWikiPanel|SkillModeSettings)-/
   const indexHtml = await fs.readFile(path.join(output, 'index.html'), 'utf8')
+  const bindingsOnly = process.env.HARNESS_TEST_SHELL_SCOPE === 'bindings'
 
   async function open({ agents = [{ id: agentA, ownerUserId: 'fixture-user', name: 'Alpha agent', systemPrompt: '' },
     { id: agentB, ownerUserId: 'fixture-user', name: 'Beta agent', systemPrompt: '' }], viewport = { width: 1400, height: 1000 },
-  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null, providerSignIns = null } = {}) {
+  storage = null, clock = false, providers = [], plugins = null, deviceSignIn = null, providerSignIns = null, channels = null } = {}) {
     const context = await browser.newContext({ viewport, locale: 'en-US' })
     const page = await context.newPage(); page.setDefaultTimeout(15000)
     const state = { requests: [], errors: [], hold: new Map(), abort: new Set(), maintenanceFails: false, requeued: 0,
@@ -199,6 +200,8 @@ try {
         ? { value: { error: 'Controlled call details failure' }, status: 503 }
         : { value: state.callDetailsOverrides.get(callMatch[1]) ?? callDetails[callMatch[1]], status: 200 }
         : null // Capture a held read's response before fixture state changes.
+      const participantRead = channels && /\/voice\/participants$/.test(p)
+        ? structuredClone(channels.voice.status === 'connected' ? channels.roster : { context: null }) : null
       const providersResponse = p === '/api/providers' && request.method() === 'GET'
         ? { value: state.providersFail ? { error: 'Controlled registry refresh failure' } : JSON.parse(JSON.stringify(providers)),
           status: state.providersFail ? 503 : 200 }
@@ -267,6 +270,14 @@ try {
       const conversationMatch = /^\/api\/conversations\/([^/]+)\/(.+)$/.exec(p)
       if (conversationMatch) {
         const [, id, tail] = conversationMatch
+        if (channels && tail === 'provider-selection' && request.method() === 'PUT') {
+          const body = request.postDataJSON()
+          channels.chatModels[id] = body.model
+          channels.bindings = channels.bindings.map(binding => binding.conversationId === id
+            ? { ...binding, providerId: body.providerId, selectedModel: body.model, reasoningEffort: body.reasoningEffort } : binding)
+          return json({ ...conversation(id, agentA, 'Alpha conversation'), providerId: body.providerId,
+            selectedModel: body.model, reasoningEffort: body.reasoningEffort })
+        }
         if (tail === 'messages') return json(messages[id] ?? [])
         if (tail === 'runs') return json(runs[id] ?? [])
         if (tail === 'compactions') return json([])
@@ -313,7 +324,8 @@ try {
         agents = agents.filter((agent) => agent.id !== agentMatch[1])
         return route.fulfill({ status: 204 })
       }
-      if (p === `/api/agents/${agentA}/conversations`) return json([conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')])
+      if (p === `/api/agents/${agentA}/conversations`) return json([conversation(alpha, agentA, 'Alpha conversation'), conversation(empty, agentA, 'Empty conversation')]
+        .map(value => channels?.chatModels[value.id] ? { ...value, selectedModel: channels.chatModels[value.id] } : value))
       if (p === `/api/agents/${agentB}/conversations`) return json([conversation(beta, agentB, 'Beta conversation')])
       if (p === `/api/agents/${agentC}/conversations`) return json([])
       if (/\/memory-wiki\/maintenance$/.test(p)) return state.maintenanceFails ? json({ error: 'Controlled status failure' }, 503) : json(maintenance)
@@ -328,8 +340,8 @@ try {
       if (p === '/api/provider-plugins') return json(plugins ?? [{ type: 'codex', displayName: 'Codex', capabilities: 0, capabilityNames: [],
         supportedPurposes: ['chat'], configurationFields: [] }])
       if (p === '/api/providers/provider-a/models') return json({ providerId: 'provider-a', providerType: 'codex', availability: 'available',
-        error: null, models: [{ id: 'fixture-model', name: null, displayName: null, description: null, contextMaximum: 262144,
-          supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: true }] })
+        error: null, models: (channels ? ['fixture-model', 'secondary-model'] : ['fixture-model']).map(id => ({ id, name: null, displayName: null, description: null, contextMaximum: 262144,
+          supportedReasoningEfforts: null, defaultReasoningEffort: null, inputModalities: ['text'], isDefault: id === 'fixture-model' })) })
       if (p === '/api/health/live') return json({ status: 'live' })
       if (p === '/api/health/ready') return json({ status: 'ready', database: 'ready' })
       if (p === '/api/me') return json({ id: 'fixture-user', displayName: 'Fixture user' })
@@ -341,6 +353,79 @@ try {
         compactionPromptCaching: true, memoryPromptCaching: true, skillLearningPromptCaching: true, revision: 7 })
       if (p === '/api/goal-ledger/status') return json({ mode: 'disabled', observes: false, activeForAll: false, canaryConversationCount: 0,
         canaryOwnerCount: 0, providerConfigured: true, providerEligible: true, providerId: 'observer', providerName: 'Observer', providerModel: 'fixture-model' })
+      if (channels) {
+        if (p === '/api/channel-plugins') return json(channels.plugins)
+        if (p === '/api/channel-accounts' && request.method() === 'POST') {
+          const created = { ...channels.accounts[0], id: uuid(806), ...request.postDataJSON(), enabled: false,
+            authenticationState: 'unconfigured', revision: 1, bindingCount: 0 }
+          channels.accounts.push(created)
+          return json(created, 201)
+        }
+        if (p === '/api/channel-accounts') return json(channels.accounts)
+        const account = channels.accounts.find((item) => p.startsWith(`/api/channel-accounts/${item.id}/`))
+        if (account && p === `/api/channel-accounts/${account.id}/directory`) {
+          channels.directoryReads++
+          return json({ scopeId: url.searchParams.get('scopeId'), observedAt: stamp(2), channels: channels.directory }).catch(() => {})
+        }
+        if (account && p === `/api/channel-accounts/${account.id}/directory/users`) {
+          const query = url.searchParams.get('query') ?? '', prefix = query.toLowerCase()
+          channels.memberReads.push({ scopeId: url.searchParams.get('scopeId'), query, channelId: url.searchParams.get('channelId') })
+          return json({ scopeId: url.searchParams.get('scopeId'), query, observedAt: stamp(2), matchPolicy: 'prefix',
+            users: channels.users.filter(user => [user.username, user.displayName, user.nickname]
+              .some(name => typeof name === 'string' && name.toLowerCase().startsWith(prefix))).slice(0, 25) }).catch(() => {})
+        }
+        if (account && p.endsWith('/authentication')) {
+          channels.authReads++
+          return json({ accountId: account.id, authenticated: account.authenticationState === 'authenticated', state: account.authenticationState,
+            displayName: null, enabled: account.enabled, revision: account.revision })
+        }
+        if (account && p.endsWith('/runtime')) return json({ accountId: account.id, status: 'ready', botId: null,
+          botDisplayName: 'Fixture bot', lastError: null, connectedAt: null, updatedAt: null,
+          pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0, indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 })
+        if (p === '/api/channel-bindings' && request.method() === 'GET') return json(channels.bindings)
+        const access = /^\/api\/channel-bindings\/([^/]+)\/allowed-users$/.exec(p)
+        if (access && request.method() === 'PUT') {
+          const body = request.postDataJSON(), binding = channels.bindings.find(item => item.id === access[1])
+          channels.accessWrites.push({ bindingId: access[1], body })
+          if (channels.accessConflict || body.expectedRevision !== binding.revision)
+            return json({ error: 'Binding revision conflict. Refresh before changing access.' }, 409)
+          if (Object.keys(body).sort().join(',') !== 'allowedUsers,expectedRevision')
+            return json({ error: 'Access writes may only contain the ACL and its expected revision.' }, 400)
+          const saved = { ...binding, revision: binding.revision + 1,
+            allowedUsers: body.allowedUsers.map((user, index) => ({ ...user,
+              id: binding.allowedUsers.find(old => old.nativeUserId === user.nativeUserId)?.id ?? uuid(850 + index),
+              createdAt: stamp(0), updatedAt: stamp(1) })) }
+          channels.bindings = channels.bindings.map(item => item.id === saved.id ? saved : item)
+          return json(saved)
+        }
+        if (participantRead) return json(participantRead).catch(() => {})
+        const match = /^\/api\/channel-bindings(?:\/([^/]+)(?:\/(voice)(?:\/(join|leave))?)?)?$/.exec(p)
+        if (match && request.method() === 'GET' && match[2]) { channels.voiceReads++; return json(channels.voice) }
+        if (match && request.method() === 'POST' && match[3]) {
+          const joined = match[3] === 'join', binding = channels.bindings.find(item => item.id === match[1])
+          channels.voice = { status: joined ? 'connected' : 'disconnected', scopeId: joined ? binding.nativeScopeId : null,
+            conversationId: joined ? binding.nativeConversationId : null, joinedAt: joined ? stamp(1) : null,
+            participants: joined ? channels.roster.context?.participants.map(({ displayName, ...user }) => user) ?? [] : [],
+            mediaReady: joined, mediaState: joined ? 'duplexReady' : 'disconnected', canListen: joined, canSpeak: joined }
+          return json(channels.voice)
+        }
+        if (match && request.method() === 'DELETE') {
+          channels.bindings = channels.bindings.filter((binding) => binding.id !== match[1])
+          return route.fulfill({ status: 204 })
+        }
+        if (match && ['POST', 'PUT'].includes(request.method())) {
+          const body = request.postDataJSON(), previous = channels.bindings.find((binding) => binding.id === match[1]) ?? channels.bindings[0]
+          const owner = channels.accounts.find(item => item.id === body.accountId)
+          channels.writes.push({ method: request.method(), body })
+          const saved = { ...previous, ...body, id: match[1] ?? uuid(805), accountName: owner.name,
+            agentName: agents.find(agent => agent.id === body.agentId)?.name, selectedModel: body.model,
+            revision: (body.expectedRevision ?? 0) + 1,
+            allowedUsers: body.allowedUsers.map((user, index) => ({ ...user, id: uuid(850 + index), createdAt: stamp(0), updatedAt: stamp(0) })) }
+          if (match[1]) channels.bindings = channels.bindings.map(binding => binding.id === saved.id ? saved : binding)
+          else channels.bindings.push(saved)
+          return json(saved)
+        }
+      }
       if (['/api/channel-plugins', '/api/channel-accounts', '/api/channel-bindings'].includes(p)) return json([])
       if (p === '/api/push/configuration') return json({ available: false, publicKey: null, reminderSeconds: 900, secureContextRequired: true })
       if (p === '/api/notifications/state') return json({ pendingQuestions: [] })
@@ -360,6 +445,7 @@ try {
     return { context, page, state, gate, counts, delta, requested }
   }
 
+  if (!bindingsOnly) {
   {
     const { context, page, state, gate, counts, delta, requested } = await open()
     await page.goto(origin)
@@ -1811,6 +1897,361 @@ try {
     await context.close()
   }
 
+  }
+  const channelFixture = () => {
+    const field = (label) => ({ label, helpText: label + ' help', placeholder: null, required: true })
+    const account = { id: uuid(800), name: 'Community bot', type: 'cloak', configuration: {}, authenticationState: 'authenticated',
+      authenticationDisplayName: null, voiceFollowTargetUserId: null, enabled: true, revision: 7, createdAt: stamp(0), updatedAt: stamp(0), bindingCount: 2 }
+    const binding = { id: uuid(801), accountId: account.id, accountName: account.name, channelType: account.type,
+      agentId: agentA, agentName: 'Alpha agent', conversationId: alpha, providerId: 'provider-a', providerName: 'Fixture provider',
+      selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Text room', conversationKind: 'group', nativeScopeId: 'server',
+      nativeConversationId: 'text-room', nativeThreadId: null, routingMode: 'single', channelMode: 'text', requireAgentName: false,
+      showThinking: true, showTokenUsage: true, enabled: true, nativeAvailable: true, nativeAvailabilityReason: null,
+      nativeObservedAt: null, revision: 3, createdAt: stamp(0), updatedAt: stamp(0),
+      allowedUsers: [{ id: uuid(850), nativeUserId: 'speaker', displayName: 'Speaker', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) },
+        { id: uuid(851), nativeUserId: 'outside-disabled', displayName: 'Outside disabled', enabled: false, createdAt: stamp(0), updatedAt: stamp(0) },
+        { id: uuid(852), nativeUserId: 'outside-enabled', displayName: 'Outside enabled', enabled: true, createdAt: stamp(0), updatedAt: stamp(0) }] }
+    const person = (nativeUserId, displayName) => ({ nativeUserId, displayName, muted: false, deafened: false,
+      serverMuted: false, serverDeafened: false, reconnecting: false })
+    const entry = (nativeConversationId, name, kind, nativeType, canBind = true) => ({ nativeConversationId, name, kind, nativeType,
+      parentId: null, canBind, availabilityNote: canBind ? null : 'This native channel type cannot be bound.' })
+    return { plugins: [{ type: account.type, displayName: 'Cloak',
+      capabilityNames: ['authentication', 'inboundText', 'inboundGroupMessages', 'inboundThreads', 'voiceControl'],
+      configurationFields: [{ key: 'token', label: 'Access token', kind: 'secret', required: true, helpText: 'Write-only fixture credential', minimum: null, maximum: null, maximumLength: 100 }],
+      bindingPresentation: { helpText: 'Exact routing', displayName: field('Display name'), allowedUsers: field('Allowed users'), direct: null,
+        group: { label: 'Channel', helpText: 'Channel routing', conversationId: field('Channel ID'), scopeId: field('Server ID'), threadId: null,
+          subconversations: { label: 'Forum', helpText: 'One conversation per native forum child.' } }, discoverTopology: false } }],
+      accounts: [account, { ...account, id: uuid(807), name: 'Second bot', bindingCount: 0 }],
+      bindings: [binding, { ...binding, id: uuid(802), displayName: 'Voice room', channelMode: 'voice', nativeConversationId: 'voice-room', requireAgentName: true }],
+      voice: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null, participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false },
+      roster: { context: { sessionId: uuid(900), scopeId: 'server', conversationId: 'voice-room', joinedAt: stamp(1), observedAt: stamp(2),
+        participants: [person('speaker', 'Speaker'), person('guest', 'Guest')] } },
+      directory: [...Array.from({ length: 205 }, (_, index) => entry('archive-' + index, 'Archive room ' + index, 'text', 0)),
+        entry('new-room', 'Native new room', 'text', 0), entry('lounge-voice', 'Native voice lounge', 'voice', 1),
+        entry('forum', 'Native forum', 'forum', 4), entry('category', 'Native unsupported space', 'unsupported', 777, false),
+        entry('calendar', 'Native calendar', 'unsupported', 2, false)],
+      users: [{ nativeUserId: 'native-alice', username: 'alice', displayName: 'Alice', nickname: 'Ali', isBot: false,
+        avatarUrl: 'https://avatars.invalid/alice.png' },
+        { nativeUserId: 'native-bob', username: 'bob', displayName: 'Bob', nickname: null, isBot: false, avatarUrl: null }],
+      authReads: 0, voiceReads: 0, directoryReads: 0, memberReads: [], accessWrites: [], accessConflict: false, chatModels: {}, writes: [] }
+  }
+
+  {
+    const channels = channelFixture()
+    const { context, page, state, gate } = await open({ channels, providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
+    const selectBinding = async (name) => {
+      await page.getByRole('complementary', { name: 'Binding directory', exact: true }).getByRole('button', { name: new RegExp('^' + name) }).click()
+    }
+    await page.goto(origin)
+    await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+    await page.locator('#message').fill('Keep Chat draft')
+    await check('Channel Bindings sits between Skill Library and Settings and owns routing controls exclusively', async () => {
+      const labels = await page.locator('.primary-navigation button').allTextContents()
+      assert.equal(labels[labels.indexOf('Skill Library') + 1], 'Channel Bindings')
+      assert.equal(labels[labels.indexOf('Channel Bindings') + 1], 'Settings')
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      const authenticated = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/channel-accounts/${uuid(800)}/authentication`)
+      await page.getByRole('button', { name: 'Channels', exact: true }).click()
+      await authenticated
+      await page.getByRole('heading', { name: 'Authentication', exact: true }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Add binding', exact: true }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Bindings for Community bot', exact: true }).count(), 0)
+      await page.getByLabel('Access token *', { exact: true }).fill('synthetic-secret')
+      const authReads = channels.authReads
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await selectBinding('Text room')
+      await page.getByRole('button', { name: 'Edit Text room', exact: true }).waitFor()
+      assert.equal(new URL(page.url()).hash, '#/channel-bindings')
+      assert.equal(await page.getByRole('heading', { name: 'Authentication', exact: true }).count(), 0)
+      assert.equal(await page.locator('#channel-account-toggle').count(), 0)
+      assert.equal(channels.authReads, authReads)
+      assert.equal(await page.locator('.configuration-workspaces').count(), 1)
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      assert.equal(await page.getByLabel('Access token *', { exact: true }).inputValue(), '')
+      assert.equal(await page.getByRole('heading', { name: 'Adapter runtime', exact: true }).count(), 1)
+    })
+    await check('binding drafts and held revisioned saves survive page changes without duplicate mutations', async () => {
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await selectBinding('Text room')
+      await page.getByRole('button', { name: 'Edit Text room', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('Edited room')
+      await page.getByRole('button', { name: 'Chat', exact: true }).click()
+      assert.equal(await page.locator('#message').inputValue(), 'Keep Chat draft')
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'Edited room')
+      const release = gate(new RegExp(`/api/channel-bindings/${uuid(801)}$`))
+      try {
+        const pending = page.waitForRequest((request) => request.method() === 'PUT' && new URL(request.url()).pathname === `/api/channel-bindings/${uuid(801)}`)
+        await page.getByRole('button', { name: 'Save binding', exact: true }).click()
+        await pending
+        await page.getByRole('button', { name: 'Settings', exact: true }).click()
+        const saved = page.waitForResponse((response) => response.request().method() === 'PUT' && new URL(response.url()).pathname === `/api/channel-bindings/${uuid(801)}`)
+        release(); await (await saved).finished()
+        await page.getByRole('status').filter({ hasText: 'Channel binding updated.' }).waitFor()
+        await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+        await page.getByRole('button', { name: 'Edit Edited room', exact: true }).waitFor()
+        assert.equal(channels.writes.length, 1)
+        assert.equal(channels.writes[0].body.expectedRevision, 3)
+        assert.equal(channels.writes[0].body.allowedUsers.find(user => user.nativeUserId === 'speaker').enabled, true)
+        assert.equal(channels.writes[0].body.allowedUsers.find(user => user.nativeUserId === 'outside-disabled').enabled, false)
+        assert.equal(await page.locator('#channel-binding-panel').isVisible(), false)
+      } finally { release() }
+    })
+    await check('new binding drafts retain their selected account across refresh and page changes', async () => {
+      const creates = state.requests.filter(request => request.method === 'POST' && request.path === '/api/channel-bindings').length
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await page.getByLabel('Channel account', { exact: true }).selectOption(uuid(807))
+      await page.getByLabel('Display name', { exact: true }).fill('Cross-account draft')
+      await page.getByLabel('Server ID', { exact: true }).fill('second-server')
+      await page.getByLabel('Channel ID', { exact: true }).fill('second-channel')
+      await page.getByLabel('Allowed users', { exact: true }).fill('second-user')
+      await page.getByRole('button', { name: 'Refresh bindings', exact: true }).click()
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), uuid(807))
+      assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'Cross-account draft')
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      assert.equal(await page.getByLabel('Channel account', { exact: true }).inputValue(), uuid(807))
+      assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'Cross-account draft')
+      assert.equal(await page.getByLabel('Server ID', { exact: true }).inputValue(), 'second-server')
+      assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), 'second-channel')
+      assert.equal(await page.getByLabel('Allowed users', { exact: true }).inputValue(), 'second-user')
+      assert.equal(state.requests.filter(request => request.method === 'POST' && request.path === '/api/channel-bindings').length, creates)
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+      await selectBinding('Edited room')
+    })
+    await check('native directory and member discovery supplement manual fields and create the selected binding', async () => {
+      await page.getByRole('button', { name: 'Add binding', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('New room')
+      await page.getByLabel('Server ID', { exact: true }).fill('server')
+      const directory = page.locator('.channel-directory-picker')
+      await directory.getByRole('button', { name: 'Load channels', exact: true }).click()
+      await directory.getByText('Showing 200 of 210 matching channels · 210 total.', { exact: true }).waitFor()
+      assert.equal(await directory.getByRole('button', { name: /^Select channel / }).count(), 200)
+      await directory.getByRole('button', { name: 'Show more channels', exact: true }).click()
+      assert.equal(await directory.getByRole('button', { name: 'Select channel category', exact: true }).isDisabled(), true)
+      assert.equal(await directory.getByRole('button', { name: 'Select channel calendar', exact: true }).isDisabled(), true)
+      await directory.getByLabel('Channel type', { exact: true }).selectOption('voice')
+      await directory.getByRole('button', { name: 'Select channel lounge-voice', exact: true }).click()
+      assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), 'lounge-voice')
+      assert.equal(await page.getByLabel('Channel format', { exact: true }).inputValue(), 'voice')
+      await directory.getByLabel('Channel type', { exact: true }).selectOption('text')
+      await directory.getByLabel('Filter channel names or IDs', { exact: true }).fill('Native new room')
+      await directory.getByRole('button', { name: 'Select channel new-room', exact: true }).click()
+      assert.equal(await page.getByLabel('Channel ID', { exact: true }).inputValue(), 'new-room')
+      assert.equal(await page.getByLabel('Channel format', { exact: true }).inputValue(), 'text')
+      const memberSearch = page.locator('.channel-binding-form .channel-member-search')
+      await memberSearch.getByLabel('Member name prefix', { exact: true }).fill('Ali')
+      await memberSearch.getByRole('button', { name: 'Search members', exact: true }).click()
+      await memberSearch.getByRole('button', { name: 'Add member native-alice', exact: true }).click()
+      assert.equal(await page.getByLabel('Allowed users', { exact: true }).inputValue(), 'native-alice | Ali')
+      await page.getByLabel('Allowed users', { exact: true }).fill('native-alice | Ali\nmanual-user')
+      assert.deepEqual(channels.memberReads.at(-1), { scopeId: 'server', query: 'Ali', channelId: 'new-room' })
+      try {
+        await Promise.all([
+          page.waitForRequest(request => request.method() === 'POST' && new URL(request.url()).pathname === '/api/channel-bindings', { timeout: 5000 }),
+          page.waitForResponse(response => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/channel-bindings', { timeout: 5000 }),
+          page.getByRole('button', { name: 'Create binding', exact: true }).click(),
+        ])
+        await page.getByRole('button', { name: 'Edit New room', exact: true }).waitFor()
+      } catch (error) {
+        const invalid = await page.locator('.channel-binding-form').evaluateAll(forms => forms.flatMap(form => [...form.querySelectorAll(':invalid')]
+          .map(field => ({ label: field.getAttribute('aria-label') || field.id || field.name, value: field.value, message: field.validationMessage }))))
+        throw new Error(`${error.message}\nCreate diagnostics: ${JSON.stringify({ invalid, errors: state.errors,
+          alerts: await page.getByRole('alert').allTextContents(), writes: channels.writes })}`)
+      }
+      assert.equal(channels.writes.at(-1).body.expectedRevision, null)
+      assert.equal(channels.writes.at(-1).body.allowedUsers[0].nativeUserId, 'native-alice')
+      assert.equal(channels.writes.at(-1).body.allowedUsers[1].nativeUserId, 'manual-user')
+    })
+    await check('dedicated binding page retains voice, removal, open-chat and navigation actions for the selected row', async () => {
+      await selectBinding('Voice room')
+      await page.getByRole('button', { name: 'Join voice', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Joined the voice channel.' }).waitFor()
+      await page.getByRole('button', { name: 'Leave voice', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Left the voice channel.' }).waitFor()
+      await selectBinding('New room')
+      await page.getByRole('button', { name: 'Remove New room', exact: true }).click()
+      await page.getByRole('button', { name: 'Confirm remove', exact: true }).click()
+      await page.getByRole('button', { name: 'Edit New room', exact: true }).waitFor({ state: 'detached' })
+      await selectBinding('Edited room')
+      await page.getByRole('button', { name: 'Open chat for Edited room', exact: true }).click()
+      await page.getByRole('heading', { name: 'Alpha conversation' }).waitFor()
+      assert.equal(await page.locator('#message').inputValue(), 'Keep Chat draft')
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await page.goBack(); await page.locator('[data-view="chat"]').waitFor()
+      await page.goForward(); await page.locator('[data-view="channel-bindings"]').waitFor()
+      await page.reload()
+      await selectBinding('Edited room')
+      await page.getByRole('button', { name: 'Edit Edited room', exact: true }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Channel Bindings', exact: true }).getAttribute('aria-current'), 'page')
+      assert.deepEqual(state.errors, [])
+    })
+    await check('current voice users change through ACL-only revisioned writes while an independent Chat model remains current', async () => {
+      await selectBinding('Voice room')
+      const before = structuredClone(channels.bindings.find(binding => binding.id === uuid(802)))
+      await page.getByRole('button', { name: 'Open voice transcript for Voice room', exact: true }).click()
+      const model = page.locator('#conversation-model')
+      await model.waitFor()
+      const savedModel = page.waitForResponse(response => response.request().method() === 'PUT'
+        && new URL(response.url()).pathname === `/api/conversations/${alpha}/provider-selection`)
+      await model.selectOption('secondary-model'); await savedModel
+      assert.equal(await model.inputValue(), 'secondary-model')
+      assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).revision, before.revision)
+      await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+      await selectBinding('Voice room')
+      await page.getByRole('button', { name: 'Join voice', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Joined the voice channel.' }).waitFor()
+      await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+      const guest = page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true })
+      await guest.waitFor()
+      assert.equal(await guest.isChecked(), false)
+      assert.equal(await page.getByRole('list', { name: 'Current voice participants', exact: true }).getByRole('listitem').count(), 2)
+      const fullWrites = channels.writes.length
+      const response = page.waitForResponse(value => value.request().method() === 'PUT'
+        && new URL(value.url()).pathname === `/api/channel-bindings/${uuid(802)}/allowed-users`)
+      await guest.click(); await response
+      await page.getByRole('status').filter({ hasText: 'Binding access updated.' }).waitFor()
+      assert.equal(await guest.isChecked(), true)
+      const attempted = channels.accessWrites.at(-1)
+      assert.deepEqual(Object.keys(attempted.body).sort(), ['allowedUsers', 'expectedRevision'])
+      assert.equal(attempted.body.expectedRevision, before.revision)
+      assert.deepEqual(attempted.body.allowedUsers.find(user => user.nativeUserId === 'outside-disabled'),
+        { nativeUserId: 'outside-disabled', displayName: 'Outside disabled', enabled: false })
+      assert.equal(attempted.body.allowedUsers.find(user => user.nativeUserId === 'outside-enabled').enabled, true)
+      const after = channels.bindings.find(binding => binding.id === uuid(802))
+      assert.equal(after.allowedUsers.find(user => user.nativeUserId === 'guest').enabled, true)
+      assert.equal(after.selectedModel, 'secondary-model')
+      for (const field of ['displayName', 'nativeScopeId', 'nativeConversationId', 'routingMode', 'channelMode']) assert.equal(after[field], before[field])
+      assert.equal(channels.writes.length, fullWrites)
+    })
+    await check('a failed member access write reports the conflict without a false selection receipt or retry', async () => {
+      const search = page.locator('.binding-access-panel .channel-member-search')
+      await search.getByLabel('Member name prefix', { exact: true }).fill('Bob')
+      await search.getByRole('button', { name: 'Search members', exact: true }).click()
+      await search.getByRole('button', { name: 'Add member native-bob', exact: true }).waitFor()
+      const writes = channels.accessWrites.length
+      channels.accessConflict = true
+      try {
+        const rejected = page.waitForResponse(response => response.request().method() === 'PUT'
+          && new URL(response.url()).pathname === `/api/channel-bindings/${uuid(802)}/allowed-users`)
+        await search.getByRole('button', { name: 'Add member native-bob', exact: true }).click()
+        assert.equal((await rejected).status(), 409)
+        await page.locator('.workspace-feedback.error').filter({ hasText: 'Binding revision conflict.' }).waitFor()
+        await page.locator('.binding-access-panel').getByRole('alert').filter({ hasText: 'Access update was not confirmed.' }).waitFor()
+        assert.equal(await search.getByRole('status').filter({ hasText: 'Selected member native-bob.' }).count(), 0)
+        await page.waitForTimeout(150)
+        assert.equal(channels.accessWrites.length, writes + 1)
+        assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).allowedUsers.some(user => user.nativeUserId === 'native-bob'), false)
+      } finally { channels.accessConflict = false }
+    })
+    await check('full manual binding edits disable live access writes until the edit is saved or cancelled', async () => {
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+      const writes = channels.accessWrites.length
+      assert.equal(await page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true }).isDisabled(), true)
+      assert.equal(await page.locator('.binding-access-panel').getByRole('checkbox', { name: 'Allow Speaker', exact: true }).isDisabled(), true)
+      const users = page.getByLabel('Allowed speakers', { exact: true })
+      await users.fill((await users.inputValue()) + '\ndraft-only')
+      assert.equal(channels.bindings.find(binding => binding.id === uuid(802)).allowedUsers.some(user => user.nativeUserId === 'draft-only'), false)
+      assert.equal(channels.accessWrites.length, writes)
+      await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+      assert.equal(await page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true }).isEnabled(), true)
+    })
+    await check('off-room and late voice rosters cannot expose another binding participant selector', async () => {
+      const correct = structuredClone(channels.roster)
+      channels.roster = { context: { ...correct.context, conversationId: 'another-room' } }
+      await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+      await page.getByRole('status').filter({ hasText: 'Live participants unavailable: Voice participants do not match this binding.' }).waitFor()
+      assert.equal(await page.getByRole('checkbox', { name: /^Allow voice participant / }).count(), 0)
+      channels.roster = correct
+      await page.getByRole('button', { name: 'Refresh participants', exact: true }).click()
+      await page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true }).waitFor()
+      channels.roster = { context: { ...correct.context, participants: [{ ...correct.context.participants[0], nativeUserId: 'late-user', displayName: 'Late stale user' }] } }
+      const release = gate(new RegExp(`/api/channel-bindings/${uuid(802)}/voice/participants$`))
+      const writes = channels.accessWrites.length
+      try {
+        const pending = page.waitForRequest(request => new URL(request.url()).pathname === `/api/channel-bindings/${uuid(802)}/voice/participants`)
+        await page.getByRole('button', { name: 'Refresh participants', exact: true }).click(); await pending
+        await selectBinding('Edited room')
+        release(); await page.waitForTimeout(150)
+        assert.equal(await page.getByRole('checkbox', { name: 'Allow voice participant Late stale user', exact: true }).count(), 0)
+        assert.equal(await page.getByRole('checkbox', { name: /^Allow voice participant / }).count(), 0)
+        assert.equal(channels.accessWrites.length, writes)
+      } finally { release(); channels.roster = correct }
+    })
+    await check('a delayed account creation cannot close a newer provider draft after leaving account settings', async () => {
+      await page.getByRole('button', { name: 'Settings', exact: true }).click()
+      await page.locator('#channel-account-toggle').click()
+      await page.locator('#channel-account-name').fill('Created account')
+      const release = gate(/^\/api\/channel-accounts$/)
+      try {
+        const pending = page.waitForRequest((request) => request.method() === 'POST' && new URL(request.url()).pathname === '/api/channel-accounts')
+        await page.getByRole('button', { name: 'Create account', exact: true }).click(); await pending
+        await page.getByRole('button', { name: 'Channel Bindings', exact: true }).click()
+        await page.getByRole('button', { name: 'Settings', exact: true }).click()
+        await page.getByRole('button', { name: 'Providers', exact: true }).click()
+        await page.getByRole('button', { name: /Add provider/ }).click()
+        await page.locator('#provider-name').fill('New provider draft')
+        const saved = page.waitForResponse((response) => response.request().method() === 'POST' && new URL(response.url()).pathname === '/api/channel-accounts')
+        release(); await (await saved).finished()
+        await page.waitForTimeout(100)
+        assert.equal(await page.locator('#provider-name').inputValue(), 'New provider draft')
+        assert.deepEqual(state.errors, [])
+      } finally { release() }
+    })
+    await context.close()
+  }
+
+  {
+    const channels = channelFixture()
+    channels.accounts.push(...Array.from({ length: 6 }, (_, index) => ({ ...channels.accounts[0], id: uuid(810 + index), name: 'Community account ' + index, bindingCount: 1 })))
+    channels.bindings.push(...Array.from({ length: 6 }, (_, index) => ({ ...channels.bindings[0], id: uuid(830 + index),
+      displayName: 'Overflow binding ' + index, accountId: uuid(810 + index), accountName: 'Community account ' + index,
+      nativeConversationId: 'overflow-' + index })))
+    const { context, page, state } = await open({ channels, viewport: { width: 360, height: 800 },
+      providers: [authenticationProvider('provider-a', 'Fixture provider', 'codex')] })
+    await page.goto(origin + '/#/channel-bindings')
+    await check('phone Channel Bindings keeps binding rows scrollable and binding forms within the page', async () => {
+      const rail = page.getByRole('complementary', { name: 'Binding directory', exact: true })
+      await rail.getByRole('button', { name: /^Overflow binding 5/ }).waitFor()
+      const dimensions = await rail.evaluate((element) => ({ height: element.clientHeight, scroll: element.scrollHeight, width: element.clientWidth }))
+      assert.ok(dimensions.height > 60 && dimensions.scroll > dimensions.height)
+      await rail.getByRole('button', { name: /^Overflow binding 5/ }).click()
+      assert.equal(new URL(page.url()).hash, '#/channel-bindings')
+      await page.getByRole('button', { name: 'Edit Overflow binding 5', exact: true }).waitFor()
+      await rail.getByRole('button', { name: /^Voice room/ }).click()
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+      assert.equal(await page.getByRole('checkbox', { name: 'Only respond when agent name is spoken', exact: true }).isChecked(), true)
+      assert.ok(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth))
+      await page.setViewportSize({ width: 1400, height: 1000 })
+      const accessBounds = await page.locator('.binding-access-panel').evaluate(element => {
+        const parent = element.parentElement, style = getComputedStyle(parent)
+        return { width: element.getBoundingClientRect().width,
+          available: parent.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight) }
+      })
+      assert.ok(Math.abs(accessBounds.width - accessBounds.available) <= 1, 'Access controls use the full detail row within one CSS pixel of rounding')
+      await page.setViewportSize({ width: 360, height: 800 })
+      if (process.env.HARNESS_TEST_SCREENSHOT_DIR) {
+        await fs.mkdir(process.env.HARNESS_TEST_SCREENSHOT_DIR, { recursive: true })
+        await page.getByRole('button', { name: 'Cancel', exact: true }).click()
+        await page.getByRole('button', { name: 'Join voice', exact: true }).click()
+        await page.getByRole('status').filter({ hasText: 'Joined the voice channel.' }).waitFor()
+        await page.getByRole('checkbox', { name: 'Allow voice participant Guest', exact: true }).waitFor()
+        await page.locator('.primary-navigation [aria-current="page"]').scrollIntoViewIfNeeded()
+        await page.locator('[data-view="channel-bindings"]').evaluate(element => { element.scrollTop = 0 })
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'bindings-phone.png') })
+        await page.locator('.binding-voice-roster').scrollIntoViewIfNeeded()
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'bindings-phone-users.png') })
+        await page.setViewportSize({ width: 1400, height: 1000 })
+        await page.locator('[data-view="channel-bindings"]').evaluate(element => { element.scrollTop = 0 })
+        await page.locator('.binding-access-panel').scrollIntoViewIfNeeded()
+        await page.screenshot({ path: path.join(process.env.HARNESS_TEST_SCREENSHOT_DIR, 'bindings-desktop.png') })
+      }
+      assert.deepEqual(state.errors, [])
+    })
+    await context.close()
+  }
+
+  if (!bindingsOnly) {
   {
     const { context, page, state, gate, requested } = await open()
     const releaseAgents = gate(/^\/api\/agents$/)
@@ -2063,6 +2504,7 @@ try {
     })
     await context.close()
   }
+  }
 } catch (error) {
   failures.push({ name: 'harness', error: error.stack ?? String(error) })
 } finally {
@@ -2073,7 +2515,8 @@ try {
 }
 const sources = Object.fromEntries(await Promise.all(['web/src/App.tsx', 'web/src/ChatWorkspace.tsx', 'web/src/ConversationRail.tsx', 'web/src/AgentsWorkspace.tsx', 'web/src/styles.css', 'web/vite.config.ts',
   'web/src/AppPrimitives.tsx', 'web/src/ToolCallDetails.tsx', 'web/src/toolCallDetails.ts',
-  'web/src/SettingsPanel.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/providerAuth.ts', 'web/src/appApi.ts',
+  'web/src/SettingsPanel.tsx', 'web/src/SettingsWorkspace.tsx', 'web/src/ChannelsView.tsx', 'web/src/ChannelBindingsPanel.tsx', 'web/src/viewArchitecture.ts', 'web/src/providerAuth.ts', 'web/src/appApi.ts',
+  'web/src/channelDiscovery.ts', 'web/src/ChannelDirectoryPicker.tsx', 'web/src/ChannelMemberSearch.tsx', 'web/src/BindingAccessPanel.tsx', 'web/src/channelBindingAccess.ts',
   'web/src/settingsActions.ts',
   'scripts/test-app-shell.mjs'].map(async (source) => [source, createHash('sha256').update(await fs.readFile(root + '/' + source)).digest('hex')])))
 console.log(JSON.stringify({ checks, failures, node: process.version, chromium: browser?.version(), sources,

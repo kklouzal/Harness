@@ -718,6 +718,7 @@ export function App() {
         chat: () => null,
         agents: () => null,
         'memory-wiki': () => null,
+        'channel-bindings': () => null,
         settings: () => null,
       })}
       <ChatWorkspace
@@ -761,6 +762,7 @@ export function App() {
       />
       <SettingsWorkspace
         active={activeView === 'settings'}
+        channelBindingsActive={activeView === 'channel-bindings'}
         agents={agents}
         controls={controls}
         loadProviders={stableLoadProviders}

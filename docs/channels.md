@@ -15,6 +15,43 @@ Harness owns authorization, agents, canonical conversations, turn admission and 
 
 An enabled, authenticated account, exact enabled available binding, and allowed-user match are all necessary to start an agent turn. Empty allowlists admit no turns. Cloak voice channels separately retain recent speech from the current room's participants as live context, as described under [Voice](#voice). Provider/model/thinking selection belongs to the binding’s canonical conversation; channel metadata does not overwrite it. Rotating a conversation copies its latest selection while preserving the previous history.
 
+## Manage accounts and bindings
+
+Use **Settings → Channels** to register and authenticate accounts, configure
+voice following, and inspect account runtime status. **Channel Bindings**, between
+Skill Library and Settings, has a searchable directory of individual bindings.
+Select one to inspect its native address, agent, model, availability, access and
+voice state, or use its edit, remove, fresh-conversation and Chat actions.
+
+To add a Cloak binding, choose an account and enter the server ID. **Load channels**
+retrieves the visible channel names and actual text/voice/forum types. Filter by
+name, ID or type; selecting a channel fills its native address and mode. Unsupported
+channel types remain visible but cannot be selected. Large results are paged in
+200-row increments without dropping the full directory. Manual address entry
+remains available. Directory reads do not join voice rooms or grant anyone access.
+
+**Find server members** searches an explicit username/display-name/nickname prefix,
+with at most25 real matching profiles. Selecting a result adds its stable ID and
+available label, avoiding copied IDs. New/edit forms stage these choices until
+**Save binding**; manual allowed-user lines remain supported. Quick access controls
+on a saved binding use a separate revision-checked ACL endpoint, preserving
+outside-room/disabled entries and all unrelated conversation/model settings.
+Quick writes are disabled while a full binding draft is open.
+
+Cloak voice details show current participants and mute/deafen/reconnection flags
+for the bot's exact joined room; permission checkboxes control who may trigger
+agent turns, not Cloak membership or whether authorized speech enters live context.
+Other rooms offer **Join voice** rather than an unverified roster. Names are labels
+when actually available; stable IDs remain authoritative. A missing/failed roster
+is shown as unavailable, not an empty room. The page polls lightweight participant
+metadata while visible instead of downloading full voice transcripts.
+
+Drafts and pending saves remain owned while switching pages; an intentional new
+binding draft also survives directory refreshes. Choosing another account for a
+new draft resets its address/editor. Write-only credential drafts are cleared
+when leaving account settings. All discovery and binding operations retain owned
+account checks, native visibility and revision guards.
+
 ## Plugin boundary
 
 Descriptors declare real capabilities, configuration and provider-specific binding labels. Core validates descriptor/interface agreement at startup. Secret fields cross only write-only/no-store authentication paths, not generic JSON configuration. Native address discovery, where supported, validates server-side topology rather than trusting a client to label a text channel as a voice room or thread parent.

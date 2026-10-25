@@ -232,6 +232,13 @@ internal sealed class CloakRuntimeControl(
         services.GetRequiredService<CloakRuntimeHost>()
             .ReadVoiceSessionAsync(accountId, cancellationToken);
 
+    internal Task<ChannelDirectorySnapshot> ReadDirectoryAsync(Guid accountId, string scopeId, CancellationToken token) =>
+        services.GetRequiredService<CloakRuntimeHost>().ReadDirectoryAsync(accountId, scopeId, token);
+
+    internal Task<ChannelDirectoryUsers> SearchDirectoryUsersAsync(Guid accountId, string scopeId, string query,
+        string? channelId, CancellationToken token) =>
+        services.GetRequiredService<CloakRuntimeHost>().SearchDirectoryUsersAsync(accountId, scopeId, query, channelId, token);
+
     internal Task<ChannelVoiceSession> JoinVoiceAsync(
         Guid accountId,
         ChannelVoiceTarget target,
@@ -737,6 +744,27 @@ internal sealed class CloakRuntimeHost(
         var process = await ReadReadyProcessAsync(accountId, cancellationToken)
             ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
         return await process.LookupMediaUserAsync(target, query, cancellationToken);
+    }
+
+    internal async Task<ChannelDirectorySnapshot> ReadDirectoryAsync(Guid accountId, string scopeId, CancellationToken token)
+    {
+        var process = await ReadReadyProcessAsync(accountId, token)
+            ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        var result = await process.ReadDirectoryAsync(scopeId, token);
+        if (!ReferenceEquals(process, await ReadReadyProcessAsync(accountId, token)))
+            throw new ChannelAuthenticationUnavailableException("The Cloak runtime changed during directory discovery.");
+        return result;
+    }
+
+    internal async Task<ChannelDirectoryUsers> SearchDirectoryUsersAsync(Guid accountId, string scopeId,
+        string query, string? channelId, CancellationToken token)
+    {
+        var process = await ReadReadyProcessAsync(accountId, token)
+            ?? throw new ChannelAuthenticationUnavailableException("The Cloak account is not connected.");
+        var result = await process.SearchDirectoryUsersAsync(scopeId, query, channelId, token);
+        if (!ReferenceEquals(process, await ReadReadyProcessAsync(accountId, token)))
+            throw new ChannelAuthenticationUnavailableException("The Cloak runtime changed during member discovery.");
+        return result;
     }
 
     public async Task<IReadOnlyList<CloakMediaStream>> ReadMediaStreamsAsync(

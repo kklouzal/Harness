@@ -1,5 +1,5 @@
-import type { ComponentProps } from 'react'
-import { ChannelSettings } from './ChannelsView.tsx'
+import { ChannelSettings, type ChannelSettingsView } from './ChannelsView.tsx'
+import { ChannelBindingsPanel } from './ChannelBindingsPanel.tsx'
 import { WebSearchSettings } from './WebSearchSettings.tsx'
 import { SkillModeSettings } from './SkillModeSettings.tsx'
 import { formatProviderAuthenticationExpiry, maxProviderAuthorizationCodeLength, providerAccountDetails } from './providerAuth.ts'
@@ -30,29 +30,31 @@ import {
 } from './AppPrimitives.tsx'
 import type { SettingsController } from './SettingsWorkspace.tsx'
 
-type ChannelSettingsView = Parameters<ComponentProps<typeof ChannelSettings>['children']>[0]
-
-/** Lazily loaded Settings view. All state and requests belong to SettingsWorkspace,
- * except channel management, which ChannelSettings owns while Settings is shown. */
-export function SettingsPanel({ settings }: { settings: SettingsController }) {
+/** Lazily loaded configuration surfaces share exactly one channel owner. */
+export function SettingsPanel({ active, bindingsActive, settings }: {
+  active: boolean
+  bindingsActive: boolean
+  settings: SettingsController
+}) {
   const { agents, openChannelConversation, openSettingsSection, providerPlugins, providers, settingsRegistry } = settings
   return (
     <ChannelSettings
-      active={settingsRegistry === 'channels'}
+      active={bindingsActive || active && settingsRegistry === 'channels' && settings.settingsSection === 'channels'}
+      bindingsActive={bindingsActive}
       agents={agents}
       onOpenConversation={openChannelConversation}
-      onSelectAccount={() => openSettingsSection('channels')}
+      onSelectAccount={() => { if (!bindingsActive) openSettingsSection('channels') }}
       providerPlugins={providerPlugins}
       providers={providers}
       request={api}
     >
-      {(channelSettings) => <WorkspaceFrame
+      {(channelSettings) => bindingsActive ? <ChannelBindingsPanel channels={channelSettings} /> : active ? <WorkspaceFrame
         labelledBy="settings-title"
         view="settings"
         rail={<SettingsRail channelSettings={channelSettings} settings={settings} />}
       >
         <SettingsContent channelSettings={channelSettings} settings={settings} />
-      </WorkspaceFrame>}
+      </WorkspaceFrame> : null}
     </ChannelSettings>
   )
 }

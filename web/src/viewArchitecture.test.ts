@@ -9,7 +9,7 @@ import {
 } from './viewArchitecture.ts'
 
 test('every current view follows the canonical rail-content workspace frame', () => {
-  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'memory-wiki', 'skill-library', 'settings', 'help'])
+  assert.deepEqual(workspaceViewIds, ['chat', 'cron', 'agents', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'help'])
   for (const viewId of workspaceViewIds) {
     assert.equal(workspaceViews[viewId].frame, 'rail-content')
     assert.ok(workspaceViews[viewId].label)
@@ -43,6 +43,7 @@ test('the canonical view renderer is exhaustive and evaluates only the active wo
     agents: () => { rendered.push('agents'); return 'Agents workspace' },
     'memory-wiki': () => { rendered.push('memory-wiki'); return 'Memory Wiki workspace' },
     'skill-library': () => { rendered.push('skill-library'); return 'Skill Library workspace' },
+    'channel-bindings': () => { rendered.push('channel-bindings'); return 'Channel Bindings workspace' },
     settings: () => { rendered.push('settings'); return 'Settings workspace' },
     help: () => { rendered.push('help'); return 'Help workspace' },
   }

@@ -2,7 +2,7 @@ using System.Text.Json;
 using Npgsql;
 using NpgsqlTypes;
 
-internal static class ChannelManagementEndpoints
+internal static partial class ChannelManagementEndpoints
 {
     internal static IEndpointRouteBuilder MapChannelManagement(
         this IEndpointRouteBuilder endpoints)
@@ -23,7 +23,11 @@ internal static class ChannelManagementEndpoints
         endpoints.MapGet(
             "/api/channel-accounts/{accountId:guid}/runtime", ReadRuntimeAsync);
 
+        endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory", ChannelDirectoryEndpoints.ReadAsync);
+        endpoints.MapGet("/api/channel-accounts/{accountId:guid}/directory/users", ChannelDirectoryEndpoints.SearchUsersAsync);
         endpoints.MapGet("/api/channel-bindings", ListBindingsAsync);
+        endpoints.MapPut("/api/channel-bindings/{bindingId:guid}/allowed-users", UpdateBindingAllowedUsersAsync);
+        endpoints.MapGet("/api/channel-bindings/{bindingId:guid}/voice/participants", ReadVoiceParticipantsAsync);
         endpoints.MapPost("/api/channel-bindings", CreateBindingAsync);
         endpoints.MapPut("/api/channel-bindings/{bindingId:guid}", UpdateBindingAsync);
         endpoints.MapPost(
@@ -1260,33 +1264,11 @@ internal static class ChannelManagementEndpoints
                     || address.ScopeId is null || address.ThreadId is not null))
                 throw new ChannelManagementValidationException(
                     "Voice channels require one group channel with a scope ID and no thread ID.");
-            if (request.AllowedUsers is null
-                || request.AllowedUsers.Count > ChannelManagementValidation.MaxAllowedUsers)
-                throw new ChannelManagementValidationException(
-                    $"Allowed users must contain no more than {ChannelManagementValidation.MaxAllowedUsers} entries.");
-            var users = new List<NormalizedAllowedUser>(request.AllowedUsers.Count);
-            var ids = new HashSet<string>(StringComparer.Ordinal);
-            foreach (var user in request.AllowedUsers)
-            {
-                if (user is null)
-                    throw new ChannelManagementValidationException(
-                        "Allowed users cannot contain null entries.");
-                var nativeUserId = ChannelManagementValidation.ValidateNativeIdentifier(
-                    user.NativeUserId, "Native user ID");
-                if (!ids.Add(nativeUserId))
-                    throw new ChannelManagementValidationException(
-                        "Allowed users cannot repeat a native user ID.");
-                users.Add(new(
-                    nativeUserId,
-                    ChannelManagementValidation.ValidateOptionalText(
-                        user.DisplayName, "User display name",
-                        ChannelManagementValidation.MaxDisplayNameLength),
-                    user.Enabled));
-            }
+            var users = NormalizeAllowedUsers(request.AllowedUsers);
             input = new(
                 displayName, kind, routingMode, channelMode, address, request.Enabled,
                 request.ShowThinking, request.ShowTokenUsage,
-                request.RequireAgentName, users.AsReadOnly());
+                request.RequireAgentName, users);
             error = null;
             return true;
         }

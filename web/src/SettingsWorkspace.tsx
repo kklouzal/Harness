@@ -126,6 +126,7 @@ type SettingsWorkspaceProps = {
   /** Whether the Settings view is shown. Hidden, the owner keeps provider drafts
    * and sign-in state while its live status requests and polling stop. */
   active: boolean
+  channelBindingsActive: boolean
   controls: WorkspaceControls
   agents: Agent[]
   providers: ProviderRecord[]
@@ -152,14 +153,23 @@ type SettingsWorkspaceProps = {
  * notification state. The view itself is a lazily loaded SettingsPanel. */
 export const SettingsWorkspace = memo(function SettingsWorkspace(props: SettingsWorkspaceProps) {
   const settings = useSettingsController(props)
+  const visible = props.active || props.channelBindingsActive
+  const [visited, setVisited] = useState(visible)
+  useEffect(() => { if (visible) setVisited(true) }, [visible])
   const open = useStableCallback(() => {
     void settings.loadRuntimeSettings()
     void settings.loadHttpsAutomation()
     void settings.loadStorageStatus()
   })
   useImperativeHandle(props.ref, () => ({ open }), [open])
-  if (!props.active) return null
-  return <LazyView label="Settings"><SettingsPanel settings={settings} /></LazyView>
+  if (!visited && !visible) return null
+  // Keep the shared channel owner mounted across both configuration surfaces.
+  // The wrapper also hides a retained lazy-load failure outside these pages.
+  return <div className="configuration-workspaces" hidden={!visible}>
+    <LazyView label={props.channelBindingsActive ? 'Channel Bindings' : 'Settings'}>
+      <SettingsPanel active={props.active} bindingsActive={props.channelBindingsActive} settings={settings} />
+    </LazyView>
+  </div>
 })
 
 export type SettingsController = ReturnType<typeof useSettingsController>

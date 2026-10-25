@@ -1,4 +1,4 @@
-export const workspaceViewIds = ['chat', 'cron', 'agents', 'memory-wiki', 'skill-library', 'settings', 'help'] as const
+export const workspaceViewIds = ['chat', 'cron', 'agents', 'memory-wiki', 'skill-library', 'channel-bindings', 'settings', 'help'] as const
 
 export type WorkspaceViewId = typeof workspaceViewIds[number]
 
@@ -13,6 +13,7 @@ export const workspaceViews: Record<WorkspaceViewId, WorkspaceViewDefinition> = 
   agents: { label: 'Agents', frame: 'rail-content' },
   'memory-wiki': { label: 'Memory Wiki', frame: 'rail-content' },
   'skill-library': { label: 'Skill Library', frame: 'rail-content' },
+  'channel-bindings': { label: 'Channel Bindings', frame: 'rail-content' },
   settings: { label: 'Settings', frame: 'rail-content' },
   help: { label: 'Help', frame: 'rail-content' },
 }

@@ -372,7 +372,8 @@ internal sealed class CloakChannelAdapter(
       IChannelAuthenticationSuspensionCapability,
       IChannelAccountDeletionCapability,
       IChannelBindingValidationCapability,
-      IChannelBindingDiscoveryCapability
+      IChannelBindingDiscoveryCapability,
+      IChannelDirectoryDiscoveryCapability
 {
     internal const string Type = "cloak";
     private const int MaxTokenLength = 8_192;
@@ -474,6 +475,13 @@ internal sealed class CloakChannelAdapter(
         ChannelAccountContext account,
         CancellationToken cancellationToken) =>
         runtime.ReadVoiceSessionAsync(account.Id, cancellationToken);
+
+    public Task<ChannelDirectorySnapshot> ReadDirectoryAsync(ChannelAccountContext account, string scopeId, CancellationToken token) =>
+        runtime.ReadDirectoryAsync(account.Id, scopeId, token);
+
+    public Task<ChannelDirectoryUsers> SearchDirectoryUsersAsync(ChannelAccountContext account, string scopeId,
+        string query, string? channelId, CancellationToken token) =>
+        runtime.SearchDirectoryUsersAsync(account.Id, scopeId, query, channelId, token);
 
     public Task<ChannelVoiceSession> JoinVoiceAsync(
         ChannelAccountContext account,
@@ -955,7 +963,7 @@ internal sealed class CloakBridgeLauncher(
         TextBounds.Truncate(value, maximum);
 }
 
-internal sealed class CloakBridgeProcess(
+internal sealed partial class CloakBridgeProcess(
     Process process,
     string mediaRoot,
     Func<JsonElement, Task> onEvent,
@@ -1058,7 +1066,7 @@ internal sealed class CloakBridgeProcess(
         // timeout of a caller is not an assertion that SDK work was canceled.
         if (_disposed || process.HasExited || _pending.Count + _pendingVoice.Count
             + _pendingTyping.Count + _pendingActivity.Count
-            + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count >= 64)
+            + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
             throw new ChannelAuthenticationUnavailableException("Cloak unresolved-operation admission is closed or exhausted; this operation was not dispatched.");
     }
 
@@ -1079,7 +1087,7 @@ internal sealed class CloakBridgeProcess(
                     "The Cloak bridge stopped before dispatch.");
             if (_pending.Count >= MaxPendingSends || _pending.Count + _pendingVoice.Count
                 + _pendingTyping.Count + _pendingActivity.Count
-                + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count >= 64)
+                + _pendingChannelResolution.Count + _pendingAttachments.Count + _pendingMedia.Count + _pendingDirectory.Count >= 64)
                 return new(ChannelSendOutcome.Retryable,
                     "Cloak has too many unresolved sends; this delivery was not dispatched.");
             _pending.Add(delivery.Id, completion);
@@ -1952,6 +1960,12 @@ internal sealed class CloakBridgeProcess(
                     completion?.TrySetResult(voiceResult!);
                     if (spools is not null) await DeleteOutboundSpoolsAsync(spools);
                 }
+                else if (type == "directory_result" && TryReadDirectoryResult(value, out var directoryId, out var directoryResult))
+                {
+                    TaskCompletionSource<CloakDirectoryResult>? completion;
+                    lock (_gate) _pendingDirectory.Remove(directoryId, out completion);
+                    completion?.TrySetResult(directoryResult!);
+                }
                 else if (type == "channel_result"
                          && TryReadChannelResolutionResult(value,
                              out var channelOperationId, out var channelResult))
@@ -2059,6 +2073,9 @@ internal sealed class CloakBridgeProcess(
                 foreach (var completion in _pendingChannelResolution.Values)
                     completion.TrySetResult(new(null, true,
                         "The Cloak bridge stopped before inspecting the channel."));
+                foreach (var completion in _pendingDirectory.Values)
+                    completion.TrySetException(new ChannelAuthenticationUnavailableException("The Cloak bridge stopped before directory discovery completed."));
+                _pendingDirectory.Clear();
                 foreach (var completion in _pendingAttachments.Values)
                     completion.TrySetResult(new(false, true, null,
                         "The Cloak bridge stopped before downloading the attachment."));

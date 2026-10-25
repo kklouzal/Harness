@@ -36,13 +36,21 @@ function Wiki() {
     fixture.pages.map((page) => h('button', { key: page.id, className: 'external-select', type: 'button', onClick: () => setSelected(page.id) }, 'Open ' + page.id)),
     h('nav', { 'aria-label': 'Wiki topics' }, h(WikiTopicTree, { pages: fixture.pages, selected, select: setSelected })))
 }
+function Channels() {
+  const [bindingsActive, setBindingsActive] = useState(fixture.bindingsActive)
+  return h('div', null,
+    h('nav', { 'aria-label': 'Fixture channel surface' },
+      h('button', { type: 'button', onClick: () => setBindingsActive(false) }, 'Channel account settings'),
+      h('button', { type: 'button', onClick: () => setBindingsActive(true) }, 'Channel bindings')),
+    h(ChannelSettings, { active: true, bindingsActive, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,
+      request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
+        h('h2', { id: 'channel-title' }, view.title), h('p', { id: 'channel-description' }, view.description),
+        h('aside', { 'aria-label': bindingsActive ? 'Channel bindings' : 'Channel accounts' }, view.rail), h('div', { id: 'channel-actions' }, view.actions),
+        h('section', { 'aria-label': 'Channel detail' }, view.detail))))
+}
 const views = {
   wiki: () => h(Wiki),
-  channels: () => h(ChannelSettings, { active: true, agents: fixture.agents, providers: fixture.providers, providerPlugins: fixture.providerPlugins,
-    request: api, onSelectAccount() {}, onOpenConversation() {} }, (view) => h('div', null,
-      h('h2', { id: 'channel-title' }, view.title), h('p', { id: 'channel-description' }, view.description),
-      h('aside', { 'aria-label': 'Channel accounts' }, view.rail), h('div', { id: 'channel-actions' }, view.actions),
-      h('section', { 'aria-label': 'Channel detail' }, view.detail))),
+  channels: () => h(Channels),
   cron: () => h(CronJobsView, { agent: fixture.agent, providers: fixture.providers, providerPlugins: fixture.providerPlugins, request: api, onOpenAgents() {} }),
   'memory-index': () => h(MemoryIndexPanel, { agentId: fixture.agentId, request: api }),
   'skill-library': () => h(SkillLibraryView),
@@ -198,7 +206,7 @@ try {
     providerId, providerName: 'Fixture provider', selectedModel: 'fixture-model', reasoningEffort: null, displayName: 'Voice room', conversationKind: 'group',
     nativeScopeId: 'server-1', nativeConversationId: 'voice-1', nativeThreadId: null, routingMode: 'single', channelMode: 'voice', requireAgentName: false, showThinking: true, showTokenUsage: true,
     enabled: true, nativeAvailable: true, nativeAvailabilityReason: null, nativeObservedAt: null, revision: 1, createdAt: stamp, updatedAt: stamp, allowedUsers: [] }
-  await scenario('Channel settings', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+  await scenario('Channel settings', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/channel-accounts' && request.method === 'GET') return { json: channelState.accounts }
     if (request.path === '/api/channel-bindings') return { json: [voiceBinding] }
@@ -237,20 +245,54 @@ try {
       assert.equal(await token.evaluate((element) => document.getElementById(element.getAttribute('aria-describedby'))?.textContent), 'Write-only credential for the adapter.')
       await page.getByRole('button', { name: 'Add account' }).click()
       assert.equal(await page.getByLabel('Server URL *', { exact: true }).count(), 1)
+      await page.locator('#channel-account-name').fill('Pending adapter')
+      assert.equal(await page.getByRole('button', { name: 'Add binding', exact: true }).count(), 0)
+      assert.equal(await rail.getByRole('button', { name: 'Bindings for Primary', exact: true }).count(), 0)
+      assert.equal(requests.filter((request) => request.path === `/api/channel-bindings/${bindingId}/voice`).length, 0)
     })
-    await check('failed runtime and voice polls are reported in their own sections, not as the page error', async () => {
+    await check('failed account runtime polls stay in the account section, not the page error', async () => {
       await page.getByText('Runtime fixture outage', { exact: false }).waitFor()
-      await page.getByText('Voice session status could not be refreshed: Voice fixture outage', { exact: true }).waitFor()
       assert.equal(await page.getByRole('heading', { name: 'Adapter runtime' }).locator('xpath=..').locator('small').textContent(), 'Runtime status unavailable')
       assert.equal(await pageAlert.count(), 0)
-      await page.getByText('status unavailable', { exact: true }).waitFor()
     })
-    await check('the bindings disclosure keeps one name and reports its state', async () => {
-      const disclosure = rail.getByRole('button', { name: 'Bindings for Primary', exact: true })
-      assert.equal(await disclosure.getAttribute('aria-expanded'), 'false')
-      await disclosure.click()
-      assert.equal(await disclosure.getAttribute('aria-expanded'), 'true')
-      await rail.getByRole('button', { name: 'Edit binding Voice room', exact: true }).waitFor()
+    await check('the bindings surface owns voice status and binding controls without account credentials or authentication probes', async () => {
+      const reads = channelState.authenticationReads
+      await page.getByRole('navigation', { name: 'Fixture channel surface' }).getByRole('button', { name: 'Channel bindings', exact: true }).click()
+      await page.getByRole('button', { name: 'Add binding', exact: true }).waitFor()
+      await page.getByText('Voice session status could not be refreshed: Voice fixture outage', { exact: true }).waitFor()
+      await page.getByText('status unavailable', { exact: true }).waitFor()
+      assert.equal(await pageAlert.count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Add account', exact: true }).count(), 0)
+      assert.equal(await page.getByLabel('Access token *', { exact: true }).count(), 0)
+      assert.equal(await page.getByRole('heading', { name: 'Adapter runtime', exact: true }).count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Disable Primary', exact: true }).count(), 0)
+      assert.equal(channelState.authenticationReads, reads)
+    })
+    await check('the binding directory names and selects the routing record independently of its account', async () => {
+      const bindingRail = page.getByRole('complementary', { name: 'Channel bindings', exact: true })
+      const binding = bindingRail.getByRole('button', { name: /^Voice room/ })
+      await binding.click()
+      assert.equal(await binding.getAttribute('aria-current'), 'true')
+      assert.match(await accessibleName(binding), /Voice room.*Voice.*Fixture agent.*Primary/)
+      assert.equal(await bindingRail.getByRole('button', { name: 'Bindings for Primary', exact: true }).count(), 0)
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).waitFor()
+      await page.locator('#channel-actions').getByRole('button', { name: 'Refresh bindings', exact: true }).waitFor()
+      const filter = page.getByLabel('Find a binding', { exact: true })
+      await filter.fill('not-a-matching-binding')
+      await bindingRail.getByText('No matching bindings.', { exact: true }).waitFor()
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).waitFor()
+      await filter.fill('')
+      assert.equal(await binding.getAttribute('aria-current'), 'true')
+    })
+    await check('switching back keeps the shared account draft and hides binding-only controls and status', async () => {
+      const authentication = page.waitForResponse((response) => new URL(response.url()).pathname === `/api/channel-accounts/${accountA}/authentication`)
+      await page.getByRole('navigation', { name: 'Fixture channel surface' }).getByRole('button', { name: 'Channel account settings', exact: true }).click()
+      await authentication
+      await page.getByLabel('Access token *', { exact: true }).waitFor()
+      assert.equal(await page.locator('#channel-account-name').inputValue(), 'Pending adapter')
+      assert.equal(await page.getByRole('button', { name: 'Add binding', exact: true }).count(), 0)
+      assert.equal(await page.getByText('Voice session status could not be refreshed: Voice fixture outage', { exact: true }).count(), 0)
+      assert.equal(await rail.getByRole('button', { name: 'Bindings for Primary', exact: true }).count(), 0)
     })
     const readsBeforeMutation = channelState.authenticationReads
     await check('a mutation reload neither re-probes authentication nor keeps a stale poll error', async () => {
@@ -280,7 +322,7 @@ try {
         conversationId: presentationField('Conversation ID'), scopeId: null, threadId: null, subconversations: null } } }
   const nameTriggerBindings = [{ ...voiceBinding, requireAgentName: true }]
   const nameTriggerSaves = []
-  await scenario('Voice agent-name trigger', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
+  await scenario('Voice agent-name trigger', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request, raw) => {
     if (request.path === '/api/channel-plugins') return { json: [nameTriggerPlugin] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings' && request.method === 'GET') return { json: nameTriggerBindings }
@@ -289,7 +331,7 @@ try {
       connectedAt: null, updatedAt: null, pendingInbound: 0, failedInbound: 0, queuedOutbound: 0, failedOutbound: 0,
       indeterminateOutbound: 0, pendingMaintenance: 0, failedMaintenance: 0 } }
     if (request.path.endsWith('/authentication')) return { json: { accountId: accountA, authenticated: true, state: 'authenticated', displayName: null, enabled: true, revision: 3 } }
-    if (request.path === `/api/channel-bindings/${bindingId}/voice`) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
+    if (nameTriggerBindings.some((binding) => request.path === `/api/channel-bindings/${binding.id}/voice`)) return { json: { status: 'disconnected', scopeId: null, conversationId: null, joinedAt: null,
       participants: [], mediaReady: false, mediaState: 'disconnected', canListen: false, canSpeak: false } }
     if ((request.path === `/api/channel-bindings/${bindingId}` && request.method === 'PUT')
         || (request.path === '/api/channel-bindings' && request.method === 'POST')) {
@@ -305,13 +347,22 @@ try {
       return { json: saved }
     }
     return null
-  }, async ({ page, check }) => {
+  }, async ({ page, requests, check }) => {
     const option = page.getByRole('checkbox', { name: 'Only respond when agent name is spoken', exact: true })
-    const edit = () => page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+    const edit = async () => {
+      await page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Voice room/ }).click()
+      await page.getByRole('button', { name: 'Edit Voice room', exact: true }).click()
+    }
     const save = async () => {
       await page.getByRole('button', { name: 'Save binding', exact: true }).click()
       await page.locator('#channel-binding-panel').waitFor({ state: 'hidden' })
     }
+    await check('binding-first activation exposes voice settings without probing account authentication', async () => {
+      await page.getByText('Only when Fixture agent is spoken', { exact: true }).waitFor()
+      assert.equal(await page.getByRole('button', { name: 'Add account', exact: true }).count(), 0)
+      assert.equal(await page.getByLabel('Access token *', { exact: true }).count(), 0)
+      assert.equal(requests.filter((request) => request.path.endsWith('/authentication')).length, 0)
+    })
     await check('saved enabled status and edit state use the configured agent name', async () => {
       await page.getByText('Only when Fixture agent is spoken', { exact: true }).waitFor()
       await edit()
@@ -322,9 +373,26 @@ try {
       await option.uncheck()
       await save()
       assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      assert.equal(nameTriggerSaves.at(-1).expectedRevision, 1)
       await page.getByText('All authorized speech', { exact: true }).waitFor()
       await edit()
       assert.equal(await option.isChecked(), false)
+    })
+    await check('one shared owner preserves the binding edit draft across surfaces and clears hidden credential text', async () => {
+      const surface = page.getByRole('navigation', { name: 'Fixture channel surface' })
+      await page.getByLabel('Display name', { exact: true }).fill('Pending voice route')
+      await surface.getByRole('button', { name: 'Channel account settings', exact: true }).click()
+      await page.getByLabel('Access token *', { exact: true }).fill('synthetic-credential')
+      assert.equal(await option.count(), 0)
+      assert.equal(await page.getByRole('button', { name: 'Add binding', exact: true }).count(), 0)
+      await surface.getByRole('button', { name: 'Channel bindings', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).waitFor()
+      assert.equal(await page.getByLabel('Display name', { exact: true }).inputValue(), 'Pending voice route')
+      assert.equal(await option.isChecked(), false)
+      await surface.getByRole('button', { name: 'Channel account settings', exact: true }).click()
+      assert.equal(await page.getByLabel('Access token *', { exact: true }).inputValue(), '')
+      await surface.getByRole('button', { name: 'Channel bindings', exact: true }).click()
+      await page.getByLabel('Display name', { exact: true }).fill('Voice room')
     })
     await check('switching to text clears the gate and omits its voice-only control and status', async () => {
       await option.check()
@@ -333,6 +401,7 @@ try {
       await save()
       assert.equal(nameTriggerSaves.at(-1).channelMode, 'text')
       assert.equal(nameTriggerSaves.at(-1).requireAgentName, false)
+      assert.equal(nameTriggerSaves.at(-1).expectedRevision, 2)
       assert.equal(await page.getByText('Voice trigger', { exact: true }).count(), 0)
       await edit()
       assert.equal(await option.count(), 0)
@@ -387,7 +456,7 @@ try {
       supportedReasoningEfforts: id === 'secondary/model' ? ['low', 'high'] : null,
       defaultReasoningEffort: id === 'secondary/model' ? 'low' : null })) }
   }
-  await scenario('Channel selected-model thinking', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+  await scenario('Channel selected-model thinking', 'channels', { bindingsActive: true, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [channelPlugin] }
     if (request.path === '/api/channel-accounts') return { json: [account(accountA, 'Primary', 'authenticated', true, 3)] }
     if (request.path === '/api/channel-bindings') return { json: [{ ...voiceBinding, channelMode: 'text', displayName: 'Model binding' }] }
@@ -399,8 +468,10 @@ try {
     return null
   }, async ({ page, requests, check }) => {
     await check('changing a binding model queries its thinking capabilities', async () => {
-      await page.getByRole('button', { name: 'Bindings for Primary', exact: true }).click()
-      await page.getByRole('button', { name: 'Edit binding Model binding', exact: true }).click()
+      const selected = page.getByRole('complementary', { name: 'Channel bindings', exact: true }).getByRole('button', { name: /^Model binding/ })
+      await selected.click()
+      assert.equal(await selected.getAttribute('aria-current'), 'true')
+      await page.getByRole('button', { name: 'Edit Model binding', exact: true }).click()
       const model = page.getByLabel('Model', { exact: true }), thinking = page.getByLabel('Thinking', { exact: true })
       await page.waitForFunction(() => !document.querySelector('[aria-label="Model"]').disabled)
       assert.equal(await thinking.isDisabled(), true)
@@ -779,7 +850,7 @@ try {
   }, { fakeClock: true })
 
   const runtimeRead = (request) => /\/runtime$/.test(request.path)
-  await scenario('Channel polling', 'channels', { agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
+  await scenario('Channel polling', 'channels', { bindingsActive: false, agents: [{ id: agentId, name: 'Fixture agent' }], providers: [provider], providerPlugins: [providerPlugin] }, (request) => {
     if (request.path === '/api/channel-plugins') return { json: [{ ...channelPlugin, capabilityNames: ['inboundText', 'inboundGroupMessages'] }] }
     if (request.path === '/api/channel-accounts') return { json: [{ ...account(accountA, 'Primary', 'notRequired', true, 1), bindingCount: 0 }] }
     if (request.path === '/api/channel-bindings') return { json: [] }

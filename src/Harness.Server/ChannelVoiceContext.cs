@@ -253,6 +253,23 @@ internal sealed class ChannelVoiceContextStore : IDisposable
         }
     }
 
+    internal ChannelVoiceParticipantsSnapshot? ReadParticipants(ChannelAccountContext account, ChannelVoiceTarget target)
+    {
+        lock (_gate)
+        {
+            if (!TryFind(account, target.ScopeId, target.ConversationId, out var context)) return null;
+            // Current session membership is already validated/copied by Observe.
+            // Project just the connected roster; no transcript scan/copy is needed.
+            var participants = context.Session.Participants!
+                .OrderBy(p => p.NativeUserId, StringComparer.Ordinal)
+                .Select(p => new ChannelVoiceCurrentParticipant(p.NativeUserId,
+                    context.Participants[p.NativeUserId].DisplayName, p.Muted, p.Deafened,
+                    p.ServerMuted, p.ServerDeafened, p.Reconnecting)).ToArray();
+            return new(context.SessionId, target.ScopeId, target.ConversationId,
+                context.Session.JoinedAt!.Value, context.ObservedAt, participants);
+        }
+    }
+
     internal void RemoveAccount(Guid accountId, long? runtimeRevision = null)
     {
         Context? retired = null;
