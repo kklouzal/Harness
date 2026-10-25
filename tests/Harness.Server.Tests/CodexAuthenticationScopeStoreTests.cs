@@ -169,6 +169,41 @@ public sealed class CodexAuthenticationScopeStoreTests
         Assert.Null(status.KnownGeneration);
     }
 
+    [Fact]
+    public async Task CompoundPostRenameSyncFailureKeepsPersistenceQuarantinedWithoutRollback()
+    {
+        using var home = new ScopeHome();
+        var synchronization = 0;
+        var syncFailure = new IOException("Injected directory sync failure.");
+        var closeFailure = new IOException("Injected directory close failure.");
+        var compound = new AggregateException(syncFailure, closeFailure);
+        var store = home.Store(path =>
+        {
+            // BeginLogin performs two syncs. Fail the success publication's
+            // post-rename boundary, leaving its visible bytes unconfirmed.
+            if (++synchronization == 4) throw compound;
+            LinuxDirectoryDurability.Synchronize(path, "Codex metadata directory");
+        });
+        var attempt = await store.BeginLoginAsync();
+        var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            store.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Succeeded));
+        Assert.Same(compound, failure.InnerException);
+        Assert.Equal(new Exception[] { syncFailure, closeFailure }, compound.InnerExceptions);
+        using (var visible = JsonDocument.Parse(await File.ReadAllBytesAsync(store.FilePath)))
+        {
+            Assert.Equal(1, visible.RootElement.GetProperty("generation").GetInt64());
+            Assert.Equal(JsonValueKind.Null, visible.RootElement.GetProperty("pending").ValueKind);
+        }
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => store.ReadGenerationAsync());
+        await Assert.ThrowsAsync<CodexAppServerProtocolException>(() =>
+            store.CompleteLoginAsync(attempt, CodexAuthenticationOutcome.Unchanged));
+        await using var status = await store.AcquireInspectionAsync();
+        Assert.Null(status.KnownGeneration);
+        Assert.Equal(4, synchronization);
+        Assert.Empty(Directory.EnumerateFiles(Path.GetDirectoryName(store.FilePath)!, "*.tmp"));
+        Assert.False(File.Exists(Path.Combine(home.Path, "auth.json")));
+    }
+
     [Theory]
     [InlineData("fifo")]
     [InlineData("symlink")]
@@ -208,6 +243,8 @@ public sealed class CodexAuthenticationScopeStoreTests
     {
         internal string Path { get; } = Directory.CreateTempSubdirectory("harness-codex-scope-").FullName;
         internal CodexAuthenticationScopeStore Store() => new(new("/unused/codex", Path, "codex-cli 0.162.1"));
+        internal CodexAuthenticationScopeStore Store(Action<string> synchronizeDirectory) =>
+            new(new("/unused/codex", Path, "codex-cli 0.162.1"), synchronizeDirectory);
         public void Dispose() => Directory.Delete(Path, recursive: true);
     }
 }

@@ -25,12 +25,19 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
     private const int MaximumBytes = 1_024;
     private readonly string _directory = Path.Combine(Path.GetFullPath(settings.HomePath), ".harness");
     private readonly SemaphoreSlim _gate = new(1, 1);
+    private readonly Action<string> _synchronizeDirectory =
+        path => LinuxDirectoryDurability.Synchronize(path, "Codex metadata directory");
     private State? _state;
     private Guid? _activeAttempt;
     private int _users;
     private bool _diagnosticInspection;
     private Exception? _failure;
     internal string FilePath => Path.Combine(_directory, "authentication-scope.json");
+
+    internal CodexAuthenticationScopeStore(CodexSettings settings, Action<string> synchronizeDirectory) : this(settings)
+    {
+        _synchronizeDirectory = synchronizeDirectory ?? throw new ArgumentNullException(nameof(synchronizeDirectory));
+    }
 
     public async Task<long> ReadGenerationAsync(CancellationToken cancellationToken = default)
     {
@@ -215,7 +222,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
                 throw new IOException("Codex authentication scope directory must have mode 0700.");
             // Also persist creation of the metadata directory in the preexisting
             // private Codex home before any native credential write is admitted.
-            SyncDirectory(Path.GetDirectoryName(_directory)!);
+            _synchronizeDirectory(Path.GetDirectoryName(_directory)!);
             temporary = Path.Combine(_directory, $".authentication-scope.{Guid.NewGuid():N}.tmp");
             var bytes = JsonSerializer.SerializeToUtf8Bytes(new
             { version = 1, generation = next.Generation, pending = next.Pending?.ToString("D") });
@@ -233,10 +240,10 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
             }
             File.Move(temporary, FilePath, overwrite: true);
             temporary = null;
-            SyncDirectory(_directory);
+            _synchronizeDirectory(_directory);
             _state = next;
         }
-        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException)
+        catch (Exception exception) when (exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             _failure = exception;
             throw new CodexAppServerProtocolException("Codex authentication scope could not be durably committed.", exception);
@@ -296,7 +303,7 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
 
     private static SafeFileHandle OpenPinnedDirectory(string path, int flags)
     {
-        var descriptor = OpenDirectory(path, flags);
+        var descriptor = LinuxDirectoryDurability.OpenDirectory(path, flags);
         if (descriptor < 0)
         {
             var error = Marshal.GetLastPInvokeError();
@@ -324,38 +331,6 @@ internal sealed class CodexAuthenticationScopeStore(CodexSettings settings) : IC
             throw new CodexAppServerProtocolException("Codex authentication scope persistence is unavailable.", _failure);
     }
 
-    // Linux open flags are from the pinned target's fcntl ABI: directory-only,
-    // close-on-exec, no symlink following. No descriptor crosses this boundary.
-    private static void SyncDirectory(string path)
-    {
-        var descriptor = OpenDirectory(path, 0x10000 | 0x80000 | 0x20000);
-        if (descriptor < 0) throw new IOException("Codex metadata directory could not be opened for durability.", new Win32Exception(Marshal.GetLastPInvokeError()));
-        Exception? failure = null;
-        try
-        {
-            if (Fsync(descriptor) != 0)
-                failure = new IOException("Codex metadata directory sync failed.", new Win32Exception(Marshal.GetLastPInvokeError()));
-        }
-        finally
-        {
-            if (Close(descriptor) != 0)
-            {
-                var cleanup = new IOException("Codex metadata directory close failed.", new Win32Exception(Marshal.GetLastPInvokeError()));
-                failure = failure is null ? cleanup : new AggregateException(failure, cleanup);
-            }
-        }
-        if (failure is not null) System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(failure).Throw();
-    }
-
-    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
-    [DllImport("libc", EntryPoint = "open", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)]
-    private static extern int OpenDirectory([MarshalAs(UnmanagedType.LPUTF8Str)] string path, int flags);
-    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
-    [DllImport("libc", EntryPoint = "fsync", SetLastError = true, ExactSpelling = true)]
-    private static extern int Fsync(int descriptor);
-    [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
-    [DllImport("libc", EntryPoint = "close", SetLastError = true, ExactSpelling = true)]
-    private static extern int Close(int descriptor);
     [DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
     [DllImport("libc", EntryPoint = "openat", SetLastError = true, CharSet = CharSet.Ansi, ExactSpelling = true)]
     private static extern int OpenAt(SafeFileHandle directory, [MarshalAs(UnmanagedType.LPUTF8Str)] string name, int flags);

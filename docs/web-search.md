@@ -12,7 +12,7 @@ Open **Settings → Web Search**. Enter a Brave API key, select the country, sea
 
 The test response must confirm `available`, include an observed check time, and match the exact saved revision being tested. An HTTP 200 with configuration-only status, a failure state, or another revision is not reported as a successful test; reload settings to inspect its current status. Testing and its final configuration read share the same 20-second operation deadline.
 
-The card separates an acknowledged settings change from later reads. If the response to a write is lost, reload before retrying: the file may already have been replaced, and a stale expected revision must not overwrite it. Testing or changing unrelated runtime settings does not erase the key.
+The card separates an acknowledged settings change from later reads. If the response to a write is lost, or persistence confirmation fails after replacement, reload before retrying: the file may already contain the new revision, and a stale expected revision must not overwrite it. Reload confirms the current stored state; a visible partial change is not rolled back or replayed automatically. Testing or changing unrelated runtime settings does not erase the key.
 
 **Retention prerequisite:** Harness persists tool results and may later use them in task summaries or curated knowledge. Confirm that the applicable Brave agreement permits the intended storage and downstream use before enabling this service. Search input is sent to Brave; do not include private records, credentials, or sensitive internal content in queries. No conversation, goal ledger, memory, precise location, or attachment is appended automatically.
 
@@ -73,7 +73,7 @@ Errors distinguish unconfigured/disabled, invalid arguments, rejected credential
 
 ## Persistent state and deployment
 
-`WebSearch:StatePath` (environment `WebSearch__StatePath`) defaults to `/var/lib/harness/web-search`. One protected owner-named JSON file stores defaults, revision and key together using atomic replacement. Linux directory permissions are 0700 and files 0600. This is access control, **not encryption at rest**. Protect backups and the administrator-controlled volume ancestors; do not publish the state directory.
+`WebSearch:StatePath` (environment `WebSearch__StatePath`) defaults to `/var/lib/harness/web-search`. One protected owner-named JSON file stores defaults, revision and key together using atomic replacement. On supported Linux, acknowledgement follows file flush/close and confirmation of the private root and its trusted ancestors; reads confirm existing state without creating a missing directory. Cache and observed-status invalidation follow visible replacement even if later confirmation fails. Linux directory permissions are 0700 and files 0600. This is access control, **not encryption at rest**. Protect backups and the administrator-controlled volume ancestors; do not publish the state directory.
 
 The supplied Compose file mounts a server-only `web-search-data` volume, initialized from the server image. Kubernetes adds a `harness-web-search-state` PV/PVC and mounts it only in the permission initializer and server—not the execution container. Its host path/node affinity follows the existing site-specific deployment and must be adapted for another cluster. Build and select the new application image; merely applying the old pinned image reference does not install the feature. Apply the new storage definition before rolling out the server. No database schema migration is introduced.
 

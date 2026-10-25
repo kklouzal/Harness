@@ -384,7 +384,9 @@ internal sealed class CodexAccountService(
         using var timeout = new CancellationTokenSource(_loginCancelTimeout);
         while (true)
         {
-            var notification = (await notifications.ReadAsync(timeout.Token)).Value;
+            var observed = await notifications.ReadAsync(timeout.Token);
+            notifications.AcknowledgeNotification(observed.Sequence);
+            var notification = observed.Value;
             if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountLoginCompletedMethod, StringComparison.Ordinal))
                 continue;
             var completion = DeserializeCompletion(notification.Params);
@@ -618,7 +620,9 @@ internal sealed class CodexAccountService(
         {
             while (true)
             {
-                var notification = (await session.Notifications.ReadAsync(session.Token)).Value;
+                var observed = await session.Notifications.ReadAsync(session.Token);
+                session.Notifications.AcknowledgeNotification(observed.Sequence);
+                var notification = observed.Value;
                 if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountLoginCompletedMethod,
                         StringComparison.Ordinal))
                     continue;
@@ -744,7 +748,12 @@ internal sealed class CodexAccountService(
     {
         while (true)
         {
-            var notification = (await notifications.ReadAsync(cancellationToken)).Value;
+            // This global observer owns the dequeued notification immediately;
+            // unlike turn collection, it has no cross-lane ordering gate left
+            // to settle before retiring the parallel sequence record.
+            var observed = await notifications.ReadAsync(cancellationToken);
+            notifications.AcknowledgeNotification(observed.Sequence);
+            var notification = observed.Value;
             if (!string.Equals(notification.Method, CodexAppServerProtocol.AccountUpdatedMethod, StringComparison.Ordinal))
                 continue;
             if (notification.Params.ValueKind != JsonValueKind.Object

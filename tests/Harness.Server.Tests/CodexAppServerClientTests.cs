@@ -1382,6 +1382,180 @@ public sealed partial class CodexAppServerClientTests
     }
 
     [Theory]
+    [InlineData("succeeded")]
+    [InlineData("abandoned_cancel")]
+    [InlineData("cancel_timeout")]
+    [InlineData("unpublished")]
+    public async Task GlobalLoginConsumersRetireConsumedNotificationSequences(string outcome)
+    {
+        const string nativeLoginId = "00000000-0000-4000-8000-000000000007";
+        const int noiseCount = CodexAppServerNotificationCollector.Capacity + 77;
+        using var deadline = CancellationTokenSource.CreateLinkedTokenSource(TestContext.Current.CancellationToken);
+        deadline.CancelAfter(TimeSpan.FromSeconds(30));
+        var loginRequested = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var collectorReady = new TaskCompletionSource<(CodexAppServerNotificationCollector Collector,
+            ChannelReader<SequencedNotification> Reader)>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var initialNoiseConsumed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var cancelReceived = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var completeCancellation = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+        var processStarts = 0;
+        var factory = InitializedFactory(async process =>
+        {
+            if (Interlocked.Increment(ref processStarts) > 1)
+            {
+                // ReadClientMessageAsync supplies the configured fresh-account
+                // response, then remains owned until native stdin closes.
+                using var unexpected = await process.ReadClientMessageAsync();
+                throw new InvalidOperationException("Unexpected request after fresh account inspection.");
+            }
+            using var start = await process.ReadClientMessageAsync();
+            Assert.Equal("account/login/start", start.RootElement.GetProperty("method").GetString());
+            loginRequested.TrySetResult();
+            var observer = await collectorReady.Task.WaitAsync(deadline.Token);
+            await ReplyAsync(process, start, new
+            {
+                type = "chatgptDeviceCode",
+                loginId = nativeLoginId,
+                verificationUrl = outcome == "unpublished"
+                    ? "http://auth.example.test/device" : "https://auth.example.test/device",
+                userCode = "ABCD-EFGH"
+            });
+            var sequence = 0L;
+            async Task NotifyAsync(object notification)
+            {
+                await process.WriteServerMessageAsync(notification);
+                sequence++;
+                // Pace the producer by payload consumption, without acknowledging
+                // any sequence from the test. Only production login consumers may
+                // retire accounting; payload capacity cannot mask their leak.
+                while (!observer.Collector.HasReceivedAfter(sequence - 1) || observer.Reader.Count != 0)
+                {
+                    deadline.Token.ThrowIfCancellationRequested();
+                    await Task.Yield();
+                }
+            }
+            async Task NoiseAsync()
+            {
+                for (var index = 0; index < noiseCount; index++)
+                    await NotifyAsync(new { method = "account/login/progress", @params = new { index } });
+            }
+            if (outcome == "unpublished")
+            {
+                using var cancel = await process.ReadClientMessageAsync();
+                Assert.Equal("account/login/cancel", cancel.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, cancel, new { status = "canceled" });
+            }
+            await NoiseAsync();
+            initialNoiseConsumed.TrySetResult();
+            if (outcome is "abandoned_cancel" or "cancel_timeout")
+            {
+                using var cancel = await process.ReadClientMessageAsync();
+                Assert.Equal("account/login/cancel", cancel.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, cancel, new { status = "canceled" });
+                cancelReceived.TrySetResult();
+                if (outcome == "cancel_timeout")
+                {
+                    await process.ServerLifetime;
+                    return;
+                }
+                await completeCancellation.Task.WaitAsync(deadline.Token);
+                await NotifyAsync(new
+                {
+                    method = "account/login/completed",
+                    @params = new { loginId = nativeLoginId, success = false }
+                });
+            }
+            else
+            {
+                await NotifyAsync(new
+                {
+                    method = "account/login/completed",
+                    @params = new { loginId = nativeLoginId, success = true }
+                });
+                // The second real consumer awaits account/updated after success.
+                await NoiseAsync();
+                await NotifyAsync(new { method = "account/updated", @params = new { authMode = "chatgpt" } });
+                using var account = await process.ReadClientMessageAsync();
+                Assert.Equal("account/read", account.RootElement.GetProperty("method").GetString());
+                await ReplyAsync(process, account, new
+                {
+                    account = new { type = "chatgpt", email = "fixture@example.test", planType = "plus" },
+                    requiresOpenaiAuth = true
+                });
+            }
+            await process.ServerLifetime;
+        }, recoveredAccount: new(null, null, null, null, true));
+        var host = new CodexAppServerConnectionHost(new CodexAppServerClient(
+            new AuthenticationFixtureProcessFactory(factory)));
+        var service = new CodexAccountService(host,
+            new("/unused", "/unused", "codex-cli 0.162.1"), TimeProvider.System,
+            new TestCodexAuthenticationScopeStore(), outcome == "cancel_timeout"
+                ? TimeSpan.FromMilliseconds(100) : TimeSpan.FromSeconds(10));
+        try
+        {
+            var start = service.StartDeviceCodeLoginAsync(deadline.Token);
+            await loginRequested.Task.WaitAsync(deadline.Token);
+            var connection = PrivateField<CodexAppServerConnection>(host, "_connection");
+            // Startup is held at its reply barrier, so membership is stable.
+            var collector = Assert.Single(PrivateField<HashSet<CodexAppServerNotificationCollector>>(
+                connection, "_notificationCollectors"));
+            var reader = PrivateField<Channel<SequencedNotification>>(collector, "_notifications").Reader;
+            Assert.True(reader.CanCount);
+            collectorReady.TrySetResult((collector, reader));
+            var originalProcess = factory.Process!;
+            if (outcome == "unpublished")
+            {
+                var failure = await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => start);
+                Assert.Contains("invalid device-code login response", failure.Message, StringComparison.Ordinal);
+                Assert.Empty(PrivateField<System.Collections.IDictionary>(service, "_loginSessions"));
+                Assert.True(originalProcess.Disposed);
+            }
+            else
+            {
+                var login = await start;
+                await initialNoiseConsumed.Task.WaitAsync(deadline.Token);
+                CodexLoginCompletion completion;
+                if (outcome == "succeeded")
+                {
+                    completion = await service.PollLoginCompletionAsync(login.LoginId,
+                        TimeSpan.FromSeconds(10), deadline.Token);
+                    Assert.Equal(CodexLoginCompletionState.Succeeded, completion.State);
+                }
+                else if (outcome == "abandoned_cancel")
+                {
+                    using var caller = CancellationTokenSource.CreateLinkedTokenSource(deadline.Token);
+                    var abandoned = service.CancelLoginAsync(login.LoginId, caller.Token);
+                    await cancelReceived.Task.WaitAsync(deadline.Token);
+                    caller.Cancel();
+                    await Assert.ThrowsAnyAsync<OperationCanceledException>(() => abandoned);
+                    Assert.False(originalProcess.Disposed);
+                    completeCancellation.TrySetResult();
+                    completion = await service.CancelLoginAsync(login.LoginId, deadline.Token);
+                    Assert.Equal(CodexLoginCompletionState.Cancelled, completion.State);
+                    Assert.True(originalProcess.Disposed);
+                }
+                else
+                {
+                    completion = await service.CancelLoginAsync(login.LoginId, deadline.Token);
+                    Assert.Equal(CodexLoginCompletionState.Unavailable, completion.State);
+                    Assert.True(originalProcess.Disposed);
+                    Assert.False(originalProcess.KillCalled);
+                }
+            }
+            Assert.True(collector.HasReceivedAfter(noiseCount - 1));
+            Assert.False(collector.HasUnprocessedNotificationBefore(long.MaxValue));
+        }
+        finally
+        {
+            completeCancellation.TrySetResult();
+            collectorReady.TrySetCanceled();
+            if (outcome == "cancel_timeout")
+                await Assert.ThrowsAsync<CodexAppServerProtocolException>(() => service.DisposeAsync().AsTask());
+            else await service.DisposeAsync();
+        }
+    }
+
+    [Theory]
     [InlineData(true)]
     [InlineData(false)]
     public async Task SuccessfulLoginWaitsForNativeAccountReloadBeforeReadingNewIdentity(bool alreadyAuthenticated)

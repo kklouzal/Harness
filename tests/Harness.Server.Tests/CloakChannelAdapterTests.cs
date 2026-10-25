@@ -768,9 +768,36 @@ public sealed class CloakChannelAdapterTests
 
             if (settings.ManagedProcessLifetimeSupported)
             {
+                var directory = Path.GetDirectoryName(store.KeystorePath(account))!;
+                var tokenPath = Path.Combine(directory, "token");
+                var clearSyncFailure = new IOException("Injected credential-retirement sync failure.");
+                var failedClear = new CloakCredentialStore(settings, (path, noFollow) =>
+                {
+                    if (path == directory && !File.Exists(tokenPath)) throw clearSyncFailure;
+                    LinuxDirectoryDurability.Synchronize(path, "Cloak fixture directory", noFollow);
+                }, (source, target) => File.Move(source, target, overwrite: true), File.Delete);
+                var clearFailure = Assert.Throws<ChannelAuthenticationUnavailableException>(() => failedClear.ClearToken(account));
+                Assert.Same(clearSyncFailure, clearFailure.InnerException);
+                Assert.False(File.Exists(tokenPath));
+                Assert.True(File.Exists(store.KeystorePath(account)));
+                Assert.Equal(new CloakStoredIdentity("bot-id", "Harness bot"),
+                    await store.ReadIdentityAsync(account, CancellationToken.None));
+                // An explicit later retirement confirms absence. Failure did
+                // not report success, restore the token, or remove the keys.
                 store.ClearToken(account);
                 Assert.Null(await store.ReadTokenAsync(account, CancellationToken.None));
                 Assert.True(File.Exists(store.KeystorePath(account)));
+                var owner = Path.GetDirectoryName(directory)!;
+                var deletionSyncFailure = new IOException("Injected account-retirement sync failure.");
+                var failedDelete = new CloakCredentialStore(settings, (path, noFollow) =>
+                {
+                    if (path == owner && !Directory.Exists(directory)) throw deletionSyncFailure;
+                    LinuxDirectoryDurability.Synchronize(path, "Cloak fixture directory", noFollow);
+                }, (source, target) => File.Move(source, target, overwrite: true), File.Delete);
+                var deleteFailure = Assert.Throws<ChannelAuthenticationUnavailableException>(() => failedDelete.DeleteAccountState(account));
+                Assert.Same(deletionSyncFailure, deleteFailure.InnerException);
+                Assert.False(Directory.Exists(directory));
+                Assert.True(Directory.Exists(owner));
                 store.DeleteAccountState(account);
                 Assert.False(Directory.Exists(Path.GetDirectoryName(store.KeystorePath(account))!));
             }

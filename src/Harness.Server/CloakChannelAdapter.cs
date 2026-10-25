@@ -116,6 +116,21 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
     private const string TokenFileName = "token";
     private const string IdentityFileName = "identity.json";
     private const string KeystoreFileName = "keys.json";
+    private readonly Action<string, bool> _synchronizeDirectory =
+        (path, noFollow) => LinuxDirectoryDurability.Synchronize(path, "Cloak account directory", noFollow);
+    private readonly Action<string, string> _publishFile =
+        (source, target) => File.Move(source, target, overwrite: true);
+    private readonly Action<string> _removeFile = File.Delete;
+
+    // The fallible filesystem boundary remains owned by this store. Tests can
+    // hold/fail publication or cleanup without replacing account authority.
+    internal CloakCredentialStore(CloakAdapterSettings settings, Action<string, bool> synchronizeDirectory,
+        Action<string, string> publishFile, Action<string> removeFile) : this(settings)
+    {
+        _synchronizeDirectory = synchronizeDirectory ?? throw new ArgumentNullException(nameof(synchronizeDirectory));
+        _publishFile = publishFile ?? throw new ArgumentNullException(nameof(publishFile));
+        _removeFile = removeFile ?? throw new ArgumentNullException(nameof(removeFile));
+    }
 
     internal string KeystorePath(ChannelAccountContext account) =>
         Path.Combine(AccountDirectory(account), KeystoreFileName);
@@ -125,7 +140,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         settings.RequireManagedProcessLifetime();
         try { return Path.Combine(EnsureAccountDirectory(account), KeystoreFileName); }
         catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+            exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Cloak account state is unavailable.", exception);
@@ -153,6 +168,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
             if (!CloakChannelAdapter.ValidTokenShape(token))
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak credential is corrupt.");
+            ConfirmPresentFile(account, stream);
             return token;
         }
         catch (DecoderFallbackException)
@@ -162,7 +178,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
             throw new ChannelAuthenticationUnavailableException("Stored Cloak credential encoding is corrupt.");
         }
         catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+            exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Stored Cloak credential is unavailable.", exception);
@@ -199,6 +215,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
                 || !TextBounds.IsPersistable(identity.DisplayName))
                 throw new ChannelAuthenticationUnavailableException(
                     "Stored Cloak identity metadata is corrupt.");
+            ConfirmPresentFile(account, stream);
             return identity;
         }
         catch (JsonException exception)
@@ -207,7 +224,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
                 "Stored Cloak identity metadata is corrupt.", exception);
         }
         catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+            exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Stored Cloak identity metadata is unavailable.", exception);
@@ -237,7 +254,7 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
                     identity.BotId, identity.DisplayName)), cancellationToken);
         }
         catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+            exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Cloak account state could not be stored.", exception);
@@ -249,11 +266,18 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         settings.RequireManagedProcessLifetime();
         try
         {
-            var path = Path.Combine(AccountDirectory(account), TokenFileName);
-            if (File.Exists(path)) File.Delete(path);
+            var directory = AccountDirectory(account);
+            RequirePrivateDirectory(Path.GetDirectoryName(directory)!);
+            RequirePrivateDirectory(directory);
+            if (Directory.Exists(directory))
+            {
+                ConfirmAccountDirectories(account);
+                _removeFile(Path.Combine(directory, TokenFileName));
+            }
+            ConfirmExistingDirectories(account);
         }
         catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+            exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Stored Cloak credential could not be cleared.", exception);
@@ -266,10 +290,17 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         try
         {
             var directory = AccountDirectory(account);
-            if (Directory.Exists(directory)) Directory.Delete(directory, recursive: true);
+            RequirePrivateDirectory(Path.GetDirectoryName(directory)!);
+            RequirePrivateDirectory(directory);
+            if (Directory.Exists(directory))
+            {
+                ConfirmAccountDirectories(account);
+                Directory.Delete(directory, recursive: true);
+            }
+            ConfirmExistingDirectories(account);
         }
         catch (Exception exception) when (
-            exception is IOException or UnauthorizedAccessException)
+            exception is IOException or UnauthorizedAccessException or AggregateException)
         {
             throw new ChannelAuthenticationUnavailableException(
                 "Cloak account state could not be deleted.", exception);
@@ -285,39 +316,118 @@ internal sealed class CloakCredentialStore(CloakAdapterSettings settings)
         SetDirectoryMode(settings.StatePath);
         var owner = Path.Combine(settings.StatePath, account.OwnerUserId.ToString("N"));
         Directory.CreateDirectory(owner);
+        RequirePrivateDirectory(owner);
         SetDirectoryMode(owner);
         var accountDirectory = AccountDirectory(account);
         Directory.CreateDirectory(accountDirectory);
+        RequirePrivateDirectory(accountDirectory);
         SetDirectoryMode(accountDirectory);
+        ConfirmAccountDirectories(account);
         return accountDirectory;
     }
 
-    private static async Task AtomicWriteAsync(
+    private void ConfirmPresentFile(ChannelAccountContext account, FileStream stream)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        // Inspection may finish a previously visible but unconfirmed rename.
+        // It creates no missing state, and readiness follows actual durability.
+        RandomAccess.FlushToDisk(stream.SafeFileHandle);
+        ConfirmAccountDirectories(account);
+    }
+
+    private void ConfirmAccountDirectories(ChannelAccountContext account)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        SynchronizeDirectory(AccountDirectory(account));
+        SynchronizeDirectory(Path.Combine(settings.StatePath, account.OwnerUserId.ToString("N")));
+        ConfirmConfiguredAncestors();
+    }
+
+    private void ConfirmExistingDirectories(ChannelAccountContext account)
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        var directory = AccountDirectory(account);
+        var owner = Path.GetDirectoryName(directory)!;
+        if (Directory.Exists(directory)) SynchronizeDirectory(directory);
+        if (Directory.Exists(owner)) SynchronizeDirectory(owner);
+        if (Directory.Exists(settings.StatePath)) ConfirmConfiguredAncestors();
+    }
+
+    private void ConfirmConfiguredAncestors()
+    {
+        // Stateless confirmation also covers ancestors left visible by an
+        // interrupted cold bootstrap. The configured path is trusted; unlike
+        // private owner/account entries, its existing symlinks remain supported.
+        for (string? directory = Path.TrimEndingDirectorySeparator(settings.StatePath);
+             directory is not null; directory = Path.GetDirectoryName(directory))
+            SynchronizeDirectory(directory, noFollow: false);
+    }
+
+    private static void RequirePrivateDirectory(string path)
+    {
+        if (OperatingSystem.IsLinux() && new DirectoryInfo(path).LinkTarget is not null)
+            throw new IOException("Cloak private account directories must not use symbolic links.");
+    }
+
+    private async Task AtomicWriteAsync(
         string path,
         string content,
         CancellationToken cancellationToken)
     {
         var temporary = $"{path}.{Guid.NewGuid():N}.tmp";
+        var created = false;
+        var published = false;
+        Exception? primary = null;
         try
         {
-            await using (var stream = new FileStream(
-                temporary, FileMode.CreateNew, FileAccess.Write, FileShare.None,
-                4_096, FileOptions.Asynchronous | FileOptions.WriteThrough))
+            var options = new FileStreamOptions
+            {
+                Mode = FileMode.CreateNew, Access = FileAccess.Write, Share = FileShare.None,
+                BufferSize = 4_096, Options = FileOptions.Asynchronous | FileOptions.WriteThrough
+            };
+            if (!OperatingSystem.IsWindows())
+                options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
+            var stream = new FileStream(temporary, options);
+            created = true;
+            Exception? writeFailure = null;
+            try
             {
                 // Set the restrictive mode before any credential bytes are written.
                 SetFileMode(temporary);
                 var bytes = Encoding.UTF8.GetBytes(content);
                 await stream.WriteAsync(bytes, cancellationToken);
-                await stream.FlushAsync(cancellationToken);
+                stream.Flush(flushToDisk: true);
             }
-            SetFileMode(temporary);
-            File.Move(temporary, path, overwrite: true);
-            SetFileMode(path);
+            catch (Exception exception) { writeFailure = exception; throw; }
+            finally
+            {
+                try { await stream.DisposeAsync(); }
+                catch (Exception cleanup) when (writeFailure is not null)
+                { throw new AggregateException("Cloak credential write and file close failed.", writeFailure, cleanup); }
+            }
+            _publishFile(temporary, path);
+            published = true;
+            SynchronizeDirectory(Path.GetDirectoryName(path)!);
         }
+        catch (Exception exception) { primary = exception; throw; }
         finally
         {
-            if (File.Exists(temporary)) File.Delete(temporary);
+            if (created && !published)
+                try
+                {
+                    _removeFile(temporary);
+                    SynchronizeDirectory(Path.GetDirectoryName(path)!);
+                }
+                catch (Exception cleanup) when (primary is not null)
+                { throw new AggregateException("Cloak credential publication and temporary-file cleanup failed.", primary, cleanup); }
         }
+    }
+
+    private void SynchronizeDirectory(string path, bool noFollow = true)
+    {
+        // Managed mutation already requires Linux PID1. Preserve the existing
+        // non-Linux storage-only fixtures and read-only inspection contract.
+        if (OperatingSystem.IsLinux()) _synchronizeDirectory(path, noFollow);
     }
 
     private static void SetDirectoryMode(string path)

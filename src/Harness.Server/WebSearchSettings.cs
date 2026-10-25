@@ -29,7 +29,20 @@ internal sealed class WebSearchSettingsStore
     private const int MaximumFileBytes = 16 * 1024;
     private readonly string root;
     private readonly SemaphoreSlim gate = new(1, 1);
-    internal WebSearchSettingsStore(string rootPath) { root = Path.GetFullPath(rootPath); }
+    private readonly Action<string, bool> synchronizeDirectory =
+        (path, noFollow) => LinuxDirectoryDurability.Synchronize(path, "Web Search settings directory", noFollow);
+    private readonly Action<string, string> publishFile =
+        (source, target) => File.Move(source, target, overwrite: true);
+    private readonly Action<string> removeFile = File.Delete;
+
+    internal WebSearchSettingsStore(string rootPath) { root = Path.TrimEndingDirectorySeparator(Path.GetFullPath(rootPath)); }
+    internal WebSearchSettingsStore(string rootPath, Action<string, bool> synchronizeDirectory,
+        Action<string, string> publishFile, Action<string> removeFile) : this(rootPath)
+    {
+        this.synchronizeDirectory = synchronizeDirectory ?? throw new ArgumentNullException(nameof(synchronizeDirectory));
+        this.publishFile = publishFile ?? throw new ArgumentNullException(nameof(publishFile));
+        this.removeFile = removeFile ?? throw new ArgumentNullException(nameof(removeFile));
+    }
     public WebSearchSettingsStore(IConfiguration configuration) : this(
         configuration["WebSearch:StatePath"] ?? "/var/lib/harness/web-search")
     {
@@ -57,8 +70,8 @@ internal sealed class WebSearchSettingsStore
         {
             WebSearchConfiguration configuration;
             try { configuration = await ReadCoreAsync(owner, token); }
-            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException)
-            { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be read safely. Check the server-only storage and reload Settings."); }
+            catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or ArgumentException or KeyNotFoundException or FormatException or AggregateException)
+            { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be read safely. Check the server-only storage and reload Settings.", persistenceFailure: PrivatePersistenceCause(failure)); }
             token.ThrowIfCancellationRequested();
             return consume(configuration);
         }
@@ -93,6 +106,9 @@ internal sealed class WebSearchSettingsStore
             EnsureRoot();
             var path = FilePath(owner); CheckRegular(path);
             var temporary = Path.Combine(root, $".{owner:N}.{Guid.NewGuid():N}.tmp");
+            var created = false;
+            var published = false;
+            Exception? primary = null;
             try
             {
                 var options = new FileStreamOptions
@@ -103,25 +119,50 @@ internal sealed class WebSearchSettingsStore
                     Options = FileOptions.Asynchronous | FileOptions.WriteThrough
                 };
                 if (!OperatingSystem.IsWindows()) options.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-                await using (var stream = new FileStream(temporary, options))
+                var stream = new FileStream(temporary, options);
+                created = true;
+                Exception? writeFailure = null;
+                try
                 {
+                    if (!OperatingSystem.IsWindows())
+                        File.SetUnixFileMode(stream.SafeFileHandle, UnixFileMode.UserRead | UnixFileMode.UserWrite);
                     await stream.WriteAsync(bytes, token);
-                    await stream.FlushAsync(token);
+                    stream.Flush(flushToDisk: true);
+                }
+                catch (Exception failure) { writeFailure = failure; throw; }
+                finally
+                {
+                    try { await stream.DisposeAsync(); }
+                    catch (Exception cleanup) when (writeFailure is not null)
+                    { throw new AggregateException("Web Search settings write and file close failed.", writeFailure, cleanup); }
                 }
                 token.ThrowIfCancellationRequested();
-                // One atomic replacement is the commit. A lost HTTP response
-                // can mean it committed; expectedRevision makes an old retry fail.
-                File.Move(temporary, path, overwrite: true);
+                // Atomic visibility commits the revision and invalidates old
+                // caches before any later fallible directory confirmation.
+                publishFile(temporary, path);
+                published = true;
                 // Cache/status invalidation is in the same ordered commit as
                 // replacement. A later save/result cannot be erased by a delayed
                 // continuation of this older update. This callback does no I/O.
                 committed?.Invoke();
+                ConfirmRootAndAncestors();
             }
-            finally { if (File.Exists(temporary)) File.Delete(temporary); }
+            catch (Exception failure) { primary = failure; throw; }
+            finally
+            {
+                if (created && !published)
+                    try
+                    {
+                        removeFile(temporary);
+                        ConfirmRootAndAncestors();
+                    }
+                    catch (Exception cleanup) when (primary is not null)
+                    { throw new AggregateException("Web Search settings publication and temporary-file cleanup failed.", primary, cleanup); }
+            }
             return configuration.Public();
         }
-        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException)
-        { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be stored or verified. Reload to determine the saved state before retrying; no credential is returned."); }
+        catch (Exception failure) when (failure is IOException or UnauthorizedAccessException or JsonException or InvalidOperationException or KeyNotFoundException or FormatException or AggregateException)
+        { throw new WebSearchException("configuration_unavailable", "Web Search settings could not be stored or verified. Reload to determine the saved state before retrying; no credential is returned.", persistenceFailure: PrivatePersistenceCause(failure)); }
         finally { gate.Release(); }
     }
 
@@ -154,6 +195,11 @@ internal sealed class WebSearchSettingsStore
             if (revision == Guid.Empty || safe is not ("off" or "moderate" or "strict")
                 || !WebSearchTool.Countries.Contains(country, StringComparer.Ordinal) || !WebSearchTool.Languages.Contains(language, StringComparer.Ordinal)
                 || key is not null && !ValidKey(key) || enabled && key is null) throw new JsonException();
+            if (OperatingSystem.IsLinux())
+            {
+                RandomAccess.FlushToDisk(stream.SafeFileHandle);
+                ConfirmRootAndAncestors();
+            }
             return new(revision, new(enabled, safe, country, language), key);
         }
     }
@@ -176,7 +222,23 @@ internal sealed class WebSearchSettingsStore
         else Directory.CreateDirectory(root);
         CheckRoot();
         if (!OperatingSystem.IsWindows()) File.SetUnixFileMode(root, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        ConfirmRootAndAncestors();
     }
+
+    private void ConfirmRootAndAncestors()
+    {
+        if (!OperatingSystem.IsLinux()) return;
+        // The root is private and rejects links; ancestors are trusted operator
+        // configuration. Stateless confirmation covers earlier partial bootstrap.
+        synchronizeDirectory(root, true);
+        for (var parent = Path.GetDirectoryName(root); parent is not null; parent = Path.GetDirectoryName(parent))
+            synchronizeDirectory(parent, false);
+    }
+
+    // Parser/transport failures retain their existing secret-erasing policy.
+    // Only this owner's I/O and compound cleanup failures keep private causes.
+    private static Exception? PrivatePersistenceCause(Exception failure) =>
+        failure is IOException or UnauthorizedAccessException or AggregateException ? failure : null;
     private static void CheckRegular(string path)
     {
         var info = new FileInfo(path);

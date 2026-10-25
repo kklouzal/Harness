@@ -126,10 +126,16 @@ internal static class WebSearchTool
 
 // Messages are fixed or derived solely from validated limits/times, never raw
 // response bodies, query URLs, transport exception messages, or credentials.
-internal sealed class WebSearchException(string code, string message, DateTimeOffset? retryAt = null) : Exception(message)
+internal sealed class WebSearchException(string code, string message, DateTimeOffset? retryAt = null,
+    Exception? persistenceFailure = null) : Exception(message, persistenceFailure)
 {
     internal string Code { get; } = code;
     internal DateTimeOffset? RetryAt { get; } = retryAt;
     internal string ToolResult() => JsonSerializer.Serialize(new
     { status = "failed", code = Code, error = Message, retry_at = RetryAt }, BraveSearchResults.Json);
+
+    // I/O causes remain available to the owning debugger/diagnostic path, but
+    // ordinary exception logging must not interpolate protected file/foreign text.
+    public override string ToString() => GetType().FullName + ": " + Message
+        + (StackTrace is { Length: > 0 } stack ? Environment.NewLine + stack : string.Empty);
 }

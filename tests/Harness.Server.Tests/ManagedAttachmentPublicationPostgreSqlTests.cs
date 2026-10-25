@@ -34,6 +34,7 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         if (rejectInsert)
         {
             Assert.Equal(HttpStatusCode.InternalServerError, response.StatusCode);
+            Assert.Null(response.Headers.Location);
             Assert.DoesNotContain("Synthetic", await response.Content.ReadAsStringAsync(), StringComparison.Ordinal);
             Assert.DoesNotContain(Directory.EnumerateFiles(workspace, "*", SearchOption.AllDirectories),
                 path => path.StartsWith(System.IO.Path.Combine(workspace, "inbox") + "/", StringComparison.Ordinal));
@@ -43,6 +44,8 @@ public sealed class ManagedAttachmentPublicationPostgreSqlTests
         {
             Assert.Equal(HttpStatusCode.Created, response.StatusCode);
             var receipt = (await response.Content.ReadFromJsonAsync<AttachmentResponse>())!;
+            Assert.Equal($"/api/conversations/{fixture.Identity.ConversationId}/attachments/{receipt.Id}",
+                response.Headers.Location?.OriginalString);
             Assert.Equal(Fixture.Bytes, await File.ReadAllBytesAsync(System.IO.Path.Combine(workspace, receipt.WorkspacePath)));
             Assert.Equal(Convert.ToHexString(SHA256.HashData(Fixture.Bytes)).ToLowerInvariant(), receipt.Sha256);
             Assert.Equal(Fixture.Bytes.LongLength, receipt.ByteLength);

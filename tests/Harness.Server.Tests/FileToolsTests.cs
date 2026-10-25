@@ -407,6 +407,81 @@ public sealed class FileToolsTests : IDisposable
         Assert.Equal(all.Metadata, range.Metadata);
     }
 
+    [Theory]
+    [InlineData("replace", false)]
+    [InlineData("unlink", false)]
+    [InlineData("outside_symlink", false)]
+    [InlineData("replace", true)]
+    public async Task ReadMetadataStaysWithPinnedBytesWhenItsPathChanges(string change, bool absolutePath)
+    {
+        const string original = "original one\r\noriginal two界\noriginal last";
+        var bytes = Encoding.UTF8.GetBytes(original);
+        var path = Path("snapshot.txt");
+        await File.WriteAllBytesAsync(path, bytes);
+        File.SetLastWriteTimeUtc(path, new DateTime(2005, 2, 3, 4, 5, 6, DateTimeKind.Utc));
+        var pinnedModified = File.GetLastWriteTimeUtc(path);
+        var replacementModified = new DateTime(2022, 3, 4, 5, 6, 7, DateTimeKind.Utc);
+        Assert.NotEqual(pinnedModified, replacementModified);
+        var outside = System.IO.Path.Combine(System.IO.Path.GetTempPath(),
+            "harness-snapshot-private", Guid.NewGuid().ToString("N"));
+        var barriers = 0;
+        try
+        {
+            var result = await FileTools.ReadAsync(
+                new FileTools.ReadFileArguments(absolutePath ? path : "snapshot.txt", 1, null),
+                _workspace,
+                beforeMetadata: async () =>
+                {
+                    barriers++;
+                    if (change == "unlink")
+                    {
+                        File.Delete(path);
+                        return;
+                    }
+                    File.Move(path, Path("pinned-original.txt"));
+                    if (change == "outside_symlink")
+                    {
+                        Directory.CreateDirectory(outside);
+                        var target = System.IO.Path.Combine(outside, "replacement.txt");
+                        await File.WriteAllTextAsync(target, "outside replacement fixture");
+                        File.SetLastWriteTimeUtc(target, replacementModified);
+                        File.CreateSymbolicLink(path, target);
+                    }
+                    else
+                    {
+                        await File.WriteAllTextAsync(path, "replacement fixture");
+                        File.SetLastWriteTimeUtc(path, replacementModified);
+                    }
+                });
+
+            Assert.Equal(1, barriers);
+            Assert.Equal(("success", "ok", original), (result.Outcome, result.Code, result.Content));
+            Assert.Equal("snapshot.txt", result.Path);
+            Assert.Equal(bytes.Length, result.Metadata!.SizeBytes);
+            Assert.Equal(Sha(bytes), result.Metadata.Sha256);
+            Assert.Equal(pinnedModified, result.Metadata.ModifiedUtc.UtcDateTime);
+            Assert.Equal(3, result.Metadata.TotalLines);
+            Assert.False(result.Metadata.FinalNewline);
+            Assert.Equal(absolutePath, result.Note is not null);
+            if (change == "unlink") Assert.False(File.Exists(path));
+            else
+            {
+                Assert.NotEqual(pinnedModified, File.GetLastWriteTimeUtc(path));
+                if (change == "outside_symlink")
+                    Assert.Equal("invalid_path", (await Read("snapshot.txt")).Code);
+                else
+                {
+                    Assert.Equal(replacementModified, File.GetLastWriteTimeUtc(path));
+                    Assert.Equal("replacement fixture", await File.ReadAllTextAsync(path));
+                }
+            }
+        }
+        finally
+        {
+            if (Directory.Exists(outside)) Directory.Delete(outside, recursive: true);
+        }
+    }
+
     [Fact]
     public async Task ReadPreservesLfCrLfBomAndMissingFinalNewline()
     {

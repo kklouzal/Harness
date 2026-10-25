@@ -253,6 +253,45 @@ public sealed class WebSearchServiceTests
         Assert.NotEqual(key, WebSearchService.CacheKey(f.Owner, new(Guid.NewGuid(), config.Preferences, config.Key), original));
     }
 
+    [Fact]
+    public async Task VisibleReplacementInvalidatesObservedResultsEvenWhenDirectoryConfirmationFails()
+    {
+        Assert.SkipWhen(!OperatingSystem.IsLinux(), "Linux directory persistence boundary.");
+        var publications = 0;
+        var failConfirmation = false;
+        var injected = new IOException(Fixture.Key + " PRIVATE_QUERY_VALUE");
+        using var f = new Fixture(root => new(root, (path, noFollow) =>
+        {
+            if (failConfirmation && publications > 1) throw injected;
+            LinuxDirectoryDurability.Synchronize(path, "Web Search fixture directory", noFollow);
+        }, (source, target) => { File.Move(source, target, overwrite: true); publications++; }, File.Delete));
+        var initial = await f.Configure();
+        _ = await f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token);
+        using (var cached = JsonDocument.Parse(await f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token)))
+            Assert.True(cached.RootElement.GetProperty("cached").GetBoolean());
+        Assert.Equal("available", (await f.Service.SettingsAsync(f.Owner, f.Token)).Availability.State);
+        failConfirmation = true;
+        var failure = await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner,
+            new(initial.Settings.Revision, true, "strict", "US", "en"), f.Token));
+        Assert.Equal("configuration_unavailable", failure.Code);
+        Assert.Same(injected, failure.InnerException);
+        Assert.DoesNotContain(Fixture.Key, failure.ToString(), StringComparison.Ordinal);
+        Assert.DoesNotContain("PRIVATE_QUERY_VALUE", failure.ToolResult(), StringComparison.Ordinal);
+        failConfirmation = false;
+        var current = await f.Service.SettingsAsync(f.Owner, f.Token);
+        Assert.NotEqual(initial.Settings.Revision, current.Settings.Revision);
+        Assert.Equal("strict", current.Settings.SafeSearch);
+        Assert.Equal("configured", current.Availability.State);
+        Assert.Null(current.Availability.CheckedAt);
+        f.Clock.Advance(TimeSpan.FromSeconds(2));
+        using (var fresh = JsonDocument.Parse(await f.Service.ExecuteAsync(f.Owner, new("Exact Query"), f.Token)))
+            Assert.False(fresh.RootElement.GetProperty("cached").GetBoolean());
+        Assert.Equal(2, f.Calls);
+        Assert.Equal("settings_conflict", (await Assert.ThrowsAsync<WebSearchException>(() => f.Service.UpdateAsync(f.Owner,
+            new(initial.Settings.Revision, false, "moderate", "US", "en"), f.Token))).Code);
+        Assert.Equal(2, publications);
+    }
+
     internal sealed class Fixture : IDisposable
     {
         internal const string Key = "TEST_KEY_not_for_prompts";
@@ -268,9 +307,9 @@ public sealed class WebSearchServiceTests
         internal CancellationToken Token => TestContext.Current.CancellationToken;
         private readonly HttpClient client;
         private readonly BraveSearchClient transport;
-        internal Fixture()
+        internal Fixture(Func<string, WebSearchSettingsStore>? createStore = null)
         {
-            Store = new(Root);
+            Store = createStore is null ? new(Root) : createStore(Root);
             client = new(new Handler(async (request, token) =>
             {
                 Calls++;

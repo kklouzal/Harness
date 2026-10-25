@@ -271,7 +271,8 @@ internal static class AttachmentEndpoints
                 configuration.GetConnectionString("Postgres")!, createdFile,
                 new(id, identity.User.Id, agentId, conversationId, fileName, kind, mediaType,
                     bytes.LongLength, hash, relative), cancellationToken);
-            return Results.Json(metadata, statusCode: StatusCodes.Status201Created);
+            return Results.Created(
+                $"/api/conversations/{conversationId}/attachments/{metadata.Id}", metadata);
         }
         catch (AttachmentPublicationUnconfirmedException failure)
         {

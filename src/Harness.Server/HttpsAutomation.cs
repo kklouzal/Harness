@@ -452,8 +452,7 @@ internal sealed class KubernetesHttpsAutomation(
         JsonElement? ingress)
     {
         var hostname = TryGet(certificate, out var dnsName, "spec", "dnsNames", "0")
-            && dnsName.ValueKind == JsonValueKind.String
-                ? dnsName.GetString()
+                ? ReadMetadataString(dnsName)
                 : null;
         var ready = ReadReadyCondition(certificate, out var message);
         var caReady = rootCertificate is JsonElement root && ReadReadyCondition(root, out _);
@@ -509,34 +508,77 @@ internal sealed class KubernetesHttpsAutomation(
     private static bool ReadReadyCondition(JsonElement resource, out string? message)
     {
         message = null;
+        long? currentGeneration = null;
+        if (TryGet(resource, out var metadata, "metadata"))
+        {
+            if (metadata.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Kubernetes API returned invalid HTTPS resource metadata.");
+            currentGeneration = ReadGeneration(metadata, "generation");
+        }
         if (!TryGet(resource, out var conditions, "status", "conditions")
-            || conditions.ValueKind != JsonValueKind.Array) return false;
+            || conditions.ValueKind == JsonValueKind.Null) return false;
+        if (conditions.ValueKind != JsonValueKind.Array)
+            throw new InvalidDataException("Kubernetes API returned invalid HTTPS condition metadata.");
         foreach (var condition in conditions.EnumerateArray())
         {
+            if (condition.ValueKind != JsonValueKind.Object)
+                throw new InvalidDataException("Kubernetes API returned invalid HTTPS condition metadata.");
             if (!TryGet(condition, out var type, "type")
-                || type.GetString() != "Ready") continue;
+                || ReadMetadataString(type) != "Ready") continue;
+            var observedGeneration = ReadGeneration(condition, "observedGeneration");
+            // cert-manager conditions belong to their observed spec generation.
+            // Older controllers may omit this optional applicability metadata.
+            if (currentGeneration is { } current && observedGeneration is { } observed
+                && current != observed)
+            {
+                message = "The certificate status is reconciling.";
+                return false;
+            }
             if (TryGet(condition, out var conditionMessage, "message")
                 && conditionMessage.ValueKind == JsonValueKind.String)
-                message = Bound(conditionMessage.GetString(), 500);
-            return TryGet(condition, out var status, "status") && status.GetString() == "True";
+                message = Bound(ReadMetadataString(conditionMessage), 500);
+            return TryGet(condition, out var status, "status") && ReadMetadataString(status) == "True";
         }
         return false;
     }
 
     private static bool IngressMatchesHostname(JsonElement ingress, string hostname) =>
         TryGet(ingress, out var ruleHost, "spec", "rules", "0", "host")
-        && ruleHost.GetString() == hostname
+        && ReadMetadataString(ruleHost) == hostname
         && TryGet(ingress, out var tlsHost, "spec", "tls", "0", "hosts", "0")
-        && tlsHost.GetString() == hostname
+        && ReadMetadataString(tlsHost) == hostname
         && TryGet(ingress, out var secretName, "spec", "tls", "0", "secretName")
-        && secretName.GetString() == HttpsAutomationSettings.CertificateSecretName;
+        && ReadMetadataString(secretName) == HttpsAutomationSettings.CertificateSecretName;
+
+    // Missing/null controller fields remain incomplete. A present value used as
+    // text must not escape as an internal exception or become a readiness fact.
+    private static string? ReadMetadataString(JsonElement value)
+    {
+        if (value.ValueKind is not (JsonValueKind.String or JsonValueKind.Null))
+            throw new InvalidDataException("Kubernetes API returned invalid HTTPS text metadata.");
+        try { return value.GetString(); }
+        catch (InvalidOperationException exception)
+        {
+            // JsonDocument can defer escaped-surrogate validation until GetString.
+            throw new InvalidDataException("Kubernetes API returned invalid HTTPS text encoding.", exception);
+        }
+    }
+
+    private static long? ReadGeneration(JsonElement owner, string property)
+    {
+        if (!owner.TryGetProperty(property, out var value)) return null;
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetInt64(out var generation)
+            || generation < 0)
+            throw new InvalidDataException("Kubernetes API returned invalid HTTPS generation metadata.");
+        return generation;
+    }
 
     private static DateTimeOffset? ReadTimestamp(JsonElement resource, params string[] path)
     {
         if (!TryGet(resource, out var value, path) || value.ValueKind != JsonValueKind.String)
             return null;
         return DateTimeOffset.TryParse(
-            value.GetString(),
+            ReadMetadataString(value),
             CultureInfo.InvariantCulture,
             DateTimeStyles.AssumeUniversal,
             out var timestamp)
@@ -626,10 +668,10 @@ internal sealed class KubernetesHttpsAutomation(
                 response.Content, cancellationToken);
             if (TryGet(document.RootElement, out var message, "message")
                 && message.ValueKind == JsonValueKind.String)
-                detail = Bound(message.GetString(), 500) ?? string.Empty;
+                detail = Bound(ReadMetadataString(message), 500) ?? string.Empty;
         }
         catch (Exception exception) when (
-            exception is JsonException or InvalidOperationException or IOException)
+            exception is JsonException or InvalidOperationException or InvalidDataException or IOException)
         {
             // Kubernetes status details are optional diagnostics.
         }
@@ -656,7 +698,7 @@ internal sealed class KubernetesHttpsAutomation(
             MaxApiResponseBytes,
             static () => new InvalidDataException(
                 $"Kubernetes API response exceeded the {MaxApiResponseBytes}-byte limit."));
-        return await JsonDocument.ParseAsync(
+        var document = await JsonDocument.ParseAsync(
             bounded,
             new JsonDocumentOptions
             {
@@ -665,6 +707,12 @@ internal sealed class KubernetesHttpsAutomation(
                 MaxDepth = 64
             },
             cancellationToken);
+        if (document.RootElement.ValueKind != JsonValueKind.Object)
+        {
+            document.Dispose();
+            throw new InvalidDataException("Kubernetes API response must be a JSON object.");
+        }
+        return document;
     }
 
     private HttpClient Client
@@ -724,7 +772,7 @@ internal sealed class KubernetesHttpsAutomation(
     }
 
     private static bool IsExpectedFailure(Exception exception, CancellationToken cancellationToken) =>
-        exception is HttpRequestException or IOException or JsonException or CryptographicException or FormatException
+        exception is HttpRequestException or IOException or InvalidDataException or JsonException or CryptographicException or FormatException
         || (exception is OperationCanceledException && !cancellationToken.IsCancellationRequested);
 
     private static string? Bound(string? value, int maximumLength) => value is null

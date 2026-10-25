@@ -713,15 +713,16 @@ internal static class FileTools
     internal static async Task<ReadFileResult> ReadAsync(
         ReadFileArguments arguments,
         string workspace,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default,
+        Func<Task>? beforeMetadata = null)
     {
         var mappedPath = WorkspacePathNormalization.Normalize(arguments.Path, workspace, out var pathNote);
         if (pathNote is not null)
         {
-            var mapped = await ReadAsync(arguments with { Path = mappedPath }, workspace, cancellationToken);
+            var mapped = await ReadAsync(arguments with { Path = mappedPath }, workspace, cancellationToken, beforeMetadata);
             return mapped with { Note = pathNote };
         }
-        if (!TryResolveFile(arguments.Path, workspace, out var fullPath, out var code, out var message))
+        if (!TryResolveFile(arguments.Path, workspace, out _, out var code, out var message))
             return ReadError(arguments, code!, code == "not_found"
                 ? "File does not exist; use file_list or file_search to find the right path."
                 : message!);
@@ -729,7 +730,7 @@ internal static class FileTools
         try
         {
             var snapshot = await ReadSnapshotConfinedAsync(
-                arguments, fullPath!, workspace, cancellationToken);
+                arguments, workspace, cancellationToken, beforeMetadata);
             var bytes = snapshot.ContentWindow;
             var metadata = snapshot.Metadata;
             if (arguments.Encoding != "utf8")
@@ -1915,9 +1916,9 @@ internal static class FileTools
 
     private static async Task<ReadSnapshot> ReadSnapshotConfinedAsync(
         ReadFileArguments arguments,
-        string fullPath,
         string workspace,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        Func<Task>? beforeMetadata)
     {
         await using var stream = OpenWorkspaceFileForRead(arguments.Path, workspace);
         var expectedLength = stream.Length;
@@ -1987,9 +1988,12 @@ internal static class FileTools
         var totalLines = expectedLength == 0
             ? 0
             : lastByte == (byte)'\n' ? newlineCount : checked(newlineCount + 1);
+        if (beforeMetadata is not null) await beforeMetadata();
         var metadata = new FileMetadata(
             expectedLength,
-            new DateTimeOffset(File.GetLastWriteTimeUtc(fullPath), TimeSpan.Zero),
+            // The path can now name a replacement or be gone. Metadata belongs
+            // to the same pinned descriptor as the returned bytes and hash.
+            new DateTimeOffset(File.GetLastWriteTimeUtc(stream.SafeFileHandle), TimeSpan.Zero),
             Convert.ToHexString(hash.GetHashAndReset()).ToLowerInvariant(),
             totalLines,
             expectedLength > 0 && lastByte == (byte)'\n',
